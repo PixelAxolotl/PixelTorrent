@@ -1,0 +1,306 @@
+import { VerticalBox, HorizontalBox, Button, LineEdit, ListView, ProgressIndicator, TabWidget, CheckBox } from "std-widgets.slint";
+
+struct JobRow {
+    id: string,
+    name: string,
+    progress: float,
+    info: string,
+}
+
+struct FeedRow {
+    id: string,
+    text: string,
+}
+
+struct FileRow {
+    index: int,
+    path: string,
+    size: string,
+    checked: bool,
+}
+
+export component Main inherits Window {
+    title: "PixelTorrent";
+    preferred-width: 920px;
+    preferred-height: 620px;
+
+    in-out property <[JobRow]> jobs;
+    in-out property <string> magnet-link;
+    in-out property <string> status;
+    in-out property <[FeedRow]> feeds;
+    in-out property <string> feed-url;
+    in-out property <string> feed-filter;
+    in-out property <string> poll-secs;
+    in-out property <string> save-path;
+    in-out property <string> caps-text;
+    in-out property <bool> show-add-dialog;
+    in-out property <string> dialog-source;
+    in-out property <bool> dialog-is-file;
+    in-out property <string> dialog-dir;
+    in-out property <bool> dialog-paused;
+    in-out property <[FileRow]> files;
+    in-out property <bool> show-files-dialog;
+    in-out property <string> files-title;
+    in-out property <bool> files-fetching;
+    in-out property <string> files-selected-size;
+
+    callback toggle-file(int);
+    callback select-all-files();
+    callback select-none-files();
+    callback files-confirm();
+    callback files-cancel();
+    callback open-files(string);
+
+    callback add-magnet(string);
+    callback add-file();
+    callback browse-dialog-dir();
+    callback add-confirm();
+    callback browse-save-dir();
+    callback pause-job(string);
+    callback resume-job(string);
+    callback remove-job(string);
+    callback remove-job-data(string);
+    callback add-feed(string, string);
+    callback remove-feed(string);
+    callback save-settings(string, string);
+
+    VerticalBox {
+        TabWidget {
+            vertical-stretch: 1;
+        Tab {
+            title: "Torrents";
+            VerticalBox {
+                HorizontalBox {
+                    magnet := LineEdit {
+                        placeholder-text: "Paste magnet link…";
+                        text <=> root.magnet-link;
+                        horizontal-stretch: 1;
+                    }
+                    Button {
+                        text: "Add magnet";
+                        clicked => { root.add-magnet(root.magnet-link); }
+                    }
+                    Button {
+                        text: "Add .torrent…";
+                        clicked => { root.add-file(); }
+                    }
+                }
+                ListView {
+                    for job in jobs: HorizontalBox {
+                        VerticalBox {
+                            horizontal-stretch: 1;
+                            Text {
+                                text: job.name;
+                            }
+                            ProgressIndicator {
+                                progress: job.progress;
+                            }
+                            Text {
+                                text: job.info;
+                            }
+                        }
+                        VerticalBox {
+                            Button {
+                                text: "Pause";
+                                clicked => { root.pause-job(job.id); }
+                            }
+                            Button {
+                                text: "Resume";
+                                clicked => { root.resume-job(job.id); }
+                            }
+                        }
+                        VerticalBox {
+                            Button {
+                                text: "Remove";
+                                clicked => { root.remove-job(job.id); }
+                            }
+                            Button {
+                                text: "Remove+data";
+                                clicked => { root.remove-job-data(job.id); }
+                            }
+                            Button {
+                                text: "Files…";
+                                clicked => { root.open-files(job.id); }
+                            }
+                        }
+                    }
+                }
+            }
+        }
+        Tab {
+            title: "Feeds";
+            VerticalBox {
+                HorizontalBox {
+                    LineEdit {
+                        placeholder-text: "Feed URL";
+                        text <=> root.feed-url;
+                        horizontal-stretch: 1;
+                    }
+                    LineEdit {
+                        placeholder-text: "Filter";
+                        text <=> root.feed-filter;
+                        horizontal-stretch: 1;
+                    }
+                    Button {
+                        text: "Add feed";
+                        clicked => { root.add-feed(root.feed-url, root.feed-filter); }
+                    }
+                }
+                ListView {
+                    for feed in feeds: HorizontalBox {
+                        Text {
+                            text: feed.text;
+                            horizontal-stretch: 1;
+                        }
+                        Button {
+                            text: "Remove";
+                            clicked => { root.remove-feed(feed.id); }
+                        }
+                    }
+                }
+            }
+        }
+        Tab {
+            title: "Settings";
+            VerticalBox {
+                HorizontalBox {
+                    Text {
+                        text: "Save path:";
+                    }
+                    LineEdit {
+                        text <=> root.save-path;
+                        horizontal-stretch: 1;
+                    }
+                    Button {
+                        text: "Browse…";
+                        clicked => { root.browse-save-dir(); }
+                    }
+                }
+                Text {
+                    text: root.caps-text;
+                }
+                HorizontalBox {
+                    Text {
+                        text: "Poll seconds:";
+                    }
+                    LineEdit {
+                        text <=> root.poll-secs;
+                    }
+                    Button {
+                        text: "Save";
+                        clicked => { root.save-settings(root.poll-secs, root.save-path); }
+                    }
+                }
+            }
+        }
+    }
+    if root.show-add-dialog: Rectangle {
+        background: #00000080;
+        HorizontalBox {
+            VerticalBox { horizontal-stretch: 1; }
+            VerticalBox {
+                alignment: center;
+                Rectangle {
+                    background: white;
+                    border-radius: 6px;
+                    VerticalBox {
+                        padding: 16px;
+                        spacing: 8px;
+                        Text { text: "Add torrent"; }
+                        Text { text: root.dialog-source; }
+                        HorizontalBox {
+                            Text { text: "Save to:"; }
+                            LineEdit {
+                                text <=> root.dialog-dir;
+                                horizontal-stretch: 1;
+                            }
+                            Button {
+                                text: "Browse…";
+                                clicked => { root.browse-dialog-dir(); }
+                            }
+                        }
+                        HorizontalBox {
+                            Text { text: "Start paused"; }
+                            CheckBox { checked <=> root.dialog-paused; }
+                        }
+                        HorizontalBox {
+                            alignment: end;
+                            Button {
+                                text: "Cancel";
+                                clicked => { root.show-add-dialog = false; }
+                            }
+                            Button {
+                                text: "Add";
+                                clicked => { root.add-confirm(); }
+                            }
+                        }
+                    }
+                }
+            }
+            VerticalBox { horizontal-stretch: 1; }
+        }
+    }
+    if root.show-files-dialog: Rectangle {
+        background: #00000080;
+        HorizontalBox {
+            VerticalBox { horizontal-stretch: 1; }
+            VerticalBox {
+                alignment: center;
+                Rectangle {
+                    background: white;
+                    border-radius: 6px;
+                    VerticalBox {
+                        padding: 16px;
+                        spacing: 8px;
+                        Text { text: root.files-title; }
+                        if root.files-fetching: Text { text: "Fetching file list…"; }
+                        ListView {
+                            vertical-stretch: 1;
+                            for f in files: HorizontalBox {
+                                CheckBox {
+                                    checked: f.checked;
+                                    toggled => { root.toggle-file(f.index); }
+                                }
+                                Text {
+                                    text: f.path;
+                                    horizontal-stretch: 1;
+                                }
+                                Text { text: f.size; }
+                            }
+                        }
+                        HorizontalBox {
+                            Button {
+                                text: "All";
+                                clicked => { root.select-all-files(); }
+                            }
+                            Button {
+                                text: "None";
+                                clicked => { root.select-none-files(); }
+                            }
+                            Text {
+                                text: root.files-selected-size;
+                                horizontal-stretch: 1;
+                            }
+                        }
+                        HorizontalBox {
+                            alignment: end;
+                            Button {
+                                text: "Cancel";
+                                clicked => { root.files-cancel(); }
+                            }
+                            Button {
+                                text: "Download";
+                                clicked => { root.files-confirm(); }
+                            }
+                        }
+                    }
+                }
+            }
+            VerticalBox { horizontal-stretch: 1; }
+        }
+    }
+    Text {
+        text: root.status;
+    }
+    }
+}
