@@ -1,0 +1,219 @@
+# PixelTorrent — Torrent/Magnet Downloader
+
+*   **Author:** PixelAxolotl
+*   **Status:** Draft
+*   **Date:** 2026-12-14
+
+---
+
+## Overview
+
+PixelTorrent downloads files from torrent files and magnet links. It watches RSS feeds for new items and starts downloads that match user rules. It opens many parallel peer connections, up to the per-torrent and total caps.
+
+## The Problem
+
+People who follow shows, releases, or data sets through torrents check sites by hand or use tools that only handle one download at a time. RSS feeds fix the checking part, but fetching can stall on few connections and each magnet needs manual steps to add.
+
+PixelTorrent fixes this by accepting `.torrent` files and magnet links, watching RSS feeds and matching items by name, and pulling pieces over peer links in parallel, finding peers via trackers and DHT.
+
+## Goals
+
+*   User can add a `.torrent` file or paste a magnet link and start a download.
+*   User can add one or more RSS feeds with a name filter, and matching items start on their own.
+*   Client uses many parallel peer connections per torrent and across torrents to use available bandwidth.
+*   User can pause, resume, and remove downloads. Paused data stays on disk.
+*   User sees status per download: size, progress, speed, peers, ETA.
+
+## Non-Goals (v1 only, see Future Improvements for later)
+
+*   No built-in search site or index. RSS and direct magnet/file input only.
+*   No built-in VPN or anonymizer. User handles network privacy outside the app.
+*   No media player or file conversion. Files land on disk as-is.
+*   Windows desktop only. No mobile app.
+
+## Future Improvements
+
+*   **Built-in search**: search index inside the app so users add torrents without leaving PixelTorrent.
+*   **Media player**: play downloaded video/audio in the app.
+*   **Network anonymizer**: planned privacy layer for peer traffic.
+
+## Technical Plan (Architecture)
+
+PixelTorrent has four parts: intake, RSS watch, engine, and view. Intake takes a file or magnet. RSS watch polls feeds and passes matches to intake. Engine talks to peers and writes to disk. View shows progress and controls pause/resume.
+
+```text
+[RSS feeds] --poll--> [RSS match] --magnet--> [Intake]
+[User file/magnet] -------------> [Intake] --add--> [Engine] <---> [Peer swarm]
+                                                    [Engine] --write--> [Disk]
+                                                    [Engine] --state--> [View]
+[Settings file] --> [Intake, RSS match, Engine, View]
+```
+
+Intake: parses `.torrent` files and magnet links into one job record with info-hash, name, and save path. Magnet must start with `magnet:?xt=`, file must end in `.torrent`, names stay inside the save path. Rejects bad links with a named error.
+
+RSS match: stores feed URL, poll time (default 300s), and text filter per feed. On each poll it fetches the feed (10s timeout, 1MB cap), lists new items, keeps items whose title matches the filter (substring, case-insensitive), and sends the link to intake. It skips items already added. Tracker announces are capped at 3 attempts per source per job start; the 300s poll is the RSS backoff. Dedupe key is info-hash; the seen-set is pruned when its job is removed.
+
+Engine: uses a managed Rust torrent core (no C++ toolchain). It holds the peer set per download and across downloads. It asks trackers and DHT for peers, opens parallel peer links up to a per-torrent cap and a total cap, requests different pieces over different links, and writes pieces to disk as they arrive. It saves resume data so pause/close keeps progress.
+
+View: desktop window with download list, add box, and RSS rule list. It reads engine state once per second. No file play or convert.
+
+State on disk: one app-data folder (`%APPDATA%/pixeltorrent/` on Windows v1) with `settings.json` (caps, save path, poll time), `rss.json` (feeds and filters), and resume files per download. Downloads go to the user save path. Settings changes apply on restart. All three JSON files write via tmp plus rename under one mutex hold; resume backup lives at `resumes/<infohash>.bak`, one generation, used when the main file is corrupt.
+
+Limits: per-torrent cap 50 and total cap 200 guard CPU and home routers. Queue caps active downloads at 5; the rest wait in FIFO order. Speed is capped by seed supply and bandwidth, not peer count. Starting defaults; confirm with a load test before release.
+
+## Alternatives Considered
+
+Kept: managed Rust torrent core for direct peer-cap and queue control with no C++ toolchain.
+
+### Alternative A: Reuse Transmission core
+
+*   **Pros**: Tested download logic. Less new code for piece handling.
+*   **Cons**: Hard to tune peer caps and queue the way this plan needs. UI and RSS still need new code.
+*   **Reason for Rejection**: Needs deep changes for peer-cap and queue tuning, the main goal.
+
+### Alternative B: Pure TypeScript torrent stack
+
+*   **Pros**: One language across the stack.
+*   **Cons**: Expected slower piece path. Peer counts past ~100 raise CPU use. DHT and edge cases less proven at this scale.
+*   **Reason for Rejection**: Risks failing the many-connection goal under load (CPU and DHT risk past ~100 peers).
+
+## Risks & Mitigations
+
+*   Disk-full mid-write: tmp plus rename keeps partial files out; error surfaces, no silent resume.
+*   Resume corruption: error plus backup kept, never silent reset.
+*   Tracker or DHT outage: discovery stalls, current peers continue; announces capped at 3 attempts per source per job start; status shows it, no retry storm in v1.
+*   RSS fetch fail: old state kept, row error shown; the 300s poll is the backoff in v1.
+*   Bad torrent or magnet: intake rejects with a named error; names stay inside the save path.
+*   IP exposure: swarm shows user IP to peers and trackers; v1 has no VPN, user runs VPN outside the app.
+
+## Detailed Implementation Plan
+
+Shell: Tauri plus managed Rust torrent core (author choice; no bundled browser runtime). Rust backend owns engine, RSS, and store. Web view owns display only.
+
+Tauri commands (backend API for the view): `add_magnet(link) -> job id`, `add_file(path) -> job id`, `pause(id)`, `resume(id)`, `remove(id, delete_data flag)`, `list_jobs() -> progress per job`, `add_feed(url, filter)`, `remove_feed(id)`, `get_settings()`, `save_settings(caps, paths)`. View polls `list_jobs` once per second with skip-overlap: if a poll is still running, skip that tick and show a row error on fail.
+
+### Data shapes
+
+Shared by backend and view. Job id is the info-hash hex string. No UUIDs.
+
+*   `Job { id: String, name: String, size_bytes: u64, progress: f32 0-100, one decimal place, down_speed: u64 bytes/sec, up_speed: u64 bytes/sec, peers: u32, eta_secs: Option<u64>, state: queued|active|paused|done|error, error: Option<String> }` — progress rounds in display formatting. ETA is remaining bytes divided by down speed, hidden when speed is 0.
+*   `Settings { per_torrent_cap: u32 default 50 range 1-1000, total_cap: u32 default 200 range 1-1000 and >= per_torrent_cap, max_active: u32 default 5 range 1-50, save_path: String non-empty created if missing, poll_secs: u64 default 300 range 60-86400 }`
+*   `Feed { id: String, url: String, filter: String, last_seen: Option<String> }` — id is hex of FNV-1a hash of the url, stable across restarts, used as the rss.json key and the remove_feed arg. last_seen stores the feed item GUID (fallback link URL); dedupe authority is the info-hash set, last_seen is display plus resume hint only.
+*   `CmdError { code: String, message: String }` — codes: `bad_magnet` (link missing `magnet:?xt=`), `bad_file` (path missing `.torrent`), `bad_url` (feed url not http/https), `bad_settings` (out-of-range field, message names the field), `not_found` (unknown id on pause/resume/remove/remove_feed), `store_fail` (disk errors on list/get/save).
+
+Example job: `{"id":"abc123","name":"example","size_bytes":1500000000,"progress":42.5,"down_speed":8000000,"up_speed":500000,"peers":37,"eta_secs":120,"state":"active","error":null}`.
+
+### Phases
+
+*   Phase 1: store.rs plus tests/store_roundtrip.rs. Gate: `cargo test` green.
+*   Phase 2: engine.rs plus tests/engine_caps.rs (fake session trait). Gate: `cargo test` green.
+*   Phase 3: commands.rs plus tests/commands_validate.rs. Gate: `cargo test` green.
+*   Phase 4: rss.rs plus tests/rss_match.rs. Gate: `cargo test` green.
+*   Phase 5: UI plus bundle. Gate: `npm run build` then `cargo build` then Tauri bundle for Windows succeeds.
+
+### Target Files to Create/Modify
+
+#### 1. `src-tauri/Cargo.toml` (Create)
+
+*   **Type / Scope**: Rust build config.
+*   **Proposed Changes**: Pin `tauri 2`, `tauri-build 2`, `tokio 1` with features `macros, rt-multi-thread, sync, time`, `serde 1` with `derive`, `serde_json 1`, `feed-rs 2`, and managed torrent core `librqbit 9` (no C++ toolchain). Peer-cap defaults as listed in Data shapes so tests use stated caps; tests override caps via constructor args.
+
+#### 2. `src-tauri/tauri.conf.json` (Create)
+
+*   **Type / Scope**: App config.
+*   **Proposed Changes**: Set `productName pixeltorrent`, id `com.pixeltorrent.app`, window 1100 by 700, Windows bundle for v1, `frontendDist ../dist` (build outputs to `../dist`, dev serves `../src`). Capabilities: fs read/write scoped to the save path and the app-data dir, dialog for the add-file picker. Point frontend to `../src/index.html`.
+
+#### 3. `src-tauri/build.rs` (Create)
+
+*   **Type / Scope**: Build script.
+*   **Proposed Changes**: Run `tauri-build` only. No C++ lookup while the managed core is used. If the C++ path returns later, this file gains the lib lookup with source, version, and link name documented.
+
+#### 4. `src-tauri/src/main.rs` (Create)
+
+*   **Type / Scope**: Rust entry.
+*   **Proposed Changes**: Start Tauri, load store, spawn two tokio tasks (engine event loop, RSS poll loop), hold shared state in `tauri::State<AppState>` with `AppState { engine, store }` behind async mutexes. Commands lock `Mutex<Store>` directly. Lock order is store then engine, never reverse. No channel, no message type. Register commands from `commands.rs`. No torrent logic here, only wiring.
+
+#### 5. `src-tauri/src/engine.rs` (Create)
+
+*   **Type / Scope**: Rust torrent engine over managed core.
+*   **Proposed Changes**: Hold session with per-torrent cap 50, total cap 200, max 5 active. Queue is FIFO, paused jobs excluded from the active count, RSS adds go through the same queue. Handle add, pause, resume, remove, and per-second status. Pause stops peers and keeps data. Remove deletes data only when the flag is true and always deletes the resume file. Resume keyed by info-hash hex. Save on pause and on graceful close in that order.
+
+#### 6. `src-tauri/src/rss.rs` (Create)
+
+*   **Type / Scope**: Rust RSS watch.
+*   **Proposed Changes**: Poll each feed every `poll_secs` (default 300). Parse titles and links. Accepted link forms are magnet links and `.torrent` URLs only: magnet gives info-hash from the `xt=urn:btih:` param; torrent URL is fetched (10s timeout, 1MB cap) and hashed. Anything else is skipped with a row error and never blocks the feed. Match titles by substring filter, case-insensitive after trim. Empty filter matches nothing. Dedupe authority is the info-hash set reloaded from disk on restart; per-feed last-seen pointer is display plus resume hint. Fetch fail keeps old state and surfaces a row error; no backoff in v1. Hand new magnets to the engine. Record last-seen item per feed.
+
+#### 7. `src-tauri/src/store.rs` (Create)
+
+*   **Type / Scope**: Rust disk state.
+*   **Proposed Changes**: Dir is the Tauri app-data dir (`%APPDATA%/pixeltorrent/` on Windows v1). Files are `settings.json`, `rss.json`, and `resumes/<infohash>.json`. Write via tmp file plus rename. Corrupt JSON returns an error and keeps a backup copy; never silently reset. Create dirs on first run.
+
+#### 8. `src-tauri/src/commands.rs` (Create)
+
+*   **Type / Scope**: Rust Tauri command layer.
+*   **Proposed Changes**: Expose the backend API listed above to the web view. Every command returns `Result<T, CmdError>`: `add_magnet(link: String) -> Result<String, CmdError>`, `add_file(path: String) -> Result<String, CmdError>`, `pause(id: String) -> Result<(), CmdError>`, `resume(id: String) -> Result<(), CmdError>`, `remove(id: String, delete_data: bool) -> Result<(), CmdError>`, `list_jobs() -> Result<Vec<Job>, CmdError>`, `add_feed(url: String, filter: String) -> Result<String, CmdError>`, `remove_feed(id: String) -> Result<(), CmdError>`, `get_settings() -> Result<Settings, CmdError>`, `save_settings(s: Settings) -> Result<(), CmdError>`. Magnet must start with `magnet:?xt=`. File must end in `.torrent`. Feed url must parse as http or https. Pause, resume, remove, and remove_feed on a missing id return not_found. Errors name the bad field. No engine logic here.
+
+#### 9. `src/index.html` (Create)
+
+*   **Type / Scope**: Web UI shell.
+*   **Proposed Changes**: Layout with add box, download list, and RSS rule list. Element ids: `add-input`, `add-btn`, `job-list`, `feed-list`, `feed-url`, `feed-filter`, `settings-form`. Load `main.ts` and `styles.css`. No logic in HTML.
+
+#### 10. `src/main.ts` (Create)
+
+*   **Type / Scope**: Web UI bootstrap.
+*   **Proposed Changes**: Functions `renderJobs(jobs: Job[])` into `job-list` and `renderFeeds(feeds: Feed[])` into `feed-list`. Wire buttons to commands, poll `list_jobs` each second with skip-overlap, and render download and RSS views. Show size, progress, speed, peers, ETA, and errors. Empty lists render one placeholder row, loading shows a spinner row. Row error on poll fail, cleared on next success.
+
+#### 11. `src/ui/downloads.ts` (Create)
+
+*   **Type / Scope**: Web UI list part.
+*   **Proposed Changes**: Draw one row per job with pause, resume, and remove controls; remove carries a per-row confirm checkbox for delete_data (unchecked default). Format bytes base 1024 with one decimal, speed the same way, ETA hidden when speed is 0, progress 0-100 with one decimal.
+
+#### 12. `src/ui/rss.ts` (Create)
+
+*   **Type / Scope**: Web UI RSS part.
+*   **Proposed Changes**: Draw feed rows with URL, filter, and last match. Handle add and remove feed forms. Show fetch errors inline per row.
+
+#### 13. `src/styles.css` (Create)
+
+*   **Type / Scope**: Web UI style.
+*   **Proposed Changes**: Layout for list, add box, and RSS panel. Use default system font; no webfont download.
+
+#### 14. `package.json` (Create)
+
+*   **Type / Scope**: Frontend build config.
+*   **Proposed Changes**: Scripts: `dev` runs tauri dev, `build` runs tsc plus tauri build, `check` runs tsc --noEmit. Pin Node 22, TypeScript 5, Tauri CLI 2. Tauri CLI as dev tool. No torrent logic in JS.
+
+#### 15. `src-tauri/tests/rss_match.rs` (Create)
+
+*   **Type / Scope**: Rust test.
+*   **Proposed Changes**: Cover filter match, no-match, dupe skip, bad feed shape, and restart reload of the seen set. Uses fake feed items, no network access. Example: item "Show S01E01" with filter "show" matches; filter "movie" does not; same info-hash twice counts once.
+
+#### 16. `src-tauri/tests/engine_caps.rs` (Create)
+
+*   **Type / Scope**: Rust test.
+*   **Proposed Changes**: Cover per-torrent cap, total cap, queue order FIFO, and resume save and load with a fake session trait. No live peers. Example: caps 2 per torrent and 5 total with three jobs means third waits; corrupt resume returns an error.
+
+#### 17. `src-tauri/tests/store_roundtrip.rs` (Create)
+
+*   **Type / Scope**: Rust test.
+*   **Proposed Changes**: Cover settings save and load round-trip, rss.json feed add and remove round-trip, resume write and read round-trip, and corrupt file returning an error with backup kept. No network access.
+
+#### 18. `src-tauri/tests/commands_validate.rs` (Create)
+
+*   **Type / Scope**: Rust test.
+*   **Proposed Changes**: Cover bad magnet, bad file suffix, bad feed url, out-of-range settings, and not_found on unknown id. No network access.
+
+#### 19. `README.md` (Create)
+
+*   **Type / Scope**: Docs.
+*   **Proposed Changes**: State what the app does, how to install deps on Windows (Rust toolchain, Node 22, no C++ lib needed with managed core), how to run dev and build, where `settings.json` and `rss.json` live, and how to run tests.
+
+### Verification Plan
+
+*   **Compilation/Build**: `npm run build` for the view, then `cargo build` in `src-tauri`, then Tauri bundle for Windows.
+*   **Unit Tests**: `cargo test` must pass for store round-trip, command validation, RSS match, and engine caps.
+*   **Static Analysis & Linting**: `cargo clippy`, `cargo fmt --check`, and frontend type check.
+*   **Test Coverage Requirement**: Full branch cover for `rss.rs` filter and duplicate logic. Cap logic covered for one, many, and over-limit cases. Error paths covered: bad magnet, missing save path, feed fetch fail, disk-full, corrupt resume.
+*   **E2E/Integration**: Manual pass: add magnet, add `.torrent`, add RSS feed with filter, hit caps with two 1GB+ jobs, pause and restart app and check resume. Pass criteria: caps reached, resume works, no unreported errors, peers stay within caps.
+
+*Drafted with EGM*

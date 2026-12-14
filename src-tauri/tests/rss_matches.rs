@@ -1,0 +1,420 @@
+use pixeltorrent::rss::{commit_feed, poll_feeds, Http};
+use pixeltorrent::store::{Feed, Store};
+use std::collections::HashMap;
+use std::path::PathBuf;
+use std::sync::atomic::{AtomicU64, Ordering};
+
+static NEXT_ID: AtomicU64 = AtomicU64::new(0);
+
+fn fresh_dir() -> PathBuf {
+    let n = NEXT_ID.fetch_add(1, Ordering::SeqCst);
+    let dir =
+        std::env::temp_dir().join(format!("pixeltorrent-rss-test-{}-{n}", std::process::id()));
+    std::fs::create_dir_all(&dir).unwrap();
+    dir
+}
+
+const OLD: u64 = 1_700_000_000;
+const NOW: u64 = 1_800_000_000;
+const ITEM_DATE: &str = "Mon, 01 Jan 2024 00:00:00 GMT";
+const ITEM_TS: u64 = 1_704_067_200;
+
+#[derive(Default)]
+struct FakeHttp {
+    pages: HashMap<String, String>,
+    errors: HashMap<String, String>,
+}
+
+impl Http for FakeHttp {
+    fn fetch(&self, url: &str) -> Result<String, String> {
+        if let Some(e) = self.errors.get(url) {
+            return Err(e.clone());
+        }
+        self.pages.get(url).cloned().ok_or_else(|| "404".to_owned())
+    }
+}
+
+fn ok_sink(collected: &mut Vec<String>) -> impl FnMut(&str, &str) -> Result<(), String> + '_ {
+    |link: &str, _title: &str| -> Result<(), String> {
+        collected.push(link.to_owned());
+        Ok(())
+    }
+}
+
+fn item(title: &str, link: &str) -> String {
+    format!("<item><guid>{link}</guid><title>{title}</title><link>{link}</link><pubDate>{ITEM_DATE}</pubDate></item>")
+}
+
+fn dateless_item(title: &str, link: &str) -> String {
+    format!("<item><guid>{link}</guid><title>{title}</title><link>{link}</link></item>")
+}
+
+fn channel(items: &str) -> String {
+    format!("<rss version=\"2.0\"><channel><title>t</title>{items}</channel></rss>")
+}
+
+fn feed_with_baseline(store: &Store, url: &str, filter: &str, last_seen: u64) -> String {
+    let mut feed = Feed::new(url, filter);
+    feed.last_seen = Some(last_seen);
+    let id = feed.id.clone();
+    store.add_feed(&feed).unwrap();
+    id
+}
+
+#[test]
+fn match_shapes_case_insensitive() {
+    let dir = fresh_dir();
+    let store = Store::open(&dir).unwrap();
+    let url = "https://example.com/rss";
+    let id = feed_with_baseline(&store, url, "show", OLD);
+    let http = FakeHttp {
+        pages: HashMap::from([(
+            url.to_owned(),
+            channel(&format!(
+                "{}{}{}",
+                item(
+                    "Show S01E01",
+                    "magnet:?xt=urn:btih:aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa"
+                ),
+                item(
+                    "SHOW special",
+                    "magnet:?xt=urn:btih:bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb"
+                ),
+                item(
+                    "other thing",
+                    "magnet:?xt=urn:btih:cccccccccccccccccccccccccccccccccccccccc"
+                ),
+            )),
+        )]),
+        ..Default::default()
+    };
+    let mut added = Vec::new();
+    let report = poll_feeds(&store, &http, NOW, &mut ok_sink(&mut added)).unwrap();
+    assert!(report.errors.is_empty());
+    assert_eq!(
+        added,
+        vec![
+            "magnet:?xt=urn:btih:aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa".to_owned(),
+            "magnet:?xt=urn:btih:bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb".to_owned()
+        ]
+    );
+    assert_eq!(report.added.len(), 2);
+    let feeds = store.load_feeds().unwrap();
+    assert_eq!(
+        feeds.iter().find(|f| f.id == id).unwrap().last_seen,
+        Some(ITEM_TS)
+    );
+}
+
+#[test]
+fn first_poll_baselines_without_adding() {
+    let dir = fresh_dir();
+    let store = Store::open(&dir).unwrap();
+    let url = "https://example.com/rss";
+    store.add_feed(&Feed::new(url, "show")).unwrap();
+    let http = FakeHttp {
+        pages: HashMap::from([(
+            url.to_owned(),
+            channel(&item(
+                "Show S01E01",
+                "magnet:?xt=urn:btih:aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa",
+            )),
+        )]),
+        ..Default::default()
+    };
+    let mut added = Vec::new();
+    let report = poll_feeds(&store, &http, NOW, &mut ok_sink(&mut added)).unwrap();
+    assert!(added.is_empty());
+    assert!(report.added.is_empty());
+    let feeds = store.load_feeds().unwrap();
+    assert_eq!(feeds[0].last_seen, Some(ITEM_TS));
+    let report = poll_feeds(&store, &http, NOW, &mut |_, _| Ok(())).unwrap();
+    assert!(report.added.is_empty());
+}
+
+#[test]
+fn second_poll_adds_nothing_new() {
+    let dir = fresh_dir();
+    let store = Store::open(&dir).unwrap();
+    let url = "https://example.com/rss";
+    feed_with_baseline(&store, url, "show", OLD);
+    let http = FakeHttp {
+        pages: HashMap::from([(
+            url.to_owned(),
+            channel(&item(
+                "Show S01E01",
+                "magnet:?xt=urn:btih:aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa",
+            )),
+        )]),
+        ..Default::default()
+    };
+    let report = poll_feeds(&store, &http, NOW, &mut |_, _| Ok(())).unwrap();
+    assert_eq!(report.added.len(), 1);
+    let report = poll_feeds(&store, &http, NOW, &mut |_, _| Ok(())).unwrap();
+    assert!(report.added.is_empty());
+    assert!(report.errors.is_empty());
+}
+
+#[test]
+fn same_second_item_added_next_poll() {
+    let dir = fresh_dir();
+    let store = Store::open(&dir).unwrap();
+    let url = "https://example.com/rss";
+    store.add_feed(&Feed::new(url, "show")).unwrap();
+    let xml_a = channel(&item(
+        "Show S01E01",
+        "magnet:?xt=urn:btih:aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa",
+    ));
+    let xml_ab = channel(&format!(
+        "{}{}",
+        item(
+            "Show S01E01",
+            "magnet:?xt=urn:btih:aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa"
+        ),
+        item(
+            "Show S01E02",
+            "magnet:?xt=urn:btih:bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb"
+        )
+    ));
+    let http_a = FakeHttp {
+        pages: HashMap::from([(url.to_owned(), xml_a)]),
+        ..Default::default()
+    };
+    let report = poll_feeds(&store, &http_a, NOW, &mut |_, _| Ok(())).unwrap();
+    assert!(report.added.is_empty());
+    let http_ab = FakeHttp {
+        pages: HashMap::from([(url.to_owned(), xml_ab)]),
+        ..Default::default()
+    };
+    let mut added = Vec::new();
+    let _report = poll_feeds(&store, &http_ab, NOW, &mut ok_sink(&mut added)).unwrap();
+    assert_eq!(
+        added,
+        vec!["magnet:?xt=urn:btih:bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb".to_owned()]
+    );
+}
+
+#[test]
+fn dateless_matching_item_added_once() {
+    let dir = fresh_dir();
+    let store = Store::open(&dir).unwrap();
+    let url = "https://example.com/rss";
+    feed_with_baseline(&store, url, "show", OLD);
+    let http = FakeHttp {
+        pages: HashMap::from([(
+            url.to_owned(),
+            channel(&dateless_item(
+                "Show S01E01",
+                "magnet:?xt=urn:btih:aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa",
+            )),
+        )]),
+        ..Default::default()
+    };
+    let report = poll_feeds(&store, &http, NOW, &mut |_, _| Ok(())).unwrap();
+    assert_eq!(report.added.len(), 1);
+    let report = poll_feeds(&store, &http, NOW, &mut |_, _| Ok(())).unwrap();
+    assert!(report.added.is_empty());
+}
+
+#[test]
+fn unsupported_links_skipped() {
+    let dir = fresh_dir();
+    let store = Store::open(&dir).unwrap();
+    let url = "https://example.com/rss";
+    feed_with_baseline(&store, url, "show", OLD);
+    let http = FakeHttp {
+        pages: HashMap::from([(
+            url.to_owned(),
+            channel(&format!(
+                "{}{}{}",
+                item("Show page", "https://example.com/page"),
+                item("Show file", "https://example.com/f.torrent"),
+                item(
+                    "Show magnet",
+                    "magnet:?xt=urn:btih:0123456789abcdef0123456789abcdef01234567"
+                ),
+            )),
+        )]),
+        ..Default::default()
+    };
+    let mut added = Vec::new();
+    let _report = poll_feeds(&store, &http, NOW, &mut ok_sink(&mut added)).unwrap();
+    assert_eq!(added.len(), 2);
+    assert!(added.iter().all(|l| l != "https://example.com/page"));
+}
+
+#[test]
+fn empty_filter_matches_nothing() {
+    let dir = fresh_dir();
+    let store = Store::open(&dir).unwrap();
+    let url = "https://example.com/rss";
+    feed_with_baseline(&store, url, "", OLD);
+    feed_with_baseline(&store, "https://example.com/other", "   ", OLD);
+    let http = FakeHttp {
+        pages: HashMap::from([(
+            url.to_owned(),
+            channel(&item(
+                "Show S01E01",
+                "magnet:?xt=urn:btih:aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa",
+            )),
+        )]),
+        ..Default::default()
+    };
+    let report = poll_feeds(&store, &http, NOW, &mut |_, _| Ok(())).unwrap();
+    assert!(report.added.is_empty());
+}
+
+#[test]
+fn intake_errors_are_reported_not_added() {
+    let dir = fresh_dir();
+    let store = Store::open(&dir).unwrap();
+    let url = "https://example.com/rss";
+    let id = feed_with_baseline(&store, url, "show", OLD);
+    let http = FakeHttp {
+        pages: HashMap::from([(
+            url.to_owned(),
+            channel(&item(
+                "Show S01E01",
+                "magnet:?xt=urn:btih:aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa",
+            )),
+        )]),
+        ..Default::default()
+    };
+    let report = poll_feeds(&store, &http, NOW, &mut |_, _| {
+        Err::<(), String>("nope".to_owned())
+    })
+    .unwrap();
+    assert!(report.added.is_empty());
+    assert_eq!(report.errors.len(), 1);
+    assert_eq!(report.errors[0].0, id);
+}
+
+#[test]
+fn fetch_error_does_not_stop_other_feeds() {
+    let dir = fresh_dir();
+    let store = Store::open(&dir).unwrap();
+    let bad_url = "https://bad.example/rss";
+    let good_url = "https://good.example/rss";
+    let bad_id = feed_with_baseline(&store, bad_url, "show", OLD);
+    feed_with_baseline(&store, good_url, "show", OLD);
+    let http = FakeHttp {
+        pages: HashMap::from([(
+            good_url.to_owned(),
+            channel(&item(
+                "Show S01E01",
+                "magnet:?xt=urn:btih:aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa",
+            )),
+        )]),
+        errors: HashMap::from([(bad_url.to_owned(), "timeout".to_owned())]),
+    };
+    let report = poll_feeds(&store, &http, NOW, &mut |_, _| Ok(())).unwrap();
+    assert_eq!(report.added.len(), 1);
+    assert_eq!(report.errors.len(), 1);
+    assert_eq!(report.errors[0].0, bad_id);
+}
+
+#[test]
+fn save_error_is_recorded_and_poll_continues() {
+    let dir = fresh_dir();
+    let store = Store::open(&dir).unwrap();
+    let url_a = "https://a.example/rss";
+    let url_b = "https://b.example/rss";
+    feed_with_baseline(&store, url_a, "show", OLD);
+    feed_with_baseline(&store, url_b, "show", OLD);
+    let rss_path = dir.join("rss.json");
+    let mut perms = std::fs::metadata(&rss_path).unwrap().permissions();
+    perms.set_readonly(true);
+    std::fs::set_permissions(&rss_path, perms).unwrap();
+    let http = FakeHttp {
+        pages: HashMap::from([
+            (
+                url_a.to_owned(),
+                channel(&item(
+                    "Show S01E01",
+                    "magnet:?xt=urn:btih:aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa",
+                )),
+            ),
+            (
+                url_b.to_owned(),
+                channel(&item(
+                    "Show S01E02",
+                    "magnet:?xt=urn:btih:bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb",
+                )),
+            ),
+        ]),
+        ..Default::default()
+    };
+    let report = poll_feeds(&store, &http, NOW, &mut |_, _| Ok(())).unwrap();
+    assert!(report.added.is_empty());
+    assert_eq!(report.errors.len(), 2);
+    assert!(report.errors.iter().all(|(_, e)| e.contains("save")));
+}
+
+#[test]
+fn dateless_feed_baselines_once_then_emits() {
+    let dir = fresh_dir();
+    let store = Store::open(&dir).unwrap();
+    let url = "https://example.com/rss";
+    store.add_feed(&Feed::new(url, "show")).unwrap();
+    let link_a = "magnet:?xt=urn:btih:aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa";
+    let link_b = "magnet:?xt=urn:btih:bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb";
+    let http_a = FakeHttp {
+        pages: HashMap::from([(
+            url.to_owned(),
+            channel(&dateless_item("Show S01E01", link_a)),
+        )]),
+        ..Default::default()
+    };
+    let report = poll_feeds(&store, &http_a, NOW, &mut |_, _| Ok(())).unwrap();
+    assert!(report.added.is_empty());
+    let http_ab = FakeHttp {
+        pages: HashMap::from([(
+            url.to_owned(),
+            channel(&format!(
+                "{}{}",
+                dateless_item("Show S01E01", link_a),
+                dateless_item("Show S01E02", link_b)
+            )),
+        )]),
+        ..Default::default()
+    };
+    let mut added = Vec::new();
+    let report = poll_feeds(&store, &http_ab, NOW, &mut ok_sink(&mut added)).unwrap();
+    assert!(report.errors.is_empty());
+    assert_eq!(added, vec![link_b.to_owned()]);
+}
+
+#[test]
+fn commit_after_remove_keeps_feed_gone() {
+    let dir = fresh_dir();
+    let store = Store::open(&dir).unwrap();
+    let url = "https://example.com/rss";
+    let id = feed_with_baseline(&store, url, "show", OLD);
+    assert!(store.remove_feed(&id).unwrap());
+    let saved = commit_feed(&store, &id, Some(NOW), &["k".to_owned()]).unwrap();
+    assert!(!saved);
+    assert!(store.load_feeds().unwrap().is_empty());
+}
+
+#[test]
+fn failed_intake_retries_next_poll() {
+    let dir = fresh_dir();
+    let store = Store::open(&dir).unwrap();
+    let url = "https://example.com/rss";
+    feed_with_baseline(&store, url, "show", OLD);
+    let link_a = "magnet:?xt=urn:btih:aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa";
+    let http = FakeHttp {
+        pages: HashMap::from([(
+            url.to_owned(),
+            channel(&dateless_item("Show S01E01", link_a)),
+        )]),
+        ..Default::default()
+    };
+    let report = poll_feeds(&store, &http, NOW, &mut |_, _| Err("boom".to_owned())).unwrap();
+    assert!(report.added.is_empty());
+    assert_eq!(report.errors.len(), 1);
+    let mut added = Vec::new();
+    let report = poll_feeds(&store, &http, NOW, &mut ok_sink(&mut added)).unwrap();
+    assert!(report.errors.is_empty());
+    assert_eq!(added, vec![link_a.to_owned()]);
+}

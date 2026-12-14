@@ -1,0 +1,23 @@
+[package]
+name = "pixeltorrent"
+version = "0.1.0"
+edition = "2021"
+
+[lib]
+name = "pixeltorrent"
+path = "src/lib.rs"
+
+[dependencies]
+tokio = { version = "1", features = ["macros", "rt-multi-thread", "sync", "time"] }
+serde = { version = "1", features = ["derive"] }
+serde_json = "1"
+bytes = "1"
+feed-rs = "2"
+librqbit = "9"
+reqwest = "0.13"
+slint = "1"
+rfd = "0.15"
+url = "2"
+
+[build-dependencies]
+slint-build = "1"

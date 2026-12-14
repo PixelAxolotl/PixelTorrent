@@ -1,0 +1,469 @@
+use pixeltorrent::engine::{Backend, Engine, EngineCaps, EngineError, JobState, TorrentStats};
+use pixeltorrent::peersession::ListedFile;
+use pixeltorrent::store::{Settings, Store};
+use std::collections::{HashMap, HashSet};
+use std::path::PathBuf;
+use std::sync::atomic::{AtomicU64, Ordering};
+
+static NEXT_ID: AtomicU64 = AtomicU64::new(0);
+
+fn fresh_dir() -> PathBuf {
+    let id = NEXT_ID.fetch_add(1, Ordering::SeqCst);
+    let dir = std::env::temp_dir().join(format!(
+        "pixeltorrent-engine-test-{}-{}",
+        std::process::id(),
+        id
+    ));
+    std::fs::create_dir_all(&dir).unwrap();
+    dir
+}
+
+#[derive(Default)]
+struct FakeBackend {
+    next: usize,
+    pub limits: HashMap<usize, u32>,
+    pub paused: HashSet<usize>,
+    pub removed: Vec<usize>,
+    pub resumed: Vec<usize>,
+    pub restored: Vec<(String, Vec<u8>)>,
+    pub only_calls: Vec<(usize, HashSet<usize>)>,
+    pub only: Option<Vec<usize>>,
+    pub stats: TorrentStats,
+    pub sources: HashMap<String, Vec<u8>>,
+    fail_add: bool,
+    fail_pause: bool,
+    fail_remove: bool,
+}
+
+impl FakeBackend {
+    fn with_peers(peers: u32) -> Self {
+        Self {
+            stats: TorrentStats {
+                size_bytes: 1000,
+                downloaded_bytes: 0,
+                down_speed: 100,
+                up_speed: 10,
+                peers,
+            },
+            ..Default::default()
+        }
+    }
+}
+
+impl Backend for FakeBackend {
+    type Handle = usize;
+
+    fn add_torrent(&mut self, _infohash: &str) -> Result<usize, EngineError> {
+        if self.fail_add {
+            return Err(EngineError::Backend("boom".to_owned()));
+        }
+        let h = self.next;
+        self.next += 1;
+        Ok(h)
+    }
+
+    fn restore_torrent(&mut self, infohash: &str, resume: &[u8]) -> Result<usize, EngineError> {
+        self.restored.push((infohash.to_owned(), resume.to_owned()));
+        self.add_torrent(infohash)
+    }
+
+    fn pause_torrent(&mut self, handle: &usize) -> Result<(), EngineError> {
+        if self.fail_pause {
+            return Err(EngineError::Backend("boom".to_owned()));
+        }
+        self.paused.insert(*handle);
+        Ok(())
+    }
+
+    fn resume_torrent(&mut self, handle: &usize) -> Result<(), EngineError> {
+        self.resumed.push(*handle);
+        self.paused.remove(handle);
+        Ok(())
+    }
+
+    fn remove_torrent(&mut self, handle: &usize) -> Result<(), EngineError> {
+        if self.fail_remove {
+            return Err(EngineError::Backend("boom".to_owned()));
+        }
+        self.removed.push(*handle);
+        Ok(())
+    }
+
+    fn set_peer_limit(&mut self, handle: &usize, limit: u32) {
+        self.limits.insert(*handle, limit);
+    }
+
+    fn set_output_dir(&mut self, _infohash: &str, _dir: String) {}
+
+    fn source_data(&self, infohash: &str) -> Option<Vec<u8>> {
+        self.sources.get(infohash).cloned()
+    }
+
+    fn file_list(&self, _handle: &usize) -> Option<Vec<ListedFile>> {
+        None
+    }
+
+    fn current_only(&self, _handle: &usize) -> Option<Vec<usize>> {
+        self.only.clone()
+    }
+
+    fn set_only_files(&mut self, handle: &usize, only: &HashSet<usize>) {
+        self.only_calls.push((*handle, only.clone()));
+    }
+
+    fn stats(&self, _handle: &usize) -> TorrentStats {
+        self.stats.clone()
+    }
+
+    fn resume_data(&self, _handle: &usize) -> Vec<u8> {
+        br#"{"t":1}"#.to_vec()
+    }
+}
+
+fn caps(per_torrent: u32, total: u32, max_active: u32) -> EngineCaps {
+    EngineCaps {
+        per_torrent,
+        total,
+        max_active,
+    }
+}
+
+fn engine_in(dir: &PathBuf, caps: EngineCaps, backend: FakeBackend) -> Engine<FakeBackend> {
+    Engine::new(backend, Store::open(dir).unwrap(), caps)
+}
+
+fn state_of<E: Backend>(engine: &Engine<E>, id: &str) -> JobState {
+    engine
+        .jobs()
+        .into_iter()
+        .find(|j| j.id == id)
+        .unwrap()
+        .state
+}
+
+#[test]
+fn per_torrent_cap_enforced() {
+    let dir = fresh_dir();
+    let mut engine = engine_in(&dir, caps(10, 1000, 5), FakeBackend::with_peers(50));
+    engine
+        .add("aa".into(), "a".to_owned(), String::new())
+        .unwrap();
+    engine.tick();
+    let limits: Vec<u32> = engine.backend().limits.values().copied().collect();
+    assert_eq!(limits, vec![10]);
+}
+
+#[test]
+fn total_cap_enforced_across_jobs() {
+    let dir = fresh_dir();
+    let mut engine = engine_in(&dir, caps(50, 200, 5), FakeBackend::with_peers(50));
+    for (i, id) in ["aa", "bb", "cc", "dd", "ee"].iter().enumerate() {
+        engine
+            .add((*id).into(), format!("job{i}"), String::new())
+            .unwrap();
+    }
+    engine.tick();
+    let mut limits: Vec<u32> = engine.backend().limits.values().copied().collect();
+    limits.sort_unstable();
+    assert_eq!(limits, vec![40, 40, 40, 40, 40]);
+    assert!(limits.iter().sum::<u32>() <= 200);
+}
+
+#[test]
+fn queue_is_fifo_and_pause_frees_slot() {
+    let dir = fresh_dir();
+    let mut engine = engine_in(&dir, caps(50, 200, 1), FakeBackend::with_peers(5));
+    engine
+        .add("aa".into(), "a".to_owned(), String::new())
+        .unwrap();
+    engine
+        .add("bb".into(), "b".to_owned(), String::new())
+        .unwrap();
+    engine
+        .add("cc".into(), "c".to_owned(), String::new())
+        .unwrap();
+    assert_eq!(state_of(&engine, "aa"), JobState::Active);
+    assert_eq!(state_of(&engine, "bb"), JobState::Queued);
+    assert_eq!(state_of(&engine, "cc"), JobState::Queued);
+    engine.pause("aa").unwrap();
+    assert_eq!(state_of(&engine, "aa"), JobState::Paused);
+    assert_eq!(state_of(&engine, "bb"), JobState::Active);
+    assert_eq!(state_of(&engine, "cc"), JobState::Queued);
+    engine.resume("aa").unwrap();
+    assert_eq!(state_of(&engine, "bb"), JobState::Active);
+    assert_eq!(state_of(&engine, "aa"), JobState::Queued);
+    assert_eq!(state_of(&engine, "cc"), JobState::Queued);
+}
+
+#[test]
+fn resume_saves_and_reloads_across_instances() {
+    let dir = fresh_dir();
+    let mut engine = engine_in(&dir, caps(50, 200, 5), FakeBackend::with_peers(5));
+    engine
+        .add("aa".into(), "show".to_owned(), String::new())
+        .unwrap();
+    engine.tick();
+    engine.pause("aa").unwrap();
+    drop(engine);
+    let mut engine2 = engine_in(&dir, caps(50, 200, 5), FakeBackend::with_peers(5));
+    engine2.load_resumes().unwrap();
+    let jobs = engine2.jobs();
+    assert_eq!(jobs.len(), 1);
+    assert_eq!(jobs[0].name, "show");
+    engine2.tick();
+    assert_eq!(state_of(&engine2, "aa"), JobState::Active);
+    assert_eq!(engine2.backend().restored.len(), 1);
+    assert_eq!(engine2.backend().restored[0].0, "aa");
+}
+
+#[test]
+fn corrupt_resume_fails_load() {
+    let dir = fresh_dir();
+    let engine = engine_in(&dir, caps(50, 200, 5), FakeBackend::with_peers(5));
+    let resumes = dir.join("resumes");
+    std::fs::create_dir_all(&resumes).unwrap();
+    std::fs::write(resumes.join("aa.json"), b"{ not json").unwrap();
+    drop(engine);
+    let mut engine2 = engine_in(&dir, caps(50, 200, 5), FakeBackend::with_peers(5));
+    let err = engine2.load_resumes().unwrap_err();
+    assert!(matches!(
+        err,
+        EngineError::Store(pixeltorrent::store::StoreError::Corrupt { .. })
+    ));
+    assert!(engine2.jobs().is_empty());
+}
+
+#[test]
+fn duplicate_add_rejected() {
+    let dir = fresh_dir();
+    let mut engine = engine_in(&dir, caps(50, 200, 5), FakeBackend::with_peers(5));
+    engine
+        .add("aa".into(), "a".to_owned(), String::new())
+        .unwrap();
+    assert!(matches!(
+        engine.add("aa".into(), "a".into(), String::new()),
+        Err(EngineError::Duplicate(_))
+    ));
+}
+
+#[test]
+fn remove_honours_delete_flag_and_guards_traversal() {
+    let dir = fresh_dir();
+    let settings = Settings {
+        save_path: dir.join("downloads").to_string_lossy().into_owned(),
+        ..Default::default()
+    };
+    let store = Store::open(&dir).unwrap();
+    store.save_settings(&settings).unwrap();
+    let mut engine = Engine::new(FakeBackend::with_peers(5), store, caps(50, 200, 5));
+
+    let data_dir = dir.join("downloads").join("MyShow");
+    std::fs::create_dir_all(&data_dir).unwrap();
+    std::fs::write(data_dir.join("f.bin"), b"x").unwrap();
+    engine
+        .add("aa".into(), "MyShow".to_owned(), String::new())
+        .unwrap();
+    engine.remove("aa", true).unwrap();
+    assert!(!data_dir.exists());
+    assert!(store_load_resume_missing(&dir, "aa"));
+
+    let evil = dir.join("evil");
+    std::fs::create_dir_all(&evil).unwrap();
+    std::fs::write(evil.join("marker"), b"x").unwrap();
+    engine
+        .add("bb".into(), "../evil".to_owned(), String::new())
+        .unwrap();
+    engine.remove("bb", true).unwrap();
+    assert!(evil.join("marker").exists());
+}
+
+fn store_load_resume_missing(dir: &PathBuf, id: &str) -> bool {
+    Store::open(dir).unwrap().load_resume(id).is_err()
+}
+
+#[test]
+fn dot_names_never_delete_save_dir() {
+    let dir = fresh_dir();
+    let settings = Settings {
+        save_path: dir.join("downloads").to_string_lossy().into_owned(),
+        ..Default::default()
+    };
+    let store = Store::open(&dir).unwrap();
+    store.save_settings(&settings).unwrap();
+    let mut engine = Engine::new(FakeBackend::with_peers(5), store, caps(50, 200, 5));
+    std::fs::create_dir_all(dir.join("downloads")).unwrap();
+    engine
+        .add("aa".into(), ".".to_owned(), String::new())
+        .unwrap();
+    engine.remove("aa", true).unwrap();
+    assert!(dir.join("downloads").exists());
+}
+
+#[test]
+fn resume_reuses_paused_handle_without_restore() {
+    let dir = fresh_dir();
+    let mut engine = engine_in(&dir, caps(50, 200, 1), FakeBackend::with_peers(5));
+    engine
+        .add("aa".into(), "a".to_owned(), String::new())
+        .unwrap();
+    engine
+        .add("bb".into(), "b".to_owned(), String::new())
+        .unwrap();
+    engine.pause("aa").unwrap();
+    engine.resume("aa").unwrap();
+    engine.pause("bb").unwrap();
+    assert_eq!(state_of(&engine, "aa"), JobState::Active);
+    assert_eq!(engine.backend().resumed, vec![0]);
+    assert!(engine.backend().restored.iter().all(|(id, _)| id != "aa"));
+}
+
+#[test]
+fn save_all_persists_active_jobs_for_restart() {
+    let dir = fresh_dir();
+    let mut engine = engine_in(&dir, caps(50, 200, 5), FakeBackend::with_peers(5));
+    engine
+        .add("aa".into(), "show".to_owned(), String::new())
+        .unwrap();
+    engine.tick();
+    engine.save_all().unwrap();
+    drop(engine);
+    let mut engine2 = engine_in(&dir, caps(50, 200, 5), FakeBackend::with_peers(5));
+    engine2.load_resumes().unwrap();
+    assert_eq!(engine2.jobs().len(), 1);
+    assert_eq!(engine2.jobs()[0].name, "show");
+    engine2.tick();
+    assert_eq!(state_of(&engine2, "aa"), JobState::Active);
+}
+
+#[test]
+fn unknown_ids_rejected() {
+    let dir = fresh_dir();
+    let mut engine = engine_in(&dir, caps(50, 200, 5), FakeBackend::with_peers(5));
+    assert!(matches!(engine.pause("zz"), Err(EngineError::UnknownId(_))));
+    assert!(matches!(
+        engine.resume("zz"),
+        Err(EngineError::UnknownId(_))
+    ));
+    assert!(matches!(
+        engine.remove("zz", false),
+        Err(EngineError::UnknownId(_))
+    ));
+}
+
+#[test]
+fn failed_backend_add_marks_error_not_active() {
+    let dir = fresh_dir();
+    let mut backend = FakeBackend::with_peers(5);
+    backend.fail_add = true;
+    let mut engine = engine_in(&dir, caps(50, 200, 5), backend);
+    engine
+        .add("aa".into(), "a".to_owned(), String::new())
+        .unwrap();
+    assert_eq!(state_of(&engine, "aa"), JobState::Error);
+    assert!(engine.jobs()[0]
+        .error
+        .as_deref()
+        .unwrap()
+        .contains("backend error"));
+}
+
+#[test]
+fn failed_backend_pause_keeps_active() {
+    let dir = fresh_dir();
+    let mut backend = FakeBackend::with_peers(5);
+    backend.fail_pause = true;
+    let mut engine = engine_in(&dir, caps(50, 200, 5), backend);
+    engine
+        .add("aa".into(), "a".to_owned(), String::new())
+        .unwrap();
+    assert_eq!(state_of(&engine, "aa"), JobState::Active);
+    assert!(matches!(engine.pause("aa"), Err(EngineError::Backend(_))));
+    assert_eq!(state_of(&engine, "aa"), JobState::Active);
+}
+
+#[test]
+fn failed_backend_remove_keeps_job_and_data() {
+    let dir = fresh_dir();
+    let settings = Settings {
+        save_path: dir.join("downloads").to_string_lossy().into_owned(),
+        ..Default::default()
+    };
+    let store = Store::open(&dir).unwrap();
+    store.save_settings(&settings).unwrap();
+    let mut backend = FakeBackend::with_peers(5);
+    backend.fail_remove = true;
+    let mut engine = Engine::new(backend, store, caps(50, 200, 5));
+    std::fs::create_dir_all(dir.join("downloads").join("show")).unwrap();
+    engine
+        .add("aa".into(), "show".to_owned(), String::new())
+        .unwrap();
+    assert!(matches!(
+        engine.remove("aa", true),
+        Err(EngineError::Backend(_))
+    ));
+    assert!(dir.join("downloads").join("show").exists());
+    assert!(state_of(&engine, "aa") == JobState::Active);
+}
+
+#[test]
+fn set_only_files_forwards_to_live_handle() {
+    let dir = fresh_dir();
+    let mut engine = engine_in(&dir, caps(50, 200, 5), FakeBackend::default());
+    engine
+        .add("aa".to_owned(), "job".to_owned(), String::new())
+        .unwrap();
+    engine
+        .set_only_files("aa", HashSet::from([0, 2]))
+        .unwrap();
+    assert_eq!(
+        engine.backend().only_calls,
+        vec![(0, HashSet::from([0, 2]))]
+    );
+    assert_eq!(engine.file_list("aa").unwrap(), None);
+}
+
+#[test]
+fn set_only_files_applies_when_queued_job_admits() {
+    let dir = fresh_dir();
+    let mut engine = engine_in(&dir, caps(50, 200, 1), FakeBackend::default());
+    engine
+        .add("a1".to_owned(), "one".to_owned(), String::new())
+        .unwrap();
+    engine
+        .add("a2".to_owned(), "two".to_owned(), String::new())
+        .unwrap();
+    engine.set_only_files("a2", HashSet::from([1])).unwrap();
+    assert!(engine.backend().only_calls.is_empty());
+    engine.pause("a1").unwrap();
+    assert_eq!(engine.backend().only_calls, vec![(1, HashSet::from([1]))]);
+}
+
+#[test]
+fn file_selection_unknown_id_errors() {
+    let dir = fresh_dir();
+    let mut engine = engine_in(&dir, caps(50, 200, 5), FakeBackend::default());
+    assert!(matches!(
+        engine.file_list("nope"),
+        Err(EngineError::UnknownId(_))
+    ));
+    assert!(matches!(
+        engine.set_only_files("nope", HashSet::new()),
+        Err(EngineError::UnknownId(_))
+    ));
+}
+
+#[test]
+fn selected_files_reflects_backend_state() {
+    let dir = fresh_dir();
+    let mut backend = FakeBackend::default();
+    backend.only = Some(vec![1]);
+    let mut engine = engine_in(&dir, caps(50, 200, 5), backend);
+    engine
+        .add("aa".to_owned(), "job".to_owned(), String::new())
+        .unwrap();
+    assert_eq!(engine.selected_files("aa").unwrap(), Some(vec![1]));
+    assert!(matches!(
+        engine.selected_files("nope"),
+        Err(EngineError::UnknownId(_))
+    ));
+}
