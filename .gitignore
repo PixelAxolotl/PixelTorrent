@@ -2,3 +2,4 @@ src-tauri/target/
 node_modules/
 dist/
 .superpowers/
+.codegraph/
