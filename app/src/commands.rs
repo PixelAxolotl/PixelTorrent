@@ -206,6 +206,7 @@ pub fn staged_add_options(
             .iter()
             .any(|p| *p != 1)
             .then(|| priority_order(files, checked, priority)),
+        flat: false,
     }
 }
 
@@ -218,6 +219,7 @@ pub struct SettingsInput {
     pub up_cap: String,
     pub share_ratio: String,
     pub tracker_url: String,
+    pub save_in_folder: bool,
 }
 
 /// Parse the settings form over the stored settings, validate, persist, and
@@ -250,6 +252,7 @@ pub fn apply_settings<B: crate::engine::Backend>(
     settings.up_cap_kbps = parse_u32("up-cap", &input.up_cap)?;
     settings.share_ratio = parse_f32("share-ratio", &input.share_ratio)?;
     settings.tracker_list_url = input.tracker_url.clone();
+    settings.ui.save_in_folder = input.save_in_folder;
     save_settings(store, &settings)?;
     engine
         .backend()
@@ -648,6 +651,70 @@ pub fn details_job<B: crate::engine::Backend>(
     id: &str,
 ) -> Result<JobDetails, CmdError> {
     engine.details(id).map_err(CmdError::from)
+}
+
+fn is_video_path(path: &Path) -> bool {
+    let ext = path
+        .extension()
+        .and_then(|e| e.to_str())
+        .unwrap_or_default()
+        .to_ascii_lowercase();
+    // .ts is MPEG transport stream here; torrent payloads rarely carry TypeScript.
+    matches!(
+        ext.as_str(),
+        "mkv" | "mp4" | "avi" | "webm" | "mov" | "m4v" | "ts" | "m2ts"
+    )
+}
+
+/// Pick this job's playable video from its own file list, so flat layouts
+/// sharing one save root never open a sibling torrent's file.
+pub fn video_path_in(content_dir: &str, files: &[crate::engine::FileInfo]) -> Option<PathBuf> {
+    let base = Path::new(content_dir);
+    if base.is_file() {
+        return Some(base.to_path_buf());
+    }
+    files
+        .iter()
+        .filter(|f| f.included)
+        .chain(files.iter().filter(|f| !f.included))
+        .find_map(|f| {
+            let path = base.join(&f.name);
+            (path.is_file() && is_video_path(&path)).then_some(path)
+        })
+}
+
+pub fn job_video_path(details: &JobDetails) -> Option<PathBuf> {
+    video_path_in(&details.content_dir, &details.files)
+}
+
+/// Toggle a tag on a job (creating the tag when needed); returns whether
+/// it is assigned afterwards.
+pub fn toggle_job_tag(store: &Store, job_id: &str, tag: &str) -> Result<bool, CmdError> {
+    let mut tags = store.load_tags()?;
+    let (_, assigned) = tags
+        .toggle(job_id, tag)
+        .map_err(|e| CmdError::new("bad_tag", e.to_string()))?;
+    store.save_tags(&tags)?;
+    Ok(assigned)
+}
+
+/// Create a tag if needed and assign it to the job; returns its canonical name.
+pub fn create_job_tag(store: &Store, job_id: &str, tag: &str) -> Result<String, CmdError> {
+    let mut tags = store.load_tags()?;
+    let name = tags
+        .assign(job_id, tag)
+        .map_err(|e| CmdError::new("bad_tag", e.to_string()))?;
+    store.save_tags(&tags)?;
+    Ok(name)
+}
+
+/// Drop a removed job's tag assignments; tag names stay available.
+pub fn forget_job_tags(store: &Store, job_id: &str) -> Result<(), CmdError> {
+    let mut tags = store.load_tags()?;
+    if tags.remove_job(job_id) {
+        store.save_tags(&tags)?;
+    }
+    Ok(())
 }
 
 pub fn move_job_up<B: crate::engine::Backend>(

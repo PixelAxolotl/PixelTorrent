@@ -1,5 +1,5 @@
 use pixeltorrent::commands::resolve_save_dir;
-use pixeltorrent::engine::{Backend, Engine, EngineCaps, EngineError, TorrentStats};
+use pixeltorrent::engine::{AddOptions, Backend, Engine, EngineCaps, EngineError, TorrentStats};
 use pixeltorrent::store::{Settings, Store};
 use std::collections::HashMap;
 use std::path::PathBuf;
@@ -189,6 +189,36 @@ fn save_all_persists_queued_jobs_for_restart() {
     let value: serde_json::Value = serde_json::from_slice(&bytes).unwrap();
     assert_eq!(value["name"], "jobname");
     assert!(value["backend"].is_object());
+}
+
+#[test]
+fn flat_add_uses_dot_folder_and_persists_it() {
+    let base = fresh_dir();
+    let store = Store::open(base.join("store")).unwrap();
+    let mut backend = DirBackend::default();
+    backend.sources.insert(ID.to_owned(), b"null".to_vec());
+    let mut engine = Engine::new(backend, store, caps0());
+    engine
+        .add_with_options(
+            ID.to_owned(),
+            "job.name".to_owned(),
+            "D".to_owned(),
+            AddOptions {
+                flat: true,
+                ..Default::default()
+            },
+        )
+        .unwrap();
+    assert_eq!(engine.details(ID).unwrap().content_dir, "D");
+    engine.save_all().unwrap();
+    let bytes = std::fs::read(
+        base.join("store")
+            .join("resumes")
+            .join(format!("{ID}.json")),
+    )
+    .unwrap();
+    let value: serde_json::Value = serde_json::from_slice(&bytes).unwrap();
+    assert_eq!(value["folder"], ".");
 }
 
 #[test]

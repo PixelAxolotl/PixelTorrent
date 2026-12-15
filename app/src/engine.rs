@@ -86,6 +86,9 @@ pub struct PeerRow {
     pub client: String,
     pub downloaded_bytes: u64,
     pub uploaded_bytes: u64,
+    pub port: u16,
+    pub connection: String,
+    pub flags: String,
 }
 
 #[derive(Debug, Clone)]
@@ -97,6 +100,20 @@ pub struct FileInfo {
     pub included: bool,
 }
 
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct TrackerRow {
+    pub url: String,
+    pub tier: u32,
+    pub protocol: String,
+    pub status: String,
+    pub peers: Option<u32>,
+    pub seeds: Option<u32>,
+    pub leeches: Option<u32>,
+    pub downloaded: Option<u32>,
+    pub message: String,
+    pub next_announce: Option<u64>,
+}
+
 #[derive(Debug, Clone)]
 pub struct JobDetails {
     pub job: Job,
@@ -104,6 +121,10 @@ pub struct JobDetails {
     pub files: Vec<FileInfo>,
     pub save_dir: String,
     pub uploaded_total: u64,
+    pub trackers: Vec<TrackerRow>,
+    pub content_dir: String,
+    /// True when files live directly in the save root (`folder` is "." or "").
+    pub flat: bool,
 }
 
 #[derive(Debug, Clone, Copy)]
@@ -152,6 +173,24 @@ pub struct AddOptions {
     pub paused: bool,
     pub only_files: Option<HashSet<usize>>,
     pub priorities: Option<Vec<usize>>,
+    /// Save files directly in `output_dir` instead of a folder named
+    /// after the torrent.
+    pub flat: bool,
+}
+
+/// Directory holding one job's content: `output_dir` joined with the
+/// per-torrent `folder`, unless the folder is "." or empty (flat layout).
+pub fn content_dir(output_dir: &str, folder: &str) -> String {
+    if folder.is_empty() || folder == "." {
+        return output_dir.to_owned();
+    }
+    if output_dir.is_empty() {
+        return folder.to_owned();
+    }
+    std::path::Path::new(output_dir)
+        .join(folder)
+        .to_string_lossy()
+        .into_owned()
 }
 
 /// Folder name for one torrent inside the save folder: the torrent name
@@ -216,6 +255,9 @@ pub trait Backend {
     // File list for a magnet link WITHOUT adding a job (metadata fetch only).
     fn resolve_files(&self, link: &str) -> Result<Vec<ListedFile>, EngineError>;
     fn peer_rows(&self, handle: &Self::Handle) -> Vec<PeerRow>;
+    fn tracker_rows(&self, _handle: &Self::Handle, _infohash: &str) -> Vec<TrackerRow> {
+        Vec::new()
+    }
     fn file_progress(&self, handle: &Self::Handle) -> Vec<u64>;
     fn session_uploaded(&self, handle: &Self::Handle) -> u64;
     fn stats(&self, handle: &Self::Handle) -> TorrentStats;
@@ -477,7 +519,11 @@ impl<B: Backend> Engine<B> {
         if let Some(order) = opts.priorities {
             self.pending_priorities.insert(infohash.clone(), order);
         }
-        let folder = data_folder_name(&name, &infohash);
+        let folder = if opts.flat {
+            ".".to_owned()
+        } else {
+            data_folder_name(&name, &infohash)
+        };
         let state = if opts.paused {
             JobState::Paused
         } else {
@@ -769,24 +815,38 @@ impl<B: Backend> Engine<B> {
     }
 
     pub fn details(&self, id: &str) -> Result<JobDetails, EngineError> {
-        let save_dir = self
-            .jobs
-            .get(id)
-            .ok_or_else(|| EngineError::UnknownId(id.to_owned()))?
-            .output_dir
-            .clone();
+        let (save_dir, content_dir, flat) = {
+            let entry = self
+                .jobs
+                .get(id)
+                .ok_or_else(|| EngineError::UnknownId(id.to_owned()))?;
+            (
+                entry.output_dir.clone(),
+                content_dir(&entry.output_dir, &entry.folder),
+                entry.folder.is_empty() || entry.folder == ".",
+            )
+        };
         let job = self
             .jobs()
             .into_iter()
             .find(|j| j.id == id)
             .expect("checked above");
         // uploaded_total is live now: slice 3 Task 2 accumulates it in tick.
+        let trackers = self
+            .jobs
+            .get(id)
+            .and_then(|job| job.handle.as_ref())
+            .map(|handle| self.backend.tracker_rows(handle, id))
+            .unwrap_or_default();
         Ok(JobDetails {
             job,
             peers: self.peer_rows(id)?,
             files: self.file_details(id)?,
             save_dir,
             uploaded_total: self.jobs.get(id).map(|j| j.uploaded_total).unwrap_or(0),
+            trackers,
+            content_dir,
+            flat,
         })
     }
 
@@ -851,6 +911,7 @@ impl<B: Backend> Engine<B> {
             .get(id)
             .ok_or_else(|| EngineError::UnknownId(id.to_owned()))?;
         let folder = job.folder.clone();
+        let flat = folder.is_empty() || folder == ".";
         let data_base: Option<String> = if delete_data {
             let base = if job.output_dir.is_empty() {
                 let settings = self.store.load_settings()?;
@@ -863,6 +924,13 @@ impl<B: Backend> Engine<B> {
                 job.output_dir.clone()
             };
             (!base.is_empty()).then_some(base)
+        } else {
+            None
+        };
+        // Flat jobs share the save root, so only their own file entries can be
+        // removed; capture that list before the backend handle goes away.
+        let flat_files: Option<Vec<String>> = if delete_data && flat && data_base.is_some() {
+            Some(self.file_details(id)?.into_iter().map(|f| f.name).collect())
         } else {
             None
         };
@@ -880,7 +948,15 @@ impl<B: Backend> Engine<B> {
             problem = Some(e.into());
         }
         if let Some(base) = data_base.as_deref() {
-            if let Err(e) = Self::safe_remove_dir(base, &folder) {
+            let result = if flat {
+                match flat_files.as_deref() {
+                    Some(files) => Self::safe_remove_flat_files(base, files),
+                    None => Ok(()),
+                }
+            } else {
+                Self::safe_remove_dir(base, &folder)
+            };
+            if let Err(e) = result {
                 if problem.is_none() {
                     problem = Some(e);
                 }
@@ -893,6 +969,84 @@ impl<B: Backend> Engine<B> {
             return Err(e);
         }
         Ok(())
+    }
+
+    /// Delete only the listed files of a flat-layout job, never siblings in
+    /// the shared save root. Symlinks resolving outside the root are skipped.
+    fn safe_remove_flat_files(save_path: &str, files: &[String]) -> Result<(), EngineError> {
+        use std::path::{Component, Path, PathBuf};
+        let base = Path::new(save_path);
+        let base_canon = match std::fs::canonicalize(base) {
+            Ok(p) => p,
+            Err(e) if e.kind() == io::ErrorKind::NotFound => return Ok(()),
+            Err(e) => return Err(StoreError::Io(e).into()),
+        };
+        let mut parent_dirs: Vec<PathBuf> = Vec::new();
+        let mut problem: Option<EngineError> = None;
+        for name in files {
+            let rel = Path::new(name);
+            let has_only_normal = rel
+                .components()
+                .all(|c| matches!(c, Component::Normal(_) | Component::CurDir));
+            if rel.is_absolute() || !has_only_normal {
+                if problem.is_none() {
+                    problem = Some(EngineError::Backend(format!(
+                        "refusing to delete unsafe flat path: {name}"
+                    )));
+                }
+                continue;
+            }
+            let path = base.join(rel);
+            let canon = match std::fs::canonicalize(&path) {
+                Ok(p) => p,
+                Err(e) if e.kind() == io::ErrorKind::NotFound => continue,
+                Err(e) => {
+                    if problem.is_none() {
+                        problem = Some(StoreError::Io(e).into());
+                    }
+                    continue;
+                }
+            };
+            if canon == base_canon || !canon.starts_with(&base_canon) {
+                if problem.is_none() {
+                    problem = Some(EngineError::Backend(format!(
+                        "refusing to delete outside save root: {name}"
+                    )));
+                }
+                continue;
+            }
+            if !canon.is_file() {
+                continue;
+            }
+            if let Some(parent) = path.parent() {
+                parent_dirs.push(parent.to_path_buf());
+            }
+            if let Err(e) = std::fs::remove_file(&path) {
+                if problem.is_none() {
+                    problem = Some(StoreError::Io(e).into());
+                }
+            }
+        }
+        parent_dirs.sort_by_key(|p| std::cmp::Reverse(p.components().count()));
+        parent_dirs.dedup();
+        for dir in parent_dirs {
+            let Ok(canon) = std::fs::canonicalize(&dir) else {
+                continue;
+            };
+            if canon == base_canon || !canon.starts_with(&base_canon) || !canon.is_dir() {
+                continue;
+            }
+            let empty = std::fs::read_dir(&canon)
+                .map(|mut it| it.next().is_none())
+                .unwrap_or(false);
+            if empty {
+                let _ = std::fs::remove_dir(&canon);
+            }
+        }
+        match problem {
+            Some(e) => Err(e),
+            None => Ok(()),
+        }
     }
 
     fn safe_remove_dir(save_path: &str, folder: &str) -> Result<(), EngineError> {

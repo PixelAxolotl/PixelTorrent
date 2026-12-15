@@ -213,6 +213,7 @@ fn valid_input() -> SettingsInput {
         up_cap: "40".to_owned(),
         share_ratio: "1.5".to_owned(),
         tracker_url: trackers::DEFAULT_TRACKER_LIST_URL.to_owned(),
+        save_in_folder: true,
     }
 }
 
@@ -237,6 +238,7 @@ fn apply_settings_parses_applies_and_rejects_bad_input() {
     assert_eq!(store.load_settings().unwrap().poll_secs, 120);
     assert_eq!(*caps.lock().unwrap(), vec![(250, 40)]);
     assert_eq!(engine.share_ratio(), 1.5);
+    assert!(saved.ui.save_in_folder);
 
     let mut bad = valid_input();
     bad.poll_secs = "abc".to_owned();
@@ -256,6 +258,12 @@ fn apply_settings_parses_applies_and_rejects_bad_input() {
     assert_eq!(after.poll_secs, 120);
     assert_eq!(after.save_path, "C:/downloads");
     assert_eq!(caps.lock().unwrap().len(), 1);
+
+    let mut flat = valid_input();
+    flat.save_in_folder = false;
+    let off = apply_settings(&mut engine, &store, &flat).unwrap();
+    assert!(!off.ui.save_in_folder);
+    assert!(!store.load_settings().unwrap().ui.save_in_folder);
 }
 
 fn settings(updated_at: u64) -> Settings {

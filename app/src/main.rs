@@ -12,10 +12,12 @@ use pixeltorrent::rss::{self, NewLink, RealHttp};
 use pixeltorrent::series::{record_episode, JobAction};
 use pixeltorrent::series_poll;
 use pixeltorrent::store::{CachedEntry, Feed, Store, UiPrefs};
+use pixeltorrent::tags::Tags;
 use pixeltorrent::trackers;
 use slint::{ComponentHandle, ModelRc, VecModel};
 use std::collections::{HashMap, HashSet};
-use std::path::PathBuf;
+use std::os::windows::process::CommandExt;
+use std::path::{Path, PathBuf};
 use std::rc::Rc;
 use std::sync::mpsc::{self, Sender};
 use std::sync::{Arc, Mutex, MutexGuard};
@@ -43,6 +45,8 @@ struct Shared {
     add_window: Mutex<Option<slint::Weak<AddWindow>>>,
     view: Mutex<ViewState>,
     selected: Mutex<Option<String>>,
+    /// Cached tags.json contents; updated on every tag mutation.
+    tags: Mutex<Tags>,
 }
 
 /// Live torrent-table view: persisted preferences plus the transient name
@@ -59,6 +63,13 @@ enum PendingSource {
     Magnet(String),
     File(String),
     Torrent { name: String, bytes: Vec<u8> },
+}
+
+/// Destination and start choices read from the Add window at confirm time.
+struct AddDestination {
+    dir: String,
+    paused: bool,
+    save_in_folder: bool,
 }
 
 enum WorkerRequest {
@@ -191,7 +202,8 @@ fn state_text(state: &JobState) -> &'static str {
     }
 }
 
-fn job_row(job: &Job) -> JobRow {
+fn job_row(job: &Job, tags: &Tags) -> JobRow {
+    let job_tags = tags.tags_for(&job.id);
     let mut parts: Vec<String> = Vec::new();
     if job.size_bytes > 0 {
         parts.push(fmt_size(job.size_bytes));
@@ -206,6 +218,9 @@ fn job_row(job: &Job) -> JobRow {
     }
     if let Some(e) = &job.error {
         parts.push(e.clone());
+    }
+    if !job_tags.is_empty() {
+        parts.push(job_tags.join(", "));
     }
     let info = if parts.is_empty() {
         state_text(&job.state).to_owned()
@@ -257,6 +272,7 @@ fn job_row(job: &Job) -> JobRow {
         peers_text: peers_text.into(),
         eta_text: eta_text.into(),
         ratio_text: ratio_text.into(),
+        tags_text: job_tags.join(", ").into(),
     }
 }
 
@@ -280,9 +296,9 @@ fn summary_text(jobs: &[Job]) -> String {
     )
 }
 
-fn jobs_model(jobs: &[Job]) -> ModelRc<JobRow> {
+fn jobs_model(jobs: &[Job], tags: &Tags) -> ModelRc<JobRow> {
     ModelRc::new(Rc::new(VecModel::from(
-        jobs.iter().map(job_row).collect::<Vec<_>>(),
+        jobs.iter().map(|j| job_row(j, tags)).collect::<Vec<_>>(),
     )))
 }
 
@@ -293,12 +309,12 @@ fn view_snapshot(shared: &Arc<Shared>) -> ViewState {
 
 /// Filter/sort `jobs` for the table and push every view-dependent property to
 /// the Slint window. Callers hold the engine lock; no store lock is needed.
-fn apply_view(window: &Main, jobs: &[Job], view: &ViewState) {
+fn apply_view(window: &Main, jobs: &[Job], view: &ViewState, tags: &Tags) {
     let counts: StatusCounts = commands::status_counts(jobs);
     let status = StatusFilter::from_key(&view.prefs.status_filter);
     let sort = SortField::from_key(&view.prefs.sort_by);
     let filtered = commands::query_jobs(jobs, &view.filter, status, sort, view.prefs.sort_desc);
-    window.set_jobs(jobs_model(&filtered));
+    window.set_jobs(jobs_model(&filtered, tags));
     window.set_summary_text(summary_text(jobs).into());
 
     window.set_count_all(counts.all as i32);
@@ -333,7 +349,8 @@ fn apply_view(window: &Main, jobs: &[Job], view: &ViewState) {
 fn recompute_jobs(window: &Main, shared: &Arc<Shared>) {
     let view = view_snapshot(shared);
     let engine = lock_engine(shared);
-    apply_view(window, &engine.jobs(), &view);
+    let tags = lock_tags(shared).clone();
+    apply_view(window, &engine.jobs(), &view, &tags);
 }
 
 /// Persist UI preferences after the view lock has been released.
@@ -445,6 +462,10 @@ fn lock_selected(shared: &Arc<Shared>) -> MutexGuard<'_, Option<String>> {
     shared.selected.lock().unwrap_or_else(|e| e.into_inner())
 }
 
+fn lock_tags(shared: &Arc<Shared>) -> MutexGuard<'_, Tags> {
+    shared.tags.lock().unwrap_or_else(|e| e.into_inner())
+}
+
 // Worker-to-UI details payload for the selected torrent only.
 enum DetailUpdate {
     None,
@@ -456,11 +477,12 @@ enum DetailUpdate {
 struct DetailView {
     general: String,
     peers: Vec<DetailPeerRow>,
+    trackers: Vec<DetailTrackerRow>,
     files: Vec<DetailFileRow>,
     paused: bool,
 }
 
-fn detail_view(engine: &Engine<PeerSession>, id: &str) -> Option<DetailView> {
+fn detail_view(engine: &Engine<PeerSession>, tags: &Tags, id: &str) -> Option<DetailView> {
     let d = commands::details_job(engine, id).ok()?;
     let j = &d.job;
     let mut general = format!(
@@ -486,18 +508,63 @@ fn detail_view(engine: &Engine<PeerSession>, id: &str) -> Option<DetailView> {
         fmt_size(d.uploaded_total),
         d.save_dir
     );
+    let job_tags = tags.tags_for(&d.job.id);
+    let tags_text = if job_tags.is_empty() {
+        "—".to_owned()
+    } else {
+        job_tags.join(", ")
+    };
+    general += &format!("\ntags: {tags_text}");
+    let dash = |s: &str| {
+        if s.trim().is_empty() {
+            "—".to_owned()
+        } else {
+            s.to_owned()
+        }
+    };
+    let opt_u32 = |v: Option<u32>| v.map(|n| n.to_string()).unwrap_or_else(|| "—".to_owned());
     let peers = d
         .peers
         .iter()
         .map(|p| DetailPeerRow {
+            country: "—".into(),
             addr: p.addr.clone().into(),
-            client: p.client.clone().into(),
-            info: format!(
-                "{} down · {} up",
-                fmt_size(p.downloaded_bytes),
-                fmt_size(p.uploaded_bytes)
-            )
+            port: if p.port == 0 {
+                "—".to_owned()
+            } else {
+                p.port.to_string()
+            }
             .into(),
+            connection: dash(&p.connection).into(),
+            flags: dash(&p.flags).into(),
+            client: p.client.clone().into(),
+            progress: "—".into(),
+            down: "—".into(),
+            up: "—".into(),
+            downloaded: fmt_size(p.downloaded_bytes).into(),
+            uploaded: fmt_size(p.uploaded_bytes).into(),
+            relevance: "—".into(),
+        })
+        .collect();
+    let mut tracker_rows: Vec<&pixeltorrent::engine::TrackerRow> = d.trackers.iter().collect();
+    tracker_rows.sort_by_key(|t| t.status != "Working");
+    let trackers = tracker_rows
+        .into_iter()
+        .map(|t| DetailTrackerRow {
+            url: t.url.clone().into(),
+            tier: t.tier.to_string().into(),
+            protocol: dash(&t.protocol).into(),
+            status: dash(&t.status).into(),
+            peers: opt_u32(t.peers).into(),
+            seeds: opt_u32(t.seeds).into(),
+            leeches: opt_u32(t.leeches).into(),
+            downloaded: opt_u32(t.downloaded).into(),
+            message: dash(&t.message).into(),
+            next_announce: t
+                .next_announce
+                .map(|s| format!("in {s}s"))
+                .unwrap_or_else(|| "—".to_owned())
+                .into(),
         })
         .collect();
     let files = d
@@ -519,6 +586,7 @@ fn detail_view(engine: &Engine<PeerSession>, id: &str) -> Option<DetailView> {
     Some(DetailView {
         general,
         peers,
+        trackers,
         files,
         paused: j.state == JobState::Paused,
     })
@@ -531,18 +599,23 @@ fn clear_details(w: &Main) {
     w.set_detail_peers(ModelRc::new(Rc::new(VecModel::from(
         Vec::<DetailPeerRow>::new(),
     ))));
+    w.set_detail_trackers(ModelRc::new(Rc::new(VecModel::from(
+        Vec::<DetailTrackerRow>::new(),
+    ))));
     w.set_detail_files(ModelRc::new(Rc::new(VecModel::from(
         Vec::<DetailFileRow>::new(),
     ))));
 }
 
 fn push_details(w: &Main, shared: &Arc<Shared>, engine: &Engine<PeerSession>, id: &str) {
-    match detail_view(engine, id) {
+    let tags = lock_tags(shared).clone();
+    match detail_view(engine, &tags, id) {
         Some(v) => {
             w.set_selected_id(id.into());
             w.set_selected_paused(v.paused);
             w.set_detail_general(v.general.into());
             w.set_detail_peers(ModelRc::new(Rc::new(VecModel::from(v.peers))));
+            w.set_detail_trackers(ModelRc::new(Rc::new(VecModel::from(v.trackers))));
             w.set_detail_files(ModelRc::new(Rc::new(VecModel::from(v.files))));
             *lock_selected(shared) = Some(id.to_owned());
         }
@@ -550,6 +623,106 @@ fn push_details(w: &Main, shared: &Arc<Shared>, engine: &Engine<PeerSession>, id
             clear_details(w);
             *lock_selected(shared) = None;
         }
+    }
+}
+
+fn sync_tag_menu(window: &Main, tags: &Tags, job_id: &str) {
+    let rows: Vec<TagMenuItem> = tags
+        .names
+        .iter()
+        .map(|name| TagMenuItem {
+            name: name.clone().into(),
+            checked: tags.is_assigned(job_id, name),
+        })
+        .collect();
+    window.set_tag_menu(ModelRc::new(Rc::new(VecModel::from(rows))));
+}
+
+fn refresh_tag_menu(window: &Main, shared: &Arc<Shared>, job_id: &str) {
+    let tags = lock_tags(shared).clone();
+    sync_tag_menu(window, &tags, job_id);
+}
+
+fn find_video_file(dir: &Path, depth: u8) -> Option<PathBuf> {
+    if depth == 0 {
+        return None;
+    }
+    let mut dirs = Vec::new();
+    for entry in std::fs::read_dir(dir).ok()?.flatten() {
+        let path = entry.path();
+        if path.is_file() {
+            let ext = path
+                .extension()
+                .and_then(|e| e.to_str())
+                .unwrap_or_default()
+                .to_ascii_lowercase();
+            if matches!(
+                ext.as_str(),
+                "mkv" | "mp4" | "avi" | "webm" | "mov" | "m4v" | "ts" | "m2ts"
+            ) {
+                return Some(path);
+            }
+        } else if path.is_dir() {
+            dirs.push(path);
+        }
+    }
+    for child in dirs {
+        if let Some(found) = find_video_file(&child, depth - 1) {
+            return Some(found);
+        }
+    }
+    None
+}
+
+/// Open a job's downloaded video (falling back to its folder), or reveal
+/// the file in Explorer. No engine/store lock is held while spawning.
+fn open_or_reveal_job(window: &Main, shared: &Arc<Shared>, id: &str, reveal: bool) {
+    let details = {
+        let engine = lock_engine(shared);
+        commands::details_job(&engine, id)
+    };
+    let details = match details {
+        Ok(d) => d,
+        Err(e) => {
+            window.set_status(e.message.into());
+            return;
+        }
+    };
+    if details.content_dir.trim().is_empty() {
+        window.set_status("download folder unavailable".into());
+        return;
+    }
+    let dir = PathBuf::from(&details.content_dir);
+    if !dir.exists() {
+        window.set_status(format!("download folder not found: {}", dir.display()).into());
+        return;
+    }
+    let mut video = commands::job_video_path(&details);
+    // Scan the folder only when it belongs to this job alone. In flat mode
+    // the content dir is the shared save root and may hold other torrents.
+    if video.is_none() && !details.flat && dir.is_dir() {
+        video = find_video_file(&dir, 3);
+    }
+    if video.is_none() && dir.is_file() {
+        video = Some(dir.clone());
+    }
+    let result = if reveal {
+        if let Some(file) = &video {
+            std::process::Command::new("explorer.exe")
+                .raw_arg(format!("/select,\"{}\"", file.display()))
+                .spawn()
+        } else {
+            std::process::Command::new("explorer.exe").arg(&dir).spawn()
+        }
+    } else {
+        let target = video.unwrap_or_else(|| dir.clone());
+        std::process::Command::new("explorer.exe")
+            .arg(&target)
+            .spawn()
+    };
+    match result {
+        Ok(_) => window.set_status("".into()),
+        Err(e) => window.set_status(format!("cannot open in Explorer: {e}").into()),
     }
 }
 
@@ -565,15 +738,15 @@ fn hide_add_window(shared: &Arc<Shared>) {
     *lock_add_window(shared) = None;
 }
 
-fn confirm_add(shared: &Arc<Shared>, pending: PendingSource, dir: String, paused: bool) {
+fn confirm_add(shared: &Arc<Shared>, pending: PendingSource, dest: AddDestination) {
     let Some(w) = lock_main(shared).clone().and_then(|m| m.upgrade()) else {
         return;
     };
-    if dir.trim().is_empty() {
+    if dest.dir.trim().is_empty() {
         w.set_status("source and folder must be non-empty".into());
         return;
     }
-    if let Err(e) = std::fs::create_dir_all(&dir) {
+    if let Err(e) = std::fs::create_dir_all(&dest.dir) {
         w.set_status(format!("cannot create folder: {e}").into());
         return;
     }
@@ -588,10 +761,10 @@ fn confirm_add(shared: &Arc<Shared>, pending: PendingSource, dir: String, paused
                     return;
                 }
             };
-            confirm_torrent_bytes(shared, &w, &mut engine, &store, bytes, dir, paused);
+            confirm_torrent_bytes(shared, &w, &mut engine, &store, bytes, dest);
         }
         PendingSource::Torrent { bytes, .. } => {
-            confirm_torrent_bytes(shared, &w, &mut engine, &store, bytes, dir, paused);
+            confirm_torrent_bytes(shared, &w, &mut engine, &store, bytes, dest);
         }
         PendingSource::Magnet(link) => {
             let id = match commands::check_magnet_new(&engine, &link) {
@@ -617,8 +790,7 @@ fn confirm_torrent_bytes(
     engine: &mut Engine<PeerSession>,
     store: &Store,
     bytes: Vec<u8>,
-    dir: String,
-    paused: bool,
+    dest: AddDestination,
 ) {
     match commands::stage_torrent_bytes(engine, &bytes) {
         Ok(commands::StagedAdd::PickFiles { id, files }) => {
@@ -626,8 +798,8 @@ fn confirm_torrent_bytes(
                 kind: FileDialogKind::NewFile {
                     bytes,
                     id,
-                    dir,
-                    paused,
+                    dir: dest.dir,
+                    paused: dest.paused,
                 },
                 checked: vec![true; files.len()],
                 priority: vec![1; files.len()],
@@ -650,12 +822,13 @@ fn confirm_torrent_bytes(
                 },
             );
             let opts = AddOptions {
-                paused,
+                paused: dest.paused,
+                flat: !dest.save_in_folder,
                 ..Default::default()
             };
-            match commands::commit_torrent_bytes_with(engine, &bytes, &dir, opts) {
+            match commands::commit_torrent_bytes_with(engine, &bytes, &dest.dir, opts) {
                 Ok(_) => {
-                    finish_add(w, store, &dir);
+                    finish_add(w, store, &dest.dir);
                     hide_add_window(shared);
                     *lock_add(shared) = None;
                     refresh(w, shared, engine, store);
@@ -724,6 +897,11 @@ fn commit_new_files(shared: &Arc<Shared>) {
         *lock_files(shared) = Some(state);
         return;
     }
+    let save_in_folder = lock_add_window(shared)
+        .clone()
+        .and_then(|a| a.upgrade())
+        .map(|a| a.get_save_in_folder())
+        .unwrap_or(true);
     let mut engine = lock_engine(shared);
     let store = lock_store(shared);
     let FileDialogState {
@@ -740,7 +918,8 @@ fn commit_new_files(shared: &Arc<Shared>) {
             dir,
             paused,
         } => {
-            let opts = commands::staged_add_options(&files, &checked, &priority, paused);
+            let mut opts = commands::staged_add_options(&files, &checked, &priority, paused);
+            opts.flat = !save_in_folder;
             engine.backend().remember_source(
                 &id,
                 Source::TorrentBytes {
@@ -783,7 +962,8 @@ fn commit_new_files(shared: &Arc<Shared>) {
                 w.set_status(format!("cannot create folder: {e}").into());
                 return;
             }
-            let opts = commands::staged_add_options(&files, &checked, &priority, paused);
+            let mut opts = commands::staged_add_options(&files, &checked, &priority, paused);
+            opts.flat = !save_in_folder;
             engine
                 .backend()
                 .remember_source(&id, Source::Magnet { link: link.clone() });
@@ -825,14 +1005,15 @@ fn open_add_window(shared: &Arc<Shared>) {
         None => return,
     };
     let store = lock_store(shared);
-    let dir = store
+    let (dir, save_in_folder) = store
         .load_settings()
-        .map(|s| commands::resolve_save_dir(&s, None))
+        .map(|s| (commands::resolve_save_dir(&s, None), s.ui.save_in_folder))
         .unwrap_or_default();
     drop(store);
     let win = AddWindow::new().expect("add window failed");
     win.set_source_summary(summary.into());
     win.set_save_dir(dir.into());
+    win.set_save_in_folder(save_in_folder);
     win.set_paused(false);
     win.set_files_visible(false);
     win.set_files_fetching(false);
@@ -934,13 +1115,16 @@ fn open_add_window(shared: &Arc<Shared>) {
                 commit_new_files(&shared);
                 return;
             }
-            let dir = w.get_save_dir().to_string();
-            let paused = w.get_paused();
+            let dest = AddDestination {
+                dir: w.get_save_dir().to_string(),
+                paused: w.get_paused(),
+                save_in_folder: w.get_save_in_folder(),
+            };
             let pending = match lock_add(&shared).clone() {
                 Some(v) => v,
                 None => return,
             };
-            confirm_add(&shared, pending, dir, paused);
+            confirm_add(&shared, pending, dest);
         });
     }
     win.show().expect("add window show failed");
@@ -1232,6 +1416,33 @@ fn set_feed_detail(window: &Main, feed: &Feed, entry: &CachedEntry) {
             badges_extra.push(badge);
         }
     }
+    // Keep the extra badge row inside the 290px detail panel: estimate
+    // chip width and fold whatever does not fit into a "+N" overflow chip.
+    if !badges_extra.is_empty() {
+        let texts: Vec<String> = badges_extra.iter().map(|b| b.text.to_string()).collect();
+        let total = texts.len();
+        let mut kept = Vec::new();
+        let mut used = 0usize;
+        for (i, badge) in badges_extra.into_iter().enumerate() {
+            let est = texts[i].chars().count() * 6 + 16 + usize::from(!kept.is_empty()) * 4;
+            let remaining = total - i - 1;
+            let reserve = if remaining > 0 { 36 } else { 0 };
+            if used + est + reserve <= 282 {
+                used += est;
+                kept.push(badge);
+            } else {
+                let hidden = total - kept.len();
+                let hidden_names = texts[i..].join(", ");
+                kept.push(FeedBadgeRow {
+                    text: format!("+{hidden}").into(),
+                    kind: "other".into(),
+                    tip: format!("More tags: {hidden_names}").into(),
+                });
+                break;
+            }
+        }
+        badges_extra = kept;
+    }
     window.set_feed_detail_badges(ModelRc::new(Rc::new(VecModel::from(badges))));
     window.set_feed_detail_badges_extra(ModelRc::new(Rc::new(VecModel::from(badges_extra))));
 
@@ -1412,7 +1623,8 @@ fn reset_feed_form(window: &Main) {
 fn refresh(window: &Main, shared: &Arc<Shared>, engine: &Engine<PeerSession>, store: &Store) {
     let jobs = engine.jobs();
     let view = view_snapshot(shared);
-    apply_view(window, &jobs, &view);
+    let tags = lock_tags(shared).clone();
+    apply_view(window, &jobs, &view, &tags);
     let selected = window.get_selected_id();
     if !selected.is_empty() && !jobs.iter().any(|j| j.id == selected.as_str()) {
         clear_details(window);
@@ -1430,6 +1642,7 @@ fn refresh(window: &Main, shared: &Arc<Shared>, engine: &Engine<PeerSession>, st
             window.set_up_cap(settings.up_cap_kbps.to_string().into());
             window.set_share_ratio(settings.share_ratio.to_string().into());
             window.set_tracker_url(settings.tracker_list_url.clone().into());
+            window.set_save_in_folder_default(settings.ui.save_in_folder);
             window.set_caps_text(
                 format!(
                     "per-torrent {} · total {} · max active {}",
@@ -1442,6 +1655,22 @@ fn refresh(window: &Main, shared: &Arc<Shared>, engine: &Engine<PeerSession>, st
     }
     if !problems.is_empty() {
         window.set_status(problems.join(" | ").into());
+    }
+}
+
+fn remove_job_from_ui(window: &Main, shared: &Arc<Shared>, id: &str, delete_data: bool) {
+    let mut engine = lock_engine(shared);
+    let store = lock_store(shared);
+    match commands::remove_job(&mut engine, id, delete_data) {
+        Ok(()) => {
+            if let Err(e) = commands::forget_job_tags(&store, id) {
+                window.set_status(e.message.into());
+            } else if let Ok(tags) = store.load_tags() {
+                *lock_tags(shared) = tags;
+            }
+            refresh(window, shared, &engine, &store);
+        }
+        Err(e) => window.set_status(e.message.into()),
     }
 }
 
@@ -1528,6 +1757,10 @@ fn main() {
         Err(e) => fatal(format!("cannot start http client: {e}")),
     });
     let (request_tx, request_rx) = mpsc::channel::<WorkerRequest>();
+    let (initial_tags, tags_notice) = match store.load_tags() {
+        Ok(tags) => (tags, None),
+        Err(e) => (Tags::default(), Some(format!("tags unreadable: {e}"))),
+    };
     let shared = Arc::new(Shared {
         engine: Mutex::new(engine),
         store: Mutex::new(store),
@@ -1544,6 +1777,7 @@ fn main() {
             filter: String::new(),
         }),
         selected: Mutex::new(None),
+        tags: Mutex::new(initial_tags),
     });
 
     let window = Main::new().expect("slint window failed");
@@ -1555,6 +1789,9 @@ fn main() {
     }
     let mut startup_problems: Vec<String> = Vec::new();
     if let Some(notice) = settings_notice {
+        startup_problems.push(notice);
+    }
+    if let Some(notice) = tags_notice {
         startup_problems.push(notice);
     }
     for warning in &resume_warnings {
@@ -1593,17 +1830,22 @@ fn main() {
                             id: &str| {
         commands::resume_job(engine, id)
     });
-    action!(on_remove_job, |engine: &mut Engine<PeerSession>,
-                            _: &Store,
-                            id: &str| {
-        commands::remove_job(engine, id, false)
-    });
-    action!(
-        on_remove_job_data,
-        |engine: &mut Engine<PeerSession>, _: &Store, id: &str| {
-            commands::remove_job(engine, id, true)
-        }
-    );
+    {
+        let weak = window.as_weak();
+        let shared = shared.clone();
+        window.on_remove_job(move |id| {
+            let Some(w) = weak.upgrade() else { return };
+            remove_job_from_ui(&w, &shared, id.as_ref(), false);
+        });
+    }
+    {
+        let weak = window.as_weak();
+        let shared = shared.clone();
+        window.on_remove_job_data(move |id| {
+            let Some(w) = weak.upgrade() else { return };
+            remove_job_from_ui(&w, &shared, id.as_ref(), true);
+        });
+    }
     action!(on_move_job_up, |engine: &mut Engine<PeerSession>,
                              _: &Store,
                              id: &str| {
@@ -1907,8 +2149,82 @@ fn main() {
         let shared = shared.clone();
         window.on_select_job(move |id| {
             let Some(w) = weak.upgrade() else { return };
-            let engine = lock_engine(&shared);
-            push_details(&w, &shared, &engine, id.as_ref());
+            {
+                let engine = lock_engine(&shared);
+                push_details(&w, &shared, &engine, id.as_ref());
+            }
+            refresh_tag_menu(&w, &shared, id.as_ref());
+        });
+    }
+
+    {
+        let weak = window.as_weak();
+        let shared = shared.clone();
+        window.on_open_job(move |id| {
+            let Some(w) = weak.upgrade() else { return };
+            open_or_reveal_job(&w, &shared, id.as_ref(), false);
+        });
+    }
+
+    {
+        let weak = window.as_weak();
+        let shared = shared.clone();
+        window.on_show_in_folder(move |id| {
+            let Some(w) = weak.upgrade() else { return };
+            open_or_reveal_job(&w, &shared, id.as_ref(), true);
+        });
+    }
+
+    {
+        let weak = window.as_weak();
+        let shared = shared.clone();
+        window.on_toggle_tag(move |id, tag| {
+            let Some(w) = weak.upgrade() else { return };
+            let result = {
+                let store = lock_store(&shared);
+                let result = commands::toggle_job_tag(&store, id.as_ref(), tag.as_ref());
+                if result.is_ok() {
+                    if let Ok(tags) = store.load_tags() {
+                        *lock_tags(&shared) = tags;
+                    }
+                }
+                result
+            };
+            match result {
+                Ok(_) => {
+                    w.set_status("".into());
+                    refresh_tag_menu(&w, &shared, id.as_ref());
+                    recompute_jobs(&w, &shared);
+                }
+                Err(e) => w.set_status(e.message.into()),
+            }
+        });
+    }
+
+    {
+        let weak = window.as_weak();
+        let shared = shared.clone();
+        window.on_create_tag(move |id, tag| {
+            let Some(w) = weak.upgrade() else { return };
+            let result = {
+                let store = lock_store(&shared);
+                let result = commands::create_job_tag(&store, id.as_ref(), tag.as_ref());
+                if result.is_ok() {
+                    if let Ok(tags) = store.load_tags() {
+                        *lock_tags(&shared) = tags;
+                    }
+                }
+                result
+            };
+            match result {
+                Ok(_) => {
+                    w.set_tag_input("".into());
+                    w.set_status("".into());
+                    refresh_tag_menu(&w, &shared, id.as_ref());
+                    recompute_jobs(&w, &shared);
+                }
+                Err(e) => w.set_status(e.message.into()),
+            }
         });
     }
 
@@ -2047,7 +2363,13 @@ fn main() {
         let weak = window.as_weak();
         let shared = shared.clone();
         window.on_save_settings(
-            move |poll_secs, save_path, down_cap, up_cap, share_ratio, tracker_url| {
+            move |poll_secs,
+                  save_path,
+                  down_cap,
+                  up_cap,
+                  share_ratio,
+                  tracker_url,
+                  save_in_folder| {
                 let Some(w) = weak.upgrade() else { return };
                 let mut engine = lock_engine(&shared);
                 let store = lock_store(&shared);
@@ -2058,6 +2380,7 @@ fn main() {
                     up_cap: up_cap.to_string(),
                     share_ratio: share_ratio.to_string(),
                     tracker_url: tracker_url.to_string(),
+                    save_in_folder,
                 };
                 match commands::apply_settings(&mut engine, &store, &input) {
                     Ok(_) => {
@@ -2232,7 +2555,7 @@ fn main() {
                         },
                     }
                 }
-                let (rows, summary, counts) = {
+                let (rows, summary, counts, tags) = {
                     let mut engine = lock_engine(&shared);
                     engine.tick();
                     let all_jobs = engine.jobs();
@@ -2246,15 +2569,19 @@ fn main() {
                         SortField::from_key(&view.prefs.sort_by),
                         view.prefs.sort_desc,
                     );
-                    let rows = filtered.iter().map(job_row).collect::<Vec<_>>();
-                    (rows, summary, counts)
+                    let tags = lock_tags(&shared).clone();
+                    let rows = filtered
+                        .iter()
+                        .map(|j| job_row(j, &tags))
+                        .collect::<Vec<_>>();
+                    (rows, summary, counts, tags)
                 };
                 // Details for the selected id only: peer snapshots stay bounded.
                 let detail = {
                     let engine = lock_engine(&shared);
                     let sel = lock_selected(&shared).clone();
                     match sel {
-                        Some(id) => match detail_view(&engine, &id) {
+                        Some(id) => match detail_view(&engine, &tags, &id) {
                             Some(v) => DetailUpdate::Show(id, v),
                             None => DetailUpdate::Gone,
                         },
@@ -2624,6 +2951,9 @@ fn main() {
                                 w.set_selected_paused(v.paused);
                                 w.set_detail_general(v.general.into());
                                 w.set_detail_peers(ModelRc::new(Rc::new(VecModel::from(v.peers))));
+                                w.set_detail_trackers(ModelRc::new(Rc::new(VecModel::from(
+                                    v.trackers,
+                                ))));
                                 w.set_detail_files(ModelRc::new(Rc::new(VecModel::from(v.files))));
                             }
                             DetailUpdate::Gone => {
