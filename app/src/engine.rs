@@ -179,9 +179,11 @@ pub struct AddOptions {
     pub layout: crate::store::ContentLayout,
 }
 
-/// Folder for one add inside `output_dir`: `Original` keeps the torrent's
-/// own layout (empty marker: backend uses the dir itself), `Subfolder`
-/// wraps in a torrent-named folder, `NoSubfolder` targets the dir itself.
+/// Folder for one add inside `output_dir` when the file count is not
+/// known yet (dialog previews): `Original` keeps the empty marker,
+/// `Subfolder` wraps in a torrent-named folder, `NoSubfolder` targets the
+/// dir itself. Admission resolves `Original` to a real folder for
+/// multi-file torrents (see `original_folder_for`).
 pub fn folder_for_layout(
     layout: crate::store::ContentLayout,
     name: &str,
@@ -456,6 +458,36 @@ impl<B: Backend> Engine<B> {
         }
     }
 
+    /// File count for one job from remembered or resolved torrent bytes.
+    /// Magnets without metadata yet (and unknown sources) return `None`.
+    fn torrent_file_count(&self, id: &str) -> Option<usize> {
+        let mut bytes = match self.backend.source_data(id) {
+            Some(raw) => match crate::peersession::decode_source(&raw) {
+                Ok(crate::peersession::Source::TorrentBytes { bytes }) => Some(bytes),
+                _ => None,
+            },
+            None => None,
+        };
+        if bytes.is_none() {
+            bytes = self.backend.resolved_torrent_bytes(id);
+        }
+        let bytes = bytes?;
+        crate::peersession::list_files_from_bytes(&bytes)
+            .ok()
+            .map(|v| v.len())
+    }
+
+    /// Folder for an `Original` job: single-file stays flat at the save
+    /// root, multi-file gets the torrent-named folder (qB "original"
+    /// layout). Unknown counts stay flat until metadata arrives;
+    /// `admit_one` repairs them once the bytes are known.
+    fn original_folder_for(&self, name: &str, infohash: &str) -> String {
+        match self.torrent_file_count(infohash) {
+            Some(n) if n > 1 => data_folder_name(name, infohash),
+            _ => String::new(),
+        }
+    }
+
     fn admit_one(&mut self, id: &str, cached: Option<ResumeFile>) -> Result<(), EngineError> {
         if let Some(handle) = self.jobs.get(id).and_then(|j| j.handle.clone()) {
             self.backend.resume_torrent(&handle)?;
@@ -468,6 +500,20 @@ impl<B: Backend> Engine<B> {
             Some(r) => Some(r),
             None => self.resume_for(id)?,
         };
+        // Original jobs added before metadata was known (magnets, legacy
+        // resumes) keep the flat marker until the byte count is known;
+        // repair them now so the backend and the stored folder agree.
+        if self.jobs.get(id).is_some_and(|j| {
+            j.layout == crate::store::ContentLayout::Original && j.folder.is_empty()
+        }) {
+            let count = self.torrent_file_count(id);
+            if count.is_some_and(|n| n > 1) {
+                if let Some(job) = self.jobs.get_mut(id) {
+                    let name = job.name.clone();
+                    job.folder = data_folder_name(&name, id);
+                }
+            }
+        }
         if let Some(dir) = resume.as_ref().and_then(|r| r.output_dir.clone()) {
             if !dir.is_empty() {
                 self.backend.set_output_dir(id, dir);
@@ -607,7 +653,11 @@ impl<B: Backend> Engine<B> {
         if let Some(order) = opts.priorities {
             self.pending_priorities.insert(infohash.clone(), order);
         }
-        let folder = folder_for_layout(opts.layout, &name, &infohash);
+        let folder = if opts.layout == crate::store::ContentLayout::Original {
+            self.original_folder_for(&name, &infohash)
+        } else {
+            folder_for_layout(opts.layout, &name, &infohash)
+        };
         let state = if opts.paused {
             JobState::Paused
         } else {
@@ -662,9 +712,14 @@ impl<B: Backend> Engine<B> {
             Some(".") | Some("") => crate::store::ContentLayout::NoSubfolder,
             _ => crate::store::ContentLayout::Subfolder,
         };
-        let folder = folder
-            .filter(|f| !f.is_empty())
-            .unwrap_or_else(|| data_folder_name(&name, &infohash));
+        // Layout and folder stay consistent: a flat import has no folder
+        // ("."), so deletion picks files instead of removing a wrong dir.
+        let folder = match layout {
+            crate::store::ContentLayout::NoSubfolder => ".".to_owned(),
+            _ => folder
+                .filter(|f| !f.is_empty())
+                .unwrap_or_else(|| data_folder_name(&name, &infohash)),
+        };
         let state = if paused {
             JobState::Paused
         } else {
@@ -1010,7 +1065,13 @@ impl<B: Backend> Engine<B> {
                 .ok_or_else(|| EngineError::UnknownId(id.to_owned()))?;
             (job.folder.clone(), job.output_dir.clone(), job.layout)
         };
-        let file_count = self.flat_entries(id).map(|v| v.len()).ok();
+        let file_count = match layout {
+            // Only `Original` needs the count; other layouts classify by
+            // folder marker alone, so an unresolvable file list (no handle,
+            // no metadata yet) must not fail their removal.
+            crate::store::ContentLayout::Original => self.flat_entries(id).map(|v| v.len()).ok(),
+            _ => None,
+        };
         let flat = is_flat_layout(layout, &folder, file_count);
         let data_base: Option<String> = if delete_data {
             let base = if output_dir.is_empty() {
@@ -1030,6 +1091,13 @@ impl<B: Backend> Engine<B> {
         // Flat jobs share the save root, so only their own included entries
         // that no other job also claims can be removed; capture that list
         // before the backend handle goes away.
+        // A refused folder delete keeps the job: validate before the
+        // backend handle goes away, so the remove can be retried.
+        if delete_data && !flat && !Self::folder_is_removable(&folder) {
+            return Err(EngineError::Backend(format!(
+                "refusing to delete unsafe folder: {folder}"
+            )));
+        }
         let flat_files: Option<Vec<String>> = if delete_data && flat {
             match data_base.as_deref() {
                 Some(base) => Some(self.flat_delete_candidates(id, base)?),
@@ -1262,26 +1330,35 @@ impl<B: Backend> Engine<B> {
         }
     }
 
-    fn safe_remove_dir(save_path: &str, folder: &str) -> Result<(), EngineError> {
-        // Only normal relative components are allowed: never the save folder
-        // itself, a parent, an absolute path or a prefix. Nested import roots
-        // are fine; the canonical containment check below guards the target.
+    /// Only single normal relative components: never the save folder
+    /// itself ("" or "."), a parent, an absolute path or a prefix.
+    fn folder_is_removable(folder: &str) -> bool {
         let mut rel = std::path::PathBuf::new();
         for comp in std::path::Path::new(folder).components() {
             match comp {
                 std::path::Component::Normal(part) => rel.push(part),
-                _ => {
-                    return Err(EngineError::Backend(format!(
-                        "refusing to delete unsafe folder: {folder}"
-                    )))
-                }
+                _ => return false,
             }
         }
-        if rel.as_os_str().is_empty() {
+        !rel.as_os_str().is_empty()
+    }
+
+    fn safe_remove_dir(save_path: &str, folder: &str) -> Result<(), EngineError> {
+        // Only normal relative components are allowed: never the save folder
+        // itself, a parent, an absolute path or a prefix. Nested import roots
+        // are fine; the canonical containment check below guards the target.
+        if !Self::folder_is_removable(folder) {
             return Err(EngineError::Backend(format!(
                 "refusing to delete unsafe folder: {folder}"
             )));
         }
+        let rel: std::path::PathBuf = std::path::Path::new(folder)
+            .components()
+            .filter_map(|c| match c {
+                std::path::Component::Normal(part) => Some(part),
+                _ => None,
+            })
+            .collect();
         let target = std::path::Path::new(save_path).join(&rel);
         if !target.exists() {
             return Ok(());
@@ -1361,12 +1438,19 @@ impl<B: Backend> Engine<B> {
         pending.sort_by_key(|(id, _)| position(id));
         for (id, file) in pending {
             self.order.push(id.clone());
-            let folder = file
-                .folder
-                .clone()
-                .filter(|f| !f.is_empty())
-                .unwrap_or_else(|| data_folder_name(&file.name, &id));
             let layout = file.layout_resolved();
+            // Restore faithfully: an `Original` job keeps its stored
+            // folder ("" for single-file), so restart resolves the same
+            // path the backend downloaded to. Other layouts keep the
+            // historical empty-means-default fallback.
+            let folder = match layout {
+                crate::store::ContentLayout::Original => file.folder.clone().unwrap_or_default(),
+                _ => file
+                    .folder
+                    .clone()
+                    .filter(|f| !f.is_empty())
+                    .unwrap_or_else(|| data_folder_name(&file.name, &id)),
+            };
             self.jobs.insert(
                 id.clone(),
                 JobEntry {

@@ -40,6 +40,10 @@ pub struct DownloadRule {
     /// caller, which knows item timestamps; stored here.
     #[serde(default)]
     pub ignore_days: u64,
+    /// Last time this rule auto-downloaded something (unix secs). Persisted
+    /// so `ignore_days` survives restarts; the poll worker updates it.
+    #[serde(default)]
+    pub last_matched_at: Option<u64>,
     #[serde(default)]
     pub layout: RuleLayout,
     #[serde(default)]
@@ -124,6 +128,7 @@ impl DownloadRule {
             group: String::new(),
             use_regex: false,
             ignore_days: 0,
+            last_matched_at: None,
             layout: RuleLayout::Default,
             feed_ids: Vec::new(),
         }
@@ -229,42 +234,53 @@ fn match_prefix(parts: &[&str], text: &str, anchored_end: bool) -> bool {
 }
 
 fn match_from(parts: &[&str], text: &str, anchored_end: bool) -> bool {
-    let mut rest = text;
-    let mut first = true;
-    for part in parts {
-        if part.is_empty() {
-            first = false;
-            continue;
-        }
-        // Without a leading `*`, the first part anchors at this start.
-        let at_start = first;
-        first = false;
-        if let Some(pos) = find_part(part, rest, at_start) {
-            rest = &rest[pos..];
-        } else {
-            return false;
-        }
+    // Backtracking matcher over the `*`-separated parts. The first part
+    // anchors at this start only when the pattern had no leading `*`;
+    // every later part may start anywhere after the previous one, so a
+    // trailing `$` pins the LAST part (not its first occurrence).
+    let anchored_first = parts.first().is_some_and(|p| !p.is_empty());
+    let core: Vec<&str> = parts.iter().copied().filter(|p| !p.is_empty()).collect();
+    if core.is_empty() {
+        // Pattern was only stars: matches anything (as before).
+        return true;
     }
-    if anchored_end {
-        rest.is_empty() || parts.last().is_some_and(|p| p.is_empty())
-    } else {
-        true
-    }
+    match_core(&core, text, anchored_first, anchored_end)
 }
 
-fn find_part(part: &str, text: &str, at_start: bool) -> Option<usize> {
-    if at_start {
-        return match_q(part, text).then_some(part_byte_len(part, text));
+fn match_core(core: &[&str], text: &str, anchored_first: bool, anchored_end: bool) -> bool {
+    let Some((part, rest)) = core.split_first() else {
+        return !anchored_end || text.is_empty();
+    };
+    if anchored_first {
+        if !match_q(part, text) {
+            return false;
+        }
+        return match_core(
+            rest,
+            &text[part_byte_len(part, text)..],
+            false,
+            anchored_end,
+        );
     }
     let mut i = 0;
     while i <= text.len() {
-        if match_q(part, &text[i..]) {
-            return Some(i + part_byte_len(part, &text[i..]));
+        if match_q(part, &text[i..])
+            && match_core(
+                rest,
+                &text[i + part_byte_len(part, &text[i..])..],
+                false,
+                anchored_end,
+            )
+        {
+            return true;
+        }
+        if i == text.len() {
+            break;
         }
         let next = text[i..].chars().next().map(|c| c.len_utf8()).unwrap_or(1);
         i += next;
     }
-    None
+    false
 }
 
 /// `?` matches exactly one char; other chars match literally.
@@ -398,6 +414,53 @@ pub fn any_rule_matches(
         return legacy();
     }
     applicable.iter().any(|r| title_matches_rule(r, title))
+}
+
+/// True when `rule` may match at `now`: outside its `ignore_days` cooldown
+/// since the last recorded match (0 disables the cooldown).
+pub fn rule_due(rule: &DownloadRule, now: u64) -> bool {
+    if rule.ignore_days == 0 {
+        return true;
+    }
+    match rule.last_matched_at {
+        None => true,
+        Some(last) => now.saturating_sub(last) >= rule.ignore_days.saturating_mul(86_400),
+    }
+}
+
+/// First enabled, due, applying rule whose filters match the title.
+/// Unlike `any_rule_matches` this never falls back: feeds with no
+/// applicable rule download nothing.
+pub fn matching_rule_due<'a>(
+    rules: &'a [DownloadRule],
+    feed_id: &str,
+    title: &str,
+    now: u64,
+) -> Option<&'a DownloadRule> {
+    rules.iter().find(|r| {
+        r.enabled && r.applies_to(feed_id) && rule_due(r, now) && title_matches_rule(r, title)
+    })
+}
+
+/// Rule-aware match with cooldown: no applicable rule falls back to
+/// `legacy`; an applicable but cooling-down set matches nothing.
+pub fn any_rule_matches_due(
+    rules: &[DownloadRule],
+    feed_id: &str,
+    title: &str,
+    now: u64,
+    legacy: impl FnOnce() -> bool,
+) -> bool {
+    let applicable: Vec<&DownloadRule> = rules
+        .iter()
+        .filter(|r| r.enabled && r.applies_to(feed_id))
+        .collect();
+    if applicable.is_empty() {
+        return legacy();
+    }
+    applicable
+        .iter()
+        .any(|r| rule_due(r, now) && title_matches_rule(r, title))
 }
 
 /// Distinct parsed values across cached titles, for simple-mode tick boxes.
@@ -582,6 +645,8 @@ mod tests {
         assert!(mini_match("S0?E01", "Show S01E01"));
         assert!(!mini_match("^1080p", "Show 1080p"));
         assert!(mini_match("1080p$", "Show 1080p"));
+        assert!(!mini_match("show*p$", "Show 1080p WEB"));
+        assert!(mini_match("show*p$", "show 1080p 720p"));
         assert!(mini_match("*.mkv", "Show.mkv"));
     }
 

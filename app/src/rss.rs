@@ -394,7 +394,7 @@ fn poll_one_with_rules<H: Http>(
         });
         if use_rules {
             // Applicable rules exist, so the legacy fallback never fires.
-            if !crate::rules::any_rule_matches(rules, &feed.id, &title, || false) {
+            if !crate::rules::any_rule_matches_due(rules, &feed.id, &title, now, || false) {
                 continue;
             }
         } else if !title_matches(feed, &title) {
