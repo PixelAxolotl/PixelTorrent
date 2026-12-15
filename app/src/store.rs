@@ -67,9 +67,12 @@ pub struct Settings {
     // Seed-to-ratio goal; 0 disables. Applied in the worker tick.
     #[serde(default)]
     pub share_ratio: f32,
-    // Manual queue order (job ids, top first); unknown ids append at end.
+    // Tracker list refresh backoff: consecutive failures and the next time a
+    // fetch may be attempted.
     #[serde(default)]
-    pub queue_order: Vec<String>,
+    pub trackers_failures: u32,
+    #[serde(default)]
+    pub trackers_retry_at: u64,
 }
 
 fn default_tracker_list_url() -> String {
@@ -90,7 +93,8 @@ impl Default for Settings {
             down_cap_kbps: 0,
             up_cap_kbps: 0,
             share_ratio: 0.0,
-            queue_order: Vec::new(),
+            trackers_failures: 0,
+            trackers_retry_at: 0,
         }
     }
 }
@@ -156,6 +160,9 @@ fn feed_id(url: &str) -> String {
     format!("{hash:016x}")
 }
 
+/// Handle to the on-disk data files. Clones refer to the same files, so open
+/// one store and clone it for every owner instead of opening it twice.
+#[derive(Clone)]
 pub struct Store {
     dir: PathBuf,
     resumes: PathBuf,
@@ -190,14 +197,25 @@ impl Store {
         path.with_file_name(name)
     }
 
+    /// Write `bytes` to `path` via a synced temp file and rename, so a power
+    /// cut leaves either the old file or the complete new one.
+    fn write_synced(path: &Path, bytes: &[u8]) -> Result<(), StoreError> {
+        use std::io::Write;
+        let tmp = path.with_extension("tmp");
+        {
+            let mut file = fs::File::create(&tmp)?;
+            file.write_all(bytes)?;
+            file.sync_all()?;
+        }
+        fs::rename(&tmp, path)?;
+        Ok(())
+    }
+
     fn write_atomic(path: &Path, bytes: &[u8]) -> Result<(), StoreError> {
         if path.exists() {
             fs::copy(path, Self::backup_path(path))?;
         }
-        let tmp = path.with_extension("tmp");
-        fs::write(&tmp, bytes)?;
-        fs::rename(&tmp, path)?;
-        Ok(())
+        Self::write_synced(path, bytes)
     }
 
     fn read_optional(path: &Path) -> Result<Option<Vec<u8>>, StoreError> {
@@ -216,22 +234,51 @@ impl Store {
         Self::write_atomic(&self.settings_path(), &bytes)
     }
 
-    pub fn load_settings(&self) -> Result<Settings, StoreError> {
-        match Self::read_optional(&self.settings_path())? {
-            None => Ok(Settings::default()),
-            Some(bytes) => serde_json::from_slice(&bytes).map_err(|_| StoreError::Corrupt {
-                path: self.settings_path(),
-            }),
+    /// Load settings, falling back to `settings.json.bak` when the main file
+    /// is corrupt. The second value carries a notice for the user when the
+    /// backup was used. Only `Corrupt` is returned when both copies fail.
+    pub fn load_settings_recover(&self) -> Result<(Settings, Option<String>), StoreError> {
+        let path = self.settings_path();
+        let Some(bytes) = Self::read_optional(&path)? else {
+            return Ok((Settings::default(), None));
+        };
+        if let Ok(settings) = serde_json::from_slice(&bytes) {
+            return Ok((settings, None));
         }
+        let bak = Self::backup_path(&path);
+        if let Some(bak_bytes) = Self::read_optional(&bak)? {
+            if let Ok(settings) = serde_json::from_slice::<Settings>(&bak_bytes) {
+                // Heal the main file without touching the good backup.
+                let _ = Self::write_synced(&path, &bak_bytes);
+                return Ok((
+                    settings,
+                    Some("settings.json was corrupt; restored from backup".to_owned()),
+                ));
+            }
+        }
+        Err(StoreError::Corrupt { path })
+    }
+
+    pub fn load_settings(&self) -> Result<Settings, StoreError> {
+        self.load_settings_recover().map(|(settings, _)| settings)
     }
 
     fn load_feed_map(&self) -> Result<BTreeMap<String, Feed>, StoreError> {
-        match Self::read_optional(&self.feeds_path())? {
-            None => Ok(BTreeMap::new()),
-            Some(bytes) => serde_json::from_slice(&bytes).map_err(|_| StoreError::Corrupt {
-                path: self.feeds_path(),
-            }),
+        let path = self.feeds_path();
+        let Some(bytes) = Self::read_optional(&path)? else {
+            return Ok(BTreeMap::new());
+        };
+        if let Ok(map) = serde_json::from_slice(&bytes) {
+            return Ok(map);
         }
+        let bak = Self::backup_path(&path);
+        if let Some(bak_bytes) = Self::read_optional(&bak)? {
+            if let Ok(map) = serde_json::from_slice::<BTreeMap<String, Feed>>(&bak_bytes) {
+                let _ = Self::write_synced(&path, &bak_bytes);
+                return Ok(map);
+            }
+        }
+        Err(StoreError::Corrupt { path })
     }
 
     pub fn load_feeds(&self) -> Result<Vec<Feed>, StoreError> {
@@ -262,16 +309,47 @@ impl Store {
         Ok(true)
     }
 
-    /// Manual queue order (job ids, top first). Lives in settings.json;
-    /// ids the queue doesn't know append at the end on load.
+    fn queue_path(&self) -> PathBuf {
+        self.dir.join("queue.json")
+    }
+
+    /// Manual queue order (job ids, top first). Lives in its own `queue.json`
+    /// so saving the order never rewrites settings.json. Older installs kept
+    /// `queue_order` inside settings.json; that value is read once when
+    /// queue.json is absent.
     pub fn load_queue(&self) -> Result<Vec<String>, StoreError> {
-        Ok(self.load_settings()?.queue_order)
+        let path = self.queue_path();
+        match Self::read_optional(&path)? {
+            Some(bytes) => serde_json::from_slice(&bytes)
+                .map_err(|_| StoreError::Corrupt { path: path.clone() }),
+            None => self.load_legacy_queue(),
+        }
+    }
+
+    fn load_legacy_queue(&self) -> Result<Vec<String>, StoreError> {
+        #[derive(Deserialize)]
+        struct LegacyQueue {
+            #[serde(default)]
+            queue_order: Vec<String>,
+        }
+        let Some(bytes) = Self::read_optional(&self.settings_path())? else {
+            return Ok(Vec::new());
+        };
+        if let Ok(legacy) = serde_json::from_slice::<LegacyQueue>(&bytes) {
+            return Ok(legacy.queue_order);
+        }
+        let bak = Self::backup_path(&self.settings_path());
+        match Self::read_optional(&bak)? {
+            Some(bak_bytes) => Ok(serde_json::from_slice::<LegacyQueue>(&bak_bytes)
+                .map(|l| l.queue_order)
+                .unwrap_or_default()),
+            None => Ok(Vec::new()),
+        }
     }
 
     pub fn save_queue(&self, order: &[String]) -> Result<(), StoreError> {
-        let mut settings = self.load_settings()?;
-        settings.queue_order = order.to_vec();
-        self.save_settings(&settings)
+        let bytes = serde_json::to_vec_pretty(order)?;
+        Self::write_atomic(&self.queue_path(), &bytes)
     }
 
     fn cache_path(&self) -> PathBuf {
@@ -328,26 +406,32 @@ impl Store {
         if path.exists() {
             fs::copy(&path, &bak)?;
         }
-        let tmp = path.with_extension("tmp");
-        fs::write(&tmp, data)?;
-        fs::rename(&tmp, &path)?;
-        Ok(())
+        Self::write_synced(&path, data)
     }
 
+    /// Load a resume. When the main file is corrupt (for example an empty
+    /// file left by an interrupted write), fall back to `resumes/<id>.bak`
+    /// and heal the main file. `Corrupt` only when neither copy parses.
     pub fn load_resume(&self, infohash: &str) -> Result<Vec<u8>, StoreError> {
         check_infohash(infohash)?;
         let path = self.resume_path(infohash);
-        match Self::read_optional(&path)? {
-            None => Err(StoreError::Io(io::Error::new(
+        let Some(bytes) = Self::read_optional(&path)? else {
+            return Err(StoreError::Io(io::Error::new(
                 io::ErrorKind::NotFound,
                 format!("no resume for {infohash}"),
-            ))),
-            Some(bytes) => {
-                serde_json::from_slice::<serde_json::Value>(&bytes)
-                    .map_err(|_| StoreError::Corrupt { path: path.clone() })?;
-                Ok(bytes)
+            )));
+        };
+        if serde_json::from_slice::<serde_json::Value>(&bytes).is_ok() {
+            return Ok(bytes);
+        }
+        let bak = self.resumes.join(format!("{infohash}.bak"));
+        if let Some(bak_bytes) = Self::read_optional(&bak)? {
+            if serde_json::from_slice::<serde_json::Value>(&bak_bytes).is_ok() {
+                let _ = Self::write_synced(&path, &bak_bytes);
+                return Ok(bak_bytes);
             }
         }
+        Err(StoreError::Corrupt { path })
     }
 
     pub fn remove_resume(&self, infohash: &str) -> Result<(), StoreError> {

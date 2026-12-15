@@ -1,0 +1,3 @@
+[submodule "third-party/rqbit"]
+	path = third-party/rqbit
+	url = https://github.com/PixelAxolotl/rqbit.git

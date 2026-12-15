@@ -53,7 +53,8 @@ fn settings_save_and_load_round_trip() {
         down_cap_kbps: 0,
         up_cap_kbps: 0,
         share_ratio: 0.0,
-        queue_order: Vec::new(),
+        trackers_failures: 0,
+        trackers_retry_at: 0,
     };
     store.save_settings(&settings).unwrap();
     assert_eq!(store.load_settings().unwrap(), settings);
@@ -128,7 +129,7 @@ fn add_feed_rejects_id_collision_with_different_url() {
 }
 
 #[test]
-fn corrupt_settings_returns_error_and_keeps_last_good_backup() {
+fn corrupt_settings_falls_back_to_last_good_backup_and_heals() {
     let dir = fresh_dir();
     let store = Store::open(&dir).unwrap();
     let good = Settings::default();
@@ -139,23 +140,87 @@ fn corrupt_settings_returns_error_and_keeps_last_good_backup() {
     };
     store.save_settings(&changed).unwrap();
     std::fs::write(dir.join("settings.json"), b"{ not json").unwrap();
-    let err = store.load_settings().unwrap_err();
-    assert!(matches!(err, StoreError::Corrupt { .. }));
+    let (loaded, notice) = store.load_settings_recover().unwrap();
+    assert!(notice.is_some(), "user must be told the backup was used");
+    assert_eq!(loaded, good);
     let backup = std::fs::read(dir.join("settings.json.bak")).unwrap();
     assert_eq!(backup, serde_json::to_vec_pretty(&good).unwrap());
+    // Main file is healed so a later save starts from good settings.
+    assert_eq!(store.load_settings().unwrap(), good);
 }
 
 #[test]
-fn corrupt_resume_returns_error_and_keeps_last_good_bak() {
+fn corrupt_settings_without_backup_is_corrupt() {
+    let dir = fresh_dir();
+    let store = Store::open(&dir).unwrap();
+    std::fs::write(dir.join("settings.json"), b"{ not json").unwrap();
+    assert!(matches!(
+        store.load_settings_recover(),
+        Err(StoreError::Corrupt { .. })
+    ));
+}
+
+#[test]
+fn corrupt_resume_falls_back_to_last_good_bak_and_heals() {
     let dir = fresh_dir();
     let store = Store::open(&dir).unwrap();
     store.save_resume("abc123", br#"{"v":1}"#).unwrap();
     store.save_resume("abc123", br#"{"v":2}"#).unwrap();
-    std::fs::write(dir.join("resumes").join("abc123.json"), b"{ not json").unwrap();
-    let err = store.load_resume("abc123").unwrap_err();
-    assert!(matches!(err, StoreError::Corrupt { .. }));
-    let backup = std::fs::read(dir.join("resumes").join("abc123.bak")).unwrap();
-    assert_eq!(backup, br#"{"v":1}"#);
+    let main = dir.join("resumes").join("abc123.json");
+    let bak = dir.join("resumes").join("abc123.bak");
+    std::fs::write(&main, b"{ not json").unwrap();
+    assert_eq!(store.load_resume("abc123").unwrap(), br#"{"v":1}"#);
+    // Backup untouched, main healed.
+    assert_eq!(std::fs::read(&bak).unwrap(), br#"{"v":1}"#);
+    assert_eq!(std::fs::read(&main).unwrap(), br#"{"v":1}"#);
+    // Both copies bad → Corrupt.
+    std::fs::write(&main, b"{ not json").unwrap();
+    std::fs::write(&bak, b"{ also not json").unwrap();
+    assert!(matches!(
+        store.load_resume("abc123"),
+        Err(StoreError::Corrupt { .. })
+    ));
+}
+
+#[test]
+fn queue_is_saved_outside_settings_json() {
+    let dir = fresh_dir();
+    let store = Store::open(&dir).unwrap();
+    let settings = Settings {
+        save_path: dir.join("downloads").to_string_lossy().into_owned(),
+        ..Default::default()
+    };
+    store.save_settings(&settings).unwrap();
+    let before = std::fs::read(dir.join("settings.json")).unwrap();
+    let order = vec!["bbb".to_owned(), "aaa".to_owned()];
+    store.save_queue(&order).unwrap();
+    assert_eq!(store.load_queue().unwrap(), order);
+    let after = std::fs::read(dir.join("settings.json")).unwrap();
+    assert_eq!(before, after, "save_queue must not rewrite settings.json");
+    let settings_text = String::from_utf8(after).unwrap();
+    assert!(!settings_text.contains("queue_order"));
+    // Even a corrupt settings.json does not lose the queue.
+    std::fs::write(dir.join("settings.json"), b"{ not json").unwrap();
+    assert_eq!(store.load_queue().unwrap(), order);
+}
+
+#[test]
+fn legacy_queue_order_in_settings_json_is_migrated_on_read() {
+    let dir = fresh_dir();
+    let store = Store::open(&dir).unwrap();
+    assert!(!dir.join("queue.json").exists());
+    std::fs::write(
+        dir.join("settings.json"),
+        br#"{"per_torrent_cap":50,"total_cap":200,"max_active":5,"save_path":"x","poll_secs":300,"queue_order":["id1","id2"]}"#,
+    )
+    .unwrap();
+    let loaded = store.load_settings().unwrap();
+    assert_eq!(loaded.poll_secs, 300);
+    assert_eq!(store.load_queue().unwrap(), vec!["id1", "id2"]);
+    // Saving the queue writes queue.json; the legacy copy is ignored after.
+    store.save_queue(&["id2".to_owned()]).unwrap();
+    assert!(dir.join("queue.json").exists());
+    assert_eq!(store.load_queue().unwrap(), vec!["id2"]);
 }
 
 #[test]

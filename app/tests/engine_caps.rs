@@ -1,5 +1,5 @@
 use pixeltorrent::engine::{
-    Backend, Engine, EngineCaps, EngineError, JobState, PeerRow, TorrentStats,
+    AddOptions, AddSpec, Backend, Engine, EngineCaps, EngineError, JobState, PeerRow, TorrentStats,
 };
 use pixeltorrent::peersession::ListedFile;
 use pixeltorrent::store::{Settings, Store};
@@ -34,6 +34,8 @@ struct FakeBackend {
     pub prio: Option<Vec<usize>>,
     pub stats: TorrentStats,
     pub sources: HashMap<String, Vec<u8>>,
+    pub specs: Vec<(String, AddSpec)>,
+    pub not_ready: HashSet<String>,
     fail_add: bool,
     fail_pause: bool,
     fail_remove: bool,
@@ -57,9 +59,21 @@ impl FakeBackend {
 impl Backend for FakeBackend {
     type Handle = usize;
 
-    fn add_torrent(&mut self, _infohash: &str) -> Result<usize, EngineError> {
+    fn configure_add(&mut self, infohash: &str, spec: &AddSpec) {
+        self.specs.push((infohash.to_owned(), spec.clone()));
+    }
+
+    fn apply_caps(&self, down_kbps: u32, up_kbps: u32) {
+        // Interior state is not tracked here; covered via commands tests.
+        let _ = (down_kbps, up_kbps);
+    }
+
+    fn add_torrent(&mut self, infohash: &str) -> Result<usize, EngineError> {
         if self.fail_add {
             return Err(EngineError::Backend("boom".to_owned()));
+        }
+        if self.not_ready.contains(infohash) {
+            return Err(EngineError::NotReady(infohash.to_owned()));
         }
         let h = self.next;
         self.next += 1;
@@ -244,20 +258,58 @@ fn resume_saves_and_reloads_across_instances() {
 }
 
 #[test]
-fn corrupt_resume_fails_load() {
+fn corrupt_resume_is_an_error_job_and_other_jobs_still_load() {
     let dir = fresh_dir();
-    let engine = engine_in(&dir, caps(50, 200, 5), FakeBackend::with_peers(5));
-    let resumes = dir.join("resumes");
-    std::fs::create_dir_all(&resumes).unwrap();
-    std::fs::write(resumes.join("aa.json"), b"{ not json").unwrap();
+    let mut engine = engine_in(&dir, caps(50, 200, 5), FakeBackend::with_peers(5));
+    engine
+        .add("aa".into(), "good".to_owned(), String::new())
+        .unwrap();
+    engine.save_all().unwrap();
     drop(engine);
+    // A corrupt resume without a backup: must not hide the good job.
+    std::fs::write(dir.join("resumes").join("bb.json"), b"{ not json").unwrap();
     let mut engine2 = engine_in(&dir, caps(50, 200, 5), FakeBackend::with_peers(5));
-    let err = engine2.load_resumes().unwrap_err();
-    assert!(matches!(
-        err,
-        EngineError::Store(pixeltorrent::store::StoreError::Corrupt { .. })
-    ));
-    assert!(engine2.jobs().is_empty());
+    let warnings = engine2.load_resumes().unwrap();
+    assert_eq!(warnings.len(), 1);
+    assert!(
+        warnings[0].starts_with("bb:"),
+        "warning names the job: {warnings:?}"
+    );
+    let jobs = engine2.jobs();
+    assert_eq!(jobs.len(), 2);
+    let good = jobs.iter().find(|j| j.id == "aa").unwrap();
+    assert_eq!(good.name, "good");
+    assert_eq!(good.state, JobState::Active);
+    let bad = jobs.iter().find(|j| j.id == "bb").unwrap();
+    assert_eq!(bad.state, JobState::Error);
+    assert!(bad.error.as_deref().unwrap().contains("unreadable resume"));
+    // Saving keeps going past the broken job and preserves the whole order.
+    engine2.save_all().unwrap();
+    let queue = Store::open(&dir).unwrap().load_queue().unwrap();
+    assert_eq!(queue, vec!["aa".to_owned(), "bb".to_owned()]);
+}
+
+#[test]
+fn error_job_retries_on_resume() {
+    let dir = fresh_dir();
+    let mut engine = engine_in(&dir, caps(50, 200, 1), FakeBackend::with_peers(5));
+    engine
+        .add("aa".into(), "one".to_owned(), String::new())
+        .unwrap();
+    engine
+        .add("bb".into(), "two".to_owned(), String::new())
+        .unwrap();
+    // Simulate an admission failure after which the job sits in Error.
+    engine.mark_error("bb", "metadata fetch failed: timed out".into());
+    assert_eq!(state_of(&engine, "bb"), JobState::Error);
+    assert!(engine.jobs()[1].error.is_some());
+    // Resume clears the error and re-queues it.
+    engine.resume("bb").unwrap();
+    assert_eq!(state_of(&engine, "bb"), JobState::Queued);
+    assert!(engine.jobs()[1].error.is_none());
+    // When a slot frees up the retried job is admitted.
+    engine.pause("aa").unwrap();
+    assert_eq!(state_of(&engine, "bb"), JobState::Active);
 }
 
 #[test]
@@ -446,18 +498,31 @@ fn remove_drops_job_when_data_delete_fails() {
     let store = Store::open(&dir).unwrap();
     store.save_settings(&settings).unwrap();
     let mut engine = Engine::new(FakeBackend::with_peers(5), store, caps(50, 200, 5));
-    // A plain file where the torrent dir should be: remove_dir_all fails.
-    std::fs::create_dir_all(dir.join("downloads")).unwrap();
-    std::fs::write(dir.join("downloads").join("show"), b"x").unwrap();
     engine
         .add("aa".into(), "show".to_owned(), String::new())
         .unwrap();
+    engine.save_all().unwrap();
+    // Make resume removal fail on every platform: a directory sits where the
+    // resume file was.
+    let resume = dir.join("resumes").join("aa.json");
+    std::fs::remove_file(&resume).unwrap();
+    std::fs::create_dir_all(&resume).unwrap();
     assert!(engine.remove("aa", true).is_err());
     assert!(engine.jobs().is_empty());
+    std::fs::remove_dir_all(&resume).unwrap();
     engine
         .add("aa".into(), "show".to_owned(), String::new())
         .unwrap();
     assert_eq!(state_of(&engine, "aa"), JobState::Active);
+    // A plain file at the data-folder name is not ours: remove succeeds and
+    // leaves it alone.
+    std::fs::create_dir_all(dir.join("downloads")).unwrap();
+    std::fs::write(dir.join("downloads").join("two"), b"x").unwrap();
+    engine
+        .add("cc".into(), "two".to_owned(), String::new())
+        .unwrap();
+    engine.remove("cc", true).unwrap();
+    assert!(dir.join("downloads").join("two").is_file());
 }
 
 #[test]
@@ -548,4 +613,118 @@ fn selected_files_reflects_backend_state() {
         engine.selected_files("nope"),
         Err(EngineError::UnknownId(_))
     ));
+}
+
+#[test]
+fn add_options_are_passed_in_add_spec_on_admission() {
+    let dir = fresh_dir();
+    let save = dir.join("save");
+    std::fs::create_dir_all(save.join("MyShow")).unwrap();
+    std::fs::write(save.join("MyShow").join("a.bin"), b"data").unwrap();
+    std::fs::create_dir_all(save.join("Other")).unwrap();
+    std::fs::write(save.join("Other").join("keep.bin"), b"data").unwrap();
+    let mut engine = engine_in(&dir, caps(50, 200, 5), FakeBackend::default());
+    engine
+        .add_with_options(
+            "aa".to_owned(),
+            "MyShow".to_owned(),
+            save.to_string_lossy().into_owned(),
+            AddOptions {
+                paused: true,
+                only_files: Some(HashSet::from([2, 0])),
+                priorities: Some(vec![2, 0, 1]),
+            },
+        )
+        .unwrap();
+    // Paused adds do not touch the backend until resumed.
+    assert_eq!(state_of(&engine, "aa"), JobState::Paused);
+    assert!(engine.backend().specs.is_empty());
+    engine.resume("aa").unwrap();
+    assert_eq!(state_of(&engine, "aa"), JobState::Active);
+    assert_eq!(
+        engine.backend().specs,
+        vec![(
+            "aa".to_owned(),
+            AddSpec {
+                output_dir: save.to_string_lossy().into_owned(),
+                folder: "MyShow".to_owned(),
+                only_files: Some(vec![0, 2]),
+                file_priorities: Some(vec![2, 0, 1]),
+            }
+        )]
+    );
+    assert_eq!(
+        engine.backend().only_calls,
+        vec![(0, HashSet::from([0, 2]))]
+    );
+    assert_eq!(engine.backend().prio_calls, vec![(0, vec![2, 0, 1])]);
+    // Removing with data deletes only this torrent's folder, not siblings.
+    engine.remove("aa", true).unwrap();
+    assert!(!save.join("MyShow").exists());
+    assert!(save.join("Other").join("keep.bin").is_file());
+}
+
+#[test]
+fn not_ready_job_stays_queued_and_other_jobs_start() {
+    let dir = fresh_dir();
+    let mut backend = FakeBackend::default();
+    backend.not_ready.insert("aa".to_owned());
+    let mut engine = engine_in(&dir, caps(50, 200, 1), backend);
+    engine
+        .add("aa".to_owned(), "one".to_owned(), String::new())
+        .unwrap();
+    assert_eq!(state_of(&engine, "aa"), JobState::Queued);
+    engine
+        .add("bb".to_owned(), "two".to_owned(), String::new())
+        .unwrap();
+    assert_eq!(state_of(&engine, "aa"), JobState::Queued);
+    assert_eq!(state_of(&engine, "bb"), JobState::Active);
+    // Once metadata is ready the queued job admits on the next tick.
+    engine.backend_mut().not_ready.remove("aa");
+    engine.pause("bb").unwrap();
+    assert_eq!(state_of(&engine, "aa"), JobState::Active);
+}
+
+#[test]
+fn queued_sources_skip_active_jobs() {
+    let dir = fresh_dir();
+    let mut backend = FakeBackend::default();
+    let source =
+        pixeltorrent::peersession::encode_source(&pixeltorrent::peersession::Source::Magnet {
+            link: "magnet:?xt=urn:btih:aa".to_owned(),
+        });
+    backend.sources.insert("aa".to_owned(), source.clone());
+    let mut engine = engine_in(&dir, caps(50, 200, 1), backend);
+    engine
+        .add("11".to_owned(), "live".to_owned(), String::new())
+        .unwrap();
+    engine
+        .add("aa".to_owned(), "one".to_owned(), String::new())
+        .unwrap();
+    assert_eq!(state_of(&engine, "aa"), JobState::Queued);
+    assert_eq!(engine.queued_sources(), vec![("aa".to_owned(), source)]);
+    engine.pause("11").unwrap();
+    assert_eq!(state_of(&engine, "aa"), JobState::Active);
+    assert!(engine.queued_sources().is_empty());
+}
+
+#[test]
+fn save_all_saves_queue_even_when_one_resume_fails() {
+    let dir = fresh_dir();
+    let mut engine = engine_in(&dir, caps(50, 200, 5), FakeBackend::default());
+    engine
+        .add("aa".to_owned(), "one".to_owned(), String::new())
+        .unwrap();
+    engine
+        .add("bb".to_owned(), "two".to_owned(), String::new())
+        .unwrap();
+    // A directory where the first resume file goes makes that write fail.
+    std::fs::create_dir_all(dir.join("resumes").join("aa.json")).unwrap();
+    assert!(engine.save_all().is_err());
+    assert!(dir.join("resumes").join("bb.json").is_file());
+    let store = Store::open(&dir).unwrap();
+    assert_eq!(
+        store.load_queue().unwrap(),
+        vec!["aa".to_owned(), "bb".to_owned()]
+    );
 }

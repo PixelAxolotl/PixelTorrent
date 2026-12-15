@@ -49,3 +49,57 @@ fn add_honours_remembered_output_dir() {
     let handle = backend.add_torrent(&id).unwrap().expect("handle");
     assert_eq!(handle.output_folder(), picked.as_path());
 }
+
+#[test]
+fn add_spec_applies_folder_selection_and_priorities() {
+    use pixeltorrent::engine::{AddSpec, Backend};
+    use pixeltorrent::peersession::{PeerSession, Source};
+
+    let base = std::env::temp_dir().join(format!("pixeltorrent-peerspec-{}", std::process::id()));
+    let _ = std::fs::remove_dir_all(&base);
+    std::fs::create_dir_all(&base).unwrap();
+    let save = base.join("save");
+    let mut backend = PeerSession::new_ephemeral(base.join("session")).unwrap();
+    // Two 1-byte files in one piece, named under a "Show" folder.
+    let mut bytes = b"d8:announce0:4:infod5:filesld6:lengthi1e4:pathl1:a5:a.txteed6:lengthi1e4:pathl1:b5:b.txteee4:name4:Show12:piece lengthi16384e6:pieces20:".to_vec();
+    bytes.extend_from_slice(&[0u8; 20]);
+    bytes.extend_from_slice(b"ee");
+    let meta = librqbit::torrent_from_bytes(&bytes).unwrap();
+    let id = meta.info_hash.as_string();
+    backend.remember_source(&id, Source::TorrentBytes { bytes });
+    backend.configure_add(
+        &id,
+        &AddSpec {
+            output_dir: save.to_string_lossy().into_owned(),
+            folder: "Show".to_owned(),
+            only_files: Some(vec![1]),
+            file_priorities: Some(vec![1, 0]),
+        },
+    );
+    let handle = backend.add_torrent(&id).unwrap().expect("handle");
+    assert_eq!(handle.output_folder(), save.join("Show"));
+    assert_eq!(handle.only_files(), Some(vec![1]));
+    assert_eq!(handle.file_priorities().as_deref(), Some(&[1usize, 0][..]));
+}
+
+#[test]
+fn magnet_without_metadata_is_not_ready() {
+    use pixeltorrent::engine::{Backend, EngineError};
+    use pixeltorrent::peersession::{PeerSession, Source};
+
+    let base = std::env::temp_dir().join(format!("pixeltorrent-peernr-{}", std::process::id()));
+    let _ = std::fs::remove_dir_all(&base);
+    let mut backend = PeerSession::new_ephemeral(base.join("session")).unwrap();
+    let id = "0123456789abcdef0123456789abcdef01234567";
+    backend.remember_source(
+        id,
+        Source::Magnet {
+            link: format!("magnet:?xt=urn:btih:{id}"),
+        },
+    );
+    let err = backend.add_torrent(id).err().expect("not ready");
+    assert!(
+        matches!(err, EngineError::NotReady(ref got) if got == id),
+        "unexpected error: {err}"
+    );
+}
