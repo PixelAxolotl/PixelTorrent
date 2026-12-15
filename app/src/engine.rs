@@ -84,6 +84,8 @@ pub struct Job {
 #[derive(Debug, Clone)]
 pub struct PeerRow {
     pub addr: String,
+    /// ISO country code from the optional GeoIP database, or "-".
+    pub country: String,
     pub client: String,
     pub downloaded_bytes: u64,
     pub uploaded_bytes: u64,
@@ -478,6 +480,15 @@ struct ResumeFile {
     /// Seconds spent in `Done`; the seed-time goal counts from this.
     #[serde(default)]
     seeded_secs: u64,
+    /// Paused jobs come back paused after a restart.
+    #[serde(default)]
+    paused: bool,
+    /// Selected file indexes (None = all files).
+    #[serde(default)]
+    only_files: Option<Vec<usize>>,
+    /// Download priority order (None = default order).
+    #[serde(default)]
+    file_priorities: Option<Vec<usize>>,
 }
 
 impl ResumeFile {
@@ -931,6 +942,22 @@ impl<B: Backend> Engine<B> {
             return Ok(());
         };
         let backend = Some(serde_json::from_slice(&raw)?);
+        let only_files = match self.pending_only.get(id) {
+            Some(set) => {
+                let mut v: Vec<usize> = set.iter().copied().collect();
+                v.sort_unstable();
+                Some(v)
+            }
+            None => job
+                .handle
+                .as_ref()
+                .and_then(|h| self.backend.current_only(h)),
+        };
+        let file_priorities = self.pending_priorities.get(id).cloned().or_else(|| {
+            job.handle
+                .as_ref()
+                .and_then(|h| self.backend.current_priorities(h))
+        });
         let file = ResumeFile {
             name: job.name.clone(),
             output_dir: if job.output_dir.is_empty() {
@@ -946,6 +973,9 @@ impl<B: Backend> Engine<B> {
             downloaded_total: job.downloaded_total,
             active_secs: job.active_secs,
             seeded_secs: job.seeded_secs,
+            paused: job.state == JobState::Paused,
+            only_files,
+            file_priorities,
             backend,
         };
         let bytes = serde_json::to_vec_pretty(&file)?;
@@ -954,23 +984,39 @@ impl<B: Backend> Engine<B> {
     }
 
     pub fn pause(&mut self, id: &str) -> Result<(), EngineError> {
-        let job = self
-            .jobs
-            .get(id)
-            .ok_or_else(|| EngineError::UnknownId(id.to_owned()))?;
-        match job.state {
+        let (state, has_handle, handle) = {
+            let job = self
+                .jobs
+                .get(id)
+                .ok_or_else(|| EngineError::UnknownId(id.to_owned()))?;
+            (job.state, job.handle.is_some(), job.handle.clone())
+        };
+        match state {
             JobState::Active => {
-                self.save_job_resume(id, job)?;
-                let job = self.jobs.get_mut(id).expect("checked above");
-                if let Some(handle) = &job.handle {
+                // Capture resume data while the handle is still live, then
+                // persist the paused flag so a crash keeps the job paused.
+                if let Some(job) = self.jobs.get(id) {
+                    self.save_job_resume(id, job)?;
+                }
+                if let Some(handle) = &handle {
                     self.backend.pause_torrent(handle)?;
                 }
-                job.state = JobState::Paused;
+                self.jobs.get_mut(id).expect("checked above").state = JobState::Paused;
+                if let Some(job) = self.jobs.get(id) {
+                    self.save_job_resume(id, job)?;
+                }
                 self.admit();
                 Ok(())
             }
             JobState::Queued => {
                 self.jobs.get_mut(id).expect("checked above").state = JobState::Paused;
+                // Only a job that has been admitted has resume data; a queued
+                // job's paused flag is persisted by save_all on close.
+                if has_handle {
+                    if let Some(job) = self.jobs.get(id) {
+                        self.save_job_resume(id, job)?;
+                    }
+                }
                 Ok(())
             }
             _ => Ok(()),
@@ -991,6 +1037,13 @@ impl<B: Backend> Engine<B> {
             let job = self.jobs.get_mut(id).expect("checked above");
             job.state = JobState::Queued;
             job.error = None;
+            // A paused job with no handle yet has no live resume data to
+            // save; admission writes its first resume file.
+            if job.handle.is_some() {
+                if let Some(job) = self.jobs.get(id) {
+                    self.save_job_resume(id, job)?;
+                }
+            }
             self.admit();
         }
         Ok(())
@@ -1068,6 +1121,9 @@ impl<B: Backend> Engine<B> {
             self.backend.set_only_files(&handle, &only);
         }
         self.pending_only.insert(id.to_owned(), only);
+        if let Some(job) = self.jobs.get(id) {
+            self.save_job_resume(id, job)?;
+        }
         Ok(())
     }
 
@@ -1244,6 +1300,9 @@ impl<B: Backend> Engine<B> {
             self.backend.set_file_priorities(&handle, &order);
         }
         self.pending_priorities.insert(id.to_owned(), order);
+        if let Some(job) = self.jobs.get(id) {
+            self.save_job_resume(id, job)?;
+        }
         Ok(())
     }
 
@@ -1646,6 +1705,18 @@ impl<B: Backend> Engine<B> {
                     .filter(|f| !f.is_empty())
                     .unwrap_or_else(|| data_folder_name(&file.name, &id)),
             };
+            if let Some(only) = &file.only_files {
+                self.pending_only
+                    .insert(id.clone(), only.iter().copied().collect());
+            }
+            if let Some(order) = &file.file_priorities {
+                self.pending_priorities.insert(id.clone(), order.clone());
+            }
+            let state = if file.paused {
+                JobState::Paused
+            } else {
+                JobState::Queued
+            };
             self.jobs.insert(
                 id.clone(),
                 JobEntry {
@@ -1654,7 +1725,7 @@ impl<B: Backend> Engine<B> {
                     folder,
                     layout,
                     overwrite: false,
-                    state: JobState::Queued,
+                    state,
                     error: None,
                     handle: None,
                     stats: TorrentStats::default(),
@@ -1668,7 +1739,7 @@ impl<B: Backend> Engine<B> {
                     added_at: file.added_at,
                 },
             );
-            if self.active_count() < self.caps.max_active as usize {
+            if !file.paused && self.active_count() < self.caps.max_active as usize {
                 match self.admit_one(&id, Some(file)) {
                     Ok(()) => {}
                     Err(EngineError::NotReady(_)) => {}
@@ -1805,6 +1876,10 @@ impl<B: Backend> Engine<B> {
                     if let Some(job) = self.jobs.get_mut(&id) {
                         job.state = JobState::Error;
                         job.error = Some(format!("seed goal remove of {name}: {e}"));
+                    }
+                    // Share-goal pause also survives a restart.
+                    if let Some(job) = self.jobs.get(&id) {
+                        let _ = self.save_job_resume(&id, job);
                     }
                 }
             }

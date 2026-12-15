@@ -1151,6 +1151,13 @@ export component Main inherits Window {
     in-out property <bool> disable-trackers: false;
     in-out property <string> tracker-interval;
     in-out property <string> blocklist-url;
+    in-out property <bool> natpmp-enabled: false;
+    in-out property <string> proxy-url;
+    in-out property <bool> proxy-all: true;
+    in-out property <bool> blocklist-enabled: false;
+    in-out property <string> blocklist-path;
+    in-out property <bool> geoip-enabled: false;
+    in-out property <string> geoip-db-path;
     in-out property <bool> start-paused: false;
     // Speed popup editors (copied from settings when the menu opens).
     in-out property <string> preset-down;
@@ -3722,6 +3729,46 @@ export component Main inherits Window {
                                 text: "Enable uTP transport";
                                 checked <=> root.utp-enabled;
                             }
+                            PtCheck {
+                                text: "Forward listen port with NAT-PMP";
+                                checked <=> root.natpmp-enabled;
+                            }
+                            HorizontalLayout {
+                                spacing: 10px;
+                                Text {
+                                    text: "Proxy URL (socks5:// or http://)";
+                                    width: 190px;
+                                    font-size: 12px;
+                                    color: Theme.text-muted;
+                                    vertical-alignment: center;
+                                }
+                                PtInput {
+                                    text <=> root.proxy-url;
+                                    horizontal-stretch: 1;
+                                }
+                            }
+                            PtCheck {
+                                text: "Route all traffic through the proxy (fail closed)";
+                                checked <=> root.proxy-all;
+                            }
+                            PtCheck {
+                                text: "Show peer countries from a GeoIP database";
+                                checked <=> root.geoip-enabled;
+                            }
+                            HorizontalLayout {
+                                spacing: 10px;
+                                Text {
+                                    text: "GeoIP database (.mmdb)";
+                                    width: 190px;
+                                    font-size: 12px;
+                                    color: Theme.text-muted;
+                                    vertical-alignment: center;
+                                }
+                                PtInput {
+                                    text <=> root.geoip-db-path;
+                                    horizontal-stretch: 1;
+                                }
+                            }
                         }
 
                         if root.settings-section == 2: SectionCard {
@@ -3863,6 +3910,24 @@ export component Main inherits Window {
                                 }
                                 PtInput {
                                     text <=> root.tracker-interval;
+                                    horizontal-stretch: 1;
+                                }
+                            }
+                            PtCheck {
+                                text: "Use a blocklist (applies after restart)";
+                                checked <=> root.blocklist-enabled;
+                            }
+                            HorizontalLayout {
+                                spacing: 10px;
+                                Text {
+                                    text: "Blocklist file (optional)";
+                                    width: 190px;
+                                    font-size: 12px;
+                                    color: Theme.text-muted;
+                                    vertical-alignment: center;
+                                }
+                                PtInput {
+                                    text <=> root.blocklist-path;
                                     horizontal-stretch: 1;
                                 }
                             }

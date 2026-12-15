@@ -246,6 +246,7 @@ fn details_resolved_job_has_peers_files_and_save_dir() {
         progress: vec![500, 500],
         peers: vec![PeerRow {
             addr: "1.2.3.4:6881".to_owned(),
+            country: "-".to_owned(),
             client: "qb".to_owned(),
             downloaded_bytes: 10,
             uploaded_bytes: 20,

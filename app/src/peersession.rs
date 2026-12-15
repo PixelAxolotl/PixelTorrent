@@ -1,8 +1,91 @@
 use crate::engine::{AddSpec, Backend, EngineError, TorrentStats as EngineStats};
+use crate::geoip::GeoIp;
+use crate::net::{NatPmpHandle, ProxyPlan};
 use std::collections::{HashMap, HashSet};
 use std::path::PathBuf;
 use std::sync::{Arc, Mutex, MutexGuard};
 use std::time::Duration;
+
+/// Settings that shape the librqbit session. `Default` matches the original
+/// behaviour: random listen port, DHT/trackers on, no proxy, no blocklist.
+#[derive(Clone)]
+pub struct SessionConfig {
+    /// TCP listen port; 0 asks the OS for a free one.
+    pub listen_port: u16,
+    /// Accept incoming connections at all (restart-level switch).
+    pub enable_incoming: bool,
+    /// Ask librqbit to forward the listen port over UPnP.
+    pub upnp: bool,
+    /// Run the app's own NAT-PMP refresh task.
+    pub natpmp: bool,
+    /// Only use IPv4 for the listener and peers.
+    pub ipv4_only: bool,
+    /// Accept uTP connections alongside TCP.
+    pub utp_enabled: bool,
+    /// Enable DHT peer discovery.
+    pub dht_enabled: bool,
+    /// Enable local service discovery.
+    pub lsd_enabled: bool,
+    /// Never contact trackers for new adds.
+    pub disable_trackers: bool,
+    /// Forced tracker re-announce interval; 0 means the librqbit default.
+    pub tracker_interval_secs: u64,
+    /// Per-torrent peer cap.
+    pub per_torrent_cap: u32,
+    /// Normalized `label:start-end` blocklist file.
+    pub blocklist_path: Option<PathBuf>,
+    pub proxy: ProxyPlan,
+    pub geoip: Option<Arc<GeoIp>>,
+}
+
+impl Default for SessionConfig {
+    fn default() -> Self {
+        Self {
+            listen_port: 0,
+            enable_incoming: true,
+            upnp: false,
+            natpmp: false,
+            ipv4_only: false,
+            utp_enabled: false,
+            dht_enabled: true,
+            lsd_enabled: true,
+            disable_trackers: false,
+            tracker_interval_secs: 0,
+            per_torrent_cap: 50,
+            blocklist_path: None,
+            proxy: ProxyPlan::default(),
+            geoip: None,
+        }
+    }
+}
+
+impl SessionConfig {
+    /// Config matching the stored settings. The blocklist path is used as
+    /// given; the app startup path prepares (downloads/normalizes) it first.
+    pub fn from_settings(settings: &crate::store::Settings) -> Self {
+        Self {
+            listen_port: settings.listen_port,
+            enable_incoming: settings.enable_incoming,
+            upnp: settings.upnp,
+            natpmp: settings.natpmp_enabled,
+            ipv4_only: settings.ipv4_only,
+            utp_enabled: settings.utp_enabled,
+            dht_enabled: settings.dht_enabled,
+            lsd_enabled: settings.lsd_enabled,
+            disable_trackers: settings.disable_trackers,
+            tracker_interval_secs: settings.tracker_interval_secs,
+            per_torrent_cap: settings.per_torrent_cap,
+            blocklist_path: if settings.blocklist_path.trim().is_empty() {
+                None
+            } else {
+                Some(PathBuf::from(settings.blocklist_path.trim()))
+            },
+            proxy: crate::net::proxy_plan(&settings.proxy_url, settings.proxy_all)
+                .unwrap_or_default(),
+            geoip: None,
+        }
+    }
+}
 
 #[derive(Debug, Clone, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
 pub enum Source {
@@ -148,52 +231,127 @@ pub struct PeerSession {
     disable_trackers: Arc<Mutex<bool>>,
     tracker_interval: Arc<Mutex<Option<std::time::Duration>>>,
     default_output: Arc<PathBuf>,
+    geoip: Option<Arc<GeoIp>>,
+    natpmp: Arc<Mutex<Option<NatPmpHandle>>>,
 }
 
-/// Session-level options from settings. Listener, DHT, LSD, IPv4 and the
-/// blocklist only take effect when the session is created (restart); speed
-/// caps are applied live right after creation, peer caps via the engine.
-pub fn session_options_from(settings: &crate::store::Settings) -> librqbit::SessionOptions {
+/// Single builder for the librqbit session options: listener, DHT, LSD,
+/// IPv4 and the blocklist only take effect when the session is created
+/// (restart); speed caps are applied live right after creation, peer caps
+/// via the engine. Under a fail-closed proxy (`proxy.strict`), DHT,
+/// trackers, LSD, and incoming listening are all disabled so nothing can
+/// reach the network outside the proxy.
+fn build_options(config: &SessionConfig) -> librqbit::SessionOptions {
     use std::net::Ipv6Addr;
-    librqbit::SessionOptions {
-        dht: settings
-            .dht_enabled
-            .then(librqbit::DhtSessionConfig::default),
-        disable_trackers: settings.disable_trackers,
-        blocklist_url: if settings.blocklist_url.trim().is_empty() {
-            None
-        } else {
-            Some(settings.blocklist_url.trim().to_owned())
-        },
-        peer_limit: Some(settings.per_torrent_cap.max(1) as usize),
-        disable_local_service_discovery: !settings.lsd_enabled,
-        ipv4_only: settings.ipv4_only,
-        listen: settings.enable_incoming.then(|| librqbit::ListenerOptions {
-            mode: if settings.utp_enabled {
+    let mut opts = librqbit::SessionOptions {
+        dht: config.dht_enabled.then(librqbit::DhtSessionConfig::default),
+        disable_trackers: config.disable_trackers,
+        peer_limit: Some(config.per_torrent_cap.max(1) as usize),
+        disable_local_service_discovery: !config.lsd_enabled,
+        ipv4_only: config.ipv4_only,
+        listen: config.enable_incoming.then(|| librqbit::ListenerOptions {
+            mode: if config.utp_enabled {
                 librqbit::ListenerMode::TcpAndUtp
             } else {
                 librqbit::ListenerMode::TcpOnly
             },
-            listen_addr: (Ipv6Addr::UNSPECIFIED, settings.listen_port).into(),
-            enable_upnp_port_forwarding: settings.upnp,
-            announce_port: (settings.listen_port != 0).then_some(settings.listen_port),
-            ipv4_only: settings.ipv4_only,
+            listen_addr: (Ipv6Addr::UNSPECIFIED, config.listen_port).into(),
+            enable_upnp_port_forwarding: config.upnp,
+            announce_port: (config.listen_port != 0).then_some(config.listen_port),
+            ipv4_only: config.ipv4_only,
             ..Default::default()
         }),
         ..Default::default()
+    };
+    if config.proxy.strict {
+        opts.dht = None;
+        opts.disable_trackers = true;
+        opts.disable_local_service_discovery = true;
+        opts.listen = None;
     }
+    if config.proxy.is_active() {
+        opts.connect = Some(librqbit::ConnectionOptions {
+            proxy_url: config.proxy.peer_proxy_url().map(str::to_owned),
+            ..Default::default()
+        });
+    }
+    // A prepared normalized file wins; otherwise fall back to the raw URL so
+    // a configured remote list still applies.
+    if let Some(path) = &config.blocklist_path {
+        if let Ok(url) = url::Url::from_file_path(path) {
+            opts.blocklist_url = Some(url.to_string());
+        }
+    }
+    opts
+}
+
+/// Session-level options from settings (single entry point; the blocklist
+/// path is used as stored — startup prepares the normalized copy first).
+pub fn session_options_from(settings: &crate::store::Settings) -> librqbit::SessionOptions {
+    let mut opts = build_options(&SessionConfig::from_settings(settings));
+    if opts.blocklist_url.is_none() && !settings.blocklist_url.trim().is_empty() {
+        opts.blocklist_url = Some(settings.blocklist_url.trim().to_owned());
+    }
+    opts
 }
 
 impl PeerSession {
     pub fn new(default_output_folder: PathBuf) -> Result<Self, String> {
+        Self::new_with_config(default_output_folder, SessionConfig::default())
+    }
+
+    /// Session configured from `SessionConfig`: listen port, UPnP/NAT-PMP
+    /// port mapping, proxy isolation, and blocklist.
+    pub fn new_with_config(
+        default_output_folder: PathBuf,
+        config: SessionConfig,
+    ) -> Result<Self, String> {
         let rt = tokio::runtime::Builder::new_multi_thread()
             .enable_all()
             .build()
             .map_err(|e| e.to_string())?;
+        let strict = config.proxy.strict;
+        let opts = build_options(&config);
         let session = rt
-            .block_on(librqbit::Session::new(default_output_folder.clone()))
+            .block_on(librqbit::Session::new_with_opts(
+                default_output_folder.clone(),
+                opts,
+            ))
             .map_err(|e| e.to_string())?;
-        Ok(Self::wrap(rt, session, default_output_folder))
+        let mut backend = Self::wrap(rt, session, default_output_folder);
+        backend.geoip = config.geoip;
+        backend.set_tracker_add_options(config.disable_trackers, config.tracker_interval_secs);
+        if config.natpmp && !strict {
+            let port = backend.session.announce_port();
+            match port {
+                Some(port) if port != 0 => {
+                    *guard(&backend.natpmp) = Some(NatPmpHandle::start(port));
+                }
+                Some(_) => {
+                    let handle = NatPmpHandle::start(0);
+                    *guard(&backend.natpmp) = Some(handle);
+                }
+                None => {
+                    let handle = NatPmpHandle::start(0);
+                    *guard(&backend.natpmp) = Some(handle);
+                }
+            }
+        }
+        Ok(backend)
+    }
+
+    /// Port the session listens on (`None` when the listener is disabled,
+    /// e.g. under a strict proxy).
+    pub fn listen_port(&self) -> Option<u16> {
+        self.session.announce_port()
+    }
+
+    /// Current NAT-PMP state (gateway, external address, mapped port, error).
+    pub fn natpmp_status(&self) -> crate::net::NatPmpStatus {
+        guard(&self.natpmp)
+            .as_ref()
+            .map(|h| h.status())
+            .unwrap_or_default()
     }
 
     /// Session honoring the stored settings (listener, DHT, limits, ...).
@@ -201,18 +359,10 @@ impl PeerSession {
         default_output_folder: PathBuf,
         settings: &crate::store::Settings,
     ) -> Result<Self, String> {
-        let rt = tokio::runtime::Builder::new_multi_thread()
-            .enable_all()
-            .build()
-            .map_err(|e| e.to_string())?;
-        let session = rt
-            .block_on(librqbit::Session::new_with_opts(
-                default_output_folder.clone(),
-                session_options_from(settings),
-            ))
-            .map_err(|e| e.to_string())?;
-        let peer = Self::wrap(rt, session, default_output_folder);
-        peer.set_tracker_add_options(settings.disable_trackers, settings.tracker_interval_secs);
+        let peer = Self::new_with_config(
+            default_output_folder,
+            SessionConfig::from_settings(settings),
+        )?;
         let (down, up) = crate::commands::effective_caps(settings);
         peer.apply_caps(down, up);
         Ok(peer)
@@ -258,6 +408,8 @@ impl PeerSession {
             disable_trackers: Arc::new(Mutex::new(false)),
             tracker_interval: Arc::new(Mutex::new(None)),
             default_output: Arc::new(default_output),
+            geoip: None,
+            natpmp: Arc::new(Mutex::new(None)),
         }
     }
 
@@ -630,6 +782,9 @@ impl Backend for PeerSession {
                     _ => "—",
                 }
                 .to_owned();
+                let country = crate::geoip::parse_peer_ip(&addr)
+                    .and_then(|ip| crate::geoip::country_for(self.geoip.as_deref(), ip))
+                    .unwrap_or_else(|| "-".to_owned());
                 crate::engine::PeerRow {
                     port: peer_port(&addr),
                     flags: peer_flags(
@@ -638,6 +793,7 @@ impl Backend for PeerSession {
                         stats.counters.incoming_connections,
                     ),
                     connection,
+                    country,
                     addr,
                     client: stats.client_name.unwrap_or_else(|| "unknown".to_owned()),
                     downloaded_bytes: stats.counters.fetched_bytes,

@@ -255,6 +255,13 @@ pub struct SettingsInput {
     pub start_paused: bool,
     pub tracker_url: String,
     pub content_layout: String,
+    pub natpmp_enabled: bool,
+    pub proxy_url: String,
+    pub proxy_all: bool,
+    pub blocklist_enabled: bool,
+    pub blocklist_path: String,
+    pub geoip_enabled: bool,
+    pub geoip_db_path: String,
 }
 
 /// Live caps for the current speed mode: reduced preset when active.
@@ -296,11 +303,6 @@ pub fn apply_settings<B: crate::engine::Backend>(
             .parse()
             .map_err(|_| bad_settings(field, "must be a number"))
     };
-    let parse_u16 = |field: &str, v: &str| -> Result<u16, CmdError> {
-        v.trim()
-            .parse()
-            .map_err(|_| bad_settings(field, "must be a number"))
-    };
     let parse_f32 = |field: &str, v: &str| -> Result<f32, CmdError> {
         v.trim()
             .parse()
@@ -321,7 +323,11 @@ pub fn apply_settings<B: crate::engine::Backend>(
     settings.seed_time_mins = parse_u64("seed-time", &input.seed_time_mins)?;
     settings.seed_remove = input.seed_remove;
     settings.enable_incoming = input.listen_enabled;
-    settings.listen_port = parse_u16("listen-port", &input.listen_port)?;
+    settings.listen_port = input
+        .listen_port
+        .trim()
+        .parse::<u16>()
+        .map_err(|_| bad_settings("listen_port", "must be a port number (0 = auto)"))?;
     settings.upnp = input.upnp;
     settings.ipv4_only = input.ipv4_only;
     settings.utp_enabled = input.utp_enabled;
@@ -329,7 +335,14 @@ pub fn apply_settings<B: crate::engine::Backend>(
     settings.lsd_enabled = input.lsd_enabled;
     settings.disable_trackers = input.disable_trackers;
     settings.tracker_interval_secs = parse_u64("tracker-interval", &input.tracker_interval_secs)?;
+    settings.natpmp_enabled = input.natpmp_enabled;
+    settings.proxy_url = input.proxy_url.trim().to_owned();
+    settings.proxy_all = input.proxy_all;
+    settings.blocklist_enabled = input.blocklist_enabled;
+    settings.blocklist_path = input.blocklist_path.trim().to_owned();
     settings.blocklist_url = input.blocklist_url.trim().to_owned();
+    settings.geoip_enabled = input.geoip_enabled;
+    settings.geoip_db_path = input.geoip_db_path.trim().to_owned();
     settings.start_paused = input.start_paused;
     settings.tracker_list_url = input.tracker_url.clone();
     settings
@@ -1451,6 +1464,36 @@ pub fn save_settings(store: &Store, settings: &Settings) -> Result<(), CmdError>
                 "blocklist_url",
                 "must be an http(s) url with a host",
             ));
+        }
+    }
+    crate::net::proxy_plan(&settings.proxy_url, settings.proxy_all)
+        .map_err(|e| bad_settings("proxy_url", &e))?;
+    if settings.blocklist_enabled {
+        let path = settings.blocklist_path.trim();
+        let url = settings.blocklist_url.trim();
+        if path.is_empty() && url.is_empty() {
+            return Err(bad_settings(
+                "blocklist",
+                "set a blocklist file or URL, or turn blocklists off",
+            ));
+        }
+        if url.is_empty() {
+            let meta = std::fs::metadata(path)
+                .map_err(|_| bad_settings("blocklist_path", "file not found"))?;
+            if !meta.is_file() {
+                return Err(bad_settings("blocklist_path", "not a file"));
+            }
+        }
+    }
+    if settings.geoip_enabled {
+        let path = settings.geoip_db_path.trim();
+        if path.is_empty() {
+            return Err(bad_settings("geoip_db_path", "must be non-empty"));
+        }
+        let meta =
+            std::fs::metadata(path).map_err(|_| bad_settings("geoip_db_path", "file not found"))?;
+        if !meta.is_file() {
+            return Err(bad_settings("geoip_db_path", "not a file"));
         }
     }
     store.save_settings(settings).map_err(CmdError::from)
