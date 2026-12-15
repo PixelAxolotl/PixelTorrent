@@ -430,7 +430,7 @@ fn seed_goal_remove_action_drops_finished_job() {
 }
 
 #[test]
-fn done_at_survives_reload_and_second_done() {
+fn completed_at_survives_reload_and_second_done() {
     let dir = fresh_dir();
     let caps = EngineCaps {
         per_torrent: 50,
@@ -442,7 +442,7 @@ fn done_at_survives_reload_and_second_done() {
         downloaded: 100,
         ..Default::default()
     };
-    // Older resume already carrying a completion time.
+    // Older resume already carrying a completion time under the old name.
     let store = Store::open(&dir).unwrap();
     std::fs::write(
         dir.join("resumes").join("aa.json"),
@@ -457,7 +457,7 @@ fn done_at_survives_reload_and_second_done() {
     let file: serde_json::Value =
         serde_json::from_slice(&std::fs::read(dir.join("resumes").join("aa.json")).unwrap())
             .unwrap();
-    assert_eq!(file["done_at"], 12345);
+    assert_eq!(file["completed_at"], 12345);
 
     // A fresh job without a completion time still records one.
     engine.add("bb".into(), "b".into(), String::new()).unwrap();
@@ -466,5 +466,29 @@ fn done_at_survives_reload_and_second_done() {
     let file: serde_json::Value =
         serde_json::from_slice(&std::fs::read(dir.join("resumes").join("bb.json")).unwrap())
             .unwrap();
-    assert!(file["done_at"].as_u64().is_some_and(|t| t > 0));
+    assert!(file["completed_at"].as_u64().is_some_and(|t| t > 0));
+}
+
+#[test]
+fn seed_time_goal_fires_on_measured_seeding_ticks() {
+    let dir = fresh_dir();
+    let mut engine = Engine::new(
+        RecBackend {
+            size: 100,
+            downloaded: 100,
+            ..Default::default()
+        },
+        Store::open(&dir).unwrap(),
+        EngineCaps {
+            per_torrent: 50,
+            total: 200,
+            max_active: 5,
+        },
+    );
+    engine.set_seeding(0.0, 2, false);
+    engine.add("aa".into(), "a".into(), String::new()).unwrap();
+    engine.tick_elapsed(1);
+    assert_eq!(engine.jobs()[0].state, JobState::Done);
+    engine.tick_elapsed(1);
+    assert_eq!(engine.jobs()[0].state, JobState::Paused);
 }

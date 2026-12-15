@@ -478,13 +478,20 @@ impl Backend for PeerSession {
             return EngineStats::default();
         };
         let s = h.stats();
-        let (down_speed, up_speed, peers) = match s.live {
+        let (down_speed, up_speed, peers, seeds, peers_seen, wasted_bytes) = match s.live {
             Some(live) => (
                 live.download_speed.as_bytes(),
                 live.upload_speed.as_bytes(),
                 live.snapshot.peer_stats.live,
+                live.snapshot.peer_stats.live_seeders,
+                live.snapshot.peer_stats.seen,
+                // Fetched minus hash-checked: discarded bytes (upper bound,
+                // includes in-flight chunks).
+                live.snapshot
+                    .fetched_bytes
+                    .saturating_sub(live.snapshot.downloaded_and_checked_bytes),
             ),
-            None => (0, 0, 0),
+            None => (0, 0, 0, 0, 0, 0),
         };
         EngineStats {
             size_bytes: s.total_bytes,
@@ -492,6 +499,9 @@ impl Backend for PeerSession {
             down_speed,
             up_speed,
             peers,
+            seeds,
+            peers_seen,
+            wasted_bytes,
         }
     }
 
@@ -643,6 +653,57 @@ impl Backend for PeerSession {
             .as_ref()
             .map(|h| h.stats().file_progress)
             .unwrap_or_default()
+    }
+
+    fn have_pieces(&self, handle: &Self::Handle) -> Option<crate::engine::PieceBitfield> {
+        let h = handle.as_ref()?;
+        let (have, piece_length) = h.have_pieces_snapshot().ok()?;
+        Some(crate::engine::PieceBitfield { have, piece_length })
+    }
+
+    fn torrent_meta(&self, handle: &Self::Handle) -> Option<crate::engine::TorrentMeta> {
+        let h = handle.as_ref()?;
+        let id = h.info_hash().as_string();
+        let bytes = guard(&self.sources)
+            .get(&id)
+            .and_then(|s| match s {
+                Source::TorrentBytes { bytes } => Some(bytes.clone()),
+                Source::Magnet { .. } => None,
+            })
+            .or_else(|| guard(&self.resolved).get(&id).cloned())?;
+        let meta = librqbit::torrent_from_bytes(&bytes).ok()?;
+        fn utf8(b: &[u8]) -> Option<&str> {
+            std::str::from_utf8(b).ok()
+        }
+        Some(crate::engine::TorrentMeta {
+            comment: meta
+                .comment
+                .as_ref()
+                .and_then(|b| utf8(b.as_ref()))
+                .map(str::to_owned),
+            created_by: meta
+                .created_by
+                .as_ref()
+                .and_then(|b| utf8(b.as_ref()))
+                .map(str::to_owned),
+            creation_date: meta.creation_date.map(|d| d as u64),
+        })
+    }
+
+    fn speed_caps_kbps(&self) -> (u32, u32) {
+        let down = self
+            .session
+            .ratelimits
+            .get_download_bps()
+            .map(|n| n.get() / 1000)
+            .unwrap_or(0);
+        let up = self
+            .session
+            .ratelimits
+            .get_upload_bps()
+            .map(|n| n.get() / 1000)
+            .unwrap_or(0);
+        (down, up)
     }
 
     fn session_uploaded(&self, handle: &Self::Handle) -> u64 {
