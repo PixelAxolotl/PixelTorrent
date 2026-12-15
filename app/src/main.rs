@@ -491,13 +491,39 @@ enum DetailUpdate {
 // Plain-data details for the selected torrent. None when the id is gone.
 struct DetailView {
     general: String,
+    progress: f32,
+    pieces: Vec<f32>,
+    pieces_text: String,
     peers: Vec<DetailPeerRow>,
     trackers: Vec<DetailTrackerRow>,
     files: Vec<DetailFileRow>,
     paused: bool,
 }
 
+fn fmt_limit_kbps(kbps: u32) -> String {
+    if kbps == 0 {
+        "∞".to_owned()
+    } else {
+        format!("{}/s", fmt_size(kbps as u64 * 1000))
+    }
+}
+
+fn fmt_avg(total_bytes: u64, active_secs: u64) -> String {
+    match total_bytes.checked_div(active_secs) {
+        Some(avg) => fmt_speed(avg),
+        None => "—".to_owned(),
+    }
+}
+
+fn detail_date(ts: Option<u64>) -> String {
+    match ts {
+        Some(t) if t > 0 => date_short(t),
+        _ => "—".to_owned(),
+    }
+}
+
 fn detail_view(engine: &Engine<PeerSession>, tags: &Tags, id: &str) -> Option<DetailView> {
+    use pixeltorrent::engine::format_duration_secs;
     let d = commands::details_job(engine, id).ok()?;
     let j = &d.job;
     let mut general = format!(
@@ -507,6 +533,23 @@ fn detail_view(engine: &Engine<PeerSession>, tags: &Tags, id: &str) -> Option<De
         fmt_size(j.size_bytes),
         j.progress
     );
+    // Pieces bar payload: downsampled have-bitfield, refreshed each tick.
+    let (pieces, pieces_text) = match &d.pieces {
+        Some(p) => {
+            let total = p.have.len();
+            let have = p.have.iter().filter(|b| **b).count();
+            (
+                pixeltorrent::engine::downsample_pieces(&p.have, 400),
+                format!(
+                    "Pieces: {} × {} (have {})",
+                    total,
+                    fmt_size(p.piece_length as u64),
+                    have
+                ),
+            )
+        }
+        None => (Vec::new(), "Pieces: —".to_owned()),
+    };
     if j.state == JobState::Active {
         general += &format!(
             "\n{} down · {} up · {} peers",
@@ -518,18 +561,84 @@ fn detail_view(engine: &Engine<PeerSession>, tags: &Tags, id: &str) -> Option<De
             general += &format!(" · ETA {}", fmt_eta(eta));
         }
     }
+    general += "\n\nTransfer";
+    general += &format!("\nTime Active: {}", format_duration_secs(d.active_secs));
+    general += &format!("\nSeeded For: {}", format_duration_secs(d.seeded_secs));
     general += &format!(
-        "\nuploaded {} · save dir: {}",
-        fmt_size(d.uploaded_total),
-        d.save_dir
+        "\nETA: {}",
+        j.eta_secs.map(fmt_eta).unwrap_or_else(|| "∞".to_owned())
     );
+    general += &format!("\nConnections: {} (max {})", j.peers, d.peer_limit);
+    general += &format!(
+        "\nDownloaded: {} ({} this session)",
+        fmt_size(d.downloaded_total),
+        fmt_size(d.downloaded_session)
+    );
+    general += &format!(
+        "\nUploaded: {} ({} this session)",
+        fmt_size(d.uploaded_total),
+        fmt_size(d.uploaded_session)
+    );
+    general += &format!("\nSeeds: {} connected", d.seeds);
+    general += &format!("\nPeers: {} connected ({} seen)", j.peers, d.peers_seen);
+    general += &format!(
+        "\nDownload Speed: {} ({} avg)",
+        fmt_speed(j.down_speed),
+        fmt_avg(d.downloaded_total, d.active_secs)
+    );
+    general += &format!(
+        "\nUpload Speed: {} ({} avg)",
+        fmt_speed(j.up_speed),
+        fmt_avg(d.uploaded_total, d.active_secs)
+    );
+    general += &format!("\nDownload Limit: {}", fmt_limit_kbps(d.down_limit_kbps));
+    general += &format!("\nUpload Limit: {}", fmt_limit_kbps(d.up_limit_kbps));
+    general += &format!("\nShare Ratio: {:.2}", j.ratio);
+    general += &format!(
+        "\nWasted: {}",
+        pixeltorrent::engine::display_wasted(j.state, d.wasted_bytes)
+            .map(fmt_size)
+            .unwrap_or_else(|| "—".to_owned())
+    );
+    general += &format!(
+        "\nPopularity: {}",
+        pixeltorrent::engine::popularity(j.ratio, d.active_secs)
+            .map(|p| format!("{p:.2}"))
+            .unwrap_or_else(|| "—".to_owned())
+    );
+    general += "\n\nInformation";
+    general += &format!("\nTotal Size: {}", fmt_size(j.size_bytes));
+    general += &format!("\n{pieces_text}");
+    general += &format!(
+        "\nCreated On: {}",
+        detail_date(d.meta.as_ref().and_then(|m| m.creation_date))
+    );
+    general += &format!("\nAdded On: {}", detail_date(Some(j.added_at)));
+    general += &format!("\nCompleted On: {}", detail_date(d.completed_at));
+    general += &format!("\nInfo Hash: {}", d.info_hash);
+    general += &format!("\nSave Path: {}", d.content_dir);
+    general += &format!(
+        "\nCreated By: {}",
+        d.meta
+            .as_ref()
+            .and_then(|m| m.created_by.clone())
+            .unwrap_or_else(|| "—".to_owned())
+    );
+    general += &format!(
+        "\nComment: {}",
+        d.meta
+            .as_ref()
+            .and_then(|m| m.comment.clone())
+            .unwrap_or_else(|| "—".to_owned())
+    );
+    general += &format!("\nSave Dir: {}", d.save_dir);
     let job_tags = tags.tags_for(&d.job.id);
     let tags_text = if job_tags.is_empty() {
         "—".to_owned()
     } else {
         job_tags.join(", ")
     };
-    general += &format!("\ntags: {tags_text}");
+    general += &format!("\nTags: {tags_text}");
     let dash = |s: &str| {
         if s.trim().is_empty() {
             "—".to_owned()
@@ -600,6 +709,9 @@ fn detail_view(engine: &Engine<PeerSession>, tags: &Tags, id: &str) -> Option<De
         .collect();
     Some(DetailView {
         general,
+        progress: (j.progress / 100.0).clamp(0.0, 1.0),
+        pieces,
+        pieces_text,
         peers,
         trackers,
         files,
@@ -611,6 +723,9 @@ fn clear_details(w: &Main) {
     w.set_selected_id("".into());
     w.set_selected_paused(false);
     w.set_detail_general("".into());
+    w.set_detail_progress(0.0);
+    w.set_detail_pieces(ModelRc::new(Rc::new(VecModel::from(Vec::<f32>::new()))));
+    w.set_detail_pieces_text("".into());
     w.set_detail_peers(ModelRc::new(Rc::new(VecModel::from(
         Vec::<DetailPeerRow>::new(),
     ))));
@@ -629,6 +744,9 @@ fn push_details(w: &Main, shared: &Arc<Shared>, engine: &Engine<PeerSession>, id
             w.set_selected_id(id.into());
             w.set_selected_paused(v.paused);
             w.set_detail_general(v.general.into());
+            w.set_detail_progress(v.progress);
+            w.set_detail_pieces(ModelRc::new(Rc::new(VecModel::from(v.pieces))));
+            w.set_detail_pieces_text(v.pieces_text.into());
             w.set_detail_peers(ModelRc::new(Rc::new(VecModel::from(v.peers))));
             w.set_detail_trackers(ModelRc::new(Rc::new(VecModel::from(v.trackers))));
             w.set_detail_files(ModelRc::new(Rc::new(VecModel::from(v.files))));
@@ -3919,6 +4037,11 @@ fn main() {
                                 w.set_selected_id(id.into());
                                 w.set_selected_paused(v.paused);
                                 w.set_detail_general(v.general.into());
+                                w.set_detail_progress(v.progress);
+                                w.set_detail_pieces(ModelRc::new(Rc::new(VecModel::from(
+                                    v.pieces,
+                                ))));
+                                w.set_detail_pieces_text(v.pieces_text.into());
                                 w.set_detail_peers(ModelRc::new(Rc::new(VecModel::from(v.peers))));
                                 w.set_detail_trackers(ModelRc::new(Rc::new(VecModel::from(
                                     v.trackers,

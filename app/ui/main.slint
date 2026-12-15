@@ -1123,6 +1123,9 @@ export component Main inherits Window {
     in-out property <string> filter-text;
     in-out property <string> selected-id;
     in-out property <string> detail-general;
+    in-out property <float> detail-progress;
+    in-out property <[float]> detail-pieces;
+    in-out property <string> detail-pieces-text;
     in-out property <[DetailPeerRow]> detail-peers;
     in-out property <[DetailTrackerRow]> detail-trackers;
     in-out property <[DetailFileRow]> detail-files;
@@ -2069,6 +2072,40 @@ export component Main inherits Window {
                                     if root.detail-tab == 0: ScrollView {
                                         VerticalLayout {
                                             padding: 12px;
+                                            spacing: 8px;
+                                            // Progress pieces bar with percent at the right.
+                                            HorizontalLayout {
+                                                spacing: 8px;
+                                                Rectangle {
+                                                    horizontal-stretch: 1;
+                                                    height: 14px;
+                                                    y: (parent.height - self.height) / 2;
+                                                    background: Theme.border-subtle;
+                                                    border-radius: 2px;
+                                                    clip: true;
+                                                    HorizontalLayout {
+                                                        spacing: 0px;
+                                                        for fill in root.detail-pieces: Rectangle {
+                                                            horizontal-stretch: 1;
+                                                            min-width: 1px;
+                                                            background: fill >= 1.0 ? Theme.accent : (fill > 0.0 ? Theme.accent-hover : transparent);
+                                                        }
+                                                    }
+                                                }
+                                                Text {
+                                                    text: "\{round(root.detail-progress * 100.0)}%";
+                                                    font-size: 12px;
+                                                    font-weight: 700;
+                                                    color: Theme.text;
+                                                    vertical-alignment: center;
+                                                }
+                                            }
+                                            Text {
+                                                text: root.detail-pieces-text;
+                                                font-size: 11px;
+                                                color: Theme.text-dim;
+                                                wrap: word-wrap;
+                                            }
                                             Text {
                                                 text: root.detail-general;
                                                 font-size: 12px;
