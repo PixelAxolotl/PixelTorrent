@@ -4,11 +4,12 @@
 
 slint::include_modules!();
 
-use pixeltorrent::commands::{self, CmdError, SortField, StatusCounts, StatusFilter};
+use pixeltorrent::commands::{self, CmdError, SmartRule, SortField, StatusCounts, StatusFilter};
 use pixeltorrent::engine::{AddOptions, Backend, Engine, EngineCaps, Job, JobState};
 use pixeltorrent::peersession::{ListedFile, PeerSession, Source};
+use pixeltorrent::release;
 use pixeltorrent::rss::{self, NewLink, RealHttp};
-use pixeltorrent::store::{Feed, Store, UiPrefs};
+use pixeltorrent::store::{CachedEntry, Feed, Store, UiPrefs};
 use pixeltorrent::trackers;
 use slint::{ComponentHandle, ModelRc, VecModel};
 use std::collections::{HashMap, HashSet};
@@ -60,6 +61,7 @@ enum PendingSource {
 
 enum WorkerRequest {
     FetchHit { link: String },
+    PollFeeds,
 }
 
 enum WorkerEvent {
@@ -1095,6 +1097,325 @@ fn finish_add(w: &Main, store: &Store, dir: &str) {
     w.set_status("".into());
 }
 
+fn feed_host(url: &str) -> String {
+    let rest = url
+        .strip_prefix("https://")
+        .or_else(|| url.strip_prefix("http://"))
+        .unwrap_or(url);
+    let host = rest.split(['/', '?', '#']).next().unwrap_or(rest);
+    host.strip_prefix("www.").unwrap_or(host).to_owned()
+}
+
+fn feed_display_title(feed: &Feed) -> String {
+    let filter = feed.filter.trim();
+    if filter.is_empty() {
+        feed_host(&feed.url)
+    } else {
+        filter.to_owned()
+    }
+}
+
+fn smart_summary(feed: &Feed) -> String {
+    let mut parts = Vec::new();
+    if !feed.min_quality.trim().is_empty() {
+        parts.push(format!("{}+", feed.min_quality.trim()));
+    }
+    for value in [
+        &feed.source,
+        &feed.video_codec,
+        &feed.audio_codec,
+        &feed.version,
+    ] {
+        if !value.trim().is_empty() {
+            parts.push(value.trim().to_owned());
+        }
+    }
+    if !feed.group.trim().is_empty() {
+        parts.push(format!("group:{}", feed.group.trim()));
+    }
+    if !feed.episodes.trim().is_empty() {
+        parts.push(format!("ep:{}", feed.episodes.trim()));
+    }
+    for (label, value) in [("must", &feed.must), ("not", &feed.must_not)] {
+        if !value.trim().is_empty() {
+            parts.push(format!("{label}:{}", value.trim()));
+        }
+    }
+    if parts.is_empty() {
+        "no rule filters".to_owned()
+    } else {
+        parts.join(" · ")
+    }
+}
+
+fn date_short(ts: u64) -> String {
+    if ts == 0 {
+        return "unknown date".to_owned();
+    }
+    let days = (ts / 86_400) as i64;
+    let z = days + 719_468;
+    let era = if z >= 0 { z } else { z - 146_096 } / 146_097;
+    let doe = z - era * 146_097;
+    let yoe = (doe - doe / 1_460 + doe / 36_524 - doe / 146_096) / 365;
+    let y = yoe + era * 400;
+    let doy = doe - (365 * yoe + yoe / 4 - yoe / 100);
+    let mp = (5 * doy + 2) / 153;
+    let d = doy - (153 * mp + 2) / 5 + 1;
+    let m = if mp < 10 { mp + 3 } else { mp - 9 };
+    let y = if m <= 2 { y + 1 } else { y };
+    format!("{y:04}-{m:02}-{d:02}")
+}
+
+fn episode_label(parsed: &release::ParsedRelease) -> Option<String> {
+    if parsed.episodes.is_empty() {
+        if let Some(season) = parsed.season {
+            return Some(if parsed.batch {
+                format!("S{season:02} batch")
+            } else {
+                format!("S{season:02}")
+            });
+        }
+        return None;
+    }
+    let mut eps = parsed.episodes.clone();
+    eps.sort_unstable();
+    let list = eps
+        .iter()
+        .map(|e| format!("E{e:02}"))
+        .collect::<Vec<_>>()
+        .join(", ");
+    match parsed.season {
+        Some(s) => Some(format!("S{s:02} {list}")),
+        None => Some(list),
+    }
+}
+
+fn clear_feed_detail(window: &Main) {
+    window.set_feed_detail_has_item(false);
+    window.set_feed_detail_title("".into());
+    window.set_feed_detail_link("".into());
+    window.set_feed_detail_meta("".into());
+    window.set_feed_detail_match("".into());
+    window.set_feed_detail_matches(false);
+    window.set_feed_detail_badges(ModelRc::new(Rc::new(VecModel::from(
+        Vec::<FeedBadgeRow>::new(),
+    ))));
+    window.set_feed_detail_badges_extra(ModelRc::new(Rc::new(VecModel::from(
+        Vec::<FeedBadgeRow>::new(),
+    ))));
+    window.set_feed_detail_fields(ModelRc::new(Rc::new(VecModel::from(
+        Vec::<FeedDetailRow>::new(),
+    ))));
+}
+
+fn set_feed_detail(window: &Main, feed: &Feed, entry: &CachedEntry) {
+    let parsed = release::parse(&entry.title);
+    let matches = rss::title_matches(feed, &entry.title);
+    window.set_feed_detail_has_item(true);
+    window.set_feed_detail_title(entry.title.clone().into());
+    window.set_feed_detail_link(entry.link.clone().into());
+    window.set_feed_detail_meta(
+        format!("{} · {}", date_short(entry.time), feed_host(&feed.url)).into(),
+    );
+    window.set_feed_detail_matches(matches);
+    window.set_feed_detail_match(
+        if matches {
+            "Matches auto-download rule"
+        } else {
+            "Does not match auto-download rule"
+        }
+        .into(),
+    );
+    let mut badges = Vec::new();
+    let mut badges_extra = Vec::new();
+    for (text, kind) in release::badges(&parsed) {
+        if kind == "service" {
+            continue;
+        }
+        let badge = FeedBadgeRow {
+            text: text.into(),
+            kind: kind.into(),
+        };
+        if kind == "quality" || kind == "resolution" {
+            badges.push(badge);
+        } else {
+            badges_extra.push(badge);
+        }
+    }
+    window.set_feed_detail_badges(ModelRc::new(Rc::new(VecModel::from(badges))));
+    window.set_feed_detail_badges_extra(ModelRc::new(Rc::new(VecModel::from(badges_extra))));
+
+    let mut fields: Vec<FeedDetailRow> = Vec::new();
+    let mut push = |label: &str, value: String| {
+        fields.push(FeedDetailRow {
+            label: label.into(),
+            value: value.into(),
+        });
+    };
+    let quality = match (parsed.quality, parsed.resolution.as_deref()) {
+        (Some(q), Some(res)) => Some(format!("{} ({res})", q.as_str())),
+        (Some(q), None) => Some(q.as_str().to_owned()),
+        (None, Some(res)) => Some(res.to_owned()),
+        (None, None) => None,
+    };
+    if let Some(q) = quality {
+        push("Quality", q);
+    }
+    if let Some(v) = &parsed.source {
+        push("Source", v.clone());
+    }
+    if let Some(v) = &parsed.video_codec {
+        push("Video", v.clone());
+    }
+    if let Some(a) = &parsed.audio_codec {
+        let value = match &parsed.audio_channels {
+            Some(ch) => format!("{a} {ch}"),
+            None => a.clone(),
+        };
+        push("Audio", value);
+    } else if let Some(ch) = &parsed.audio_channels {
+        push("Audio", format!("{ch} channels"));
+    }
+    if let Some(v) = &parsed.version {
+        push("Version", v.clone());
+    }
+    if let Some(v) = &parsed.group {
+        push("Group", v.clone());
+    }
+    if let Some(v) = &parsed.service {
+        push("Service", v.clone());
+    }
+    if let Some(v) = &parsed.container {
+        push("Container", v.clone());
+    }
+    if let Some(v) = episode_label(&parsed) {
+        push("Episodes", v);
+    }
+    if let Some(y) = parsed.year {
+        push("Year", y.to_string());
+    }
+    if parsed.batch && !parsed.episodes.is_empty() {
+        push("Batch", "Yes".to_owned());
+    }
+    push("Published", date_short(entry.time));
+    window.set_feed_detail_fields(ModelRc::new(Rc::new(VecModel::from(fields))));
+}
+
+fn update_feed_panel(window: &Main, store: &Store) -> Result<(), String> {
+    let feeds = store.load_feeds().map_err(|e| e.to_string())?;
+    let counts: HashMap<String, usize> = store
+        .load_all_entry_caches()
+        .map_err(|e| e.to_string())?
+        .into_iter()
+        .map(|(id, list)| (id, list.len()))
+        .collect();
+    let mut selected_id = window.get_selected_feed_id().to_string();
+    if !selected_id.is_empty() && !feeds.iter().any(|f| f.id == selected_id) {
+        selected_id.clear();
+    }
+    if selected_id.is_empty() {
+        if let Some(first) = feeds.first() {
+            selected_id = first.id.clone();
+        }
+    }
+    if window.get_selected_feed_id().as_str() != selected_id {
+        window.set_selected_feed_id(selected_id.clone().into());
+    }
+    let providers: Vec<FeedProviderRow> = feeds
+        .iter()
+        .map(|f| FeedProviderRow {
+            id: f.id.clone().into(),
+            title: feed_display_title(f).into(),
+            subtitle: format!("{} · {}", feed_host(&f.url), smart_summary(f)).into(),
+            count: counts.get(&f.id).copied().unwrap_or(0).to_string().into(),
+        })
+        .collect();
+    window.set_feed_providers(ModelRc::new(Rc::new(VecModel::from(providers))));
+
+    let Some(feed) = feeds.iter().find(|f| f.id == selected_id) else {
+        window.set_feed_current_title("".into());
+        window.set_feed_current_subtitle("".into());
+        window.set_feed_items(ModelRc::new(Rc::new(VecModel::from(
+            Vec::<FeedItemRow>::new(),
+        ))));
+        window.set_selected_feed_entry("".into());
+        clear_feed_detail(window);
+        return Ok(());
+    };
+    let query = window.get_feed_item_query().to_string();
+    let entries = commands::feed_entries(store, &feed.id, &query).map_err(|e| e.message)?;
+    let mut selected_key = window.get_selected_feed_entry().to_string();
+    if !entries.iter().any(|e| e.key == selected_key) {
+        selected_key = entries.first().map(|e| e.key.clone()).unwrap_or_default();
+        window.set_selected_feed_entry(selected_key.clone().into());
+    }
+    window.set_feed_current_title(feed_display_title(feed).into());
+    window.set_feed_current_subtitle(format!("{} · {}", feed.url, smart_summary(feed)).into());
+    let rows: Vec<FeedItemRow> = entries
+        .iter()
+        .map(|e| {
+            let parsed = release::parse(&e.title);
+            let badges = release::badges(&parsed)
+                .into_iter()
+                .filter(|(_, kind)| *kind != "service")
+                .map(|(text, _)| text)
+                .collect::<Vec<_>>()
+                .join(" · ");
+            FeedItemRow {
+                key: e.key.clone().into(),
+                title: e.title.clone().into(),
+                badges: if badges.is_empty() {
+                    "unparsed".into()
+                } else {
+                    badges.into()
+                },
+                meta: date_short(e.time).into(),
+            }
+        })
+        .collect();
+    window.set_feed_items(ModelRc::new(Rc::new(VecModel::from(rows))));
+    match entries.iter().find(|e| e.key == selected_key) {
+        Some(entry) => set_feed_detail(window, feed, entry),
+        None => clear_feed_detail(window),
+    }
+    Ok(())
+}
+
+fn rule_form_value(saved: &str) -> String {
+    if saved.trim().is_empty() {
+        "Any".to_owned()
+    } else {
+        saved.to_owned()
+    }
+}
+
+fn clearing_any(value: &str) -> String {
+    let trimmed = value.trim();
+    if trimmed.eq_ignore_ascii_case("any") {
+        String::new()
+    } else {
+        trimmed.to_owned()
+    }
+}
+
+fn reset_feed_form(window: &Main) {
+    window.set_feed_form_mode("add".into());
+    window.set_feed_form_id("".into());
+    window.set_feed_form_error("".into());
+    window.set_feed_url("".into());
+    window.set_feed_filter("".into());
+    window.set_feed_episodes("".into());
+    window.set_feed_must("".into());
+    window.set_feed_must_not("".into());
+    window.set_feed_rule_dir("".into());
+    window.set_feed_min_quality("Any".into());
+    window.set_feed_source("Any".into());
+    window.set_feed_video("Any".into());
+    window.set_feed_audio("Any".into());
+    window.set_feed_version("Any".into());
+    window.set_feed_group("".into());
+}
+
 fn refresh(window: &Main, shared: &Arc<Shared>, engine: &Engine<PeerSession>, store: &Store) {
     let jobs = engine.jobs();
     let view = view_snapshot(shared);
@@ -1105,37 +1426,8 @@ fn refresh(window: &Main, shared: &Arc<Shared>, engine: &Engine<PeerSession>, st
         *lock_selected(shared) = None;
     }
     let mut problems = Vec::new();
-    match store.load_feeds() {
-        Ok(feeds) => {
-            let rows: Vec<FeedRow> = feeds
-                .iter()
-                .map(|f| {
-                    let mut spec = f.filter.clone();
-                    for (label, value) in
-                        [("ep", &f.episodes), ("must", &f.must), ("not", &f.must_not)]
-                    {
-                        if !value.trim().is_empty() {
-                            if !spec.is_empty() {
-                                spec.push(' ');
-                            }
-                            spec.push_str(&format!("{label}:{value}"));
-                        }
-                    }
-                    if !f.rule_dir.trim().is_empty() {
-                        if !spec.is_empty() {
-                            spec.push(' ');
-                        }
-                        spec.push_str(&format!("dir:{}", f.rule_dir));
-                    }
-                    FeedRow {
-                        id: f.id.clone().into(),
-                        text: format!("{} [{}]", f.url, spec).into(),
-                    }
-                })
-                .collect();
-            window.set_feeds(ModelRc::new(Rc::new(VecModel::from(rows))));
-        }
-        Err(e) => problems.push(format!("feeds unreadable: {e}")),
+    if let Err(e) = update_feed_panel(window, store) {
+        problems.push(format!("feeds unreadable: {e}"));
     }
     match store.load_settings() {
         Ok(settings) => {
@@ -1421,33 +1713,121 @@ fn main() {
 
     {
         let weak = window.as_weak();
-        let shared = shared.clone();
-        window.on_add_feed(move |url, filter, episodes, must, must_not, rule_dir| {
+        window.on_new_feed(move || {
             let Some(w) = weak.upgrade() else { return };
-            let engine = lock_engine(&shared);
-            let store = lock_store(&shared);
-            match commands::add_feed(
-                &store,
-                url.as_ref(),
-                filter.as_ref(),
-                episodes.as_ref(),
-                must.as_ref(),
-                must_not.as_ref(),
-                rule_dir.as_ref(),
-            ) {
-                Ok(_) => {
-                    w.set_feed_url("".into());
-                    w.set_feed_filter("".into());
-                    w.set_feed_episodes("".into());
-                    w.set_feed_must("".into());
-                    w.set_feed_must_not("".into());
-                    w.set_feed_rule_dir("".into());
-                    w.set_status("".into());
-                    refresh(&w, &shared, &engine, &store);
-                }
-                Err(e) => w.set_status(e.message.into()),
-            }
+            reset_feed_form(&w);
+            w.set_feed_form_open(true);
         });
+    }
+
+    {
+        let weak = window.as_weak();
+        let shared = shared.clone();
+        window.on_edit_feed(move |id| {
+            let Some(w) = weak.upgrade() else { return };
+            let store = lock_store(&shared);
+            let feeds = match store.load_feeds() {
+                Ok(f) => f,
+                Err(e) => {
+                    w.set_status(format!("feeds unreadable: {e}").into());
+                    return;
+                }
+            };
+            let id_str: &str = id.as_ref();
+            let Some(feed) = feeds.into_iter().find(|f| f.id == id_str) else {
+                w.set_status("feed not found".into());
+                return;
+            };
+            reset_feed_form(&w);
+            w.set_feed_form_mode("edit".into());
+            w.set_feed_form_id(feed.id.into());
+            w.set_feed_url(feed.url.into());
+            w.set_feed_filter(feed.filter.into());
+            w.set_feed_episodes(feed.episodes.into());
+            w.set_feed_must(feed.must.into());
+            w.set_feed_must_not(feed.must_not.into());
+            w.set_feed_rule_dir(feed.rule_dir.into());
+            w.set_feed_min_quality(rule_form_value(&feed.min_quality).into());
+            w.set_feed_source(rule_form_value(&feed.source).into());
+            w.set_feed_video(rule_form_value(&feed.video_codec).into());
+            w.set_feed_audio(rule_form_value(&feed.audio_codec).into());
+            w.set_feed_version(rule_form_value(&feed.version).into());
+            w.set_feed_group(feed.group.into());
+            w.set_feed_form_open(true);
+        });
+    }
+
+    {
+        let weak = window.as_weak();
+        let shared = shared.clone();
+        window.on_save_feed(
+            move |id,
+                  url,
+                  filter,
+                  episodes,
+                  must,
+                  must_not,
+                  rule_dir,
+                  min_quality,
+                  source,
+                  video,
+                  audio,
+                  version,
+                  group| {
+                let Some(w) = weak.upgrade() else { return };
+                let rule = SmartRule {
+                    min_quality: clearing_any(min_quality.as_ref()),
+                    source: clearing_any(source.as_ref()),
+                    video_codec: clearing_any(video.as_ref()),
+                    audio_codec: clearing_any(audio.as_ref()),
+                    version: clearing_any(version.as_ref()),
+                    group: group.trim().to_owned(),
+                };
+                let engine = lock_engine(&shared);
+                let store = lock_store(&shared);
+                let saved = if id.is_empty() {
+                    commands::add_feed_with_rule(
+                        &store,
+                        url.as_ref(),
+                        filter.as_ref(),
+                        episodes.as_ref(),
+                        must.as_ref(),
+                        must_not.as_ref(),
+                        rule_dir.as_ref(),
+                        &rule,
+                    )
+                    .map(Some)
+                } else {
+                    commands::update_feed(
+                        &store,
+                        id.as_ref(),
+                        filter.as_ref(),
+                        episodes.as_ref(),
+                        must.as_ref(),
+                        must_not.as_ref(),
+                        rule_dir.as_ref(),
+                        &rule,
+                    )
+                    .map(|()| None)
+                };
+                match saved {
+                    Ok(new_id) => {
+                        if let Some(new_id) = new_id {
+                            w.set_selected_feed_id(new_id.into());
+                            w.set_selected_feed_entry("".into());
+                        }
+                        reset_feed_form(&w);
+                        w.set_feed_form_open(false);
+                        w.set_status("".into());
+                        refresh(&w, &shared, &engine, &store);
+                    }
+                    Err(e) => {
+                        w.set_feed_form_error(e.message.clone().into());
+                        w.set_status(e.message.into());
+                    }
+                }
+            },
+        );
     }
 
     {
@@ -1459,10 +1839,72 @@ fn main() {
             let store = lock_store(&shared);
             match commands::remove_feed(&store, id.as_ref()) {
                 Ok(_) => {
+                    if w.get_selected_feed_id() == id {
+                        w.set_selected_feed_id("".into());
+                        w.set_selected_feed_entry("".into());
+                    }
                     w.set_status("".into());
                     refresh(&w, &shared, &engine, &store);
                 }
                 Err(e) => w.set_status(e.message.into()),
+            }
+        });
+    }
+
+    {
+        let weak = window.as_weak();
+        let shared = shared.clone();
+        window.on_select_feed(move |id| {
+            let Some(w) = weak.upgrade() else { return };
+            if w.get_selected_feed_id() != id {
+                w.set_selected_feed_entry("".into());
+            }
+            w.set_selected_feed_id(id);
+            let store = lock_store(&shared);
+            if let Err(e) = update_feed_panel(&w, &store) {
+                w.set_status(format!("feeds unreadable: {e}").into());
+            }
+        });
+    }
+
+    {
+        let weak = window.as_weak();
+        let shared = shared.clone();
+        window.on_select_feed_entry(move |key| {
+            let Some(w) = weak.upgrade() else { return };
+            w.set_selected_feed_entry(key);
+            let store = lock_store(&shared);
+            if let Err(e) = update_feed_panel(&w, &store) {
+                w.set_status(format!("feeds unreadable: {e}").into());
+            }
+        });
+    }
+
+    {
+        let weak = window.as_weak();
+        let shared = shared.clone();
+        window.on_filter_feed_entries(move |query| {
+            let Some(w) = weak.upgrade() else { return };
+            w.set_feed_item_query(query);
+            let store = lock_store(&shared);
+            if let Err(e) = update_feed_panel(&w, &store) {
+                w.set_status(format!("feeds unreadable: {e}").into());
+            }
+        });
+    }
+
+    {
+        let weak = window.as_weak();
+        let shared = shared.clone();
+        window.on_refresh_feeds(move || {
+            let Some(w) = weak.upgrade() else { return };
+            let sent = lock_requests(&shared)
+                .as_ref()
+                .is_some_and(|tx| tx.send(WorkerRequest::PollFeeds).is_ok());
+            if sent {
+                w.set_status("refreshing feeds...".into());
+            } else {
+                w.set_status("feed refresh failed: worker unavailable".into());
             }
         });
     }
@@ -1701,15 +2143,21 @@ fn main() {
                 tick += 1;
                 let mut problems: Vec<String> = Vec::new();
 
-                // UI requests: download search-hit .torrent bytes off the UI thread.
+                // UI requests: download search-hit .torrent bytes off the UI thread,
+                // or run a feed poll right away.
+                let mut poll_now = false;
                 while let Ok(request) = request_rx.try_recv() {
-                    let WorkerRequest::FetchHit { link } = request;
-                    let http = shared.http.clone();
-                    let tx = event_tx.clone();
-                    std::thread::spawn(move || {
-                        let result = http.fetch_bytes(&link);
-                        let _ = tx.send(WorkerEvent::HitFetched { link, result });
-                    });
+                    match request {
+                        WorkerRequest::FetchHit { link } => {
+                            let http = shared.http.clone();
+                            let tx = event_tx.clone();
+                            std::thread::spawn(move || {
+                                let result = http.fetch_bytes(&link);
+                                let _ = tx.send(WorkerEvent::HitFetched { link, result });
+                            });
+                        }
+                        WorkerRequest::PollFeeds => poll_now = true,
+                    }
                 }
 
                 // Background results. Locks are taken briefly, never across
@@ -1939,7 +2387,7 @@ fn main() {
                         });
                     }
                 }
-                if tick.is_multiple_of(poll_secs) {
+                if poll_now || tick.is_multiple_of(poll_secs) {
                     let feeds: Vec<Feed> = lock_store(&shared).load_feeds().unwrap_or_default();
                     // Network phase with no lock held.
                     let results = rss::fetch_all(&*shared.http, &feeds, rss::now_unix());
@@ -2001,6 +2449,16 @@ fn main() {
                             }
                         }
                     }
+                    // Push fresh cached entries and rule matches to the Feeds tab.
+                    let weak = weak.clone();
+                    let shared = shared.clone();
+                    let _ = slint::invoke_from_event_loop(move || {
+                        if let Some(w) = weak.upgrade() {
+                            let engine = lock_engine(&shared);
+                            let store = lock_store(&shared);
+                            refresh(&w, &shared, &engine, &store);
+                        }
+                    });
                 }
                 let weak = weak.clone();
                 let shared = shared.clone();

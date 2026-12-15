@@ -169,7 +169,7 @@ pub fn parse_episode_spec(s: &str) -> Result<EpisodeSpec, String> {
 /// bare E-numbers. Scans SnnEnn(..Enn)?, Enn and Snn tokens case-insensitively.
 /// Date tokens (YYYY-MM-DD) are ignored: in v1 they never satisfy a spec,
 /// so dated titles only match an empty spec.
-fn extract_episodes(title: &str) -> Vec<(Option<u32>, u32)> {
+pub(crate) fn extract_episodes(title: &str) -> Vec<(Option<u32>, u32)> {
     let mut out = Vec::new();
     for token in title
         .to_uppercase()
@@ -213,6 +213,23 @@ fn extract_episodes(title: &str) -> Vec<(Option<u32>, u32)> {
             }
         }
     }
+    // Absolute numbering: "Show - 01 [1080p]" uses a spaced dash, which the
+    // alphanumeric token split above drops.
+    if out.is_empty() {
+        let parts: Vec<&str> = title.split_whitespace().collect();
+        for pair in parts.windows(2) {
+            if pair[0] == "-" {
+                let ep = pair[1].trim_matches(|c: char| !c.is_ascii_alphanumeric());
+                if (1..=3).contains(&ep.len()) && ep.bytes().all(|b| b.is_ascii_digit()) {
+                    if let Ok(e) = ep.parse::<u32>() {
+                        if e > 0 {
+                            out.push((None, e));
+                        }
+                    }
+                }
+            }
+        }
+    }
     out
 }
 
@@ -236,9 +253,11 @@ fn words(list: &str) -> Vec<String> {
 
 pub fn title_matches(feed: &Feed, title: &str) -> bool {
     let lower = title.to_lowercase();
+    let smart = crate::release::has_smart_rule(feed);
     let new_fields_empty = feed.episodes.trim().is_empty()
         && feed.must.trim().is_empty()
-        && feed.must_not.trim().is_empty();
+        && feed.must_not.trim().is_empty()
+        && !smart;
     if new_fields_empty {
         // Legacy path: exact substring behavior, byte-for-byte.
         let needle = feed.filter.trim().to_lowercase();
@@ -253,6 +272,9 @@ pub fn title_matches(feed: &Feed, title: &str) -> bool {
         Err(_) => return false,
     };
     if !spec_matches(&spec, &extract_episodes(title)) {
+        return false;
+    }
+    if smart && !crate::release::matches_rule(feed, &crate::release::parse(title)) {
         return false;
     }
     for w in words(&feed.must) {
@@ -302,6 +324,7 @@ fn poll_one<H: Http>(feed: &Feed, http: &H, now: u64) -> Result<FetchedFeed, Str
         && feed.episodes.trim().is_empty()
         && feed.must.trim().is_empty()
         && feed.must_not.trim().is_empty()
+        && !crate::release::has_smart_rule(feed)
     {
         return Ok(FetchedFeed {
             seen,

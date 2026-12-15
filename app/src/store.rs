@@ -183,6 +183,18 @@ pub struct Feed {
     pub must_not: String,
     #[serde(default)]
     pub rule_dir: String,
+    #[serde(default)]
+    pub min_quality: String,
+    #[serde(default)]
+    pub source: String,
+    #[serde(default)]
+    pub video_codec: String,
+    #[serde(default)]
+    pub audio_codec: String,
+    #[serde(default)]
+    pub version: String,
+    #[serde(default)]
+    pub group: String,
     pub last_seen: Option<u64>,
     pub seen: Vec<String>,
 }
@@ -197,6 +209,12 @@ impl Feed {
             must: String::new(),
             must_not: String::new(),
             rule_dir: String::new(),
+            min_quality: String::new(),
+            source: String::new(),
+            video_codec: String::new(),
+            audio_codec: String::new(),
+            version: String::new(),
+            group: String::new(),
             last_seen: None,
             seen: Vec::new(),
         }
