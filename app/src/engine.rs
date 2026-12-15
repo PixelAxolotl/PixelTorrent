@@ -125,6 +125,31 @@ pub struct JobDetails {
     pub content_dir: String,
     /// True when files live directly in the save root (`folder` is "." or "").
     pub flat: bool,
+    /// Torrent info hash (hex).
+    pub info_hash: String,
+    /// Have-bitfield; `None` while metadata is unresolved.
+    pub pieces: Option<PieceBitfield>,
+    /// Comment-style metadata; `None` for magnets without resolved bytes.
+    pub meta: Option<TorrentMeta>,
+    /// Seconds the job has been admitted with a backend handle.
+    pub active_secs: u64,
+    /// Seconds spent in `Done` (seeding).
+    pub seeded_secs: u64,
+    /// Payload bytes downloaded, this session and across sessions.
+    pub downloaded_session: u64,
+    pub downloaded_total: u64,
+    /// Uploaded bytes this session (backend counter).
+    pub uploaded_session: u64,
+    /// Connected seeders and total peers seen (from the live snapshot).
+    pub seeds: u32,
+    pub peers_seen: u32,
+    /// Unix time the job finished, if it has.
+    pub completed_at: Option<u64>,
+    /// Global speed caps in KiB/s; 0 means unlimited.
+    pub down_limit_kbps: u32,
+    pub up_limit_kbps: u32,
+    /// Per-torrent peer cap currently applied.
+    pub peer_limit: u32,
 }
 
 #[derive(Debug, Clone, Copy)]
@@ -151,6 +176,25 @@ pub struct TorrentStats {
     pub down_speed: u64,
     pub up_speed: u64,
     pub peers: u32,
+    /// Connected seeders (subset of `peers`).
+    pub seeds: u32,
+    /// Total peers seen (connected or not).
+    pub peers_seen: u32,
+}
+
+/// One have-bit per piece plus the default piece length in bytes.
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
+pub struct PieceBitfield {
+    pub have: Vec<bool>,
+    pub piece_length: u32,
+}
+
+/// Comment-style metadata parsed from the remembered `.torrent` bytes.
+#[derive(Debug, Clone, Default)]
+pub struct TorrentMeta {
+    pub comment: Option<String>,
+    pub created_by: Option<String>,
+    pub creation_date: Option<u64>,
 }
 
 /// Where and how a new torrent is added. Passed to the backend right before
@@ -225,6 +269,47 @@ pub fn data_folder_name(name: &str, infohash: &str) -> String {
     cleaned
 }
 
+/// Downsample a have-bitfield to `buckets` cells for the pieces bar: each
+/// cell is the fraction of owned pieces in its span (1.0 full, 0.0 missing).
+/// Empty input or zero buckets give an empty bar; more buckets than pieces
+/// pads the tail with empty cells instead of duplicating pieces.
+pub fn downsample_pieces(have: &[bool], buckets: usize) -> Vec<f32> {
+    if have.is_empty() || buckets == 0 {
+        return Vec::new();
+    }
+    if buckets >= have.len() {
+        let mut out: Vec<f32> = have.iter().map(|b| f32::from(*b)).collect();
+        out.resize(buckets, 0.0);
+        return out;
+    }
+    let n = have.len();
+    (0..buckets)
+        .map(|i| {
+            let start = i * n / buckets;
+            let end = ((i + 1) * n / buckets).max(start + 1).min(n);
+            let total = end - start;
+            if total == 0 {
+                return 0.0;
+            }
+            have[start..end].iter().filter(|b| **b).count() as f32 / total as f32
+        })
+        .collect()
+}
+
+/// Short duration for Time Active / Seeded For: "12s", "7m 03s", "5h 12m",
+/// "3d 4h".
+pub fn format_duration_secs(secs: u64) -> String {
+    if secs >= 86_400 {
+        format!("{}d {}h", secs / 86_400, secs % 86_400 / 3600)
+    } else if secs >= 3600 {
+        format!("{}h {:02}m", secs / 3600, secs % 3600 / 60)
+    } else if secs >= 60 {
+        format!("{}m {:02}s", secs / 60, secs % 60)
+    } else {
+        format!("{secs}s")
+    }
+}
+
 pub trait Backend {
     type Handle: Clone;
     /// Options collected for the next add/restore of this infohash.
@@ -262,6 +347,19 @@ pub trait Backend {
     fn tracker_rows(&self, _handle: &Self::Handle, _infohash: &str) -> Vec<TrackerRow> {
         Vec::new()
     }
+    /// Have-bitfield for the pieces bar; `None` while metadata is unresolved.
+    /// Default ignores it so existing backends keep compiling.
+    fn have_pieces(&self, _handle: &Self::Handle) -> Option<PieceBitfield> {
+        None
+    }
+    /// Comment-style metadata; `None` when the backend cannot provide it.
+    fn torrent_meta(&self, _handle: &Self::Handle) -> Option<TorrentMeta> {
+        None
+    }
+    /// Global speed caps in KiB/s; 0 means unlimited.
+    fn speed_caps_kbps(&self) -> (u32, u32) {
+        (0, 0)
+    }
     fn file_progress(&self, handle: &Self::Handle) -> Vec<u64>;
     fn session_uploaded(&self, handle: &Self::Handle) -> u64;
     fn stats(&self, handle: &Self::Handle) -> TorrentStats;
@@ -288,6 +386,15 @@ struct ResumeFile {
     uploaded_total: u64,
     #[serde(default)]
     added_at: u64,
+    /// Cumulative payload bytes downloaded (speed-integrated per tick).
+    #[serde(default)]
+    downloaded_total: u64,
+    /// Seconds admitted with a backend handle.
+    #[serde(default)]
+    active_secs: u64,
+    /// Unix time the job finished, if it has.
+    #[serde(default)]
+    completed_at: Option<u64>,
 }
 
 struct JobEntry<H> {
@@ -304,6 +411,15 @@ struct JobEntry<H> {
     uploaded_total: u64,
     last_uploaded: u64,
     added_at: u64,
+    /// Seconds admitted with a backend handle (Time Active).
+    active_secs: u64,
+    /// Seconds spent in `Done` (Seeded For).
+    seeded_secs: u64,
+    /// Payload bytes downloaded, this session and across sessions.
+    downloaded_session: u64,
+    downloaded_total: u64,
+    /// Unix time the job finished, if it has.
+    completed_at: Option<u64>,
 }
 
 fn now_unix() -> u64 {
@@ -547,6 +663,11 @@ impl<B: Backend> Engine<B> {
                 stats: TorrentStats::default(),
                 uploaded_total: 0,
                 last_uploaded: 0,
+                active_secs: 0,
+                seeded_secs: 0,
+                downloaded_session: 0,
+                downloaded_total: 0,
+                completed_at: None,
                 added_at: now_unix(),
             },
         );
@@ -598,6 +719,11 @@ impl<B: Backend> Engine<B> {
                 stats: TorrentStats::default(),
                 uploaded_total: 0,
                 last_uploaded: 0,
+                active_secs: 0,
+                seeded_secs: 0,
+                downloaded_session: 0,
+                downloaded_total: 0,
+                completed_at: None,
                 added_at: now_unix(),
             },
         );
@@ -641,6 +767,9 @@ impl<B: Backend> Engine<B> {
             folder: Some(job.folder.clone()),
             uploaded_total: job.uploaded_total,
             added_at: job.added_at,
+            downloaded_total: job.downloaded_total,
+            active_secs: job.active_secs,
+            completed_at: job.completed_at,
             backend,
         };
         let bytes = serde_json::to_vec_pretty(&file)?;
@@ -836,10 +965,29 @@ impl<B: Backend> Engine<B> {
             .find(|j| j.id == id)
             .expect("checked above");
         // uploaded_total is live now: slice 3 Task 2 accumulates it in tick.
-        let trackers = self
+        let entry = self
             .jobs
             .get(id)
-            .and_then(|job| job.handle.as_ref())
+            .ok_or_else(|| EngineError::UnknownId(id.to_owned()))?;
+        let (pieces, meta) = match entry.handle.as_ref() {
+            Some(handle) => (
+                self.backend.have_pieces(handle),
+                self.backend.torrent_meta(handle),
+            ),
+            None => (None, None),
+        };
+        let (uploaded_session, seeds, peers_seen) = match entry.handle.as_ref() {
+            Some(handle) => (
+                self.backend.session_uploaded(handle),
+                entry.stats.seeds,
+                entry.stats.peers_seen,
+            ),
+            None => (0, 0, 0),
+        };
+        let (down_limit_kbps, up_limit_kbps) = self.backend.speed_caps_kbps();
+        let trackers = entry
+            .handle
+            .as_ref()
             .map(|handle| self.backend.tracker_rows(handle, id))
             .unwrap_or_default();
         Ok(JobDetails {
@@ -847,10 +995,24 @@ impl<B: Backend> Engine<B> {
             peers: self.peer_rows(id)?,
             files: self.file_details(id)?,
             save_dir,
-            uploaded_total: self.jobs.get(id).map(|j| j.uploaded_total).unwrap_or(0),
+            uploaded_total: entry.uploaded_total,
             trackers,
             content_dir,
             flat,
+            info_hash: id.to_owned(),
+            pieces,
+            meta,
+            active_secs: entry.active_secs,
+            seeded_secs: entry.seeded_secs,
+            downloaded_session: entry.downloaded_session,
+            downloaded_total: entry.downloaded_total,
+            uploaded_session,
+            seeds,
+            peers_seen,
+            completed_at: entry.completed_at,
+            down_limit_kbps,
+            up_limit_kbps,
+            peer_limit: self.caps.per_torrent,
         })
     }
 
@@ -1283,6 +1445,11 @@ impl<B: Backend> Engine<B> {
                     stats: TorrentStats::default(),
                     uploaded_total: file.uploaded_total,
                     last_uploaded: 0,
+                    active_secs: file.active_secs,
+                    seeded_secs: 0,
+                    downloaded_session: 0,
+                    downloaded_total: file.downloaded_total,
+                    completed_at: file.completed_at,
                     added_at: file.added_at,
                 },
             );
@@ -1320,6 +1487,11 @@ impl<B: Backend> Engine<B> {
                     stats: TorrentStats::default(),
                     uploaded_total: 0,
                     last_uploaded: 0,
+                    active_secs: 0,
+                    seeded_secs: 0,
+                    downloaded_session: 0,
+                    downloaded_total: 0,
+                    completed_at: None,
                     added_at: 0,
                 },
             );
@@ -1328,6 +1500,8 @@ impl<B: Backend> Engine<B> {
         Ok(warnings)
     }
 
+    /// Advance per-second accounting: uploaded/downloaded totals, time
+    /// active and time seeding. Callers tick once per second.
     pub fn tick(&mut self) {
         let ratio = self.share_ratio;
         for id in self.order.clone() {
@@ -1339,11 +1513,21 @@ impl<B: Backend> Engine<B> {
                 if let Some(job) = self.jobs.get_mut(&id) {
                     job.uploaded_total += session_up.saturating_sub(job.last_uploaded);
                     job.last_uploaded = session_up;
+                    // Speeds are bytes/sec and callers tick once per second.
+                    job.downloaded_session += stats.down_speed;
+                    job.downloaded_total += stats.down_speed;
+                    job.active_secs += 1;
                     if job.state == JobState::Active
                         && stats.size_bytes > 0
                         && stats.downloaded_bytes >= stats.size_bytes
                     {
                         job.state = JobState::Done;
+                        if job.completed_at.is_none() {
+                            job.completed_at = Some(now_unix());
+                        }
+                    }
+                    if job.state == JobState::Done {
+                        job.seeded_secs += 1;
                     }
                     // Share goal: Done, non-empty, ratio met → pause once.
                     // One-way: disabling the goal never auto-resumes.

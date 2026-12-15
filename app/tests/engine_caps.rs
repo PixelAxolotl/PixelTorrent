@@ -50,6 +50,7 @@ impl FakeBackend {
                 down_speed: 100,
                 up_speed: 10,
                 peers,
+                ..Default::default()
             },
             ..Default::default()
         }

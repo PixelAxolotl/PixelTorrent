@@ -1,0 +1,229 @@
+use pixeltorrent::engine::{
+    downsample_pieces, format_duration_secs, Backend, Engine, EngineCaps, EngineError,
+    PieceBitfield, TorrentStats,
+};
+use pixeltorrent::peersession::ListedFile;
+use pixeltorrent::store::Store;
+use std::collections::HashSet;
+use std::path::PathBuf;
+use std::sync::atomic::{AtomicU64, Ordering};
+
+static NEXT_ID: AtomicU64 = AtomicU64::new(500);
+
+fn fresh_dir() -> PathBuf {
+    let n = NEXT_ID.fetch_add(1, Ordering::SeqCst);
+    let dir = std::env::temp_dir().join(format!("pixeltorrent-dg-test-{n}-{}", std::process::id()));
+    std::fs::create_dir_all(&dir).unwrap();
+    dir
+}
+
+#[derive(Default)]
+struct GeneralFake {
+    stats: TorrentStats,
+    pieces: Option<PieceBitfield>,
+}
+
+impl Backend for GeneralFake {
+    type Handle = usize;
+
+    fn add_torrent(&mut self, _infohash: &str) -> Result<usize, EngineError> {
+        Ok(0)
+    }
+    fn restore_torrent(&mut self, infohash: &str, _resume: &[u8]) -> Result<usize, EngineError> {
+        self.add_torrent(infohash)
+    }
+    fn pause_torrent(&mut self, _handle: &usize) -> Result<(), EngineError> {
+        Ok(())
+    }
+    fn resume_torrent(&mut self, _handle: &usize) -> Result<(), EngineError> {
+        Ok(())
+    }
+    fn remove_torrent(&mut self, _handle: &usize) -> Result<(), EngineError> {
+        Ok(())
+    }
+    fn set_peer_limit(&mut self, _handle: &usize, _limit: u32) {}
+    fn set_output_dir(&mut self, _infohash: &str, _dir: String) {}
+    fn source_data(&self, _infohash: &str) -> Option<Vec<u8>> {
+        None
+    }
+    fn file_list(&self, _handle: &usize) -> Option<Vec<ListedFile>> {
+        None
+    }
+    fn current_only(&self, _handle: &usize) -> Option<Vec<usize>> {
+        None
+    }
+    fn set_only_files(&mut self, _handle: &usize, _only: &HashSet<usize>) {}
+    fn current_priorities(&self, _handle: &usize) -> Option<Vec<usize>> {
+        None
+    }
+    fn set_file_priorities(&mut self, _handle: &usize, _order: &[usize]) {}
+    fn resolve_files(&self, _link: &str) -> Result<Vec<ListedFile>, EngineError> {
+        Err(EngineError::Backend("unimplemented".to_owned()))
+    }
+    fn peer_rows(&self, _handle: &usize) -> Vec<pixeltorrent::engine::PeerRow> {
+        Vec::new()
+    }
+    fn file_progress(&self, _handle: &usize) -> Vec<u64> {
+        Vec::new()
+    }
+    fn session_uploaded(&self, _handle: &usize) -> u64 {
+        0
+    }
+    fn stats(&self, _handle: &usize) -> TorrentStats {
+        self.stats.clone()
+    }
+    fn have_pieces(&self, _handle: &usize) -> Option<PieceBitfield> {
+        self.pieces.clone()
+    }
+    fn resume_data(&self, _handle: &usize) -> Vec<u8> {
+        br#"{"t":1}"#.to_vec()
+    }
+}
+
+fn engine_with(fake: GeneralFake) -> Engine<GeneralFake> {
+    Engine::new(
+        fake,
+        Store::open(fresh_dir()).unwrap(),
+        EngineCaps {
+            per_torrent: 50,
+            total: 200,
+            max_active: 5,
+        },
+    )
+}
+
+#[test]
+fn downsample_empty_and_zero_buckets() {
+    assert!(downsample_pieces(&[], 400).is_empty());
+    assert!(downsample_pieces(&[true, false], 0).is_empty());
+}
+
+#[test]
+fn downsample_fewer_pieces_than_buckets_pads_tail() {
+    let out = downsample_pieces(&[true, false], 4);
+    assert_eq!(out, vec![1.0, 0.0, 0.0, 0.0]);
+}
+
+#[test]
+fn downsample_partial_buckets_are_fractions() {
+    // 4 pieces into 2 buckets: first half full, second half half-full.
+    let out = downsample_pieces(&[true, true, true, false], 2);
+    assert_eq!(out, vec![1.0, 0.5]);
+}
+
+#[test]
+fn downsample_all_full_and_all_empty() {
+    assert_eq!(downsample_pieces(&[true; 8], 4), vec![1.0; 4]);
+    assert_eq!(downsample_pieces(&[false; 8], 4), vec![0.0; 4]);
+}
+
+#[test]
+fn format_duration_secs_units() {
+    assert_eq!(format_duration_secs(0), "0s");
+    assert_eq!(format_duration_secs(45), "45s");
+    assert_eq!(format_duration_secs(75), "1m 15s");
+    assert_eq!(format_duration_secs(5 * 3600 + 30 * 60), "5h 30m");
+    assert_eq!(format_duration_secs(3 * 86_400 + 4 * 3600), "3d 4h");
+}
+
+#[test]
+fn tick_accumulates_time_active_and_downloads() {
+    let mut engine = engine_with(GeneralFake {
+        stats: TorrentStats {
+            size_bytes: 10_000,
+            downloaded_bytes: 1_000,
+            down_speed: 100,
+            up_speed: 50,
+            peers: 3,
+            seeds: 1,
+            peers_seen: 7,
+        },
+        ..Default::default()
+    });
+    engine
+        .add("aa".into(), "job".to_owned(), String::new())
+        .unwrap();
+    engine.tick();
+    engine.tick();
+    engine.tick();
+    let d = engine.details("aa").unwrap();
+    assert_eq!(d.active_secs, 3);
+    assert_eq!(d.seeded_secs, 0);
+    assert_eq!(d.downloaded_session, 300);
+    assert_eq!(d.downloaded_total, 300);
+    assert_eq!(d.seeds, 1);
+    assert_eq!(d.peers_seen, 7);
+    assert_eq!(d.completed_at, None);
+    assert_eq!(d.pieces, None);
+}
+
+#[test]
+fn tick_marks_done_and_seeds() {
+    let mut engine = engine_with(GeneralFake {
+        stats: TorrentStats {
+            size_bytes: 1000,
+            downloaded_bytes: 1000,
+            ..Default::default()
+        },
+        pieces: Some(PieceBitfield {
+            have: vec![true, true],
+            piece_length: 512,
+        }),
+    });
+    engine
+        .add("aa".into(), "job".to_owned(), String::new())
+        .unwrap();
+    engine.tick();
+    engine.tick();
+    let d = engine.details("aa").unwrap();
+    assert_eq!(d.job.state, pixeltorrent::engine::JobState::Done);
+    assert_eq!(d.active_secs, 2);
+    assert_eq!(d.seeded_secs, 2);
+    assert!(d.completed_at.is_some());
+    let pieces = d.pieces.expect("pieces");
+    assert_eq!(pieces.have, vec![true, true]);
+    assert_eq!(pieces.piece_length, 512);
+}
+
+#[test]
+fn time_active_survives_save_load() {
+    let dir = fresh_dir();
+    let mut engine = Engine::new(
+        GeneralFake {
+            stats: TorrentStats {
+                size_bytes: 10_000,
+                downloaded_bytes: 1_000,
+                down_speed: 100,
+                ..Default::default()
+            },
+            ..Default::default()
+        },
+        Store::open(dir.clone()).unwrap(),
+        EngineCaps {
+            per_torrent: 50,
+            total: 200,
+            max_active: 5,
+        },
+    );
+    engine
+        .add("aa".into(), "job".to_owned(), String::new())
+        .unwrap();
+    engine.tick();
+    engine.tick();
+    engine.save_all().unwrap();
+    let mut engine2 = Engine::new(
+        GeneralFake::default(),
+        Store::open(dir).unwrap(),
+        EngineCaps {
+            per_torrent: 50,
+            total: 200,
+            max_active: 5,
+        },
+    );
+    engine2.load_resumes().unwrap();
+    // Restored job has no backend handle, so tick cannot advance it; the
+    // persisted counters must still be there.
+    let d = engine2.details("aa").unwrap();
+    assert_eq!(d.active_secs, 2);
+    assert_eq!(d.downloaded_total, 200);
+}
