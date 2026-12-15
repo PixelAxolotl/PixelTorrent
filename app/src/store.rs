@@ -135,6 +135,48 @@ pub struct Settings {
     // Seed-to-ratio goal; 0 disables. Applied in the worker tick.
     #[serde(default)]
     pub share_ratio: f32,
+    // Alternative ("reduced") speed preset; 0 means unlimited.
+    #[serde(default)]
+    pub alt_down_cap_kbps: u32,
+    #[serde(default)]
+    pub alt_up_cap_kbps: u32,
+    // True when the reduced preset is the live one.
+    #[serde(default)]
+    pub speed_reduced: bool,
+    // Incoming connections. A fixed port (0 = random) needs a restart.
+    #[serde(default = "default_true")]
+    pub enable_incoming: bool,
+    #[serde(default)]
+    pub listen_port: u16,
+    #[serde(default)]
+    pub upnp: bool,
+    #[serde(default)]
+    pub ipv4_only: bool,
+    #[serde(default)]
+    pub utp_enabled: bool,
+    // Peer discovery. DHT/LSD need a restart; disabling trackers and the
+    // force interval apply to newly added torrents.
+    #[serde(default = "default_true")]
+    pub dht_enabled: bool,
+    #[serde(default = "default_true")]
+    pub lsd_enabled: bool,
+    #[serde(default)]
+    pub disable_trackers: bool,
+    // Forced tracker re-announce interval; 0 means the librqbit default.
+    #[serde(default)]
+    pub tracker_interval_secs: u64,
+    // Blocklist URL for the session; needs a restart.
+    #[serde(default)]
+    pub blocklist_url: String,
+    // Seeding time goal in minutes; 0 disables. `seed_remove` picks the
+    // action when a goal is met: pause (false) or remove (true, no delete).
+    #[serde(default)]
+    pub seed_time_mins: u64,
+    #[serde(default)]
+    pub seed_remove: bool,
+    // New adds start paused when true.
+    #[serde(default)]
+    pub start_paused: bool,
     // Tracker list refresh backoff: consecutive failures and the next time a
     // fetch may be attempted.
     #[serde(default)]
@@ -162,6 +204,22 @@ impl Default for Settings {
             down_cap_kbps: 0,
             up_cap_kbps: 0,
             share_ratio: 0.0,
+            alt_down_cap_kbps: 0,
+            alt_up_cap_kbps: 0,
+            speed_reduced: false,
+            enable_incoming: true,
+            listen_port: 0,
+            upnp: false,
+            ipv4_only: false,
+            utp_enabled: false,
+            dht_enabled: true,
+            lsd_enabled: true,
+            disable_trackers: false,
+            tracker_interval_secs: 0,
+            blocklist_url: String::new(),
+            seed_time_mins: 0,
+            seed_remove: false,
+            start_paused: false,
             trackers_failures: 0,
             trackers_retry_at: 0,
         }

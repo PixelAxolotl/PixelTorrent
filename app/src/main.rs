@@ -276,7 +276,7 @@ fn job_row(job: &Job, tags: &Tags) -> JobRow {
     }
 }
 
-fn summary_text(jobs: &[Job]) -> String {
+fn summary_text(jobs: &[Job], reduced: bool) -> String {
     let down: u64 = jobs
         .iter()
         .filter(|j| j.state == JobState::Active)
@@ -288,12 +288,17 @@ fn summary_text(jobs: &[Job]) -> String {
         .map(|j| j.up_speed)
         .sum();
     let active = jobs.iter().filter(|j| j.state == JobState::Active).count();
-    format!(
+    let base = format!(
         "↓ {} · ↑ {} · {} active",
         fmt_speed(down),
         fmt_speed(up),
         active
-    )
+    );
+    if reduced {
+        format!("🐢 Reduced · {base}")
+    } else {
+        base
+    }
 }
 
 fn jobs_model(jobs: &[Job], tags: &Tags) -> ModelRc<JobRow> {
@@ -308,14 +313,14 @@ fn view_snapshot(shared: &Arc<Shared>) -> ViewState {
 }
 
 /// Filter/sort `jobs` for the table and push every view-dependent property to
-/// the Slint window. Callers hold the engine lock; no store lock is needed.
-fn apply_view(window: &Main, jobs: &[Job], view: &ViewState, tags: &Tags) {
+/// the Slint window. Callers hold the engine lock; no store lock is held.
+fn apply_view(window: &Main, jobs: &[Job], view: &ViewState, tags: &Tags, reduced: bool) {
     let counts: StatusCounts = commands::status_counts(jobs);
     let status = StatusFilter::from_key(&view.prefs.status_filter);
     let sort = SortField::from_key(&view.prefs.sort_by);
     let filtered = commands::query_jobs(jobs, &view.filter, status, sort, view.prefs.sort_desc);
     window.set_jobs(jobs_model(&filtered, tags));
-    window.set_summary_text(summary_text(jobs).into());
+    window.set_summary_text(summary_text(jobs, reduced).into());
 
     window.set_count_all(counts.all as i32);
     window.set_count_active(counts.active as i32);
@@ -348,9 +353,15 @@ fn apply_view(window: &Main, jobs: &[Job], view: &ViewState, tags: &Tags) {
 /// Rebuild the torrent table from engine state and the current view snapshot.
 fn recompute_jobs(window: &Main, shared: &Arc<Shared>) {
     let view = view_snapshot(shared);
-    let engine = lock_engine(shared);
+    let jobs = lock_engine(shared).jobs();
+    // Lock order stays engine-then-store: the engine guard is released above
+    // before the store is touched.
+    let reduced = lock_store(shared)
+        .load_settings()
+        .map(|s| s.speed_reduced)
+        .unwrap_or(false);
     let tags = lock_tags(shared).clone();
-    apply_view(window, &engine.jobs(), &view, &tags);
+    apply_view(window, &jobs, &view, &tags, reduced);
 }
 
 /// Persist UI preferences after the view lock has been released.
@@ -1010,16 +1021,22 @@ fn open_add_window(shared: &Arc<Shared>) {
         None => return,
     };
     let store = lock_store(shared);
-    let (dir, save_in_folder) = store
+    let (dir, save_in_folder, start_paused) = store
         .load_settings()
-        .map(|s| (commands::resolve_save_dir(&s, None), s.ui.save_in_folder))
+        .map(|s| {
+            (
+                commands::resolve_save_dir(&s, None),
+                s.ui.save_in_folder,
+                s.start_paused,
+            )
+        })
         .unwrap_or_default();
     drop(store);
     let win = AddWindow::new().expect("add window failed");
     win.set_source_summary(summary.into());
     win.set_save_dir(dir.into());
     win.set_save_in_folder(save_in_folder);
-    win.set_paused(false);
+    win.set_paused(start_paused);
     win.set_files_visible(false);
     win.set_files_fetching(false);
     {
@@ -1629,7 +1646,11 @@ fn refresh(window: &Main, shared: &Arc<Shared>, engine: &Engine<PeerSession>, st
     let jobs = engine.jobs();
     let view = view_snapshot(shared);
     let tags = lock_tags(shared).clone();
-    apply_view(window, &jobs, &view, &tags);
+    let reduced = store
+        .load_settings()
+        .map(|s| s.speed_reduced)
+        .unwrap_or(false);
+    apply_view(window, &jobs, &view, &tags, reduced);
     let selected = window.get_selected_id();
     if !selected.is_empty() && !jobs.iter().any(|j| j.id == selected.as_str()) {
         clear_details(window);
@@ -1645,12 +1666,36 @@ fn refresh(window: &Main, shared: &Arc<Shared>, engine: &Engine<PeerSession>, st
             window.set_poll_secs(settings.poll_secs.to_string().into());
             window.set_down_cap(settings.down_cap_kbps.to_string().into());
             window.set_up_cap(settings.up_cap_kbps.to_string().into());
+            window.set_alt_down_cap(settings.alt_down_cap_kbps.to_string().into());
+            window.set_alt_up_cap(settings.alt_up_cap_kbps.to_string().into());
+            window.set_speed_reduced(settings.speed_reduced);
+            window.set_per_torrent_cap(settings.per_torrent_cap.to_string().into());
+            window.set_total_cap(settings.total_cap.to_string().into());
+            window.set_max_active(settings.max_active.to_string().into());
             window.set_share_ratio(settings.share_ratio.to_string().into());
+            window.set_seed_time(settings.seed_time_mins.to_string().into());
+            window.set_seed_remove(settings.seed_remove);
+            window.set_listen_enabled(settings.enable_incoming);
+            window.set_listen_port(settings.listen_port.to_string().into());
+            window.set_upnp_enabled(settings.upnp);
+            window.set_ipv4_only(settings.ipv4_only);
+            window.set_utp_enabled(settings.utp_enabled);
+            window.set_dht_enabled(settings.dht_enabled);
+            window.set_lsd_enabled(settings.lsd_enabled);
+            window.set_disable_trackers(settings.disable_trackers);
+            window.set_tracker_interval(settings.tracker_interval_secs.to_string().into());
+            window.set_blocklist_url(settings.blocklist_url.clone().into());
+            window.set_start_paused(settings.start_paused);
             window.set_tracker_url(settings.tracker_list_url.clone().into());
             window.set_save_in_folder_default(settings.ui.save_in_folder);
+            let mode = if settings.speed_reduced {
+                "Reduced"
+            } else {
+                "Normal"
+            };
             window.set_caps_text(
                 format!(
-                    "per-torrent {} · total {} · max active {}",
+                    "{mode} · per-torrent {} · total {} · max active {}",
                     settings.per_torrent_cap, settings.total_cap, settings.max_active
                 )
                 .into(),
@@ -1737,16 +1782,20 @@ fn main() {
             settings.save_path
         ));
     }
-    let backend = match PeerSession::new(settings.save_path.clone().into()) {
+    let backend = match PeerSession::new_with_settings(settings.save_path.clone().into(), &settings)
+    {
         Ok(b) => b,
         Err(e) => fatal(format!("cannot start torrent session: {e}")),
     };
     if let Ok(Some(raw)) = store.load_trackers() {
         backend.set_trackers(trackers::parse_tracker_list(&raw));
     }
-    backend.apply_caps(settings.down_cap_kbps, settings.up_cap_kbps);
     let mut engine = Engine::new(backend.clone(), store.clone(), EngineCaps::from(&settings));
-    engine.set_share_ratio(settings.share_ratio);
+    engine.set_seeding(
+        settings.share_ratio,
+        settings.seed_time_mins.saturating_mul(60),
+        settings.seed_remove,
+    );
     let resume_warnings = match engine.load_resumes() {
         Ok(warnings) => warnings,
         Err(e) => {
@@ -2367,35 +2416,153 @@ fn main() {
     {
         let weak = window.as_weak();
         let shared = shared.clone();
-        window.on_save_settings(
-            move |poll_secs,
-                  save_path,
-                  down_cap,
-                  up_cap,
-                  share_ratio,
-                  tracker_url,
-                  save_in_folder| {
-                let Some(w) = weak.upgrade() else { return };
-                let mut engine = lock_engine(&shared);
-                let store = lock_store(&shared);
-                let input = commands::SettingsInput {
-                    poll_secs: poll_secs.to_string(),
-                    save_path: save_path.to_string(),
-                    down_cap: down_cap.to_string(),
-                    up_cap: up_cap.to_string(),
-                    share_ratio: share_ratio.to_string(),
-                    tracker_url: tracker_url.to_string(),
-                    save_in_folder,
-                };
-                match commands::apply_settings(&mut engine, &store, &input) {
-                    Ok(_) => {
-                        w.set_status("".into());
-                        refresh(&w, &shared, &engine, &store);
-                    }
-                    Err(e) => w.set_status(e.message.into()),
+        window.on_save_settings(move || {
+            let Some(w) = weak.upgrade() else { return };
+            let mut engine = lock_engine(&shared);
+            let store = lock_store(&shared);
+            let input = commands::SettingsInput {
+                poll_secs: w.get_poll_secs().to_string(),
+                save_path: w.get_save_path().to_string(),
+                down_cap: w.get_down_cap().to_string(),
+                up_cap: w.get_up_cap().to_string(),
+                alt_down_cap: w.get_alt_down_cap().to_string(),
+                alt_up_cap: w.get_alt_up_cap().to_string(),
+                speed_reduced: w.get_speed_reduced(),
+                per_torrent_cap: w.get_per_torrent_cap().to_string(),
+                total_cap: w.get_total_cap().to_string(),
+                max_active: w.get_max_active().to_string(),
+                share_ratio: w.get_share_ratio().to_string(),
+                seed_time_mins: w.get_seed_time().to_string(),
+                seed_remove: w.get_seed_remove(),
+                listen_enabled: w.get_listen_enabled(),
+                listen_port: w.get_listen_port().to_string(),
+                upnp: w.get_upnp_enabled(),
+                ipv4_only: w.get_ipv4_only(),
+                utp_enabled: w.get_utp_enabled(),
+                dht_enabled: w.get_dht_enabled(),
+                lsd_enabled: w.get_lsd_enabled(),
+                disable_trackers: w.get_disable_trackers(),
+                tracker_interval_secs: w.get_tracker_interval().to_string(),
+                blocklist_url: w.get_blocklist_url().to_string(),
+                start_paused: w.get_start_paused(),
+                tracker_url: w.get_tracker_url().to_string(),
+                save_in_folder: w.get_save_in_folder_default(),
+            };
+            match commands::apply_settings(&mut engine, &store, &input) {
+                Ok(_) => {
+                    w.set_status("".into());
+                    refresh(&w, &shared, &engine, &store);
                 }
-            },
-        );
+                Err(e) => w.set_status(e.message.into()),
+            }
+        });
+    }
+
+    {
+        let weak = window.as_weak();
+        let shared = shared.clone();
+        window.on_toggle_speed_mode(move || {
+            let Some(w) = weak.upgrade() else { return };
+            // Store first, guard released before the engine lock is taken.
+            let settings = {
+                let store = lock_store(&shared);
+                commands::toggle_speed_mode(&store)
+            };
+            match settings {
+                Ok(settings) => {
+                    let (down, up) = commands::effective_caps(&settings);
+                    let engine = lock_engine(&shared);
+                    engine.backend().apply_caps(down, up);
+                    w.set_speed_reduced(settings.speed_reduced);
+                    let store = lock_store(&shared);
+                    refresh(&w, &shared, &engine, &store);
+                }
+                Err(e) => w.set_status(e.message.into()),
+            }
+        });
+    }
+
+    {
+        let weak = window.as_weak();
+        let shared = shared.clone();
+        window.on_set_speed_mode(move |reduced| {
+            let Some(w) = weak.upgrade() else { return };
+            let mut settings = {
+                let store = lock_store(&shared);
+                match store.load_settings() {
+                    Ok(s) => s,
+                    Err(e) => {
+                        w.set_status(e.to_string().into());
+                        return;
+                    }
+                }
+            };
+            if settings.speed_reduced == reduced {
+                return;
+            }
+            settings.speed_reduced = reduced;
+            let saved = {
+                let store = lock_store(&shared);
+                commands::save_settings(&store, &settings)
+            };
+            match saved {
+                Ok(()) => {
+                    let (down, up) = commands::effective_caps(&settings);
+                    let engine = lock_engine(&shared);
+                    engine.backend().apply_caps(down, up);
+                    w.set_speed_reduced(reduced);
+                    let store = lock_store(&shared);
+                    refresh(&w, &shared, &engine, &store);
+                }
+                Err(e) => w.set_status(e.message.into()),
+            }
+        });
+    }
+
+    {
+        let weak = window.as_weak();
+        let shared = shared.clone();
+        window.on_prepare_speed_menu(move || {
+            let Some(w) = weak.upgrade() else { return };
+            let store = lock_store(&shared);
+            match store.load_settings() {
+                Ok(s) => {
+                    w.set_preset_down(s.down_cap_kbps.to_string().into());
+                    w.set_preset_up(s.up_cap_kbps.to_string().into());
+                    w.set_preset_alt_down(s.alt_down_cap_kbps.to_string().into());
+                    w.set_preset_alt_up(s.alt_up_cap_kbps.to_string().into());
+                }
+                Err(e) => w.set_status(e.to_string().into()),
+            }
+        });
+    }
+
+    {
+        let weak = window.as_weak();
+        let shared = shared.clone();
+        window.on_save_speed_preset(move || {
+            let Some(w) = weak.upgrade() else { return };
+            let saved = {
+                let store = lock_store(&shared);
+                commands::save_speed_presets(
+                    &store,
+                    &w.get_preset_down(),
+                    &w.get_preset_up(),
+                    &w.get_preset_alt_down(),
+                    &w.get_preset_alt_up(),
+                )
+            };
+            match saved {
+                Ok(settings) => {
+                    let (down, up) = commands::effective_caps(&settings);
+                    let engine = lock_engine(&shared);
+                    engine.backend().apply_caps(down, up);
+                    let store = lock_store(&shared);
+                    refresh(&w, &shared, &engine, &store);
+                }
+                Err(e) => w.set_status(e.message.into()),
+            }
+        });
     }
 
     {
@@ -2565,7 +2732,11 @@ fn main() {
                     engine.tick();
                     let all_jobs = engine.jobs();
                     let view = view_snapshot(&shared);
-                    let summary = summary_text(&all_jobs);
+                    let reduced = lock_store(&shared)
+                        .load_settings()
+                        .map(|s| s.speed_reduced)
+                        .unwrap_or(false);
+                    let summary = summary_text(&all_jobs, reduced);
                     let counts = commands::status_counts(&all_jobs);
                     let filtered = commands::query_jobs(
                         &all_jobs,
