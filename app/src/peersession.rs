@@ -442,6 +442,10 @@ impl Backend for PeerSession {
         guard(&self.sources).get(infohash).map(encode_source)
     }
 
+    fn resolved_torrent_bytes(&self, infohash: &str) -> Option<Vec<u8>> {
+        guard(&self.resolved).get(infohash).cloned()
+    }
+
     fn file_list(&self, handle: &Self::Handle) -> Option<Vec<ListedFile>> {
         let handle = handle.as_ref()?;
         handle

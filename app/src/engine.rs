@@ -248,6 +248,10 @@ pub trait Backend {
     /// reuse existing files and hash-check them). Default ignores it so
     /// existing backends keep compiling; PeerSession honours it.
     fn set_import_overwrite(&mut self, _infohash: &str, _overwrite: bool) {}
+    /// Torrent metadata fetched for a magnet job but not yet admitted.
+    fn resolved_torrent_bytes(&self, _infohash: &str) -> Option<Vec<u8>> {
+        None
+    }
     fn current_only(&self, handle: &Self::Handle) -> Option<Vec<usize>>;
     fn set_only_files(&mut self, handle: &Self::Handle, only: &HashSet<usize>);
     fn current_priorities(&self, handle: &Self::Handle) -> Option<Vec<usize>>;
@@ -1004,46 +1008,53 @@ impl<B: Backend> Engine<B> {
                 })
                 .collect());
         }
-        let raw = self.backend.source_data(id).ok_or_else(|| {
-            EngineError::Backend(format!("cannot determine files for flat job: {id}"))
-        })?;
-        let source = crate::peersession::decode_source(&raw).map_err(EngineError::Backend)?;
-        match source {
-            crate::peersession::Source::TorrentBytes { bytes } => {
-                let listed = crate::peersession::list_files_from_bytes(&bytes)
-                    .map_err(EngineError::Backend)?;
-                let only = self.pending_only.get(id);
-                Ok(listed
-                    .into_iter()
-                    .map(|f| {
-                        let inc = only.map(|s| s.contains(&f.index)).unwrap_or(true);
-                        (f.path, inc)
-                    })
-                    .collect())
+        let mut bytes = match self.backend.source_data(id) {
+            Some(raw) => {
+                match crate::peersession::decode_source(&raw).map_err(EngineError::Backend)? {
+                    crate::peersession::Source::TorrentBytes { bytes } => Some(bytes),
+                    crate::peersession::Source::Magnet { .. } => None,
+                }
             }
-            crate::peersession::Source::Magnet { .. } => Err(EngineError::Backend(format!(
-                "cannot determine files for flat job without metadata: {id}"
-            ))),
+            None => None,
+        };
+        if bytes.is_none() {
+            bytes = self.backend.resolved_torrent_bytes(id);
         }
+        let bytes = bytes.ok_or_else(|| {
+            EngineError::Backend(format!(
+                "cannot determine files for flat job without metadata: {id}"
+            ))
+        })?;
+        let listed =
+            crate::peersession::list_files_from_bytes(&bytes).map_err(EngineError::Backend)?;
+        let only = self.pending_only.get(id);
+        Ok(listed
+            .into_iter()
+            .map(|f| {
+                let inc = only.map(|s| s.contains(&f.index)).unwrap_or(true);
+                (f.path, inc)
+            })
+            .collect())
     }
 
     fn flat_delete_candidates(&self, id: &str, base: &str) -> Result<Vec<String>, EngineError> {
         let entries = self.flat_entries(id)?;
         let mut claims: HashSet<std::path::PathBuf> = HashSet::new();
-        let save_path = if base.is_empty() {
-            String::new()
-        } else {
-            base.to_owned()
-        };
+        let global_save = self
+            .store
+            .load_settings()
+            .map(|s| s.save_path)
+            .unwrap_or_default();
         for (other_id, job) in &self.jobs {
             if other_id == id {
                 continue;
             }
-            let dir = if job.output_dir.is_empty() {
-                std::path::PathBuf::from(&save_path)
+            let other_out = if job.output_dir.is_empty() {
+                &global_save
             } else {
-                std::path::PathBuf::from(content_dir(&job.output_dir, &job.folder))
+                &job.output_dir
             };
+            let dir = std::path::PathBuf::from(content_dir(other_out, &job.folder));
             let files: Option<Vec<ListedFile>> = if let Some(handle) = job.handle.as_ref() {
                 self.backend.file_list(handle)
             } else {
@@ -1163,11 +1174,17 @@ impl<B: Backend> Engine<B> {
         for comp in std::path::Path::new(folder).components() {
             match comp {
                 std::path::Component::Normal(part) => rel.push(part),
-                _ => return Ok(()),
+                _ => {
+                    return Err(EngineError::Backend(format!(
+                        "refusing to delete unsafe folder: {folder}"
+                    )))
+                }
             }
         }
         if rel.as_os_str().is_empty() {
-            return Ok(());
+            return Err(EngineError::Backend(format!(
+                "refusing to delete unsafe folder: {folder}"
+            )));
         }
         let target = std::path::Path::new(save_path).join(&rel);
         if !target.exists() {
