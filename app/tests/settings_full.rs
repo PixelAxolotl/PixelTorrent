@@ -190,12 +190,40 @@ fn preset_toggle_chooses_correct_limits() {
     store.save_settings(&s).unwrap();
 
     assert_eq!(effective_caps(&s), (1000, 500));
-    let flipped = toggle_speed_mode(&store).unwrap();
+    let store = std::sync::Mutex::new(store);
+    let flipped = toggle_speed_mode(store.lock().unwrap()).unwrap();
     assert!(flipped.speed_reduced);
     assert_eq!(effective_caps(&flipped), (100, 50));
-    let back = toggle_speed_mode(&store).unwrap();
+    let back = toggle_speed_mode(store.lock().unwrap()).unwrap();
     assert!(!back.speed_reduced);
     assert_eq!(effective_caps(&back), (1000, 500));
+}
+
+#[test]
+fn toggle_speed_mode_ignores_legacy_out_of_range_field() {
+    let dir = fresh_dir();
+    // Legacy settings with an out-of-range field full validation rejects.
+    std::fs::write(
+        dir.join("settings.json"),
+        format!(
+            r#"{{"per_torrent_cap":9999,"total_cap":200,"max_active":5,"save_path":{},"poll_secs":300}}"#,
+            serde_json::to_string(&dir.to_string_lossy()).unwrap()
+        ),
+    )
+    .unwrap();
+    let store = std::sync::Mutex::new(Store::open(&dir).unwrap());
+    let flipped = toggle_speed_mode(store.lock().unwrap()).unwrap();
+    assert!(flipped.speed_reduced);
+    assert_eq!(
+        store
+            .lock()
+            .unwrap()
+            .load_settings()
+            .unwrap()
+            .per_torrent_cap,
+        9999
+    );
+    assert!(store.lock().unwrap().load_settings().unwrap().speed_reduced);
 }
 
 #[test]
@@ -399,4 +427,44 @@ fn seed_goal_remove_action_drops_finished_job() {
     engine.add("aa".into(), "a".into(), String::new()).unwrap();
     engine.tick();
     assert!(engine.jobs().is_empty());
+}
+
+#[test]
+fn done_at_survives_reload_and_second_done() {
+    let dir = fresh_dir();
+    let caps = EngineCaps {
+        per_torrent: 50,
+        total: 200,
+        max_active: 5,
+    };
+    let backend = || RecBackend {
+        size: 100,
+        downloaded: 100,
+        ..Default::default()
+    };
+    // Older resume already carrying a completion time.
+    let store = Store::open(&dir).unwrap();
+    std::fs::write(
+        dir.join("resumes").join("aa.json"),
+        br#"{"name":"a","backend":{"t":1},"uploaded_total":200,"added_at":1000,"done_at":12345}"#,
+    )
+    .unwrap();
+    let mut engine = Engine::new(backend(), store, caps);
+    engine.load_resumes().unwrap();
+    engine.tick(); // Queued -> Active -> Done again; must keep 12345.
+    assert_eq!(engine.jobs()[0].state, JobState::Done);
+    engine.save_all().unwrap();
+    let file: serde_json::Value =
+        serde_json::from_slice(&std::fs::read(dir.join("resumes").join("aa.json")).unwrap())
+            .unwrap();
+    assert_eq!(file["done_at"], 12345);
+
+    // A fresh job without a completion time still records one.
+    engine.add("bb".into(), "b".into(), String::new()).unwrap();
+    engine.tick();
+    engine.save_all().unwrap();
+    let file: serde_json::Value =
+        serde_json::from_slice(&std::fs::read(dir.join("resumes").join("bb.json")).unwrap())
+            .unwrap();
+    assert!(file["done_at"].as_u64().is_some_and(|t| t > 0));
 }

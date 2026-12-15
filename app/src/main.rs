@@ -3144,7 +3144,7 @@ fn main() {
             // Store first, guard released before the engine lock is taken.
             let settings = {
                 let store = lock_store(&shared);
-                commands::toggle_speed_mode(&store)
+                commands::toggle_speed_mode(store)
             };
             match settings {
                 Ok(settings) => {

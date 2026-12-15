@@ -339,6 +339,9 @@ struct ResumeFile {
     uploaded_total: u64,
     #[serde(default)]
     added_at: u64,
+    // When the job first reached Done; absent in older resume files.
+    #[serde(default)]
+    done_at: Option<u64>,
 }
 
 impl ResumeFile {
@@ -730,6 +733,7 @@ impl<B: Backend> Engine<B> {
             layout: Some(job.layout),
             uploaded_total: job.uploaded_total,
             added_at: job.added_at,
+            done_at: job.done_at,
             backend,
         };
         let bytes = serde_json::to_vec_pretty(&file)?;
@@ -1382,7 +1386,7 @@ impl<B: Backend> Engine<B> {
                     uploaded_total: file.uploaded_total,
                     last_uploaded: 0,
                     added_at: file.added_at,
-                    done_at: None,
+                    done_at: file.done_at,
                 },
             );
             if self.active_count() < self.caps.max_active as usize {
@@ -1449,7 +1453,11 @@ impl<B: Backend> Engine<B> {
                         && stats.downloaded_bytes >= stats.size_bytes
                     {
                         job.state = JobState::Done;
-                        job.done_at = Some(now);
+                        // First completion wins: pause/resume must not restart
+                        // the seed-time clock.
+                        if job.done_at.is_none() {
+                            job.done_at = Some(now);
+                        }
                     }
                     // Seeding goals: ratio, time since done, or both. One-way:
                     // disabling a goal never auto-resumes.

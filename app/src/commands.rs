@@ -8,6 +8,7 @@ use crate::store::{
 use serde::Serialize;
 use std::collections::HashSet;
 use std::path::{Component, Path, PathBuf};
+use std::sync::MutexGuard;
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize)]
 pub struct CmdError {
@@ -265,12 +266,14 @@ pub fn effective_caps(settings: &Settings) -> (u32, u32) {
     }
 }
 
-/// Flip the Normal/Reduced speed mode and persist it. Callers apply the
-/// returned caps to the backend.
-pub fn toggle_speed_mode(store: &Store) -> Result<Settings, CmdError> {
+/// Flip the Normal/Reduced speed mode and persist it. Takes the store guard
+/// so load-flip-save is atomic; persists directly without full settings
+/// validation so a legacy out-of-range field cannot block the pill toggle.
+/// Callers apply the returned caps to the backend.
+pub fn toggle_speed_mode(store: MutexGuard<'_, Store>) -> Result<Settings, CmdError> {
     let mut settings = store.load_settings().map_err(CmdError::from)?;
     settings.speed_reduced = !settings.speed_reduced;
-    save_settings(store, &settings)?;
+    store.save_settings(&settings).map_err(CmdError::from)?;
     Ok(settings)
 }
 
