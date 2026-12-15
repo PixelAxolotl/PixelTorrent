@@ -196,6 +196,7 @@ fn state_text(state: &JobState) -> &'static str {
     match state {
         JobState::Queued => "queued",
         JobState::Active => "active",
+        JobState::Checking => "checking",
         JobState::Paused => "paused",
         JobState::Done => "done",
         JobState::Error => "error",
@@ -319,6 +320,7 @@ fn apply_view(window: &Main, jobs: &[Job], view: &ViewState, tags: &Tags) {
 
     window.set_count_all(counts.all as i32);
     window.set_count_active(counts.active as i32);
+    window.set_count_checking(counts.checking as i32);
     window.set_count_queued(counts.queued as i32);
     window.set_count_paused(counts.paused as i32);
     window.set_count_done(counts.done as i32);

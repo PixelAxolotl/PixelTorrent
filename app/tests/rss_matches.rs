@@ -1,4 +1,4 @@
-use pixeltorrent::rss::{commit_feed, poll_feeds, Http};
+use pixeltorrent::rss::{commit_feed, fetch_error_message, poll_feeds, Http};
 use pixeltorrent::store::{Feed, Store};
 use std::collections::HashMap;
 use std::path::PathBuf;
@@ -562,4 +562,20 @@ fn fetch_all_then_commit_results_matches_poll_feeds() {
             .collect::<Vec<_>>()
     };
     assert_eq!(snapshot(&store_b), snapshot(&store_a));
+}
+
+#[test]
+fn forbidden_says_feed_refused_with_url() {
+    let url = "https://nyaa.si/?page=rss";
+    let msg = fetch_error_message(url, Some(403), "HTTP status client error (403 Forbidden)");
+    assert!(msg.contains("refused"), "{msg}");
+    assert!(msg.contains(url), "{msg}");
+}
+
+#[test]
+fn other_fetch_errors_pass_through() {
+    let msg = fetch_error_message("https://example.com/feed", Some(404), "not found");
+    assert_eq!(msg, "not found");
+    let msg = fetch_error_message("https://example.com/feed", None, "connection reset");
+    assert_eq!(msg, "connection reset");
 }

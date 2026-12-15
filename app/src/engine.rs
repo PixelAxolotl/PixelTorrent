@@ -57,6 +57,7 @@ impl From<serde_json::Error> for EngineError {
 pub enum JobState {
     Queued,
     Active,
+    Checking,
     Paused,
     Done,
     Error,
@@ -264,6 +265,11 @@ pub trait Backend {
     }
     fn file_progress(&self, handle: &Self::Handle) -> Vec<u64>;
     fn session_uploaded(&self, handle: &Self::Handle) -> u64;
+    /// True while the backend hash-checks existing data (librqbit's
+    /// initializing state): the job shows "Checking" with check progress.
+    fn is_checking(&self, _handle: &Self::Handle) -> bool {
+        false
+    }
     fn stats(&self, handle: &Self::Handle) -> TorrentStats;
     fn resume_data(&self, handle: &Self::Handle) -> Vec<u8>;
 }
@@ -1370,6 +1376,11 @@ impl<B: Backend> Engine<B> {
             .filter_map(|id| {
                 let job = self.jobs.get(id)?;
                 let live = matches!(job.state, JobState::Active | JobState::Done);
+                let checking = job.state == JobState::Active
+                    && job
+                        .handle
+                        .as_ref()
+                        .is_some_and(|h| self.backend.is_checking(h));
                 let stats = &job.stats;
                 let progress = if stats.size_bytes == 0 {
                     0.0
@@ -1382,6 +1393,11 @@ impl<B: Backend> Engine<B> {
                     } else {
                         None
                     };
+                let state = if checking {
+                    JobState::Checking
+                } else {
+                    job.state
+                };
                 let ratio = if stats.size_bytes > 0 {
                     job.uploaded_total as f32 / stats.size_bytes as f32
                 } else {
@@ -1396,7 +1412,7 @@ impl<B: Backend> Engine<B> {
                     up_speed: if live { stats.up_speed } else { 0 },
                     peers: if live { stats.peers } else { 0 },
                     eta_secs,
-                    state: job.state,
+                    state,
                     error: job.error.clone(),
                     uploaded_total: job.uploaded_total,
                     ratio,
