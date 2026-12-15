@@ -709,6 +709,28 @@ pub fn resolve_magnet_files<B: crate::engine::Backend>(
     engine.resolve_files(link).map_err(CmdError::from)
 }
 
+/// Parsed-title filters for a feed rule. Empty strings mean "any".
+#[derive(Debug, Clone, Default)]
+pub struct SmartRule {
+    pub min_quality: String,
+    pub source: String,
+    pub video_codec: String,
+    pub audio_codec: String,
+    pub version: String,
+    pub group: String,
+}
+
+fn validate_feed_url(url: &str) -> Result<(), CmdError> {
+    let rest = url
+        .strip_prefix("http://")
+        .or_else(|| url.strip_prefix("https://"));
+    let host_ok = rest.is_some_and(|r| !r.split(['/', '?', '#']).next().unwrap_or("").is_empty());
+    if !host_ok {
+        return Err(bad_url("feed url must be an http(s) url with a host"));
+    }
+    Ok(())
+}
+
 pub fn add_feed(
     store: &Store,
     url: &str,
@@ -718,18 +740,36 @@ pub fn add_feed(
     must_not: &str,
     rule_dir: &str,
 ) -> Result<String, CmdError> {
-    let rest = url
-        .strip_prefix("http://")
-        .or_else(|| url.strip_prefix("https://"));
-    let host_ok = rest.is_some_and(|r| !r.split(['/', '?', '#']).next().unwrap_or("").is_empty());
-    if !host_ok {
-        return Err(bad_url("feed url must be an http(s) url with a host"));
-    }
+    add_feed_with_rule(
+        store,
+        url,
+        filter,
+        episodes,
+        must,
+        must_not,
+        rule_dir,
+        &SmartRule::default(),
+    )
+}
+
+#[allow(clippy::too_many_arguments)]
+pub fn add_feed_with_rule(
+    store: &Store,
+    url: &str,
+    filter: &str,
+    episodes: &str,
+    must: &str,
+    must_not: &str,
+    rule_dir: &str,
+    rule: &SmartRule,
+) -> Result<String, CmdError> {
+    validate_feed_url(url)?;
     let mut feed = Feed::new(url, filter);
     feed.episodes = episodes.to_owned();
     feed.must = must.to_owned();
     feed.must_not = must_not.to_owned();
     feed.rule_dir = rule_dir.to_owned();
+    apply_smart_rule(&mut feed, rule);
     // New filter fields are validated by use, not by add: a bad episode
     // spec fails closed at poll time with a visible feed error.
     let id = feed.id.clone();
@@ -737,8 +777,57 @@ pub fn add_feed(
     Ok(id)
 }
 
+fn apply_smart_rule(feed: &mut Feed, rule: &SmartRule) {
+    feed.min_quality = rule.min_quality.trim().to_owned();
+    feed.source = rule.source.trim().to_owned();
+    feed.video_codec = rule.video_codec.trim().to_owned();
+    feed.audio_codec = rule.audio_codec.trim().to_owned();
+    feed.version = rule.version.trim().to_owned();
+    feed.group = rule.group.trim().to_owned();
+}
+
+#[allow(clippy::too_many_arguments)]
+pub fn update_feed(
+    store: &Store,
+    id: &str,
+    filter: &str,
+    episodes: &str,
+    must: &str,
+    must_not: &str,
+    rule_dir: &str,
+    rule: &SmartRule,
+) -> Result<(), CmdError> {
+    let feeds = store.load_feeds().map_err(CmdError::from)?;
+    let Some(mut feed) = feeds.into_iter().find(|f| f.id == id) else {
+        return Err(CmdError::new("not_found", "feed not found"));
+    };
+    feed.filter = filter.to_owned();
+    feed.episodes = episodes.to_owned();
+    feed.must = must.to_owned();
+    feed.must_not = must_not.to_owned();
+    feed.rule_dir = rule_dir.to_owned();
+    apply_smart_rule(&mut feed, rule);
+    store.add_feed(&feed).map_err(CmdError::from)
+}
+
 pub fn remove_feed(store: &Store, id: &str) -> Result<bool, CmdError> {
     store.remove_feed(id).map_err(CmdError::from)
+}
+
+/// Cached entries for one feed, newest first, optionally filtered by a
+/// case-insensitive title substring.
+pub fn feed_entries(
+    store: &Store,
+    feed_id: &str,
+    query: &str,
+) -> Result<Vec<CachedEntry>, CmdError> {
+    let needle = query.trim().to_lowercase();
+    let mut list = store.load_entry_cache(feed_id).map_err(CmdError::from)?;
+    if !needle.is_empty() {
+        list.retain(|e| e.title.to_lowercase().contains(&needle));
+    }
+    list.sort_by(|a, b| b.time.cmp(&a.time).then_with(|| a.title.cmp(&b.title)));
+    Ok(list)
 }
 
 pub fn search_entries(store: &Store, query: &str) -> Result<Vec<CachedEntry>, CmdError> {

@@ -16,9 +16,28 @@ struct JobRow {
     ratio-text: string,
 }
 
-struct FeedRow {
+struct FeedProviderRow {
     id: string,
+    title: string,
+    subtitle: string,
+    count: string,
+}
+
+struct FeedItemRow {
+    key: string,
+    title: string,
+    badges: string,
+    meta: string,
+}
+
+struct FeedBadgeRow {
     text: string,
+    kind: string,
+}
+
+struct FeedDetailRow {
+    label: string,
+    value: string,
 }
 
 struct SearchRow {
@@ -582,6 +601,76 @@ component SectionCard inherits Rectangle {
     }
 }
 
+component FeedBadge inherits Rectangle {
+    in property <string> text;
+    in property <string> kind: "other";
+
+    width: label.preferred-width + 16px;
+    height: 22px;
+    border-radius: 11px;
+    border-width: 1px;
+    border-color:
+        kind == "quality" || kind == "resolution" ? #1f6f4a :
+        kind == "video" || kind == "audio" ? #2b4a7a :
+        kind == "source" ? #6b4e1f :
+        kind == "version" ? #4c3a78 :
+        Theme.border;
+
+    background:
+        kind == "quality" || kind == "resolution" ? Theme.success-bg :
+        kind == "video" || kind == "audio" ? #172b4d :
+        kind == "source" ? Theme.warning-bg :
+        kind == "version" ? #2b1f4a :
+        Theme.surface;
+
+    label := Text {
+        x: 8px;
+        y: 0;
+        width: parent.width - 16px;
+        height: parent.height;
+        text: root.text;
+        font-size: 10px;
+        font-weight: 600;
+        color:
+            kind == "quality" || kind == "resolution" ? #86efac :
+            kind == "video" || kind == "audio" ? #93c5fd :
+            kind == "source" ? #fcd34d :
+            kind == "version" ? #d8b4fe :
+            Theme.text-muted;
+        horizontal-alignment: center;
+        vertical-alignment: center;
+        overflow: elide;
+    }
+}
+
+component ChoiceChips inherits Rectangle {
+    in property <[string]> options;
+    in property <string> value;
+    callback changed(string);
+
+    height: 28px;
+    background: transparent;
+
+    HorizontalLayout {
+        spacing: 4px;
+        alignment: start;
+        for opt in root.options: PtButton {
+            text: opt;
+            compact: true;
+            selected: opt == root.value;
+            clicked => { root.changed(opt); }
+        }
+    }
+}
+
+component FormLabel inherits Text {
+    width: 94px;
+    font-size: 11px;
+    color: Theme.text-muted;
+    vertical-alignment: center;
+    overflow: elide;
+}
+
 component FilePickerList inherits VerticalLayout {
     in property <[FileRow]> files;
     in property <bool> fetching: false;
@@ -865,23 +954,48 @@ export component FilesWindow inherits Window {
 
 export component Main inherits Window {
     title: "PixelTorrent";
-    preferred-width: 1000px;
-    preferred-height: 680px;
-    min-width: 760px;
-    min-height: 520px;
+    preferred-width: 1160px;
+    preferred-height: 720px;
+    min-width: 940px;
+    min-height: 560px;
     background: Theme.bg;
 
     in-out property <[JobRow]> jobs;
     in-out property <string> magnet-link;
     in-out property <string> status;
     in-out property <string> summary-text;
-    in-out property <[FeedRow]> feeds;
+    in-out property <[FeedProviderRow]> feed-providers;
+    in-out property <[FeedItemRow]> feed-items;
+    in-out property <string> selected-feed-id;
+    in-out property <string> selected-feed-entry;
+    in-out property <string> feed-current-title;
+    in-out property <string> feed-current-subtitle;
+    in-out property <string> feed-item-query;
+    in-out property <bool> feed-detail-has-item;
+    in-out property <string> feed-detail-title;
+    in-out property <string> feed-detail-link;
+    in-out property <string> feed-detail-meta;
+    in-out property <string> feed-detail-match;
+    in-out property <bool> feed-detail-matches;
+    in-out property <[FeedBadgeRow]> feed-detail-badges;
+    in-out property <[FeedBadgeRow]> feed-detail-badges-extra;
+    in-out property <[FeedDetailRow]> feed-detail-fields;
+    in-out property <bool> feed-form-open;
+    in-out property <string> feed-form-mode: "add";
+    in-out property <string> feed-form-id;
+    in-out property <string> feed-form-error;
     in-out property <string> feed-url;
     in-out property <string> feed-filter;
     in-out property <string> feed-episodes;
     in-out property <string> feed-must;
     in-out property <string> feed-must-not;
     in-out property <string> feed-rule-dir;
+    in-out property <string> feed-min-quality: "Any";
+    in-out property <string> feed-source: "Any";
+    in-out property <string> feed-video: "Any";
+    in-out property <string> feed-audio: "Any";
+    in-out property <string> feed-version: "Any";
+    in-out property <string> feed-group;
     in-out property <string> poll-secs;
     in-out property <string> save-path;
     in-out property <string> caps-text;
@@ -937,8 +1051,14 @@ export component Main inherits Window {
     callback remove-job-data(string);
     callback move-job-up(string);
     callback move-job-down(string);
-    callback add-feed(string, string, string, string, string, string);
+    callback save-feed(string, string, string, string, string, string, string, string, string, string, string, string, string);
     callback remove-feed(string);
+    callback new-feed();
+    callback edit-feed(string);
+    callback select-feed(string);
+    callback select-feed-entry(string);
+    callback filter-feed-entries(string);
+    callback refresh-feeds();
     callback save-settings(string, string, string, string, string, string);
     callback search(string);
     callback download-hit(string);
@@ -1011,7 +1131,7 @@ export component Main inherits Window {
                         }
                         NavTab {
                             label: "Feeds";
-                            badge: root.feeds.length > 0 ? "\{root.feeds.length}" : "";
+                            badge: root.feed-providers.length > 0 ? "\{root.feed-providers.length}" : "";
                             active: root.active-tab == 1;
                             y: (parent.height - self.height) / 2;
                             clicked => { root.active-tab = 1; }
@@ -1978,146 +2098,718 @@ export component Main inherits Window {
             }
 
             // TAB 1: FEEDS
-            if root.active-tab == 1: VerticalLayout {
-                padding: 16px;
-                spacing: 12px;
+            if root.active-tab == 1: Rectangle {
+                background: Theme.bg;
+                clip: true;
 
-                SectionCard {
-                    title: "ADD RSS FEED RULE";
+                VerticalLayout {
+                    spacing: 0px;
 
-                    HorizontalLayout {
-                        spacing: 10px;
-                        VerticalLayout {
-                            horizontal-stretch: 2;
-                            spacing: 4px;
-                            Text { text: "Feed URL"; font-size: 11px; color: Theme.text-muted; }
-                            PtInput {
-                                placeholder-text: "https://example.com/rss.xml";
-                                text <=> root.feed-url;
-                                horizontal-stretch: 1;
-                            }
-                        }
-                        VerticalLayout {
-                            horizontal-stretch: 1;
-                            spacing: 4px;
-                            Text { text: "Name filter"; font-size: 11px; color: Theme.text-muted; }
-                            PtInput {
-                                placeholder-text: "Title keywords…";
-                                text <=> root.feed-filter;
-                                horizontal-stretch: 1;
-                            }
-                        }
-                    }
+                    // Feed toolbar
+                    Rectangle {
+                        height: 52px;
+                        background: Theme.surface;
 
-                    HorizontalLayout {
-                        spacing: 10px;
-                        VerticalLayout {
-                            horizontal-stretch: 1;
-                            spacing: 4px;
-                            Text { text: "Episodes"; font-size: 11px; color: Theme.text-muted; }
-                            PtInput {
-                                placeholder-text: "S01E02, E02-E08, S01";
-                                text <=> root.feed-episodes;
-                                horizontal-stretch: 1;
-                            }
-                        }
-                        VerticalLayout {
-                            horizontal-stretch: 1;
-                            spacing: 4px;
-                            Text { text: "Must contain"; font-size: 11px; color: Theme.text-muted; }
-                            PtInput {
-                                placeholder-text: "1080p, WEB-DL";
-                                text <=> root.feed-must;
-                                horizontal-stretch: 1;
-                            }
-                        }
-                        VerticalLayout {
-                            horizontal-stretch: 1;
-                            spacing: 4px;
-                            Text { text: "Must not contain"; font-size: 11px; color: Theme.text-muted; }
-                            PtInput {
-                                placeholder-text: "CAM, TS";
-                                text <=> root.feed-must-not;
-                                horizontal-stretch: 1;
-                            }
-                        }
-                    }
+                        HorizontalLayout {
+                            padding-left: 14px;
+                            padding-right: 14px;
+                            spacing: 8px;
+                            alignment: start;
 
-                    HorizontalLayout {
-                        spacing: 10px;
-                        alignment: end;
-                        VerticalLayout {
-                            horizontal-stretch: 1;
-                            spacing: 4px;
-                            Text { text: "Rule save directory (optional)"; font-size: 11px; color: Theme.text-muted; }
-                            PtInput {
-                                placeholder-text: "Override default download folder…";
-                                text <=> root.feed-rule-dir;
-                                horizontal-stretch: 1;
-                            }
-                        }
-                        VerticalLayout {
-                            alignment: end;
                             PtButton {
-                                text: "Add feed";
+                                text: "New subscription";
                                 variant: "primary";
                                 compact: true;
-                                clicked => {
-                                    root.add-feed(
-                                        root.feed-url,
-                                        root.feed-filter,
-                                        root.feed-episodes,
-                                        root.feed-must,
-                                        root.feed-must-not,
-                                        root.feed-rule-dir
-                                    );
+                                y: (parent.height - self.height) / 2;
+                                clicked => { root.new-feed(); }
+                            }
+                            PtButton {
+                                text: "Update all";
+                                compact: true;
+                                y: (parent.height - self.height) / 2;
+                                clicked => { root.refresh-feeds(); }
+                            }
+                            Text {
+                                text: "New matches auto-download.";
+                                font-size: 11px;
+                                color: Theme.text-dim;
+                                vertical-alignment: center;
+                                horizontal-stretch: 1;
+                            }
+                            PtInput {
+                                width: 270px;
+                                placeholder-text: "Filter items in selected feed...";
+                                text <=> root.feed-item-query;
+                                y: (parent.height - self.height) / 2;
+                                edited(text) => { root.filter-feed-entries(text); }
+                                accepted(text) => { root.filter-feed-entries(text); }
+                            }
+                        }
+
+                        Rectangle {
+                            y: parent.height - 1px;
+                            height: 1px;
+                            width: parent.width;
+                            background: Theme.border;
+                        }
+                    }
+
+                    HorizontalLayout {
+                        padding: 12px;
+                        spacing: 12px;
+                        vertical-stretch: 1;
+
+                        // LEFT: feed providers
+                        Rectangle {
+                            width: 224px;
+                            background: Theme.surface-alt;
+                            border-width: 1px;
+                            border-color: Theme.border;
+                            border-radius: Theme.radius-lg;
+                            clip: true;
+
+                            VerticalLayout {
+                                spacing: 0px;
+
+                                Rectangle {
+                                    height: 44px;
+                                    background: Theme.surface;
+
+                                    HorizontalLayout {
+                                        padding-left: 12px;
+                                        padding-right: 8px;
+                                        spacing: 4px;
+
+                                        Text {
+                                            text: "FEEDS";
+                                            font-size: 11px;
+                                            font-weight: 600;
+                                            color: Theme.text-muted;
+                                            vertical-alignment: center;
+                                            horizontal-stretch: 1;
+                                        }
+                                        PtButton {
+                                            text: "Edit";
+                                            compact: true;
+                                            enabled: root.selected-feed-id != "";
+                                            clicked => { root.edit-feed(root.selected-feed-id); }
+                                        }
+                                        PtButton {
+                                            text: "Remove";
+                                            compact: true;
+                                            variant: "danger";
+                                            enabled: root.selected-feed-id != "";
+                                            clicked => { root.remove-feed(root.selected-feed-id); }
+                                        }
+                                    }
+                                }
+
+                                if root.feed-providers.length == 0: EmptyState {
+                                    vertical-stretch: 1;
+                                    title: "No feeds yet";
+                                    subtitle: "Use New subscription to add an RSS feed and its auto-download rule.";
+                                }
+
+                                if root.feed-providers.length > 0: ListView {
+                                    for provider in root.feed-providers: Rectangle {
+                                        height: 60px;
+                                        background: provider.id == root.selected-feed-id ? Theme.surface-selected : transparent;
+
+                                        TouchArea {
+                                            mouse-cursor: pointer;
+                                            clicked => { root.select-feed(provider.id); }
+                                        }
+
+                                        HorizontalLayout {
+                                            padding-left: 12px;
+                                            padding-right: 10px;
+                                            spacing: 8px;
+
+                                            VerticalLayout {
+                                                horizontal-stretch: 1;
+                                                alignment: center;
+                                                spacing: 2px;
+                                                Text {
+                                                    text: provider.title;
+                                                    font-size: 12px;
+                                                    font-weight: 600;
+                                                    color: provider.id == root.selected-feed-id ? #93c5fd : Theme.text;
+                                                    overflow: elide;
+                                                }
+                                                Text {
+                                                    text: provider.subtitle;
+                                                    font-size: 10px;
+                                                    color: Theme.text-dim;
+                                                    overflow: elide;
+                                                }
+                                            }
+                                            Text {
+                                                text: provider.count;
+                                                font-size: 11px;
+                                                color: Theme.text-muted;
+                                                vertical-alignment: center;
+                                            }
+                                        }
+
+                                        Rectangle {
+                                            y: parent.height - 1px;
+                                            height: 1px;
+                                            width: parent.width;
+                                            background: Theme.border-subtle;
+                                        }
+                                    }
+                                }
+                            }
+                        }
+
+                        // MIDDLE: cached releases for selected provider
+                        Rectangle {
+                            horizontal-stretch: 1;
+                            background: Theme.surface-alt;
+                            border-width: 1px;
+                            border-color: Theme.border;
+                            border-radius: Theme.radius-lg;
+                            clip: true;
+
+                            VerticalLayout {
+                                spacing: 0px;
+
+                                Rectangle {
+                                    height: 48px;
+                                    background: Theme.surface;
+
+                                    HorizontalLayout {
+                                        padding-left: 14px;
+                                        padding-right: 12px;
+                                        spacing: 8px;
+
+                                        VerticalLayout {
+                                            horizontal-stretch: 1;
+                                            alignment: center;
+                                            spacing: 2px;
+                                            Text {
+                                                text: root.feed-current-title == "" ? "Releases" : root.feed-current-title;
+                                                font-size: 13px;
+                                                font-weight: 600;
+                                                color: Theme.text;
+                                                overflow: elide;
+                                            }
+                                            Text {
+                                                text: root.feed-current-subtitle;
+                                                font-size: 10px;
+                                                color: Theme.text-dim;
+                                                overflow: elide;
+                                            }
+                                        }
+                                        Text {
+                                            text: root.feed-items.length == 0 ? "" : "\{root.feed-items.length} cached";
+                                            font-size: 10px;
+                                            color: Theme.text-muted;
+                                            vertical-alignment: center;
+                                        }
+                                    }
+
+                                    Rectangle {
+                                        y: parent.height - 1px;
+                                        height: 1px;
+                                        width: parent.width;
+                                        background: Theme.border-subtle;
+                                    }
+                                }
+
+                                if root.feed-providers.length == 0: EmptyState {
+                                    vertical-stretch: 1;
+                                    title: "No releases to show";
+                                    subtitle: "Add a feed provider on the left. The next poll caches its entries here.";
+                                }
+
+                                if root.feed-providers.length > 0 && root.selected-feed-id == "": EmptyState {
+                                    vertical-stretch: 1;
+                                    title: "Choose a feed provider";
+                                    subtitle: "Pick a provider on the left to browse parsed releases.";
+                                }
+
+                                if root.selected-feed-id != "" && root.feed-items.length == 0: EmptyState {
+                                    vertical-stretch: 1;
+                                    title: "No cached items match";
+                                    subtitle: "Click Update all to fetch this feed, or clear the item filter.";
+                                }
+
+                                if root.selected-feed-id != "" && root.feed-items.length > 0: ListView {
+                                    for item in root.feed-items: Rectangle {
+                                        height: 64px;
+                                        background: item.key == root.selected-feed-entry ? Theme.surface-selected : transparent;
+
+                                        TouchArea {
+                                            mouse-cursor: pointer;
+                                            clicked => { root.select-feed-entry(item.key); }
+                                        }
+
+                                        VerticalLayout {
+                                            padding-left: 14px;
+                                            padding-right: 12px;
+                                            padding-top: 8px;
+                                            spacing: 4px;
+
+                                            Text {
+                                                text: item.title;
+                                                font-size: 12px;
+                                                color: item.key == root.selected-feed-entry ? #e0edff : Theme.text;
+                                                overflow: elide;
+                                            }
+                                            HorizontalLayout {
+                                                spacing: 8px;
+                                                Text {
+                                                    text: item.badges;
+                                                    font-size: 11px;
+                                                    font-weight: 600;
+                                                    color: #93c5fd;
+                                                    horizontal-stretch: 1;
+                                                    overflow: elide;
+                                                }
+                                                Text {
+                                                    text: item.meta;
+                                                    font-size: 10px;
+                                                    color: Theme.text-dim;
+                                                }
+                                            }
+                                        }
+
+                                        Rectangle {
+                                            y: parent.height - 1px;
+                                            height: 1px;
+                                            width: parent.width;
+                                            background: Theme.border-subtle;
+                                        }
+                                    }
+                                }
+                            }
+                        }
+
+                        // RIGHT: selected release details and rule match
+                        Rectangle {
+                            width: 318px;
+                            background: Theme.surface-alt;
+                            border-width: 1px;
+                            border-color: Theme.border;
+                            border-radius: Theme.radius-lg;
+                            clip: true;
+
+                            VerticalLayout {
+                                spacing: 0px;
+
+                                Rectangle {
+                                    height: 48px;
+                                    background: Theme.surface;
+
+                                    HorizontalLayout {
+                                        padding-left: 14px;
+                                        padding-right: 12px;
+                                        Text {
+                                            text: "ITEM DETAILS";
+                                            font-size: 11px;
+                                            font-weight: 600;
+                                            color: Theme.text-muted;
+                                            vertical-alignment: center;
+                                        }
+                                    }
+
+                                    Rectangle {
+                                        y: parent.height - 1px;
+                                        height: 1px;
+                                        width: parent.width;
+                                        background: Theme.border-subtle;
+                                    }
+                                }
+
+                                if !root.feed-detail-has-item: EmptyState {
+                                    vertical-stretch: 1;
+                                    title: "Select a release";
+                                    subtitle: "Parsed tags, metadata and the auto-download rule match show up here.";
+                                }
+
+                                if root.feed-detail-has-item: ScrollView {
+                                    vertical-stretch: 1;
+
+                                    VerticalLayout {
+                                        padding: 14px;
+                                        spacing: 10px;
+
+                                        Text {
+                                            text: root.feed-detail-title;
+                                            font-size: 13px;
+                                            font-weight: 600;
+                                            color: Theme.text;
+                                            wrap: word-wrap;
+                                        }
+
+                                        HorizontalLayout {
+                                            spacing: 4px;
+                                            for badge in root.feed-detail-badges: FeedBadge {
+                                                text: badge.text;
+                                                kind: badge.kind;
+                                            }
+                                        }
+                                        if root.feed-detail-badges-extra.length > 0: HorizontalLayout {
+                                            spacing: 4px;
+                                            for badge in root.feed-detail-badges-extra: FeedBadge {
+                                                text: badge.text;
+                                                kind: badge.kind;
+                                            }
+                                        }
+
+                                        Rectangle {
+                                            height: 34px;
+                                            border-radius: Theme.radius;
+                                            border-width: 1px;
+                                            border-color: root.feed-detail-matches ? #1f6f4a : #6b4e1f;
+                                            background: root.feed-detail-matches ? Theme.success-bg : Theme.warning-bg;
+                                            HorizontalLayout {
+                                                padding-left: 10px;
+                                                padding-right: 10px;
+                                                Text {
+                                                    text: root.feed-detail-match;
+                                                    font-size: 11px;
+                                                    font-weight: 600;
+                                                    color: root.feed-detail-matches ? #86efac : #fcd34d;
+                                                    vertical-alignment: center;
+                                                    overflow: elide;
+                                                }
+                                            }
+                                        }
+
+                                        for row in root.feed-detail-fields: HorizontalLayout {
+                                            spacing: 8px;
+                                            Text {
+                                                width: 82px;
+                                                text: row.label;
+                                                font-size: 11px;
+                                                color: Theme.text-muted;
+                                            }
+                                            Text {
+                                                horizontal-stretch: 1;
+                                                text: row.value;
+                                                font-size: 11px;
+                                                color: Theme.text;
+                                                wrap: word-wrap;
+                                            }
+                                        }
+
+                                        Text {
+                                            text: "SOURCE LINK";
+                                            font-size: 10px;
+                                            font-weight: 600;
+                                            color: Theme.text-muted;
+                                        }
+                                        Rectangle {
+                                            height: 30px;
+                                            background: Theme.input-bg;
+                                            border-width: 1px;
+                                            border-color: Theme.border-subtle;
+                                            border-radius: Theme.radius;
+                                            Text {
+                                                x: 8px;
+                                                width: parent.width - 16px;
+                                                height: parent.height;
+                                                text: root.feed-detail-link;
+                                                font-size: 10px;
+                                                color: Theme.text-muted;
+                                                vertical-alignment: center;
+                                                overflow: elide;
+                                            }
+                                        }
+
+                                    }
+                                }
+
+                                if root.feed-detail-has-item: Rectangle {
+                                    height: 52px;
+                                    background: Theme.surface;
+
+                                    Rectangle {
+                                        y: 0;
+                                        height: 1px;
+                                        width: parent.width;
+                                        background: Theme.border-subtle;
+                                    }
+
+                                    HorizontalLayout {
+                                        padding-left: 14px;
+                                        padding-right: 14px;
+                                        padding-top: 10px;
+                                        padding-bottom: 10px;
+                                        PtButton {
+                                            text: "Download this release";
+                                            variant: "primary";
+                                            horizontal-stretch: 1;
+                                            enabled: root.feed-detail-link != "";
+                                            clicked => { root.download-hit(root.feed-detail-link); }
+                                        }
+                                    }
                                 }
                             }
                         }
                     }
                 }
 
-                Rectangle {
-                    vertical-stretch: 1;
-                    background: Theme.surface-alt;
-                    border-width: 1px;
-                    border-color: Theme.border;
-                    border-radius: Theme.radius-lg;
-                    clip: true;
+                // Add / edit subscription modal
+                if root.feed-form-open: Rectangle {
+                    x: 0;
+                    y: 0;
+                    width: parent.width;
+                    height: parent.height;
+                    background: #b8000000;
 
-                    if root.feeds.length == 0: EmptyState {
-                        title: "No RSS feeds configured";
-                        subtitle: "Add a feed URL and matching rule above to auto-download matching torrents.";
-                    }
+                    TouchArea { clicked => {} }
 
-                    if root.feeds.length > 0: ListView {
-                        for feed in root.feeds: Rectangle {
-                            height: 44px;
-                            HorizontalLayout {
-                                padding-left: 14px;
-                                padding-right: 12px;
-                                spacing: 10px;
-                                Text {
-                                    text: feed.text;
-                                    font-size: 12px;
-                                    color: Theme.text;
-                                    horizontal-stretch: 1;
-                                    vertical-alignment: center;
-                                    overflow: elide;
-                                }
-                                PtButton {
-                                    text: "Remove";
-                                    compact: true;
-                                    variant: "danger";
-                                    y: (parent.height - self.height) / 2;
-                                    clicked => { root.remove-feed(feed.id); }
+                    Rectangle {
+                        x: (parent.width - self.width) / 2;
+                        y: (parent.height - self.height) / 2;
+                        width: parent.width - 56px;
+                        height: parent.height - 32px;
+                        background: Theme.surface;
+                        border-width: 1px;
+                        border-color: Theme.border;
+                        border-radius: Theme.radius-lg;
+                        clip: true;
+
+                        VerticalLayout {
+                            spacing: 0px;
+
+                            Rectangle {
+                                height: 50px;
+                                background: Theme.surface-alt;
+
+                                HorizontalLayout {
+                                    padding-left: 16px;
+                                    padding-right: 10px;
+                                    spacing: 8px;
+
+                                    Text {
+                                        text: root.feed-form-mode == "add" ? "New RSS subscription" : "Edit RSS subscription";
+                                        font-size: 14px;
+                                        font-weight: 600;
+                                        color: Theme.text;
+                                        vertical-alignment: center;
+                                        horizontal-stretch: 1;
+                                    }
+                                    PtButton {
+                                        text: "Close";
+                                        compact: true;
+                                        clicked => {
+                                            root.feed-form-open = false;
+                                            root.feed-form-error = "";
+                                        }
+                                    }
                                 }
                             }
+
+                            ScrollView {
+                                vertical-stretch: 1;
+
+                                VerticalLayout {
+                                    padding-left: 18px;
+                                    padding-right: 18px;
+                                    padding-top: 14px;
+                                    padding-bottom: 14px;
+                                    spacing: 10px;
+
+                                    HorizontalLayout {
+                                        spacing: 10px;
+                                        VerticalLayout {
+                                            horizontal-stretch: 2;
+                                            spacing: 4px;
+                                            Text { text: "Feed URL"; font-size: 11px; color: Theme.text-muted; }
+                                            PtInput {
+                                                placeholder-text: "https://example.com/rss.xml";
+                                                text <=> root.feed-url;
+                                                enabled: root.feed-form-mode == "add";
+                                                horizontal-stretch: 1;
+                                            }
+                                        }
+                                        VerticalLayout {
+                                            horizontal-stretch: 1;
+                                            spacing: 4px;
+                                            Text { text: "Name filter"; font-size: 11px; color: Theme.text-muted; }
+                                            PtInput {
+                                                placeholder-text: "Show name substring";
+                                                text <=> root.feed-filter;
+                                                horizontal-stretch: 1;
+                                            }
+                                        }
+                                    }
+
+                                    HorizontalLayout {
+                                        spacing: 10px;
+                                        VerticalLayout {
+                                            horizontal-stretch: 1;
+                                            spacing: 4px;
+                                            Text { text: "Episodes"; font-size: 11px; color: Theme.text-muted; }
+                                            PtInput {
+                                                placeholder-text: "S01E02, S01E02-E08, S01, E02";
+                                                text <=> root.feed-episodes;
+                                                horizontal-stretch: 1;
+                                            }
+                                        }
+                                        VerticalLayout {
+                                            horizontal-stretch: 1;
+                                            spacing: 4px;
+                                            Text { text: "Rule save directory (optional)"; font-size: 11px; color: Theme.text-muted; }
+                                            PtInput {
+                                                placeholder-text: "Override default download folder";
+                                                text <=> root.feed-rule-dir;
+                                                horizontal-stretch: 1;
+                                            }
+                                        }
+                                    }
+
+                                    Rectangle { height: 1px; background: Theme.border-subtle; }
+
+                                    Text {
+                                        text: "SMART RELEASE MATCHING";
+                                        font-size: 11px;
+                                        font-weight: 600;
+                                        color: Theme.text-muted;
+                                    }
+                                    Text {
+                                        text: "Read from parsed release tags. New matching items download automatically; Any skips a field.";
+                                        font-size: 11px;
+                                        color: Theme.text-dim;
+                                        wrap: word-wrap;
+                                    }
+
+                                    HorizontalLayout {
+                                        spacing: 8px;
+                                        FormLabel { text: "Min quality"; }
+                                        ChoiceChips {
+                                            options: ["Any", "SD", "HD", "UHD"];
+                                            value: root.feed-min-quality;
+                                            changed(v) => { root.feed-min-quality = v; }
+                                        }
+                                    }
+
+                                    HorizontalLayout {
+                                        spacing: 8px;
+                                        FormLabel { text: "Source"; }
+                                        ChoiceChips {
+                                            options: ["Any", "WEB-DL", "WEBRip", "BluRay", "HDTV", "DVDRip"];
+                                            value: root.feed-source;
+                                            changed(v) => { root.feed-source = v; }
+                                        }
+                                    }
+
+                                    HorizontalLayout {
+                                        spacing: 8px;
+                                        FormLabel { text: "Video codec"; }
+                                        ChoiceChips {
+                                            options: ["Any", "HEVC", "H.264", "AV1"];
+                                            value: root.feed-video;
+                                            changed(v) => { root.feed-video = v; }
+                                        }
+                                    }
+
+                                    HorizontalLayout {
+                                        spacing: 8px;
+                                        FormLabel { text: "Audio codec"; }
+                                        ChoiceChips {
+                                            options: ["Any", "AAC", "FLAC", "EAC3", "AC3", "DTS", "Opus"];
+                                            value: root.feed-audio;
+                                            changed(v) => { root.feed-audio = v; }
+                                        }
+                                    }
+
+                                    HorizontalLayout {
+                                        spacing: 8px;
+                                        FormLabel { text: "Version"; }
+                                        ChoiceChips {
+                                            options: ["Any", "OV", "DUB", "DUAL", "MULTI"];
+                                            value: root.feed-version;
+                                            changed(v) => { root.feed-version = v; }
+                                        }
+                                    }
+
+                                    HorizontalLayout {
+                                        spacing: 10px;
+                                        VerticalLayout {
+                                            horizontal-stretch: 1;
+                                            spacing: 4px;
+                                            Text { text: "Release group (optional)"; font-size: 11px; color: Theme.text-muted; }
+                                            PtInput {
+                                                placeholder-text: "Erai-raws, SubsPlease...";
+                                                text <=> root.feed-group;
+                                                horizontal-stretch: 1;
+                                            }
+                                        }
+                                        VerticalLayout {
+                                            horizontal-stretch: 1;
+                                            spacing: 4px;
+                                            Text { text: "Must contain (optional)"; font-size: 11px; color: Theme.text-muted; }
+                                            PtInput {
+                                                placeholder-text: "Exact substring";
+                                                text <=> root.feed-must;
+                                                horizontal-stretch: 1;
+                                            }
+                                        }
+                                        VerticalLayout {
+                                            horizontal-stretch: 1;
+                                            spacing: 4px;
+                                            Text { text: "Must not contain (optional)"; font-size: 11px; color: Theme.text-muted; }
+                                            PtInput {
+                                                placeholder-text: "CAM, TS";
+                                                text <=> root.feed-must-not;
+                                                horizontal-stretch: 1;
+                                            }
+                                        }
+                                    }
+
+                                    if root.feed-form-error != "": Text {
+                                        text: root.feed-form-error;
+                                        font-size: 11px;
+                                        color: Theme.danger;
+                                        wrap: word-wrap;
+                                    }
+                                }
+                            }
+
                             Rectangle {
-                                y: parent.height - 1px;
-                                height: 1px;
-                                width: parent.width;
-                                background: Theme.border-subtle;
+                                height: 50px;
+                                background: Theme.surface-alt;
+
+                                HorizontalLayout {
+                                    padding-left: 16px;
+                                    padding-right: 16px;
+                                    spacing: 8px;
+                                    alignment: end;
+
+                                    PtButton {
+                                        text: "Cancel";
+                                        clicked => {
+                                            root.feed-form-open = false;
+                                            root.feed-form-error = "";
+                                        }
+                                    }
+                                    PtButton {
+                                        text: root.feed-form-mode == "add" ? "Add subscription" : "Save rule";
+                                        variant: "primary";
+                                        clicked => {
+                                            root.save-feed(
+                                                root.feed-form-id,
+                                                root.feed-url,
+                                                root.feed-filter,
+                                                root.feed-episodes,
+                                                root.feed-must,
+                                                root.feed-must-not,
+                                                root.feed-rule-dir,
+                                                root.feed-min-quality,
+                                                root.feed-source,
+                                                root.feed-video,
+                                                root.feed-audio,
+                                                root.feed-version,
+                                                root.feed-group
+                                            );
+                                        }
+                                    }
+                                }
                             }
                         }
                     }
