@@ -1166,28 +1166,15 @@ fn date_short(ts: u64) -> String {
     format!("{y:04}-{m:02}-{d:02}")
 }
 
-fn episode_label(parsed: &release::ParsedRelease) -> Option<String> {
-    if parsed.episodes.is_empty() {
-        if let Some(season) = parsed.season {
-            return Some(if parsed.batch {
-                format!("S{season:02} batch")
-            } else {
-                format!("S{season:02}")
-            });
-        }
-        return None;
-    }
-    let mut eps = parsed.episodes.clone();
-    eps.sort_unstable();
-    let list = eps
-        .iter()
-        .map(|e| format!("E{e:02}"))
+/// Plain-language badge line for a release title, shared by the feed list
+/// and the search hits. Service is detail-only.
+fn badge_line(title: &str) -> String {
+    release::badges(&release::parse(title))
+        .into_iter()
+        .filter(|(_, kind)| *kind != "service")
+        .map(|(text, _)| text)
         .collect::<Vec<_>>()
-        .join(", ");
-    match parsed.season {
-        Some(s) => Some(format!("S{s:02} {list}")),
-        None => Some(list),
-    }
+        .join(" · ")
 }
 
 fn clear_feed_detail(window: &Main) {
@@ -1235,8 +1222,9 @@ fn set_feed_detail(window: &Main, feed: &Feed, entry: &CachedEntry) {
         let badge = FeedBadgeRow {
             text: text.into(),
             kind: kind.into(),
+            tip: release::badge_tip(kind).into(),
         };
-        if kind == "quality" || kind == "resolution" {
+        if kind == "quality" || kind == "resolution" || kind == "episode" {
             badges.push(badge);
         } else {
             badges_extra.push(badge);
@@ -1252,6 +1240,9 @@ fn set_feed_detail(window: &Main, feed: &Feed, entry: &CachedEntry) {
             value: value.into(),
         });
     };
+    if let Some(t) = &parsed.title {
+        push("Title", t.clone());
+    }
     let quality = match (parsed.quality, parsed.resolution.as_deref()) {
         (Some(q), Some(res)) => Some(format!("{} ({res})", q.as_str())),
         (Some(q), None) => Some(q.as_str().to_owned()),
@@ -1276,6 +1267,12 @@ fn set_feed_detail(window: &Main, feed: &Feed, entry: &CachedEntry) {
     } else if let Some(ch) = &parsed.audio_channels {
         push("Audio", format!("{ch} channels"));
     }
+    if let Some(h) = &parsed.hdr {
+        push("HDR", h.clone());
+    }
+    if let Some(s) = &parsed.subs {
+        push("Subs", s.clone());
+    }
     if let Some(v) = &parsed.version {
         push("Version", v.clone());
     }
@@ -1288,7 +1285,7 @@ fn set_feed_detail(window: &Main, feed: &Feed, entry: &CachedEntry) {
     if let Some(v) = &parsed.container {
         push("Container", v.clone());
     }
-    if let Some(v) = episode_label(&parsed) {
+    if let Some(v) = release::episode_label(&parsed) {
         push("Episodes", v);
     }
     if let Some(y) = parsed.year {
@@ -1354,13 +1351,7 @@ fn update_feed_panel(window: &Main, store: &Store) -> Result<(), String> {
     let rows: Vec<FeedItemRow> = entries
         .iter()
         .map(|e| {
-            let parsed = release::parse(&e.title);
-            let badges = release::badges(&parsed)
-                .into_iter()
-                .filter(|(_, kind)| *kind != "service")
-                .map(|(text, _)| text)
-                .collect::<Vec<_>>()
-                .join(" · ");
+            let badges = badge_line(&e.title);
             FeedItemRow {
                 key: e.key.clone().into(),
                 title: e.title.clone().into(),
@@ -2089,6 +2080,7 @@ fn main() {
                         .iter()
                         .map(|h| SearchRow {
                             title: h.title.clone().into(),
+                            badges: badge_line(&h.title).into(),
                             info: h.link.clone().into(),
                             link: h.link.clone().into(),
                         })

@@ -1,5 +1,6 @@
 use crate::engine::{AddOptions, Engine, EngineError, Job, JobDetails, JobState};
-use crate::store::{CachedEntry, Feed, Settings, Store, StoreError, UiPrefs};
+use crate::series::{BatchPolicy, QualityProfile, Series};
+use crate::store::{series_id_for, CachedEntry, Feed, Settings, Store, StoreError, UiPrefs};
 use serde::Serialize;
 use std::collections::HashSet;
 
@@ -883,4 +884,140 @@ pub fn save_settings(store: &Store, settings: &Settings) -> Result<(), CmdError>
         return Err(bad_settings("share_ratio", "must be 0-100"));
     }
     store.save_settings(settings).map_err(CmdError::from)
+}
+
+/// Raw text fields for a series form. Group lists are comma-separated.
+#[derive(Debug, Clone, Default)]
+pub struct SeriesInput {
+    pub title: String,
+    pub aliases: String,
+    pub feed_urls: String,
+    pub folder: String,
+    pub monitored: bool,
+    pub min_quality: String,
+    pub source: String,
+    pub video_codec: String,
+    pub audio_codec: String,
+    pub version: String,
+    pub required_group: String,
+    pub preferred_groups: String,
+    pub avoided_groups: String,
+    pub wait_hours: String,
+    pub batch: String,
+}
+
+fn split_list(s: &str) -> Vec<String> {
+    s.split([',', '\n'])
+        .map(str::trim)
+        .filter(|w| !w.is_empty())
+        .map(str::to_owned)
+        .collect()
+}
+
+fn bad_series(msg: impl Into<String>) -> CmdError {
+    CmdError::new("bad_series", msg)
+}
+
+fn apply_series_input(series: &mut Series, input: &SeriesInput) -> Result<(), CmdError> {
+    let title = input.title.trim();
+    if title.is_empty() {
+        return Err(bad_series("title must be non-empty"));
+    }
+    series.title = title.to_owned();
+    series.aliases = split_list(&input.aliases);
+    let mut urls = Vec::new();
+    for raw in split_list(&input.feed_urls) {
+        validate_feed_url(&raw)?;
+        urls.push(raw);
+    }
+    series.feed_urls = urls;
+    series.folder = input.folder.trim().to_owned();
+    series.monitored = input.monitored;
+    let wait_trimmed = input.wait_hours.trim();
+    let wait_hours: u64 = if wait_trimmed.is_empty() {
+        0
+    } else {
+        wait_trimmed
+            .parse()
+            .map_err(|_| bad_series("wait_hours must be a number"))?
+    };
+    let batch_label = input.batch.trim();
+    let batch = if batch_label.is_empty() {
+        BatchPolicy::default()
+    } else {
+        BatchPolicy::from_label(batch_label).ok_or_else(|| bad_series("unknown batch policy"))?
+    };
+    series.profile = QualityProfile {
+        min_quality: input.min_quality.trim().to_owned(),
+        source: input.source.trim().to_owned(),
+        video_codec: input.video_codec.trim().to_owned(),
+        audio_codec: input.audio_codec.trim().to_owned(),
+        version: input.version.trim().to_owned(),
+        required_group: input.required_group.trim().to_owned(),
+        preferred_groups: split_list(&input.preferred_groups),
+        avoided_groups: split_list(&input.avoided_groups),
+        wait_hours,
+        batch,
+    };
+    Ok(())
+}
+
+pub fn list_series(store: &Store) -> Result<Vec<Series>, CmdError> {
+    store.load_series().map_err(CmdError::from)
+}
+
+pub fn add_series(store: &Store, input: &SeriesInput) -> Result<String, CmdError> {
+    let title = input.title.trim();
+    if title.is_empty() {
+        return Err(bad_series("title must be non-empty"));
+    }
+    let id = series_id_for(title);
+    if store
+        .load_series()
+        .map_err(CmdError::from)?
+        .iter()
+        .any(|s| s.id == id)
+    {
+        return Err(CmdError::new("duplicate", "series already exists"));
+    }
+    let mut series = Series::new(&id, title);
+    apply_series_input(&mut series, input)?;
+    store.upsert_series(&series).map_err(CmdError::from)?;
+    Ok(id)
+}
+
+pub fn update_series(store: &Store, id: &str, input: &SeriesInput) -> Result<(), CmdError> {
+    if id.trim().is_empty() {
+        return Err(bad_series("id must be non-empty"));
+    }
+    let mut list = store.load_series().map_err(CmdError::from)?;
+    let Some(series) = list.iter_mut().find(|s| s.id == id) else {
+        return Err(CmdError::new("not_found", "series not found"));
+    };
+    apply_series_input(series, input)?;
+    store.upsert_series(series).map_err(CmdError::from)
+}
+
+pub fn remove_series(store: &Store, id: &str) -> Result<bool, CmdError> {
+    store.remove_series(id).map_err(CmdError::from)
+}
+
+/// Insert one series per migrated feed, skipping ids already present.
+/// Returns the number of series created.
+pub fn migrate_feeds_to_series_cmd(store: &Store) -> Result<usize, CmdError> {
+    let feeds = store.load_feeds().map_err(CmdError::from)?;
+    let mut existing = store.load_series().map_err(CmdError::from)?;
+    let have: std::collections::HashSet<String> = existing.iter().map(|s| s.id.clone()).collect();
+    let mut added = 0;
+    for series in crate::store::migrate_feeds_to_series(&feeds) {
+        if have.contains(&series.id) {
+            continue;
+        }
+        existing.push(series);
+        added += 1;
+    }
+    if added > 0 {
+        store.save_series(&existing).map_err(CmdError::from)?;
+    }
+    Ok(added)
 }
