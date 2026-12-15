@@ -3,13 +3,13 @@ use pixeltorrent::commands::{
     torrent_name_from_url, SettingsInput,
 };
 use pixeltorrent::engine::{
-    data_folder_name, Backend, Engine, EngineCaps, EngineError, PeerRow, TorrentStats,
+    data_folder_name, AddOptions, Backend, Engine, EngineCaps, EngineError, PeerRow, TorrentStats,
 };
 use pixeltorrent::peersession::ListedFile;
 use pixeltorrent::store::ContentLayout;
 use pixeltorrent::store::{Settings, Store};
 use pixeltorrent::trackers;
-use std::collections::HashSet;
+use std::collections::{HashMap, HashSet};
 use std::path::PathBuf;
 use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::{Arc, Mutex};
@@ -358,4 +358,355 @@ fn tracker_stale_gate_backoff_and_reset() {
         trackers::stale_url(&store, fetched_at + 1 + 299).unwrap(),
         None
     );
+}
+
+// --- RSS/layout review fixes: smallest regression net for findings 1-11. ---
+
+use pixeltorrent::commands::{self, RuleInput};
+use pixeltorrent::peersession::Source;
+use pixeltorrent::rules::{self, DownloadRule};
+use pixeltorrent::store::Feed;
+
+fn single_bytes() -> Vec<u8> {
+    // Single-piece torrent: pieces field is 20 zero bytes, then the dict
+    // and outer-dict ends (same shape as the peersession fixtures).
+    let mut v =
+        b"d8:announce0:4:infod6:lengthi1e4:name5:x.txt12:piece lengthi16384e6:pieces20:".to_vec();
+    v.extend_from_slice(&[0u8; 20]);
+    v.extend_from_slice(b"ee");
+    v
+}
+
+fn multi_bytes() -> Vec<u8> {
+    let mut v = b"d8:announce0:4:infod5:filesld6:lengthi10e4:pathl5:a.txteed6:lengthi20e4:pathl5:b.txteee4:name4:mult12:piece lengthi16384e6:pieces20:".to_vec();
+    v.extend_from_slice(&[0u8; 20]);
+    v.extend_from_slice(b"ee");
+    v
+}
+
+#[derive(Default)]
+struct SrcBackend {
+    sources: HashMap<String, Vec<u8>>,
+    specs: Vec<(String, pixeltorrent::engine::AddSpec)>,
+    next: usize,
+    removed: usize,
+}
+
+impl SrcBackend {
+    fn remember(&mut self, id: &str, bytes: Vec<u8>) {
+        let enc = pixeltorrent::peersession::encode_source(&Source::TorrentBytes { bytes });
+        self.sources.insert(id.to_owned(), enc);
+    }
+}
+
+impl Backend for SrcBackend {
+    type Handle = usize;
+    fn configure_add(&mut self, infohash: &str, spec: &pixeltorrent::engine::AddSpec) {
+        self.specs.push((infohash.to_owned(), spec.clone()));
+    }
+    fn add_torrent(&mut self, _infohash: &str) -> Result<usize, EngineError> {
+        let h = self.next;
+        self.next += 1;
+        Ok(h)
+    }
+    fn restore_torrent(&mut self, _id: &str, _resume: &[u8]) -> Result<usize, EngineError> {
+        self.add_torrent(_id)
+    }
+    fn pause_torrent(&mut self, _handle: &usize) -> Result<(), EngineError> {
+        Ok(())
+    }
+    fn resume_torrent(&mut self, _handle: &usize) -> Result<(), EngineError> {
+        Ok(())
+    }
+    fn remove_torrent(&mut self, _handle: &usize) -> Result<(), EngineError> {
+        self.removed += 1;
+        Ok(())
+    }
+    fn set_peer_limit(&mut self, _handle: &usize, _limit: u32) {}
+    fn set_output_dir(&mut self, _infohash: &str, _dir: String) {}
+    fn source_data(&self, infohash: &str) -> Option<Vec<u8>> {
+        self.sources.get(infohash).cloned()
+    }
+    fn file_list(&self, _handle: &usize) -> Option<Vec<ListedFile>> {
+        None
+    }
+    fn current_only(&self, _handle: &usize) -> Option<Vec<usize>> {
+        None
+    }
+    fn set_only_files(&mut self, _handle: &usize, _only: &HashSet<usize>) {}
+    fn current_priorities(&self, _handle: &usize) -> Option<Vec<usize>> {
+        None
+    }
+    fn set_file_priorities(&mut self, _handle: &usize, _order: &[usize]) {}
+    fn resolve_files(&self, _link: &str) -> Result<Vec<ListedFile>, EngineError> {
+        Err(EngineError::Backend("unimplemented".to_owned()))
+    }
+    fn peer_rows(&self, _handle: &usize) -> Vec<PeerRow> {
+        Vec::new()
+    }
+    fn file_progress(&self, _handle: &usize) -> Vec<u64> {
+        Vec::new()
+    }
+    fn session_uploaded(&self, _handle: &usize) -> u64 {
+        0
+    }
+    fn stats(&self, _handle: &usize) -> TorrentStats {
+        TorrentStats::default()
+    }
+    fn resume_data(&self, _handle: &usize) -> Vec<u8> {
+        br#"{"t":1}"#.to_vec()
+    }
+}
+
+fn caps10() -> EngineCaps {
+    EngineCaps {
+        per_torrent: 10,
+        total: 100,
+        max_active: 10,
+    }
+}
+
+fn id_for(n: u8) -> String {
+    format!("{:040x}", n)
+}
+
+#[test]
+fn original_layout_folder_follows_file_count() {
+    let dir = fresh_dir();
+    let mut backend = SrcBackend::default();
+    backend.remember(&id_for(1), single_bytes());
+    backend.remember(&id_for(2), multi_bytes());
+    let mut engine = Engine::new(backend, Store::open(&dir).unwrap(), caps10());
+    for (n, name) in [(1u8, "single"), (2u8, "Some Show")] {
+        engine
+            .add_with_options(
+                id_for(n),
+                name.to_owned(),
+                String::new(),
+                AddOptions {
+                    layout: ContentLayout::Original,
+                    ..Default::default()
+                },
+            )
+            .unwrap();
+    }
+    let specs = &engine.backend().specs;
+    assert_eq!(specs.len(), 2);
+    // Single-file Original stays flat at the save root.
+    assert_eq!(specs[0].1.folder, "");
+    // Multi-file Original gets a real folder (torrent root name).
+    assert_eq!(specs[1].1.folder, data_folder_name("Some Show", &id_for(2)));
+}
+
+#[test]
+fn original_layout_survives_save_restart_resolve() {
+    let dir = fresh_dir();
+    let cases = [
+        (ContentLayout::Original, single_bytes(), ""),
+        (ContentLayout::Subfolder, single_bytes(), "sub"),
+        (ContentLayout::NoSubfolder, multi_bytes(), "flat"),
+        (ContentLayout::NoSubfolder, single_bytes(), "flat1"),
+        (ContentLayout::Subfolder, multi_bytes(), "subm"),
+    ];
+    {
+        let backend = SrcBackend::default();
+        let mut engine = Engine::new(backend, Store::open(&dir).unwrap(), caps10());
+        for (i, (layout, bytes, name)) in cases.iter().enumerate() {
+            let id = id_for(10 + i as u8);
+            engine.backend_mut().remember(&id, bytes.clone());
+            engine
+                .add_with_options(
+                    id,
+                    name.to_string(),
+                    String::new(),
+                    AddOptions {
+                        paused: true,
+                        layout: *layout,
+                        ..Default::default()
+                    },
+                )
+                .unwrap();
+        }
+        // Multi-file Original (index 5 below is added separately).
+        let multi_id = id_for(20);
+        engine.backend_mut().remember(&multi_id, multi_bytes());
+        engine
+            .add_with_options(
+                multi_id,
+                "Some Show".to_owned(),
+                String::new(),
+                AddOptions {
+                    paused: true,
+                    layout: ContentLayout::Original,
+                    ..Default::default()
+                },
+            )
+            .unwrap();
+        engine.save_all().unwrap();
+    }
+    // Restart with the same sources available and admit everything.
+    let mut backend = SrcBackend::default();
+    for (i, (_, bytes, _)) in cases.iter().enumerate() {
+        backend.remember(&id_for(10 + i as u8), bytes.clone());
+    }
+    backend.remember(&id_for(20), multi_bytes());
+    let mut engine = Engine::new(backend, Store::open(&dir).unwrap(), caps10());
+    let warnings = engine.load_resumes().unwrap();
+    assert!(warnings.is_empty(), "{warnings:?}");
+    let specs: HashMap<_, _> = engine
+        .backend()
+        .specs
+        .iter()
+        .map(|(id, s)| (id.clone(), s.folder.clone()))
+        .collect();
+    assert_eq!(specs[&id_for(10)], "");
+    assert_eq!(specs[&id_for(13)], ".");
+    assert_eq!(
+        specs[&id_for(20)],
+        data_folder_name("Some Show", &id_for(20))
+    );
+    // Resolve points at the right place: flat at root, folders joined.
+    assert_eq!(
+        pixeltorrent::engine::content_dir("/save", &specs[&id_for(10)]),
+        "/save"
+    );
+    let expected = std::path::Path::new("/save")
+        .join(&specs[&id_for(20)])
+        .to_string_lossy()
+        .into_owned();
+    assert_eq!(
+        pixeltorrent::engine::content_dir("/save", &specs[&id_for(20)]),
+        expected
+    );
+}
+
+#[test]
+fn remove_keeps_job_when_folder_delete_refused() {
+    let dir = fresh_dir();
+    let store = Store::open(&dir).unwrap();
+    let save = dir.join("save");
+    std::fs::create_dir_all(&save).unwrap();
+    let mut engine = Engine::new(SrcBackend::default(), store, caps10());
+    // An unsafe folder override (parent dir) reaches the job through
+    // import; deleting with data must refuse BEFORE the backend handle
+    // goes away, keeping the job retryable.
+    engine
+        .add_import(
+            id_for(30),
+            "Legacy".to_owned(),
+            save.to_string_lossy().into_owned(),
+            Some("..".to_owned()),
+            false,
+            false,
+        )
+        .unwrap();
+    let err = engine.remove(&id_for(30), true).unwrap_err();
+    assert!(err.to_string().contains("refusing"), "got {err:?}");
+    // The job (and its backend torrent) must survive a refused delete.
+    assert_eq!(engine.jobs().len(), 1);
+    assert_eq!(engine.backend().removed, 0);
+}
+
+#[test]
+fn qbimport_empty_folder_is_flat_nosubfolder() {
+    let dir = fresh_dir();
+    let mut engine = Engine::new(SrcBackend::default(), Store::open(&dir).unwrap(), caps10());
+    engine
+        .add_import(
+            id_for(40),
+            "Name".to_owned(),
+            String::new(),
+            Some("".to_owned()),
+            false,
+            false,
+        )
+        .unwrap();
+    assert_eq!(engine.backend().specs[0].1.folder, ".");
+}
+
+#[test]
+fn bad_rule_input_rejected_for_episodes_and_quality() {
+    let dir = fresh_dir();
+    let store = Store::open(&dir).unwrap();
+    let mut input = RuleInput {
+        name: "r".to_owned(),
+        episodes: "bogus!!".to_owned(),
+        enabled: true,
+        ..Default::default()
+    };
+    let err = commands::add_rule(&store, &input).unwrap_err();
+    assert_eq!(err.code, "bad_rule");
+    input.episodes = String::new();
+    input.min_quality = "BluRay".to_owned();
+    let err = commands::add_rule(&store, &input).unwrap_err();
+    assert_eq!(err.code, "bad_rule");
+}
+
+#[test]
+fn rule_migration_runs_once_clears_fields_and_stops_fallback() {
+    let dir = fresh_dir();
+    let store = Store::open(&dir).unwrap();
+    let mut feed = Feed::new("https://example.com/rss", "My Show");
+    feed.must = "1080p".to_owned();
+    store.add_feed(&feed).unwrap();
+    assert_eq!(commands::migrate_feed_rules(&store).unwrap(), 1);
+    assert_eq!(commands::migrate_feed_rules(&store).unwrap(), 0);
+    let feeds = store.load_feeds().unwrap();
+    let cleared = feeds.iter().find(|f| f.id == feed.id).unwrap();
+    assert!(cleared.filter.is_empty() && cleared.must.is_empty());
+    // Disabling the migrated rule must not resurrect legacy matching.
+    let rules = store.load_rules().unwrap();
+    assert_eq!(rules.len(), 1);
+    commands::toggle_rule(&store, &rules[0].id, false).unwrap();
+    let rules = store.load_rules().unwrap();
+    struct FakeHttp {
+        body: String,
+    }
+    impl pixeltorrent::rss::Http for FakeHttp {
+        fn fetch(&self, _url: &str) -> Result<String, String> {
+            Ok(self.body.clone())
+        }
+    }
+    let link = "magnet:?xt=urn:btih:aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa";
+    let body = format!(
+        "<rss version=\"2.0\"><channel><title>t</title><item><guid>{link}</guid><title>My Show 1080p</title><link>{link}</link></item></channel></rss>"
+    );
+    let http = FakeHttp { body };
+    let results = pixeltorrent::rss::fetch_all_with_rules(&http, &feeds, &rules, 1_800_000_000);
+    assert!(results[0].as_ref().unwrap().fresh.is_empty());
+    // And a second migration must not resurrect the deleted rule.
+    commands::remove_rule(&store, &rules[0].id).unwrap();
+    assert_eq!(commands::migrate_feed_rules(&store).unwrap(), 0);
+    assert!(store.load_rules().unwrap().is_empty());
+}
+
+#[test]
+fn ignore_days_skips_recent_rule_matches() {
+    let mut rule = DownloadRule::new("show");
+    rule.show = "show".to_owned();
+    rule.ignore_days = 7;
+    assert!(rules::rule_due(&rule, 1_800_000_000));
+    rule.last_matched_at = Some(1_800_000_000);
+    assert!(
+        rules::matching_rule_due(&[rule.clone()], "f", "Show S01E01", 1_800_000_000 + 100)
+            .is_none()
+    );
+    assert!(rules::matching_rule_due(
+        &[rule.clone()],
+        "f",
+        "Show S01E01",
+        1_800_000_000 + 7 * 86400 + 1
+    )
+    .is_some());
+}
+
+#[test]
+fn rule_save_dir_prefers_matched_rule() {
+    let dir = fresh_dir();
+    let store = Store::open(&dir).unwrap();
+    let settings = store.load_settings().unwrap();
+    let mut rule = DownloadRule::new("r");
+    rule.rule_dir = "/shows".to_owned();
+    assert_eq!(commands::rule_save_dir(&settings, Some(&rule)), "/shows");
+    assert_eq!(commands::rule_save_dir(&settings, None), settings.save_path);
 }

@@ -251,6 +251,11 @@ pub struct Settings {
     pub trackers_failures: u32,
     #[serde(default)]
     pub trackers_retry_at: u64,
+    // One-time migration of per-feed rule fields into standalone rules.
+    // Set once the feeds have been converted and their legacy fields
+    // cleared, so reopening the Downloader never resurrects them.
+    #[serde(default)]
+    pub rules_migrated: bool,
 }
 
 fn default_tracker_list_url() -> String {
@@ -290,6 +295,7 @@ impl Default for Settings {
             start_paused: false,
             trackers_failures: 0,
             trackers_retry_at: 0,
+            rules_migrated: false,
         }
     }
 }
