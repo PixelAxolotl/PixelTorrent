@@ -633,6 +633,7 @@ fn add_options_are_passed_in_add_spec_on_admission() {
                 paused: true,
                 only_files: Some(HashSet::from([2, 0])),
                 priorities: Some(vec![2, 0, 1]),
+                flat: false,
             },
         )
         .unwrap();

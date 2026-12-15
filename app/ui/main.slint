@@ -14,6 +14,12 @@ struct JobRow {
     peers-text: string,
     eta-text: string,
     ratio-text: string,
+    tags-text: string,
+}
+
+struct TagMenuItem {
+    name: string,
+    checked: bool,
 }
 
 struct FeedProviderRow {
@@ -49,9 +55,31 @@ struct SearchRow {
 }
 
 struct DetailPeerRow {
+    country: string,
     addr: string,
+    port: string,
+    connection: string,
+    flags: string,
     client: string,
-    info: string,
+    progress: string,
+    down: string,
+    up: string,
+    downloaded: string,
+    uploaded: string,
+    relevance: string,
+}
+
+struct DetailTrackerRow {
+    url: string,
+    tier: string,
+    protocol: string,
+    status: string,
+    peers: string,
+    seeds: string,
+    leeches: string,
+    downloaded: string,
+    message: string,
+    next-announce: string,
 }
 
 struct DetailFileRow {
@@ -165,6 +193,10 @@ component PtInput inherits Rectangle {
     in property <bool> enabled: true;
     callback edited(string);
     callback accepted(string);
+
+    public function focus-input() {
+        input.focus();
+    }
 
     height: 28px;
     min-width: 120px;
@@ -794,12 +826,13 @@ component FilePickerList inherits VerticalLayout {
 export component AddWindow inherits Window {
     title: "Add torrent — PixelTorrent";
     preferred-width: 600px;
-    preferred-height: 520px;
+    preferred-height: 580px;
     background: Theme.bg;
 
     in-out property <string> source-summary;
     in-out property <string> save-dir;
     in-out property <bool> paused;
+    in-out property <bool> save-in-folder: true;
     in-out property <[FileRow]> files;
     in-out property <bool> files-visible;
     in-out property <bool> files-fetching;
@@ -847,6 +880,16 @@ export component AddWindow inherits Window {
                     compact: true;
                     clicked => { root.browse(); }
                 }
+            }
+            PtCheck {
+                text: "Save files in a folder named after the torrent";
+                checked <=> root.save-in-folder;
+            }
+            Text {
+                text: "Turn off to save files directly in the destination folder.";
+                font-size: 11px;
+                color: Theme.text-dim;
+                wrap: word-wrap;
             }
             PtCheck {
                 text: "Start paused";
@@ -1016,7 +1059,11 @@ export component Main inherits Window {
     in-out property <string> selected-id;
     in-out property <string> detail-general;
     in-out property <[DetailPeerRow]> detail-peers;
+    in-out property <[DetailTrackerRow]> detail-trackers;
     in-out property <[DetailFileRow]> detail-files;
+    in-out property <[TagMenuItem]> tag-menu;
+    in-out property <string> tag-input;
+    in-out property <bool> save-in-folder-default: true;
 
     // Torrent table view preferences (persisted on the Rust side)
     in-out property <bool> compact-view: true;
@@ -1047,6 +1094,13 @@ export component Main inherits Window {
     property <bool> menu-job-paused: false;
     property <length> menu-x: 0px;
     property <length> menu-y: 0px;
+    property <length> menu-tags-height:
+        root.tag-menu.length == 0 ? 0px :
+        root.tag-menu.length == 1 ? 30px :
+        root.tag-menu.length == 2 ? 60px :
+        root.tag-menu.length == 3 ? 90px : 120px;
+    property <length> menu-height: 330px + root.menu-tags-height; // sum of menu rows/padding/dividers + tag rows
+    property <bool> tag-focus-pending: false;
 
     callback add-magnet(string);
     callback add-file();
@@ -1058,6 +1112,10 @@ export component Main inherits Window {
     callback remove-job-data(string);
     callback move-job-up(string);
     callback move-job-down(string);
+    callback open-job(string);
+    callback show-in-folder(string);
+    callback toggle-tag(string, string);
+    callback create-tag(string, string);
     callback save-feed(string, string, string, string, string, string, string, string, string, string, string, string, string);
     callback remove-feed(string);
     callback new-feed();
@@ -1066,7 +1124,7 @@ export component Main inherits Window {
     callback select-feed-entry(string);
     callback filter-feed-entries(string);
     callback refresh-feeds();
-    callback save-settings(string, string, string, string, string, string);
+    callback save-settings(string, string, string, string, string, string, bool);
     callback search(string);
     callback download-hit(string);
     callback select-job(string);
@@ -1214,12 +1272,17 @@ export component Main inherits Window {
                                 placeholder-text: "Paste magnet link and press Enter…";
                                 text <=> root.magnet-link;
                                 horizontal-stretch: 1;
-                                accepted => { root.add-magnet(root.magnet-link); }
+                                accepted => {
+                                    if root.magnet-link != "" {
+                                        root.add-magnet(root.magnet-link);
+                                    }
+                                }
                             }
                             PtButton {
                                 text: "Add magnet";
                                 variant: "primary";
                                 compact: true;
+                                enabled: root.magnet-link != "";
                                 clicked => { root.add-magnet(root.magnet-link); }
                             }
                             PtButton {
@@ -1755,13 +1818,14 @@ export component Main inherits Window {
                                         row-ta := TouchArea {
                                             mouse-cursor: pointer;
                                             clicked => { root.select-job(job.id); }
+                                            double-clicked => { root.open-job(job.id); }
                                             pointer-event(event) => {
                                                 if event.button == PointerEventButton.right && event.kind == PointerEventKind.down {
                                                     root.select-job(job.id);
                                                     root.menu-job-id = job.id;
                                                     root.menu-job-paused = job.is-paused;
-                                                    root.menu-x = min(max(0px, self.absolute-position.x + self.mouse-x - root.absolute-position.x), root.width - 216px);
-                                                    root.menu-y = min(max(0px, self.absolute-position.y + self.mouse-y - root.absolute-position.y), root.height - 212px);
+                                                    root.menu-x = min(max(0px, self.absolute-position.x + self.mouse-x - root.absolute-position.x), root.width - 236px);
+                                                    root.menu-y = min(max(0px, self.absolute-position.y + self.mouse-y - root.absolute-position.y), root.height - root.menu-height);
                                                     context-menu.show();
                                                 }
                                             }
@@ -1778,6 +1842,16 @@ export component Main inherits Window {
                                                 font-weight: 600;
                                                 color: Theme.text;
                                                 horizontal-stretch: 1;
+                                                vertical-alignment: center;
+                                                overflow: elide;
+                                            }
+                                            if job.tags-text != "": Text {
+                                                width: 100px;
+                                                text: job.tags-text;
+                                                font-size: 10px;
+                                                font-weight: 600;
+                                                color: #93c5fd;
+                                                horizontal-alignment: right;
                                                 vertical-alignment: center;
                                                 overflow: elide;
                                             }
@@ -1918,7 +1992,7 @@ export component Main inherits Window {
 
                         // Details Drawer
                         if root.selected-id != "": Rectangle {
-                            height: 200px;
+                            height: 248px;
                             background: Theme.surface;
                             border-width: 1px;
                             border-color: Theme.border;
@@ -1968,12 +2042,20 @@ export component Main inherits Window {
                                                 clicked => { root.detail-tab = 1; }
                                             }
                                             PtButton {
-                                                text: "Files (\{root.detail-files.length})";
+                                                text: "Trackers (\{root.detail-trackers.length})";
                                                 compact: true;
                                                 variant: "ghost";
                                                 selected: root.detail-tab == 2;
                                                 y: (parent.height - self.height) / 2;
                                                 clicked => { root.detail-tab = 2; }
+                                            }
+                                            PtButton {
+                                                text: "Files (\{root.detail-files.length})";
+                                                compact: true;
+                                                variant: "ghost";
+                                                selected: root.detail-tab == 3;
+                                                y: (parent.height - self.height) / 2;
+                                                clicked => { root.detail-tab = 3; }
                                             }
                                         }
 
@@ -2015,53 +2097,141 @@ export component Main inherits Window {
                                         subtitle: "Peer transfer stats appear here while the torrent is active.";
                                     }
 
-                                    if root.detail-tab == 1 && root.detail-peers.length > 0: ListView {
-                                        for p in root.detail-peers: Rectangle {
-                                            height: 34px;
-                                            HorizontalLayout {
-                                                padding-left: 12px;
-                                                padding-right: 12px;
-                                                spacing: 12px;
-                                                Text {
-                                                    text: p.addr;
-                                                    font-size: 12px;
-                                                    font-weight: 500;
-                                                    color: Theme.text;
-                                                    min-width: 160px;
-                                                    vertical-alignment: center;
-                                                    overflow: elide;
-                                                }
-                                                Text {
-                                                    text: p.info;
-                                                    font-size: 12px;
-                                                    color: Theme.text-muted;
-                                                    horizontal-stretch: 1;
-                                                    vertical-alignment: center;
-                                                    overflow: elide;
-                                                }
-                                                Text {
-                                                    text: p.client;
-                                                    font-size: 11px;
-                                                    color: Theme.text-dim;
-                                                    vertical-alignment: center;
-                                                    overflow: elide;
+                                    if root.detail-tab == 1 && root.detail-peers.length > 0: ScrollView {
+                                        horizontal-scrollbar-policy: ScrollBarPolicy.as-needed;
+                                        vertical-scrollbar-policy: ScrollBarPolicy.as-needed;
+
+                                        VerticalLayout {
+                                            width: max(780px, parent.width);
+                                            spacing: 0px;
+
+                                            Rectangle {
+                                                height: 24px;
+                                                background: Theme.surface-alt;
+
+                                                HorizontalLayout {
+                                                    padding-left: 8px;
+                                                    padding-right: 8px;
+                                                    spacing: 4px;
+
+                                                    Text { text: "COUNTRY"; width: 44px; font-size: 9px; font-weight: 700; color: Theme.text-dim; vertical-alignment: center; overflow: elide; }
+                                                    Text { text: "IP · ADDRESS"; horizontal-stretch: 1; min-width: 120px; font-size: 9px; font-weight: 700; color: Theme.text-dim; vertical-alignment: center; overflow: elide; }
+                                                    Text { text: "PORT"; width: 40px; font-size: 9px; font-weight: 700; color: Theme.text-dim; vertical-alignment: center; horizontal-alignment: right; overflow: elide; }
+                                                    Text { text: "CONNECTION"; width: 62px; font-size: 9px; font-weight: 700; color: Theme.text-dim; vertical-alignment: center; overflow: elide; }
+                                                    Text { text: "FLAGS"; width: 42px; font-size: 9px; font-weight: 700; color: Theme.text-dim; vertical-alignment: center; overflow: elide; }
+                                                    Text { text: "CLIENT"; width: 150px; font-size: 9px; font-weight: 700; color: Theme.text-dim; vertical-alignment: center; overflow: elide; }
+                                                    Text { text: "PROGRESS"; width: 50px; font-size: 9px; font-weight: 700; color: Theme.text-dim; vertical-alignment: center; horizontal-alignment: right; overflow: elide; }
+                                                    Text { text: "DOWN SPEED"; width: 62px; font-size: 9px; font-weight: 700; color: Theme.text-dim; vertical-alignment: center; horizontal-alignment: right; overflow: elide; }
+                                                    Text { text: "UP SPEED"; width: 62px; font-size: 9px; font-weight: 700; color: Theme.text-dim; vertical-alignment: center; horizontal-alignment: right; overflow: elide; }
+                                                    Text { text: "DOWNLOADED"; width: 66px; font-size: 9px; font-weight: 700; color: Theme.text-dim; vertical-alignment: center; horizontal-alignment: right; overflow: elide; }
+                                                    Text { text: "UPLOADED"; width: 66px; font-size: 9px; font-weight: 700; color: Theme.text-dim; vertical-alignment: center; horizontal-alignment: right; overflow: elide; }
+                                                    Text { text: "RELEVANCE"; width: 54px; font-size: 9px; font-weight: 700; color: Theme.text-dim; vertical-alignment: center; overflow: elide; }
                                                 }
                                             }
-                                            Rectangle {
-                                                y: parent.height - 1px;
-                                                height: 1px;
-                                                width: parent.width;
-                                                background: Theme.border-subtle;
+
+                                            for p in root.detail-peers: Rectangle {
+                                                height: 26px;
+
+                                                HorizontalLayout {
+                                                    padding-left: 8px;
+                                                    padding-right: 8px;
+                                                    spacing: 4px;
+
+                                                    Text { text: p.country; width: 44px; font-size: 10px; color: Theme.text-muted; vertical-alignment: center; overflow: elide; }
+                                                    Text { text: p.addr; horizontal-stretch: 1; min-width: 120px; font-size: 11px; font-weight: 500; color: Theme.text; vertical-alignment: center; overflow: elide; }
+                                                    Text { text: p.port; width: 40px; font-size: 10px; color: Theme.text-muted; vertical-alignment: center; horizontal-alignment: right; overflow: elide; }
+                                                    Text { text: p.connection; width: 62px; font-size: 10px; color: Theme.text-muted; vertical-alignment: center; overflow: elide; }
+                                                    Text { text: p.flags; width: 42px; font-size: 10px; color: Theme.text-muted; vertical-alignment: center; overflow: elide; }
+                                                    Text { text: p.client; width: 150px; font-size: 10px; color: Theme.text-muted; vertical-alignment: center; overflow: elide; }
+                                                    Text { text: p.progress; width: 50px; font-size: 10px; color: Theme.text-dim; vertical-alignment: center; horizontal-alignment: right; overflow: elide; }
+                                                    Text { text: p.down; width: 62px; font-size: 10px; color: Theme.text-dim; vertical-alignment: center; horizontal-alignment: right; overflow: elide; }
+                                                    Text { text: p.up; width: 62px; font-size: 10px; color: Theme.text-dim; vertical-alignment: center; horizontal-alignment: right; overflow: elide; }
+                                                    Text { text: p.downloaded; width: 66px; font-size: 10px; color: Theme.text-dim; vertical-alignment: center; horizontal-alignment: right; overflow: elide; }
+                                                    Text { text: p.uploaded; width: 66px; font-size: 10px; color: Theme.text-dim; vertical-alignment: center; horizontal-alignment: right; overflow: elide; }
+                                                    Text { text: p.relevance; width: 54px; font-size: 10px; color: Theme.text-dim; vertical-alignment: center; overflow: elide; }
+                                                }
+
+                                                Rectangle {
+                                                    y: parent.height - 1px;
+                                                    height: 1px;
+                                                    width: parent.width;
+                                                    background: Theme.border-subtle;
+                                                }
                                             }
                                         }
                                     }
 
-                                    if root.detail-tab == 2 && root.detail-files.length == 0: EmptyState {
+                                    if root.detail-tab == 2 && root.detail-trackers.length == 0: EmptyState {
+                                        title: "No trackers";
+                                        subtitle: "Tracker announce status appears here while the torrent is active.";
+                                    }
+
+                                    if root.detail-tab == 2 && root.detail-trackers.length > 0: ScrollView {
+                                        horizontal-scrollbar-policy: ScrollBarPolicy.as-needed;
+                                        vertical-scrollbar-policy: ScrollBarPolicy.as-needed;
+
+                                        VerticalLayout {
+                                            width: max(880px, parent.width);
+                                            spacing: 0px;
+
+                                            Rectangle {
+                                                height: 24px;
+                                                background: Theme.surface-alt;
+
+                                                HorizontalLayout {
+                                                    padding-left: 8px;
+                                                    padding-right: 8px;
+                                                    spacing: 4px;
+
+                                                    Text { text: "URL"; horizontal-stretch: 2; min-width: 180px; font-size: 9px; font-weight: 700; color: Theme.text-dim; vertical-alignment: center; overflow: elide; }
+                                                    Text { text: "TIER"; width: 38px; font-size: 9px; font-weight: 700; color: Theme.text-dim; vertical-alignment: center; horizontal-alignment: right; overflow: elide; }
+                                                    Text { text: "PROTOCOL"; width: 58px; font-size: 9px; font-weight: 700; color: Theme.text-dim; vertical-alignment: center; overflow: elide; }
+                                                    Text { text: "STATUS"; width: 62px; font-size: 9px; font-weight: 700; color: Theme.text-dim; vertical-alignment: center; overflow: elide; }
+                                                    Text { text: "PEERS"; width: 44px; font-size: 9px; font-weight: 700; color: Theme.text-dim; vertical-alignment: center; horizontal-alignment: right; overflow: elide; }
+                                                    Text { text: "SEEDS"; width: 42px; font-size: 9px; font-weight: 700; color: Theme.text-dim; vertical-alignment: center; horizontal-alignment: right; overflow: elide; }
+                                                    Text { text: "LEECHES"; width: 46px; font-size: 9px; font-weight: 700; color: Theme.text-dim; vertical-alignment: center; horizontal-alignment: right; overflow: elide; }
+                                                    Text { text: "DOWNLOADED"; width: 72px; font-size: 9px; font-weight: 700; color: Theme.text-dim; vertical-alignment: center; horizontal-alignment: right; overflow: elide; }
+                                                    Text { text: "MESSAGE"; horizontal-stretch: 1; min-width: 100px; font-size: 9px; font-weight: 700; color: Theme.text-dim; vertical-alignment: center; overflow: elide; }
+                                                    Text { text: "NEXT ANNOUNCE"; width: 76px; font-size: 9px; font-weight: 700; color: Theme.text-dim; vertical-alignment: center; horizontal-alignment: right; overflow: elide; }
+                                                }
+                                            }
+
+                                            for t in root.detail-trackers: Rectangle {
+                                                height: 26px;
+
+                                                HorizontalLayout {
+                                                    padding-left: 8px;
+                                                    padding-right: 8px;
+                                                    spacing: 4px;
+
+                                                    Text { text: t.url; horizontal-stretch: 2; min-width: 180px; font-size: 10px; font-weight: 500; color: Theme.text; vertical-alignment: center; overflow: elide; }
+                                                    Text { text: t.tier; width: 38px; font-size: 10px; color: Theme.text-muted; vertical-alignment: center; horizontal-alignment: right; overflow: elide; }
+                                                    Text { text: t.protocol; width: 58px; font-size: 10px; color: Theme.text-muted; vertical-alignment: center; overflow: elide; }
+                                                    Text { text: t.status; width: 62px; font-size: 10px; color: t.status == "Working" ? Theme.accent : Theme.text-muted; vertical-alignment: center; overflow: elide; }
+                                                    Text { text: t.peers; width: 44px; font-size: 10px; color: Theme.text-dim; vertical-alignment: center; horizontal-alignment: right; overflow: elide; }
+                                                    Text { text: t.seeds; width: 42px; font-size: 10px; color: Theme.text-dim; vertical-alignment: center; horizontal-alignment: right; overflow: elide; }
+                                                    Text { text: t.leeches; width: 46px; font-size: 10px; color: Theme.text-dim; vertical-alignment: center; horizontal-alignment: right; overflow: elide; }
+                                                    Text { text: t.downloaded; width: 72px; font-size: 10px; color: Theme.text-dim; vertical-alignment: center; horizontal-alignment: right; overflow: elide; }
+                                                    Text { text: t.message; horizontal-stretch: 1; min-width: 100px; font-size: 10px; color: Theme.text-dim; vertical-alignment: center; overflow: elide; }
+                                                    Text { text: t.next-announce; width: 76px; font-size: 10px; color: Theme.text-dim; vertical-alignment: center; horizontal-alignment: right; overflow: elide; }
+                                                }
+
+                                                Rectangle {
+                                                    y: parent.height - 1px;
+                                                    height: 1px;
+                                                    width: parent.width;
+                                                    background: Theme.border-subtle;
+                                                }
+                                            }
+                                        }
+                                    }
+
+                                    if root.detail-tab == 3 && root.detail-files.length == 0: EmptyState {
                                         title: "File list unavailable";
                                         subtitle: "Waiting for torrent metadata.";
                                     }
 
-                                    if root.detail-tab == 2 && root.detail-files.length > 0: ListView {
+                                    if root.detail-tab == 3 && root.detail-files.length > 0: ListView {
                                         for f in root.detail-files: Rectangle {
                                             height: 34px;
                                             HorizontalLayout {
@@ -2142,6 +2312,7 @@ export component Main inherits Window {
                                 color: Theme.text-dim;
                                 vertical-alignment: center;
                                 horizontal-stretch: 1;
+                                overflow: elide;
                             }
                             PtInput {
                                 width: 270px;
@@ -2198,12 +2369,14 @@ export component Main inherits Window {
                                         PtButton {
                                             text: "Edit";
                                             compact: true;
+                                            y: (parent.height - self.height) / 2;
                                             enabled: root.selected-feed-id != "";
                                             clicked => { root.edit-feed(root.selected-feed-id); }
                                         }
                                         PtButton {
                                             text: "Remove";
                                             compact: true;
+                                            y: (parent.height - self.height) / 2;
                                             variant: "danger";
                                             enabled: root.selected-feed-id != "";
                                             clicked => { root.remove-feed(root.selected-feed-id); }
@@ -2357,6 +2530,7 @@ export component Main inherits Window {
                                             padding-right: 12px;
                                             padding-top: 8px;
                                             spacing: 4px;
+                                            alignment: center;
 
                                             Text {
                                                 text: item.title;
@@ -2605,6 +2779,7 @@ export component Main inherits Window {
                                     PtButton {
                                         text: "Close";
                                         compact: true;
+                                        y: (parent.height - self.height) / 2;
                                         clicked => {
                                             root.feed-form-open = false;
                                             root.feed-form-error = "";
@@ -2787,6 +2962,8 @@ export component Main inherits Window {
                                 HorizontalLayout {
                                     padding-left: 16px;
                                     padding-right: 16px;
+                                    padding-top: 9px;
+                                    padding-bottom: 9px;
                                     spacing: 8px;
                                     alignment: end;
 
@@ -2946,6 +3123,16 @@ export component Main inherits Window {
                                 clicked => { root.browse-save-dir(); }
                             }
                         }
+                        PtCheck {
+                            text: "Save files in a folder named after the torrent by default";
+                            checked <=> root.save-in-folder-default;
+                        }
+                        Text {
+                            text: "Uncheck to save files directly in the destination folder.";
+                            font-size: 11px;
+                            color: Theme.text-dim;
+                            wrap: word-wrap;
+                        }
                     }
 
                     SectionCard {
@@ -3044,7 +3231,8 @@ export component Main inherits Window {
                                     root.down-cap,
                                     root.up-cap,
                                     root.share-ratio,
-                                    root.tracker-url
+                                    root.tracker-url,
+                                    root.save-in-folder-default
                                 );
                             }
                         }
@@ -3094,8 +3282,8 @@ export component Main inherits Window {
     context-menu := PopupWindow {
         x: root.menu-x;
         y: root.menu-y;
-        width: 216px;
-        height: 212px;
+        width: 236px;
+        height: root.menu-height;
         close-policy: PopupClosePolicy.close-on-click-outside;
 
         Rectangle {
@@ -3108,6 +3296,20 @@ export component Main inherits Window {
                 padding: 6px;
                 spacing: 1px;
 
+                MenuEntry {
+                    label: "Open";
+                    clicked => {
+                        root.open-job(root.menu-job-id);
+                        context-menu.close();
+                    }
+                }
+                MenuEntry {
+                    label: "Show in folder";
+                    clicked => {
+                        root.show-in-folder(root.menu-job-id);
+                        context-menu.close();
+                    }
+                }
                 MenuEntry {
                     label: root.menu-job-paused ? "Resume" : "Pause";
                     clicked => {
@@ -3152,6 +3354,47 @@ export component Main inherits Window {
                         background: Theme.border-subtle;
                     }
                 }
+                Text {
+                    height: 22px;
+                    text: "TAGS";
+                    font-size: 9px;
+                    font-weight: 700;
+                    letter-spacing: 0.8px;
+                    color: Theme.text-dim;
+                    vertical-alignment: center;
+                }
+                if root.tag-menu.length > 0: ScrollView {
+                    height: root.menu-tags-height;
+                    width: parent.width;
+                    VerticalLayout {
+                        for t in root.tag-menu: MenuEntry {
+                            label: (t.checked ? "✓ " : "    ") + t.name;
+                            clicked => {
+                                root.toggle-tag(root.menu-job-id, t.name);
+                                context-menu.close();
+                            }
+                        }
+                    }
+                }
+                MenuEntry {
+                    label: "＋ New tag…";
+                    clicked => {
+                        context-menu.close();
+                        root.tag-input = "";
+                        tag-popup.show();
+                        root.tag-focus-pending = true;
+                    }
+                }
+                Rectangle {
+                    height: 7px;
+                    background: transparent;
+                    Rectangle {
+                        y: 3px;
+                        height: 1px;
+                        width: parent.width;
+                        background: Theme.border-subtle;
+                    }
+                }
                 MenuEntry {
                     label: "Remove from list";
                     clicked => {
@@ -3165,6 +3408,73 @@ export component Main inherits Window {
                     clicked => {
                         root.remove-job-data(root.menu-job-id);
                         context-menu.close();
+                    }
+                }
+            }
+        }
+    }
+
+    // Create a new tag and assign it to the torrent that opened the menu.
+    tag-popup := PopupWindow {
+        x: (root.width - self.width) / 2;
+        y: (root.height - self.height) / 2;
+        width: 300px;
+        height: 146px;
+        close-policy: PopupClosePolicy.close-on-click-outside;
+
+        // Defer focus until the popup window has actually opened.
+        Timer {
+            interval: 50ms;
+            running: root.tag-focus-pending;
+            triggered => {
+                root.tag-focus-pending = false;
+                tag-input.focus-input();
+            }
+        }
+
+        Rectangle {
+            background: Theme.surface;
+            border-width: 1px;
+            border-color: Theme.border;
+            border-radius: Theme.radius-lg;
+
+            VerticalLayout {
+                padding: 14px;
+                spacing: 10px;
+
+                Text {
+                    text: "New tag";
+                    font-size: 13px;
+                    font-weight: 700;
+                    color: Theme.text;
+                }
+                tag-input := PtInput {
+                    text <=> root.tag-input;
+                    placeholder-text: "Tag name";
+                    accepted => {
+                        if root.tag-input != "" {
+                            root.create-tag(root.menu-job-id, root.tag-input);
+                        }
+                        tag-popup.close();
+                    }
+                }
+                HorizontalLayout {
+                    alignment: end;
+                    spacing: 8px;
+                    PtButton {
+                        text: "Cancel";
+                        compact: true;
+                        clicked => { tag-popup.close(); }
+                    }
+                    PtButton {
+                        text: "Create";
+                        compact: true;
+                        variant: "primary";
+                        enabled: root.tag-input != "";
+                        clicked => {
+                            root.create-tag(root.menu-job-id, root.tag-input);
+                            tag-popup.close();
+                        }
                     }
                 }
             }

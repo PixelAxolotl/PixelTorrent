@@ -249,6 +249,9 @@ fn details_resolved_job_has_peers_files_and_save_dir() {
             client: "qb".to_owned(),
             downloaded_bytes: 10,
             uploaded_bytes: 20,
+            port: 6881,
+            connection: "BT".to_owned(),
+            flags: "U D".to_owned(),
         }],
         ..Default::default()
     };

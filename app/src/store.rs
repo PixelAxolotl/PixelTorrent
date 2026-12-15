@@ -79,6 +79,10 @@ pub struct UiPrefs {
     pub show_eta: bool,
     #[serde(default = "default_true")]
     pub show_ratio: bool,
+    /// Default for the add dialog: put files in a folder named after the
+    /// torrent (true) or directly in the chosen save path (false).
+    #[serde(default = "default_true")]
+    pub save_in_folder: bool,
 }
 
 fn default_status_filter() -> String {
@@ -104,6 +108,7 @@ impl Default for UiPrefs {
             show_peers: false,
             show_eta: true,
             show_ratio: true,
+            save_in_folder: true,
         }
     }
 }

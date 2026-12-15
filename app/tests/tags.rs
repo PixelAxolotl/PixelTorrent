@@ -1,3 +1,4 @@
+use pixeltorrent::commands;
 use pixeltorrent::store::Store;
 use pixeltorrent::tags::Tags;
 use std::path::PathBuf;
@@ -35,6 +36,26 @@ fn tags_roundtrip_through_store() {
     assert_eq!(loaded.tags_for("hash1"), vec!["Anime", "Keep"]);
     assert_eq!(loaded.tags_for("hash2"), vec!["Anime"]);
     assert_eq!(loaded.names, vec!["Anime", "Keep"]);
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
+#[test]
+fn job_tag_commands_persist_toggles_and_reject_bad_names() {
+    let dir = fresh_dir();
+    let store = Store::open(&dir).unwrap();
+    assert!(commands::toggle_job_tag(&store, "hash1", "Anime").unwrap());
+    assert!(!commands::toggle_job_tag(&store, "hash1", "anime").unwrap());
+    assert_eq!(
+        commands::create_job_tag(&store, "hash2", " Keep ").unwrap(),
+        "Keep"
+    );
+    let loaded = store.load_tags().unwrap();
+    assert_eq!(loaded.tags_for("hash1"), Vec::<String>::new());
+    assert_eq!(loaded.tags_for("hash2"), vec!["Keep"]);
+    assert_eq!(loaded.names, vec!["Anime", "Keep"]);
+    let err = commands::create_job_tag(&store, "hash2", "bad\ntag").unwrap_err();
+    assert_eq!(err.code, "bad_tag");
+    assert_eq!(store.load_tags().unwrap(), loaded);
     let _ = std::fs::remove_dir_all(&dir);
 }
 

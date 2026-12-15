@@ -39,6 +39,88 @@ pub fn list_files_from_bytes(bytes: &[u8]) -> Result<Vec<ListedFile>, String> {
         .collect())
 }
 
+/// Port parsed from a peer address key ("ip:port" or "[v6]:port").
+/// Returns 0 when the port cannot be parsed.
+pub fn peer_port(addr: &str) -> u16 {
+    if let Ok(sock) = addr.parse::<std::net::SocketAddr>() {
+        return sock.port();
+    }
+    addr.rsplit(':')
+        .next()
+        .and_then(|p| p.strip_suffix(']').unwrap_or(p).parse().ok())
+        .unwrap_or(0)
+}
+
+/// qBittorrent-style flags from a peer's counters: "U" uploaded, "D"
+/// downloaded, "I" incoming connection; "—" when nothing applies.
+pub fn peer_flags(uploaded_bytes: u64, fetched_bytes: u64, incoming: u32) -> String {
+    let mut flags = Vec::new();
+    if uploaded_bytes > 0 {
+        flags.push("U");
+    }
+    if fetched_bytes > 0 {
+        flags.push("D");
+    }
+    if incoming > 0 {
+        flags.push("I");
+    }
+    if flags.is_empty() {
+        "—".to_owned()
+    } else {
+        flags.join(" ")
+    }
+}
+
+/// Protocol label from a tracker URL scheme; "—" when missing/unknown.
+pub fn tracker_protocol(url: &str) -> String {
+    let scheme = url.split("://").next().unwrap_or("").to_ascii_lowercase();
+    match scheme.as_str() {
+        "http" => "HTTP",
+        "https" => "HTTPS",
+        "udp" => "UDP",
+        "ws" => "WS",
+        "wss" => "WSS",
+        _ => "—",
+    }
+    .to_owned()
+}
+
+/// Trackers remembered in a magnet link (`tr=` params, decoded by parse).
+pub fn magnet_trackers(link: &str) -> Vec<String> {
+    librqbit::Magnet::parse(link)
+        .map(|m| m.trackers)
+        .unwrap_or_default()
+}
+
+/// Trackers from .torrent bytes (announce + announce-list).
+pub fn torrent_trackers(bytes: &[u8]) -> Vec<String> {
+    let Ok(meta) = librqbit::torrent_from_bytes(bytes) else {
+        return Vec::new();
+    };
+    meta.iter_announce()
+        .filter_map(|t| std::str::from_utf8(t.as_ref()).ok())
+        .map(|s| s.to_owned())
+        .collect()
+}
+
+/// Merge source + extra tracker URLs, deduped with sources first (tier 0,
+/// extras tier 1), sorted deterministically by tier then URL.
+pub fn merge_tracker_urls(source: Vec<String>, extra: Vec<String>) -> Vec<(String, u32)> {
+    let mut seen = std::collections::HashSet::new();
+    let mut out = Vec::new();
+    for (urls, tier) in [(source, 0), (extra, 1)] {
+        for url in urls {
+            let url = url.trim().to_owned();
+            if url.is_empty() || !seen.insert(url.clone()) {
+                continue;
+            }
+            out.push((url, tier));
+        }
+    }
+    out.sort_by(|a, b| a.1.cmp(&b.1).then_with(|| a.0.cmp(&b.0)));
+    out
+}
+
 fn guard<'a, T>(m: &'a Mutex<T>) -> MutexGuard<'a, T> {
     m.lock().unwrap_or_else(|e| e.into_inner())
 }
@@ -399,6 +481,49 @@ impl Backend for PeerSession {
         }
     }
 
+    fn tracker_rows(
+        &self,
+        _handle: &Self::Handle,
+        infohash: &str,
+    ) -> Vec<crate::engine::TrackerRow> {
+        let source = guard(&self.sources).get(infohash).cloned();
+        let resolved = match &source {
+            Some(_) => None,
+            None => guard(&self.resolved).get(infohash).cloned(),
+        };
+        let source_urls = match &source {
+            Some(Source::Magnet { link }) => magnet_trackers(link),
+            Some(Source::TorrentBytes { bytes }) => torrent_trackers(bytes),
+            None => resolved.map(|b| torrent_trackers(&b)).unwrap_or_default(),
+        };
+        let extras = guard(&self.trackers).clone();
+        if source_urls.is_empty() && extras.is_empty() {
+            return Vec::new();
+        }
+        // librqbit exposes no announce state or per-tracker stats yet, so
+        // report Unknown instead of guessing Working/Stopped.
+        let status = "Unknown".to_owned();
+        merge_tracker_urls(source_urls, extras)
+            .into_iter()
+            .map(|(url, tier)| crate::engine::TrackerRow {
+                protocol: tracker_protocol(&url),
+                message: if tier == 0 {
+                    "Configured tracker".to_owned()
+                } else {
+                    "Extra tracker list".to_owned()
+                },
+                url,
+                tier,
+                status: status.clone(),
+                peers: None,
+                seeds: None,
+                leeches: None,
+                downloaded: None,
+                next_announce: None,
+            })
+            .collect()
+    }
+
     fn peer_rows(&self, handle: &Self::Handle) -> Vec<crate::engine::PeerRow> {
         let Some(h) = handle.as_ref() else {
             return Vec::new();
@@ -410,11 +535,29 @@ impl Backend for PeerSession {
         let mut rows: Vec<crate::engine::PeerRow> = snap
             .peers
             .into_iter()
-            .map(|(addr, stats)| crate::engine::PeerRow {
-                addr,
-                client: stats.client_name.unwrap_or_else(|| "unknown".to_owned()),
-                downloaded_bytes: stats.counters.fetched_bytes,
-                uploaded_bytes: stats.counters.uploaded_bytes,
+            .map(|(addr, stats)| {
+                // `stream_connect::ConnectionKind` is private to librqbit, so
+                // map its Display text ("tcp"/"uTP"/"socks") instead.
+                let connection = match stats.conn_kind.map(|kind| kind.to_string()).as_deref() {
+                    Some("tcp") => "BT",
+                    Some(s) if s.eq_ignore_ascii_case("utp") => "µTP",
+                    Some(s) if s.eq_ignore_ascii_case("socks") => "SOCKS",
+                    _ => "—",
+                }
+                .to_owned();
+                crate::engine::PeerRow {
+                    port: peer_port(&addr),
+                    flags: peer_flags(
+                        stats.counters.uploaded_bytes,
+                        stats.counters.fetched_bytes,
+                        stats.counters.incoming_connections,
+                    ),
+                    connection,
+                    addr,
+                    client: stats.client_name.unwrap_or_else(|| "unknown".to_owned()),
+                    downloaded_bytes: stats.counters.fetched_bytes,
+                    uploaded_bytes: stats.counters.uploaded_bytes,
+                }
             })
             .collect();
         rows.sort_by(|a, b| a.addr.cmp(&b.addr));

@@ -1,8 +1,8 @@
 //! User-defined torrent tags persisted in `tags.json`.
 //!
 //! Tag names are unique case-insensitively; the first spelling wins. A job's
-//! tags are keyed by info-hash and survive list removal so re-adding a torrent
-//! restores its labels.
+//! tags are keyed by info-hash and dropped when the job is removed while the
+//! tag names remain available for later use.
 
 use serde::{Deserialize, Serialize};
 use std::collections::BTreeMap;
@@ -110,6 +110,11 @@ impl Tags {
         self.by_job
             .get(job_id)
             .is_some_and(|list| list.iter().any(|n| n.to_lowercase() == tag))
+    }
+
+    /// Remove every tag assignment for a deleted job; returns whether any existed.
+    pub fn remove_job(&mut self, job_id: &str) -> bool {
+        self.by_job.remove(job_id).is_some()
     }
 }
 
