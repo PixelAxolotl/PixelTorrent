@@ -6,6 +6,7 @@ use pixeltorrent::engine::{
     data_folder_name, Backend, Engine, EngineCaps, EngineError, PeerRow, TorrentStats,
 };
 use pixeltorrent::peersession::ListedFile;
+use pixeltorrent::store::ContentLayout;
 use pixeltorrent::store::{Settings, Store};
 use pixeltorrent::trackers;
 use std::collections::HashSet;
@@ -232,7 +233,7 @@ fn valid_input() -> SettingsInput {
         blocklist_url: String::new(),
         start_paused: false,
         tracker_url: trackers::DEFAULT_TRACKER_LIST_URL.to_owned(),
-        save_in_folder: true,
+        content_layout: "subfolder".to_owned(),
     }
 }
 
@@ -257,7 +258,7 @@ fn apply_settings_parses_applies_and_rejects_bad_input() {
     assert_eq!(store.load_settings().unwrap().poll_secs, 120);
     assert_eq!(*caps.lock().unwrap(), vec![(250, 40)]);
     assert_eq!(engine.share_ratio(), 1.5);
-    assert!(saved.ui.save_in_folder);
+    assert_eq!(saved.ui.layout(), ContentLayout::Subfolder);
 
     let mut bad = valid_input();
     bad.poll_secs = "abc".to_owned();
@@ -279,10 +280,13 @@ fn apply_settings_parses_applies_and_rejects_bad_input() {
     assert_eq!(caps.lock().unwrap().len(), 1);
 
     let mut flat = valid_input();
-    flat.save_in_folder = false;
+    flat.content_layout = "no-subfolder".to_owned();
     let off = apply_settings(&mut engine, &store, &flat).unwrap();
-    assert!(!off.ui.save_in_folder);
-    assert!(!store.load_settings().unwrap().ui.save_in_folder);
+    assert_eq!(off.ui.layout(), ContentLayout::NoSubfolder);
+    assert_eq!(
+        store.load_settings().unwrap().ui.layout(),
+        ContentLayout::NoSubfolder
+    );
 }
 
 fn settings(updated_at: u64) -> Settings {

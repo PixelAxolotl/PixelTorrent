@@ -6,6 +6,7 @@ pub mod peersession;
 pub mod qbimport;
 pub mod release;
 pub mod rss;
+pub mod rules;
 pub mod series;
 pub mod series_poll;
 pub mod store;

@@ -1,5 +1,6 @@
 use pixeltorrent::commands::resolve_save_dir;
 use pixeltorrent::engine::{AddOptions, Backend, Engine, EngineCaps, EngineError, TorrentStats};
+use pixeltorrent::store::ContentLayout;
 use pixeltorrent::store::{Settings, Store};
 use std::collections::HashMap;
 use std::path::PathBuf;
@@ -204,7 +205,7 @@ fn flat_add_uses_dot_folder_and_persists_it() {
             "job.name".to_owned(),
             "D".to_owned(),
             AddOptions {
-                flat: true,
+                layout: ContentLayout::NoSubfolder,
                 ..Default::default()
             },
         )
