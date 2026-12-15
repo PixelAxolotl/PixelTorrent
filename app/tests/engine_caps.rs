@@ -2,7 +2,7 @@ use pixeltorrent::engine::{
     AddOptions, AddSpec, Backend, Engine, EngineCaps, EngineError, JobState, PeerRow, TorrentStats,
 };
 use pixeltorrent::peersession::ListedFile;
-use pixeltorrent::store::{Settings, Store};
+use pixeltorrent::store::{ContentLayout, Settings, Store};
 use std::collections::{HashMap, HashSet};
 use std::path::PathBuf;
 use std::sync::atomic::{AtomicU64, Ordering};
@@ -633,7 +633,7 @@ fn add_options_are_passed_in_add_spec_on_admission() {
                 paused: true,
                 only_files: Some(HashSet::from([2, 0])),
                 priorities: Some(vec![2, 0, 1]),
-                flat: false,
+                layout: ContentLayout::Subfolder,
             },
         )
         .unwrap();

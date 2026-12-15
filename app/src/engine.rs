@@ -124,7 +124,8 @@ pub struct JobDetails {
     pub uploaded_total: u64,
     pub trackers: Vec<TrackerRow>,
     pub content_dir: String,
-    /// True when files live directly in the save root (`folder` is "." or "").
+    /// True when the content shares the save root: `NoSubfolder` always,
+    /// single-file `Original` (nothing to wrap in a folder).
     pub flat: bool,
 }
 
@@ -174,9 +175,45 @@ pub struct AddOptions {
     pub paused: bool,
     pub only_files: Option<HashSet<usize>>,
     pub priorities: Option<Vec<usize>>,
-    /// Save files directly in `output_dir` instead of a folder named
-    /// after the torrent.
-    pub flat: bool,
+    /// Where the content lands. `Subfolder` is the historical behavior.
+    pub layout: crate::store::ContentLayout,
+}
+
+/// Folder for one add inside `output_dir`: `Original` keeps the torrent's
+/// own layout (empty marker: backend uses the dir itself), `Subfolder`
+/// wraps in a torrent-named folder, `NoSubfolder` targets the dir itself.
+pub fn folder_for_layout(
+    layout: crate::store::ContentLayout,
+    name: &str,
+    infohash: &str,
+) -> String {
+    use crate::store::ContentLayout;
+    match layout {
+        ContentLayout::Original => String::new(),
+        ContentLayout::Subfolder => data_folder_name(name, infohash),
+        ContentLayout::NoSubfolder => ".".to_owned(),
+    }
+}
+
+/// True when a job's content shares the save root, so deletion must pick
+/// files instead of removing a folder: `NoSubfolder` always, `Original`
+/// only for single-file torrents. Unknown file counts fall back to the
+/// folder marker ("" and "." are both root-level).
+pub fn is_flat_layout(
+    layout: crate::store::ContentLayout,
+    folder: &str,
+    file_count: Option<usize>,
+) -> bool {
+    use crate::store::ContentLayout;
+    match layout {
+        ContentLayout::NoSubfolder => true,
+        ContentLayout::Subfolder => false,
+        ContentLayout::Original => match file_count {
+            Some(1) => true,
+            Some(_) => false,
+            None => folder.is_empty() || folder == ".",
+        },
+    }
 }
 
 /// Directory holding one job's content: `output_dir` joined with the
@@ -294,10 +331,24 @@ struct ResumeFile {
     // resume files lack it and fall back to `data_folder_name`.
     #[serde(default)]
     folder: Option<String>,
+    // Same: older files lack it and infer from `folder` ("." or "" was
+    // always the flat/no-subfolder add, anything else a subfolder add).
+    #[serde(default)]
+    layout: Option<crate::store::ContentLayout>,
     #[serde(default)]
     uploaded_total: u64,
     #[serde(default)]
     added_at: u64,
+}
+
+impl ResumeFile {
+    fn layout_resolved(&self) -> crate::store::ContentLayout {
+        use crate::store::ContentLayout;
+        self.layout.unwrap_or(match self.folder.as_deref() {
+            Some(".") | Some("") => ContentLayout::NoSubfolder,
+            _ => ContentLayout::Subfolder,
+        })
+    }
 }
 
 struct JobEntry<H> {
@@ -305,6 +356,7 @@ struct JobEntry<H> {
     output_dir: String,
     /// Per-torrent folder inside `output_dir` that holds this job's data.
     folder: String,
+    layout: crate::store::ContentLayout,
     /// Import adds pass overwrite so existing files are reused and checked.
     overwrite: bool,
     state: JobState,
@@ -555,11 +607,7 @@ impl<B: Backend> Engine<B> {
         if let Some(order) = opts.priorities {
             self.pending_priorities.insert(infohash.clone(), order);
         }
-        let folder = if opts.flat {
-            ".".to_owned()
-        } else {
-            data_folder_name(&name, &infohash)
-        };
+        let folder = folder_for_layout(opts.layout, &name, &infohash);
         let state = if opts.paused {
             JobState::Paused
         } else {
@@ -572,6 +620,7 @@ impl<B: Backend> Engine<B> {
                 name,
                 output_dir,
                 folder,
+                layout: opts.layout,
                 overwrite: false,
                 state,
                 error: None,
@@ -609,6 +658,10 @@ impl<B: Backend> Engine<B> {
         if !output_dir.is_empty() {
             self.backend.set_output_dir(&infohash, output_dir.clone());
         }
+        let layout = match folder.as_deref() {
+            Some(".") | Some("") => crate::store::ContentLayout::NoSubfolder,
+            _ => crate::store::ContentLayout::Subfolder,
+        };
         let folder = folder
             .filter(|f| !f.is_empty())
             .unwrap_or_else(|| data_folder_name(&name, &infohash));
@@ -624,6 +677,7 @@ impl<B: Backend> Engine<B> {
                 name,
                 output_dir,
                 folder,
+                layout,
                 overwrite,
                 state,
                 error: None,
@@ -673,6 +727,7 @@ impl<B: Backend> Engine<B> {
                 Some(job.output_dir.clone())
             },
             folder: Some(job.folder.clone()),
+            layout: Some(job.layout),
             uploaded_total: job.uploaded_total,
             added_at: job.added_at,
             backend,
@@ -853,6 +908,7 @@ impl<B: Backend> Engine<B> {
     }
 
     pub fn details(&self, id: &str) -> Result<JobDetails, EngineError> {
+        let files = self.file_details(id)?;
         let (save_dir, content_dir, flat) = {
             let entry = self
                 .jobs
@@ -861,7 +917,7 @@ impl<B: Backend> Engine<B> {
             (
                 entry.output_dir.clone(),
                 content_dir(&entry.output_dir, &entry.folder),
-                entry.folder.is_empty() || entry.folder == ".",
+                is_flat_layout(entry.layout, &entry.folder, Some(files.len())),
             )
         };
         let job = self
@@ -879,7 +935,7 @@ impl<B: Backend> Engine<B> {
         Ok(JobDetails {
             job,
             peers: self.peer_rows(id)?,
-            files: self.file_details(id)?,
+            files,
             save_dir,
             uploaded_total: self.jobs.get(id).map(|j| j.uploaded_total).unwrap_or(0),
             trackers,
@@ -944,14 +1000,20 @@ impl<B: Backend> Engine<B> {
     pub fn remove(&mut self, id: &str, delete_data: bool) -> Result<(), EngineError> {
         // Resolve the data dir BEFORE touching the backend: a settings error
         // here keeps backend and job untouched, so the remove can be retried.
-        let job = self
-            .jobs
-            .get(id)
-            .ok_or_else(|| EngineError::UnknownId(id.to_owned()))?;
-        let folder = job.folder.clone();
-        let flat = folder.is_empty() || folder == ".";
+        // Classify first: `NoSubfolder` and single-file `Original` share the
+        // save root, so only their own files may be removed. Unknown counts
+        // fall back to the folder marker.
+        let (folder, output_dir, layout) = {
+            let job = self
+                .jobs
+                .get(id)
+                .ok_or_else(|| EngineError::UnknownId(id.to_owned()))?;
+            (job.folder.clone(), job.output_dir.clone(), job.layout)
+        };
+        let file_count = self.flat_entries(id).map(|v| v.len()).ok();
+        let flat = is_flat_layout(layout, &folder, file_count);
         let data_base: Option<String> = if delete_data {
-            let base = if job.output_dir.is_empty() {
+            let base = if output_dir.is_empty() {
                 let settings = self.store.load_settings()?;
                 if settings.save_path.is_empty() {
                     String::new()
@@ -959,7 +1021,7 @@ impl<B: Backend> Engine<B> {
                     settings.save_path.clone()
                 }
             } else {
-                job.output_dir.clone()
+                output_dir.clone()
             };
             (!base.is_empty()).then_some(base)
         } else {
@@ -976,10 +1038,10 @@ impl<B: Backend> Engine<B> {
         } else {
             None
         };
-        if let Some(handle) = &job.handle {
+        if let Some(handle) = self.jobs.get(id).and_then(|job| job.handle.clone()) {
             // Hard fail: the torrent may still be live in the backend, and
             // dropping our record would orphan it beyond our control.
-            self.backend.remove_torrent(handle)?;
+            self.backend.remove_torrent(&handle)?;
         }
         // From here the backend copy is gone, so cleanup failures must never
         // strand the job: drop our record and report the problem instead.
@@ -1304,12 +1366,14 @@ impl<B: Backend> Engine<B> {
                 .clone()
                 .filter(|f| !f.is_empty())
                 .unwrap_or_else(|| data_folder_name(&file.name, &id));
+            let layout = file.layout_resolved();
             self.jobs.insert(
                 id.clone(),
                 JobEntry {
                     name: file.name.clone(),
                     output_dir: file.output_dir.clone().unwrap_or_default(),
                     folder,
+                    layout,
                     overwrite: false,
                     state: JobState::Queued,
                     error: None,
@@ -1348,6 +1412,7 @@ impl<B: Backend> Engine<B> {
                     name,
                     output_dir: String::new(),
                     folder,
+                    layout: crate::store::ContentLayout::Subfolder,
                     overwrite: false,
                     state: JobState::Error,
                     error: Some(error),

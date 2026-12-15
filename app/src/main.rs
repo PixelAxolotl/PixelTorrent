@@ -4,17 +4,18 @@
 
 slint::include_modules!();
 
-use pixeltorrent::commands::{self, CmdError, SmartRule, SortField, StatusCounts, StatusFilter};
+use pixeltorrent::commands::{self, CmdError, SortField, StatusCounts, StatusFilter};
 use pixeltorrent::engine::{AddOptions, Backend, Engine, EngineCaps, Job, JobState};
 use pixeltorrent::peersession::{ListedFile, PeerSession, Source};
 use pixeltorrent::release;
 use pixeltorrent::rss::{self, NewLink, RealHttp};
+use pixeltorrent::rules::{self, DownloadRule, FacetFilter, SimpleFacets};
 use pixeltorrent::series::{record_episode, JobAction};
 use pixeltorrent::series_poll;
-use pixeltorrent::store::{CachedEntry, Feed, Store, UiPrefs};
+use pixeltorrent::store::{CachedEntry, ContentLayout, Feed, Store, UiPrefs};
 use pixeltorrent::tags::Tags;
 use pixeltorrent::trackers;
-use slint::{ComponentHandle, ModelRc, VecModel};
+use slint::{ComponentHandle, Model, ModelRc, VecModel};
 use std::collections::{HashMap, HashSet};
 use std::os::windows::process::CommandExt;
 use std::path::{Path, PathBuf};
@@ -69,11 +70,11 @@ enum PendingSource {
 struct AddDestination {
     dir: String,
     paused: bool,
-    save_in_folder: bool,
+    layout: ContentLayout,
 }
 
 enum WorkerRequest {
-    FetchHit { link: String },
+    FetchHit { link: String, layout: ContentLayout },
     PollFeeds,
 }
 
@@ -89,6 +90,7 @@ enum WorkerEvent {
     HitFetched {
         link: String,
         result: Result<Vec<u8>, String>,
+        layout: ContentLayout,
     },
 }
 
@@ -836,7 +838,7 @@ fn confirm_torrent_bytes(
             );
             let opts = AddOptions {
                 paused: dest.paused,
-                flat: !dest.save_in_folder,
+                layout: dest.layout,
                 ..Default::default()
             };
             match commands::commit_torrent_bytes_with(engine, &bytes, &dest.dir, opts) {
@@ -858,16 +860,16 @@ fn confirm_torrent_bytes(
 fn stage_magnet(shared: &Arc<Shared>, w: &Main, store: &Store, id: &str, source: &str) -> bool {
     // Stage only: the job is added on commit, so the file list, dir and
     // priorities are all chosen on this one page first.
-    let dir = store
+    let (dir, paused) = store
         .load_settings()
-        .map(|s| commands::resolve_save_dir(&s, None))
+        .map(|s| (commands::resolve_save_dir(&s, None), s.start_paused))
         .unwrap_or_default();
     *lock_files(shared) = Some(FileDialogState {
         kind: FileDialogKind::NewMagnet {
             id: id.to_owned(),
             link: source.to_owned(),
             dir: dir.clone(),
-            paused: false,
+            paused,
             tries: 0,
         },
         files: Vec::new(),
@@ -910,16 +912,11 @@ fn commit_new_files(shared: &Arc<Shared>) {
         *lock_files(shared) = Some(state);
         return;
     }
-    let save_in_folder = lock_add_window(shared)
+    let layout = lock_add_window(shared)
         .clone()
         .and_then(|a| a.upgrade())
-        .map(|a| a.get_save_in_folder())
-        .unwrap_or_else(|| {
-            lock_store(shared)
-                .load_settings()
-                .map(|s| s.ui.save_in_folder)
-                .unwrap_or(true)
-        });
+        .map(|a| ContentLayout::from_key(&a.get_content_layout()))
+        .unwrap_or_else(|| commands::default_layout(&lock_store(shared)));
     let mut engine = lock_engine(shared);
     let store = lock_store(shared);
     let FileDialogState {
@@ -937,7 +934,7 @@ fn commit_new_files(shared: &Arc<Shared>) {
             paused,
         } => {
             let mut opts = commands::staged_add_options(&files, &checked, &priority, paused);
-            opts.flat = !save_in_folder;
+            opts.layout = layout;
             engine.backend().remember_source(
                 &id,
                 Source::TorrentBytes {
@@ -981,7 +978,7 @@ fn commit_new_files(shared: &Arc<Shared>) {
                 return;
             }
             let mut opts = commands::staged_add_options(&files, &checked, &priority, paused);
-            opts.flat = !save_in_folder;
+            opts.layout = layout;
             engine
                 .backend()
                 .remember_source(&id, Source::Magnet { link: link.clone() });
@@ -1008,6 +1005,12 @@ fn commit_new_files(shared: &Arc<Shared>) {
 }
 
 fn open_add_window(shared: &Arc<Shared>) {
+    open_add_window_with(shared, None)
+}
+
+/// Open the Add window, optionally presetting the content layout (manual
+/// feed downloads preset the matching rule's override, else the default).
+fn open_add_window_with(shared: &Arc<Shared>, layout: Option<ContentLayout>) {
     hide_add_window(shared);
     let stale = !matches!(
         lock_files(shared).as_ref(),
@@ -1023,12 +1026,12 @@ fn open_add_window(shared: &Arc<Shared>) {
         None => return,
     };
     let store = lock_store(shared);
-    let (dir, save_in_folder, start_paused) = store
+    let (dir, layout, start_paused) = store
         .load_settings()
         .map(|s| {
             (
                 commands::resolve_save_dir(&s, None),
-                s.ui.save_in_folder,
+                layout.unwrap_or_else(|| s.ui.layout()),
                 s.start_paused,
             )
         })
@@ -1037,7 +1040,7 @@ fn open_add_window(shared: &Arc<Shared>) {
     let win = AddWindow::new().expect("add window failed");
     win.set_source_summary(summary.into());
     win.set_save_dir(dir.into());
-    win.set_save_in_folder(save_in_folder);
+    win.set_content_layout(layout.as_key().into());
     win.set_paused(start_paused);
     win.set_files_visible(false);
     win.set_files_fetching(false);
@@ -1142,7 +1145,7 @@ fn open_add_window(shared: &Arc<Shared>) {
             let dest = AddDestination {
                 dir: w.get_save_dir().to_string(),
                 paused: w.get_paused(),
-                save_in_folder: w.get_save_in_folder(),
+                layout: ContentLayout::from_key(&w.get_content_layout()),
             };
             let pending = match lock_add(&shared).clone() {
                 Some(v) => v,
@@ -1317,11 +1320,10 @@ fn feed_host(url: &str) -> String {
 }
 
 fn feed_display_title(feed: &Feed) -> String {
-    let filter = feed.filter.trim();
-    if filter.is_empty() {
-        feed_host(&feed.url)
+    if !feed.name.trim().is_empty() {
+        feed.name.trim().to_owned()
     } else {
-        filter.to_owned()
+        feed_host(&feed.url)
     }
 }
 
@@ -1389,6 +1391,7 @@ fn badge_line(title: &str) -> String {
 
 fn clear_feed_detail(window: &Main) {
     window.set_feed_detail_has_item(false);
+    window.set_feed_detail_feed_id("".into());
     window.set_feed_detail_title("".into());
     window.set_feed_detail_link("".into());
     window.set_feed_detail_meta("".into());
@@ -1405,10 +1408,10 @@ fn clear_feed_detail(window: &Main) {
     ))));
 }
 
-fn set_feed_detail(window: &Main, feed: &Feed, entry: &CachedEntry) {
+fn set_feed_detail(window: &Main, feed: &Feed, entry: &CachedEntry, matches: bool) {
     let parsed = release::parse(&entry.title);
-    let matches = rss::title_matches(feed, &entry.title);
     window.set_feed_detail_has_item(true);
+    window.set_feed_detail_feed_id(feed.id.clone().into());
     window.set_feed_detail_title(entry.title.clone().into());
     window.set_feed_detail_link(entry.link.clone().into());
     window.set_feed_detail_meta(
@@ -1535,38 +1538,118 @@ fn set_feed_detail(window: &Main, feed: &Feed, entry: &CachedEntry) {
     window.set_feed_detail_fields(ModelRc::new(Rc::new(VecModel::from(fields))));
 }
 
+/// Composite list key: the entry key is only unique per feed.
+fn feed_row_key(feed_id: &str, entry_key: &str) -> String {
+    format!("{feed_id}\x1f{entry_key}")
+}
+
+fn split_feed_row_key(key: &str) -> Option<(&str, &str)> {
+    key.split_once('\x1f')
+}
+
 fn update_feed_panel(window: &Main, store: &Store) -> Result<(), String> {
     let feeds = store.load_feeds().map_err(|e| e.to_string())?;
-    let counts: HashMap<String, usize> = store
-        .load_all_entry_caches()
-        .map_err(|e| e.to_string())?
-        .into_iter()
-        .map(|(id, list)| (id, list.len()))
+    let rules = store.load_rules().map_err(|e| e.to_string())?;
+    let caches = store.load_all_entry_caches().map_err(|e| e.to_string())?;
+    let read = store.load_read().map_err(|e| e.to_string())?;
+    let counts: HashMap<String, usize> = caches
+        .iter()
+        .map(|(id, list)| (id.clone(), list.len()))
         .collect();
+    let unread_total: usize = caches
+        .iter()
+        .map(|(id, list)| {
+            let seen: std::collections::HashSet<&str> = read
+                .get(id)
+                .map(|v| v.iter().map(String::as_str).collect())
+                .unwrap_or_default();
+            list.iter()
+                .filter(|e| !seen.contains(e.key.as_str()))
+                .count()
+        })
+        .sum();
     let mut selected_id = window.get_selected_feed_id().to_string();
-    if !selected_id.is_empty() && !feeds.iter().any(|f| f.id == selected_id) {
+    if !selected_id.is_empty()
+        && selected_id != "all"
+        && selected_id != "unread"
+        && !feeds.iter().any(|f| f.id == selected_id)
+    {
         selected_id.clear();
     }
     if selected_id.is_empty() {
-        if let Some(first) = feeds.first() {
-            selected_id = first.id.clone();
-        }
+        selected_id = "all".to_owned();
     }
     if window.get_selected_feed_id().as_str() != selected_id {
         window.set_selected_feed_id(selected_id.clone().into());
     }
-    let providers: Vec<FeedProviderRow> = feeds
-        .iter()
-        .map(|f| FeedProviderRow {
-            id: f.id.clone().into(),
-            title: feed_display_title(f).into(),
-            subtitle: format!("{} · {}", feed_host(&f.url), smart_summary(f)).into(),
-            count: counts.get(&f.id).copied().unwrap_or(0).to_string().into(),
-        })
-        .collect();
+    let mut providers = vec![
+        FeedProviderRow {
+            id: "all".into(),
+            title: "All".into(),
+            subtitle: format!("{} feeds", feeds.len()).into(),
+            count: counts.values().sum::<usize>().to_string().into(),
+        },
+        FeedProviderRow {
+            id: "unread".into(),
+            title: format!("Unread ({unread_total})").into(),
+            subtitle: "across all feeds".into(),
+            count: unread_total.to_string().into(),
+        },
+    ];
+    providers.extend(feeds.iter().map(|f| FeedProviderRow {
+        id: f.id.clone().into(),
+        title: feed_display_title(f).into(),
+        subtitle: format!("{} · {}", feed_host(&f.url), smart_summary(f)).into(),
+        count: counts.get(&f.id).copied().unwrap_or(0).to_string().into(),
+    }));
     window.set_feed_providers(ModelRc::new(Rc::new(VecModel::from(providers))));
 
-    let Some(feed) = feeds.iter().find(|f| f.id == selected_id) else {
+    // Gather (feed, entry) pairs for the current view, newest first.
+    let query = window.get_feed_item_query().to_string();
+    let mut scoped: Vec<(&Feed, &CachedEntry)> = Vec::new();
+    for (feed_id, list) in &caches {
+        let Some(feed) = feeds.iter().find(|f| &f.id == feed_id) else {
+            continue;
+        };
+        if selected_id != "all" && selected_id != "unread" && feed_id != &selected_id {
+            continue;
+        }
+        for entry in list {
+            if !rules::all_words_hit(&entry.title, &query) {
+                continue;
+            }
+            if selected_id == "unread"
+                && read
+                    .get(feed_id)
+                    .is_some_and(|v| v.iter().any(|k| k == &entry.key))
+            {
+                continue;
+            }
+            scoped.push((feed, entry));
+        }
+    }
+    scoped.sort_by(|a, b| {
+        b.1.time
+            .cmp(&a.1.time)
+            .then_with(|| a.1.title.cmp(&b.1.title))
+    });
+    let (view_title, view_subtitle) = if selected_id == "all" {
+        ("All feeds".to_owned(), format!("{} feeds", feeds.len()))
+    } else if selected_id == "unread" {
+        (
+            format!("Unread ({unread_total})"),
+            "across all feeds".to_owned(),
+        )
+    } else if let Some(feed) = feeds.iter().find(|f| f.id == selected_id) {
+        (
+            feed_display_title(feed),
+            format!("{} · {}", feed.url, smart_summary(feed)),
+        )
+    } else {
+        (String::new(), String::new())
+    };
+    if feeds.iter().all(|f| f.id != selected_id) && selected_id != "all" && selected_id != "unread"
+    {
         window.set_feed_current_title("".into());
         window.set_feed_current_subtitle("".into());
         window.set_feed_items(ModelRc::new(Rc::new(VecModel::from(
@@ -1575,22 +1658,31 @@ fn update_feed_panel(window: &Main, store: &Store) -> Result<(), String> {
         window.set_selected_feed_entry("".into());
         clear_feed_detail(window);
         return Ok(());
-    };
-    let query = window.get_feed_item_query().to_string();
-    let entries = commands::feed_entries(store, &feed.id, &query).map_err(|e| e.message)?;
+    }
     let mut selected_key = window.get_selected_feed_entry().to_string();
-    if !entries.iter().any(|e| e.key == selected_key) {
-        selected_key = entries.first().map(|e| e.key.clone()).unwrap_or_default();
+    if !scoped
+        .iter()
+        .any(|(f, e)| feed_row_key(&f.id, &e.key) == selected_key)
+    {
+        selected_key = scoped
+            .first()
+            .map(|(f, e)| feed_row_key(&f.id, &e.key))
+            .unwrap_or_default();
         window.set_selected_feed_entry(selected_key.clone().into());
     }
-    window.set_feed_current_title(feed_display_title(feed).into());
-    window.set_feed_current_subtitle(format!("{} · {}", feed.url, smart_summary(feed)).into());
-    let rows: Vec<FeedItemRow> = entries
+    window.set_feed_current_title(view_title.into());
+    window.set_feed_current_subtitle(view_subtitle.into());
+    let rows: Vec<FeedItemRow> = scoped
         .iter()
-        .map(|e| {
+        .map(|(f, e)| {
             let badges = badge_line(&e.title);
+            let is_read = read
+                .get(&f.id)
+                .is_some_and(|v| v.iter().any(|k| k == &e.key));
             FeedItemRow {
-                key: e.key.clone().into(),
+                key: feed_row_key(&f.id, &e.key).into(),
+                feed_id: f.id.clone().into(),
+                link: e.link.clone().into(),
                 title: e.title.clone().into(),
                 badges: if badges.is_empty() {
                     "unparsed".into()
@@ -1598,14 +1690,24 @@ fn update_feed_panel(window: &Main, store: &Store) -> Result<(), String> {
                     badges.into()
                 },
                 meta: date_short(e.time).into(),
+                unread: !is_read,
             }
         })
         .collect();
     window.set_feed_items(ModelRc::new(Rc::new(VecModel::from(rows))));
-    match entries.iter().find(|e| e.key == selected_key) {
-        Some(entry) => set_feed_detail(window, feed, entry),
+    let matches = |feed: &Feed, entry: &CachedEntry| {
+        pixeltorrent::rules::any_rule_matches(&rules, &feed.id, &entry.title, || {
+            rss::title_matches(feed, &entry.title)
+        })
+    };
+    match scoped
+        .iter()
+        .find(|(f, e)| feed_row_key(&f.id, &e.key) == selected_key)
+    {
+        Some((feed, entry)) => set_feed_detail(window, feed, entry, matches(feed, entry)),
         None => clear_feed_detail(window),
     }
+    refresh_search_facets(window, store);
     Ok(())
 }
 
@@ -1626,22 +1728,338 @@ fn clearing_any(value: &str) -> String {
     }
 }
 
+/// Ordered (category, value) facet options for tick boxes.
+fn facet_option_pairs(options: &rules::FacetOptions) -> Vec<(String, String)> {
+    let mut out = Vec::new();
+    for (category, values) in [
+        ("Resolution", &options.resolutions),
+        ("Video", &options.video_codecs),
+        ("Audio", &options.audio_codecs),
+        ("Source", &options.sources),
+        ("Group", &options.groups),
+    ] {
+        for value in values {
+            out.push((category.to_owned(), value.clone()));
+        }
+    }
+    out
+}
+
+/// Rebuild facet rows, keeping ticks for options that still exist.
+fn facet_rows_with_checks(
+    options: &rules::FacetOptions,
+    prev: &[(String, String, bool)],
+) -> Vec<FacetRow> {
+    facet_option_pairs(options)
+        .into_iter()
+        .enumerate()
+        .map(|(index, (category, value))| {
+            let checked = prev
+                .iter()
+                .any(|(c, v, on)| *on && c == &category && v == &value);
+            FacetRow {
+                index: index as i32,
+                category: category.into(),
+                value: value.into(),
+                checked,
+            }
+        })
+        .collect()
+}
+
+/// Tick-box state back into a rule filter for search narrowing.
+fn facet_filter_from_rows(rows: &[FacetRow]) -> FacetFilter {
+    let mut filter = FacetFilter::default();
+    for row in rows.iter().filter(|r| r.checked) {
+        let value: String = row.value.to_string();
+        match row.category.as_str() {
+            "Resolution" => filter.resolutions.push(value),
+            "Video" => filter.video_codecs.push(value),
+            "Audio" => filter.audio_codecs.push(value),
+            "Source" => filter.sources.push(value),
+            "Group" => filter.groups.push(value),
+            _ => {}
+        }
+    }
+    filter
+}
+
+/// Search-tab facet options across all cached titles, preserving ticks.
+fn refresh_search_facets(window: &Main, store: &Store) {
+    let titles: Vec<String> = store
+        .load_all_entry_caches()
+        .unwrap_or_default()
+        .into_iter()
+        .flat_map(|(_, list)| list.into_iter().map(|e| e.title))
+        .collect();
+    let refs: Vec<&str> = titles.iter().map(String::as_str).collect();
+    let prev: Vec<(String, String, bool)> = window
+        .get_search_facets()
+        .iter()
+        .map(|r| (r.category.to_string(), r.value.to_string(), r.checked))
+        .collect();
+    window.set_search_facets(ModelRc::new(Rc::new(VecModel::from(
+        facet_rows_with_checks(&rules::facets_from_titles(&refs), &prev),
+    ))));
+}
+
+/// Rule the editor currently describes (unsaved edits included), for the
+/// live preview. Feed scope comes from the checklist; empty means all.
+fn working_rule_from_editor(window: &Main, feed_ids: Vec<String>) -> DownloadRule {
+    let mut rule = DownloadRule::new("preview");
+    rule.show = window.get_dl_show().to_string();
+    rule.episodes = window.get_dl_episodes().to_string();
+    rule.must = window.get_dl_must().to_string();
+    rule.must_not = window.get_dl_must_not().to_string();
+    rule.rule_dir = window.get_dl_dir().to_string();
+    rule.min_quality = clearing_any(window.get_dl_min_quality().as_str());
+    rule.resolution = clearing_any(window.get_dl_resolution().as_str());
+    rule.source = clearing_any(window.get_dl_source().as_str());
+    rule.video_codec = clearing_any(window.get_dl_video().as_str());
+    rule.audio_codec = clearing_any(window.get_dl_audio().as_str());
+    rule.version = clearing_any(window.get_dl_version().as_str());
+    rule.group = window.get_dl_group().to_string();
+    rule.use_regex = window.get_dl_use_regex();
+    rule.ignore_days = window
+        .get_dl_ignore_days()
+        .as_str()
+        .trim()
+        .parse()
+        .unwrap_or(0);
+    rule.layout = rules::RuleLayout::from_key(window.get_dl_layout().as_str());
+    rule.feed_ids = feed_ids;
+    rule
+}
+
+fn checked_dl_feed_ids(window: &Main) -> Vec<String> {
+    window
+        .get_dl_feeds()
+        .iter()
+        .filter(|r| r.checked)
+        .map(|r| r.id.to_string())
+        .collect()
+}
+
+/// Rebuild the preview list and show-name suggestions from the editor.
+fn refresh_dl_preview(window: &Main, store: &Store) -> Result<(), String> {
+    let feeds = store.load_feeds().map_err(|e| e.to_string())?;
+    let caches = store.load_all_entry_caches().map_err(|e| e.to_string())?;
+    let checked = checked_dl_feed_ids(window);
+    let in_scope = |id: &str| checked.is_empty() || checked.iter().any(|c| c == id);
+    let working = working_rule_from_editor(window, checked.clone());
+    let mut rows: Vec<DlPreviewRow> = Vec::new();
+    for feed in feeds.iter().filter(|f| in_scope(&f.id)) {
+        let list = caches.iter().find(|(id, _)| id == &feed.id);
+        let mut hits: Vec<&CachedEntry> = list
+            .map(|(_, entries)| {
+                entries
+                    .iter()
+                    .filter(|e| rules::title_matches_rule(&working, &e.title))
+                    .collect()
+            })
+            .unwrap_or_default();
+        hits.sort_by(|a, b| b.time.cmp(&a.time).then_with(|| a.title.cmp(&b.title)));
+        if hits.is_empty() {
+            continue;
+        }
+        rows.push(DlPreviewRow {
+            header: true,
+            text: feed_display_title(feed).into(),
+        });
+        for hit in hits {
+            if rows.len() >= 40 {
+                break;
+            }
+            rows.push(DlPreviewRow {
+                header: false,
+                text: hit.title.clone().into(),
+            });
+        }
+        if rows.len() >= 40 {
+            break;
+        }
+    }
+    window.set_dl_preview(ModelRc::new(Rc::new(VecModel::from(rows))));
+    // Show-name suggestions from parsed titles in scope.
+    let titles: Vec<&str> = caches
+        .iter()
+        .filter(|(id, _)| in_scope(id))
+        .flat_map(|(_, list)| list.iter().map(|e| e.title.as_str()))
+        .collect();
+    let query = working.show.trim().to_lowercase();
+    let mut suggest: Vec<String> = rules::facets_from_titles(&titles)
+        .shows
+        .into_iter()
+        .filter(|s| query.is_empty() || s.to_lowercase().contains(&query))
+        .take(8)
+        .collect();
+    if suggest.len() == 1 && suggest[0].eq_ignore_ascii_case(working.show.trim()) {
+        suggest.clear();
+    }
+    window.set_dl_suggest(ModelRc::new(Rc::new(VecModel::from(
+        suggest
+            .into_iter()
+            .map(|s| s.into())
+            .collect::<Vec<slint::SharedString>>(),
+    ))));
+    Ok(())
+}
+
+/// Facet options from the titles in the rule's feed scope, keeping ticks.
+fn rebuild_dl_facets(window: &Main, store: &Store) -> Result<(), String> {
+    let checked = checked_dl_feed_ids(window);
+    let in_scope = |id: &str| checked.is_empty() || checked.iter().any(|c| c == id);
+    let titles: Vec<String> = store
+        .load_all_entry_caches()
+        .map_err(|e| e.to_string())?
+        .into_iter()
+        .filter(|(id, _)| in_scope(id))
+        .flat_map(|(_, list)| list.into_iter().map(|e| e.title))
+        .collect();
+    let refs: Vec<&str> = titles.iter().map(String::as_str).collect();
+    let prev: Vec<(String, String, bool)> = window
+        .get_dl_facets()
+        .iter()
+        .map(|r| (r.category.to_string(), r.value.to_string(), r.checked))
+        .collect();
+    window.set_dl_facets(ModelRc::new(Rc::new(VecModel::from(
+        facet_rows_with_checks(&rules::facets_from_titles(&refs), &prev),
+    ))));
+    Ok(())
+}
+
+/// Load a stored rule into the editor, then rebuild scope UI + preview.
+fn load_dl_editor(window: &Main, store: &Store, id: &str) -> Result<(), String> {
+    let rules = store.load_rules().map_err(|e| e.to_string())?;
+    let feeds = store.load_feeds().map_err(|e| e.to_string())?;
+    let Some(rule) = rules.iter().find(|r| r.id == id) else {
+        return Err("rule not found".to_owned());
+    };
+    window.set_dl_selected_id(rule.id.clone().into());
+    window.set_dl_name(rule.name.clone().into());
+    window.set_dl_show(rule.show.clone().into());
+    window.set_dl_episodes(rule.episodes.clone().into());
+    window.set_dl_must(rule.must.clone().into());
+    window.set_dl_must_not(rule.must_not.clone().into());
+    window.set_dl_dir(rule.rule_dir.clone().into());
+    window.set_dl_min_quality(rule_form_value(&rule.min_quality).into());
+    window.set_dl_resolution(rule_form_value(&rule.resolution).into());
+    window.set_dl_source(rule_form_value(&rule.source).into());
+    window.set_dl_video(rule_form_value(&rule.video_codec).into());
+    window.set_dl_audio(rule_form_value(&rule.audio_codec).into());
+    window.set_dl_version(rule_form_value(&rule.version).into());
+    window.set_dl_group(rule.group.clone().into());
+    window.set_dl_use_regex(rule.use_regex);
+    window.set_dl_ignore_days(rule.ignore_days.to_string().into());
+    window.set_dl_layout(rule.layout.as_key().into());
+    window.set_dl_error("".into());
+    let feed_rows: Vec<DlFeedRow> = feeds
+        .iter()
+        .map(|f| DlFeedRow {
+            id: f.id.clone().into(),
+            name: feed_display_title(f).into(),
+            checked: rule.feed_ids.is_empty() || rule.feed_ids.iter().any(|x| x == &f.id),
+        })
+        .collect();
+    window.set_dl_feeds(ModelRc::new(Rc::new(VecModel::from(feed_rows))));
+    rebuild_dl_facets(window, store)?;
+    refresh_dl_preview(window, store)
+}
+
+/// Rule list model; drops a selection that no longer exists.
+fn refresh_dl_rules(window: &Main, store: &Store) -> Result<(), String> {
+    let rules = commands::list_rules(store).map_err(|e| e.message)?;
+    let selected = window.get_dl_selected_id().to_string();
+    if !selected.is_empty() && !rules.iter().any(|r| r.id == selected) {
+        window.set_dl_selected_id("".into());
+    }
+    let rows: Vec<DlRuleRow> = rules
+        .iter()
+        .map(|r| DlRuleRow {
+            id: r.id.clone().into(),
+            name: r.name.clone().into(),
+            enabled: r.enabled,
+        })
+        .collect();
+    window.set_dl_rules(ModelRc::new(Rc::new(VecModel::from(rows))));
+    Ok(())
+}
+
+/// Persist the editor as the selected rule (or a new one when none is).
+fn save_dl_editor(window: &Main, store: &Store) -> Result<String, commands::CmdError> {
+    let input = commands::RuleInput {
+        name: window.get_dl_name().to_string(),
+        show: window.get_dl_show().to_string(),
+        episodes: window.get_dl_episodes().to_string(),
+        must: window.get_dl_must().to_string(),
+        must_not: window.get_dl_must_not().to_string(),
+        rule_dir: window.get_dl_dir().to_string(),
+        min_quality: clearing_any(window.get_dl_min_quality().as_str()),
+        resolution: clearing_any(window.get_dl_resolution().as_str()),
+        source: clearing_any(window.get_dl_source().as_str()),
+        video_codec: clearing_any(window.get_dl_video().as_str()),
+        audio_codec: clearing_any(window.get_dl_audio().as_str()),
+        version: clearing_any(window.get_dl_version().as_str()),
+        group: window.get_dl_group().to_string(),
+        use_regex: window.get_dl_use_regex(),
+        ignore_days: window.get_dl_ignore_days().to_string(),
+        layout: window.get_dl_layout().to_string(),
+        enabled: store
+            .load_rules()
+            .map(|rs| {
+                rs.iter()
+                    .find(|r| r.id == window.get_dl_selected_id().as_str())
+                    .is_none_or(|r| r.enabled)
+            })
+            .unwrap_or(true),
+        feed_ids: checked_dl_feed_ids(window),
+    };
+    let selected = window.get_dl_selected_id().to_string();
+    if selected.is_empty() {
+        commands::add_rule(store, &input)
+    } else {
+        commands::update_rule(store, &selected, &input).map(|()| selected)
+    }
+}
+
+/// Simple-mode ticks back into the raw rule fields.
+fn apply_simple_facets(window: &Main, store: &Store) {
+    let mut facets = SimpleFacets {
+        show_query: window.get_dl_show().to_string(),
+        ..SimpleFacets::default()
+    };
+    for row in window.get_dl_facets().iter() {
+        if !row.checked {
+            continue;
+        }
+        let value = row.value.to_string();
+        match row.category.as_str() {
+            "Resolution" => facets.resolutions.push(value),
+            "Video" => facets.video_codecs.push(value),
+            "Audio" => facets.audio_codecs.push(value),
+            "Source" => facets.sources.push(value),
+            "Group" => facets.groups.push(value),
+            _ => {}
+        }
+    }
+    let mut tmp = DownloadRule::new("preview");
+    rules::simple_to_rule(&mut tmp, &facets);
+    window.set_dl_resolution(rule_form_value(&tmp.resolution).into());
+    window.set_dl_video(rule_form_value(&tmp.video_codec).into());
+    window.set_dl_audio(rule_form_value(&tmp.audio_codec).into());
+    window.set_dl_source(rule_form_value(&tmp.source).into());
+    window.set_dl_group(tmp.group.into());
+    if refresh_dl_preview(window, store).is_err() {
+        // Preview is best-effort; the saved rule still validates on save.
+    }
+}
+
 fn reset_feed_form(window: &Main) {
     window.set_feed_form_mode("add".into());
     window.set_feed_form_id("".into());
     window.set_feed_form_error("".into());
     window.set_feed_url("".into());
-    window.set_feed_filter("".into());
-    window.set_feed_episodes("".into());
-    window.set_feed_must("".into());
-    window.set_feed_must_not("".into());
-    window.set_feed_rule_dir("".into());
-    window.set_feed_min_quality("Any".into());
-    window.set_feed_source("Any".into());
-    window.set_feed_video("Any".into());
-    window.set_feed_audio("Any".into());
-    window.set_feed_version("Any".into());
-    window.set_feed_group("".into());
+    window.set_feed_name("".into());
 }
 
 fn refresh(window: &Main, shared: &Arc<Shared>, engine: &Engine<PeerSession>, store: &Store) {
@@ -1689,7 +2107,7 @@ fn refresh(window: &Main, shared: &Arc<Shared>, engine: &Engine<PeerSession>, st
             window.set_blocklist_url(settings.blocklist_url.clone().into());
             window.set_start_paused(settings.start_paused);
             window.set_tracker_url(settings.tracker_list_url.clone().into());
-            window.set_save_in_folder_default(settings.ui.save_in_folder);
+            window.set_content_layout_default(settings.ui.layout().as_key().into());
             let mode = if settings.speed_reduced {
                 "Reduced"
             } else {
@@ -1730,17 +2148,30 @@ fn apply_magnet(
     engine: &mut Engine<PeerSession>,
     link: &str,
     save_dir: &str,
+    layout: ContentLayout,
+    paused: bool,
 ) -> Result<String, String> {
     let id = remember_magnet(engine, link)?;
-    commands::add_magnet(engine, link, save_dir)
-        .map(|_| id)
-        .map_err(|e| e.message)
+    commands::add_magnet_with(
+        engine,
+        link,
+        save_dir,
+        AddOptions {
+            layout,
+            paused,
+            ..Default::default()
+        },
+    )
+    .map(|_| id)
+    .map_err(|e| e.message)
 }
 
 fn apply_torrent_bytes(
     engine: &mut Engine<PeerSession>,
     bytes: &[u8],
     save_dir: &str,
+    layout: ContentLayout,
+    paused: bool,
 ) -> Result<String, String> {
     let id = librqbit::torrent_from_bytes(bytes)
         .map(|m| m.info_hash.as_string())
@@ -1751,9 +2182,18 @@ fn apply_torrent_bytes(
             bytes: bytes.to_vec(),
         },
     );
-    commands::commit_torrent_bytes(engine, bytes, save_dir, None)
-        .map(|_| id)
-        .map_err(|e| e.message)
+    commands::commit_torrent_bytes_with(
+        engine,
+        bytes,
+        save_dir,
+        AddOptions {
+            layout,
+            paused,
+            ..Default::default()
+        },
+    )
+    .map(|_| id)
+    .map_err(|e| e.message)
 }
 
 fn main() {
@@ -2033,17 +2473,7 @@ fn main() {
             w.set_feed_form_mode("edit".into());
             w.set_feed_form_id(feed.id.into());
             w.set_feed_url(feed.url.into());
-            w.set_feed_filter(feed.filter.into());
-            w.set_feed_episodes(feed.episodes.into());
-            w.set_feed_must(feed.must.into());
-            w.set_feed_must_not(feed.must_not.into());
-            w.set_feed_rule_dir(feed.rule_dir.into());
-            w.set_feed_min_quality(rule_form_value(&feed.min_quality).into());
-            w.set_feed_source(rule_form_value(&feed.source).into());
-            w.set_feed_video(rule_form_value(&feed.video_codec).into());
-            w.set_feed_audio(rule_form_value(&feed.audio_codec).into());
-            w.set_feed_version(rule_form_value(&feed.version).into());
-            w.set_feed_group(feed.group.into());
+            w.set_feed_name(feed.name.into());
             w.set_feed_form_open(true);
         });
     }
@@ -2051,74 +2481,32 @@ fn main() {
     {
         let weak = window.as_weak();
         let shared = shared.clone();
-        window.on_save_feed(
-            move |id,
-                  url,
-                  filter,
-                  episodes,
-                  must,
-                  must_not,
-                  rule_dir,
-                  min_quality,
-                  source,
-                  video,
-                  audio,
-                  version,
-                  group| {
-                let Some(w) = weak.upgrade() else { return };
-                let rule = SmartRule {
-                    min_quality: clearing_any(min_quality.as_ref()),
-                    source: clearing_any(source.as_ref()),
-                    video_codec: clearing_any(video.as_ref()),
-                    audio_codec: clearing_any(audio.as_ref()),
-                    version: clearing_any(version.as_ref()),
-                    group: group.trim().to_owned(),
-                };
-                let engine = lock_engine(&shared);
-                let store = lock_store(&shared);
-                let saved = if id.is_empty() {
-                    commands::add_feed_with_rule(
-                        &store,
-                        url.as_ref(),
-                        filter.as_ref(),
-                        episodes.as_ref(),
-                        must.as_ref(),
-                        must_not.as_ref(),
-                        rule_dir.as_ref(),
-                        &rule,
-                    )
-                    .map(Some)
-                } else {
-                    commands::update_feed(
-                        &store,
-                        id.as_ref(),
-                        filter.as_ref(),
-                        episodes.as_ref(),
-                        must.as_ref(),
-                        must_not.as_ref(),
-                        rule_dir.as_ref(),
-                        &rule,
-                    )
-                    .map(|()| None)
-                };
-                match saved {
-                    Ok(new_id) => {
-                        if let Some(new_id) = new_id {
-                            w.set_selected_feed_id(new_id.into());
-                            w.set_selected_feed_entry("".into());
-                        }
-                        reset_feed_form(&w);
-                        w.set_feed_form_open(false);
-                        w.set_status("".into());
-                        refresh(&w, &shared, &engine, &store);
+        window.on_save_feed(move |id, url, name| {
+            let Some(w) = weak.upgrade() else { return };
+            let engine = lock_engine(&shared);
+            let store = lock_store(&shared);
+            let saved = if id.is_empty() {
+                commands::add_feed_subscription(&store, url.as_ref(), name.as_ref()).map(Some)
+            } else {
+                commands::rename_feed(&store, id.as_ref(), name.as_ref()).map(|()| None)
+            };
+            match saved {
+                Ok(new_id) => {
+                    if let Some(new_id) = new_id {
+                        w.set_selected_feed_id(new_id.into());
+                        w.set_selected_feed_entry("".into());
                     }
-                    Err(e) => {
-                        w.set_feed_form_error(e.message.clone().into());
-                        w.set_status(e.message.into());
-                    }
+                    reset_feed_form(&w);
+                    w.set_feed_form_open(false);
+                    w.set_status("".into());
+                    refresh(&w, &shared, &engine, &store);
                 }
-            },
-        );
+                Err(e) => {
+                    w.set_feed_form_error(e.message.clone().into());
+                    w.set_status(e.message.into());
+                }
+            }
+        });
     }
 
     {
@@ -2163,8 +2551,45 @@ fn main() {
         let shared = shared.clone();
         window.on_select_feed_entry(move |key| {
             let Some(w) = weak.upgrade() else { return };
-            w.set_selected_feed_entry(key);
+            w.set_selected_feed_entry(key.clone());
+            // Selecting an item marks it read, clearing its unread dot.
+            if let Some((feed_id, entry_key)) = split_feed_row_key(key.as_ref()) {
+                let store = lock_store(&shared);
+                if let Err(e) = store.mark_items_read(feed_id, &[entry_key.to_owned()]) {
+                    w.set_status(format!("mark read failed: {e}").into());
+                    return;
+                }
+                if let Err(e) = update_feed_panel(&w, &store) {
+                    w.set_status(format!("feeds unreadable: {e}").into());
+                }
+            }
+        });
+    }
+
+    {
+        let weak = window.as_weak();
+        let shared = shared.clone();
+        window.on_mark_items_read(move || {
+            let Some(w) = weak.upgrade() else { return };
             let store = lock_store(&shared);
+            let selected = w.get_selected_feed_id().to_string();
+            let caches = match store.load_all_entry_caches() {
+                Ok(c) => c,
+                Err(e) => {
+                    w.set_status(format!("feeds unreadable: {e}").into());
+                    return;
+                }
+            };
+            for (feed_id, list) in &caches {
+                if selected != "all" && selected != "unread" && feed_id != &selected {
+                    continue;
+                }
+                let keys: Vec<String> = list.iter().map(|e| e.key.clone()).collect();
+                if let Err(e) = store.mark_items_read(feed_id, &keys) {
+                    w.set_status(format!("mark read failed: {e}").into());
+                    return;
+                }
+            }
             if let Err(e) = update_feed_panel(&w, &store) {
                 w.set_status(format!("feeds unreadable: {e}").into());
             }
@@ -2196,6 +2621,257 @@ fn main() {
                 w.set_status("refreshing feeds...".into());
             } else {
                 w.set_status("feed refresh failed: worker unavailable".into());
+            }
+        });
+    }
+
+    {
+        let weak = window.as_weak();
+        let shared = shared.clone();
+        window.on_open_downloader(move || {
+            let Some(w) = weak.upgrade() else { return };
+            let store = lock_store(&shared);
+            if let Err(e) = commands::migrate_feed_rules(&store) {
+                w.set_status(format!("rule migration failed: {}", e.message).into());
+                return;
+            }
+            if let Err(e) = refresh_dl_rules(&w, &store) {
+                w.set_status(format!("rules unreadable: {e}").into());
+                return;
+            }
+            // Keep the previous selection when it still exists.
+            if w.get_dl_selected_id().is_empty() {
+                if let Ok(rules) = commands::list_rules(&store) {
+                    if let Some(first) = rules.first() {
+                        w.set_dl_selected_id(first.id.clone().into());
+                    }
+                }
+            }
+            let selected = w.get_dl_selected_id().to_string();
+            if !selected.is_empty() {
+                if let Err(e) = load_dl_editor(&w, &store, &selected) {
+                    w.set_status(format!("rules unreadable: {e}").into());
+                    return;
+                }
+            }
+            w.set_dl_error("".into());
+            w.set_dl_open(true);
+        });
+    }
+
+    {
+        let weak = window.as_weak();
+        window.on_close_downloader(move || {
+            let Some(w) = weak.upgrade() else { return };
+            w.set_dl_open(false);
+        });
+    }
+
+    {
+        let weak = window.as_weak();
+        let shared = shared.clone();
+        window.on_dl_add_rule(move || {
+            let Some(w) = weak.upgrade() else { return };
+            let store = lock_store(&shared);
+            let input = commands::RuleInput {
+                name: "New rule".to_owned(),
+                enabled: true,
+                ..commands::RuleInput::default()
+            };
+            match commands::add_rule(&store, &input) {
+                Ok(id) => {
+                    w.set_dl_selected_id(id.clone().into());
+                    if let Err(e) =
+                        refresh_dl_rules(&w, &store).and_then(|()| load_dl_editor(&w, &store, &id))
+                    {
+                        w.set_status(format!("rules unreadable: {e}").into());
+                    }
+                }
+                Err(e) => w.set_status(e.message.into()),
+            }
+        });
+    }
+
+    {
+        let weak = window.as_weak();
+        let shared = shared.clone();
+        window.on_dl_select_rule(move |id| {
+            let Some(w) = weak.upgrade() else { return };
+            let store = lock_store(&shared);
+            if let Err(e) = load_dl_editor(&w, &store, id.as_ref()) {
+                w.set_status(format!("rules unreadable: {e}").into());
+            }
+        });
+    }
+
+    {
+        let weak = window.as_weak();
+        let shared = shared.clone();
+        window.on_dl_toggle_rule(move |id| {
+            let Some(w) = weak.upgrade() else { return };
+            let store = lock_store(&shared);
+            let enabled = !w
+                .get_dl_rules()
+                .iter()
+                .find(|r| r.id == id)
+                .is_some_and(|r| r.enabled);
+            match commands::toggle_rule(&store, id.as_ref(), enabled) {
+                Ok(()) => {
+                    if let Err(e) = refresh_dl_rules(&w, &store) {
+                        w.set_status(format!("rules unreadable: {e}").into());
+                    }
+                }
+                Err(e) => w.set_status(e.message.into()),
+            }
+        });
+    }
+
+    {
+        let weak = window.as_weak();
+        let shared = shared.clone();
+        window.on_dl_delete_rule(move |id| {
+            let Some(w) = weak.upgrade() else { return };
+            if id.is_empty() {
+                return;
+            }
+            let store = lock_store(&shared);
+            match commands::remove_rule(&store, id.as_ref()) {
+                Ok(_) => {
+                    w.set_dl_selected_id("".into());
+                    if let Err(e) = refresh_dl_rules(&w, &store) {
+                        w.set_status(format!("rules unreadable: {e}").into());
+                        return;
+                    }
+                    if let Ok(rules) = commands::list_rules(&store) {
+                        if let Some(first) = rules.first() {
+                            let first_id = first.id.clone();
+                            w.set_dl_selected_id(first_id.clone().into());
+                            if let Err(e) = load_dl_editor(&w, &store, &first_id) {
+                                w.set_status(format!("rules unreadable: {e}").into());
+                            }
+                        }
+                    }
+                }
+                Err(e) => w.set_status(e.message.into()),
+            }
+        });
+    }
+
+    {
+        let weak = window.as_weak();
+        let shared = shared.clone();
+        window.on_dl_duplicate_rule(move |id| {
+            let Some(w) = weak.upgrade() else { return };
+            if id.is_empty() {
+                return;
+            }
+            let store = lock_store(&shared);
+            match commands::duplicate_rule(&store, id.as_ref()) {
+                Ok(new_id) => {
+                    w.set_dl_selected_id(new_id.clone().into());
+                    if let Err(e) = refresh_dl_rules(&w, &store)
+                        .and_then(|()| load_dl_editor(&w, &store, &new_id))
+                    {
+                        w.set_status(format!("rules unreadable: {e}").into());
+                    }
+                }
+                Err(e) => w.set_status(e.message.into()),
+            }
+        });
+    }
+
+    {
+        let weak = window.as_weak();
+        let shared = shared.clone();
+        window.on_dl_save_rule(move || {
+            let Some(w) = weak.upgrade() else { return };
+            let store = lock_store(&shared);
+            match save_dl_editor(&w, &store) {
+                Ok(id) => {
+                    w.set_dl_selected_id(id.clone().into());
+                    w.set_dl_error("".into());
+                    if let Err(e) =
+                        refresh_dl_rules(&w, &store).and_then(|()| load_dl_editor(&w, &store, &id))
+                    {
+                        w.set_status(format!("rules unreadable: {e}").into());
+                    }
+                }
+                Err(e) => {
+                    w.set_dl_error(e.message.clone().into());
+                    w.set_status(e.message.into());
+                }
+            }
+        });
+    }
+
+    {
+        let weak = window.as_weak();
+        let shared = shared.clone();
+        window.on_dl_field_changed(move || {
+            let Some(w) = weak.upgrade() else { return };
+            let store = lock_store(&shared);
+            if let Err(e) = refresh_dl_preview(&w, &store) {
+                w.set_status(format!("preview failed: {e}").into());
+            }
+        });
+    }
+
+    {
+        let weak = window.as_weak();
+        let shared = shared.clone();
+        window.on_dl_toggle_facet(move |index| {
+            let Some(w) = weak.upgrade() else { return };
+            let rows: Vec<FacetRow> = w
+                .get_dl_facets()
+                .iter()
+                .map(|mut r| {
+                    if r.index == index {
+                        r.checked = !r.checked;
+                    }
+                    r
+                })
+                .collect();
+            w.set_dl_facets(ModelRc::new(Rc::new(VecModel::from(rows))));
+            let store = lock_store(&shared);
+            apply_simple_facets(&w, &store);
+        });
+    }
+
+    {
+        let weak = window.as_weak();
+        let shared = shared.clone();
+        window.on_dl_toggle_dl_feed(move |id| {
+            let Some(w) = weak.upgrade() else { return };
+            let rows: Vec<DlFeedRow> = w
+                .get_dl_feeds()
+                .iter()
+                .map(|mut r| {
+                    if r.id == id {
+                        r.checked = !r.checked;
+                    }
+                    r
+                })
+                .collect();
+            w.set_dl_feeds(ModelRc::new(Rc::new(VecModel::from(rows))));
+            let store = lock_store(&shared);
+            // New feed scope means new facet options (ticks preserved).
+            if let Err(e) =
+                rebuild_dl_facets(&w, &store).and_then(|()| refresh_dl_preview(&w, &store))
+            {
+                w.set_status(format!("rules unreadable: {e}").into());
+            }
+        });
+    }
+
+    {
+        let weak = window.as_weak();
+        let shared = shared.clone();
+        window.on_dl_suggest_pick(move |text| {
+            let Some(w) = weak.upgrade() else { return };
+            w.set_dl_show(text);
+            let store = lock_store(&shared);
+            if let Err(e) = refresh_dl_preview(&w, &store) {
+                w.set_status(format!("preview failed: {e}").into());
             }
         });
     }
@@ -2448,7 +3124,7 @@ fn main() {
                 blocklist_url: w.get_blocklist_url().to_string(),
                 start_paused: w.get_start_paused(),
                 tracker_url: w.get_tracker_url().to_string(),
-                save_in_folder: w.get_save_in_folder_default(),
+                content_layout: w.get_content_layout_default().to_string(),
             };
             match commands::apply_settings(&mut engine, &store, &input) {
                 Ok(_) => {
@@ -2573,7 +3249,8 @@ fn main() {
         window.on_search(move |query| {
             let Some(w) = weak.upgrade() else { return };
             let store = lock_store(&shared);
-            match commands::search_entries(&store, query.as_ref()) {
+            let filter = facet_filter_from_rows(&w.get_search_facets().iter().collect::<Vec<_>>());
+            match commands::search_entries_filtered(&store, query.as_ref(), &filter) {
                 Ok(hits) => {
                     let rows: Vec<SearchRow> = hits
                         .iter()
@@ -2595,12 +3272,71 @@ fn main() {
     {
         let weak = window.as_weak();
         let shared = shared.clone();
-        window.on_download_hit(move |link| {
+        window.on_search_toggle_facet(move |index| {
+            let Some(w) = weak.upgrade() else { return };
+            let rows: Vec<FacetRow> = w
+                .get_search_facets()
+                .iter()
+                .map(|mut r| {
+                    if r.index == index {
+                        r.checked = !r.checked;
+                    }
+                    r
+                })
+                .collect();
+            w.set_search_facets(ModelRc::new(Rc::new(VecModel::from(rows))));
+            let store = lock_store(&shared);
+            let filter = facet_filter_from_rows(&w.get_search_facets().iter().collect::<Vec<_>>());
+            let query = w.get_search_query().to_string();
+            match commands::search_entries_filtered(&store, &query, &filter) {
+                Ok(hits) => {
+                    let rows: Vec<SearchRow> = hits
+                        .iter()
+                        .map(|h| SearchRow {
+                            title: h.title.clone().into(),
+                            badges: badge_line(&h.title).into(),
+                            info: h.link.clone().into(),
+                            link: h.link.clone().into(),
+                        })
+                        .collect();
+                    w.set_search_hits(ModelRc::new(Rc::new(VecModel::from(rows))));
+                    w.set_status("".into());
+                }
+                Err(e) => w.set_status(e.message.into()),
+            }
+        });
+    }
+
+    {
+        let weak = window.as_weak();
+        let shared = shared.clone();
+        window.on_download_hit(move |link, feed_id, title| {
             let Some(w) = weak.upgrade() else { return };
             let link = link.to_string();
+            // A feed download presets the matching rule's layout override;
+            // search hits (empty feed id) use the global default.
+            let layout = {
+                let store = lock_store(&shared);
+                let fallback = commands::default_layout(&store);
+                if feed_id.as_str().is_empty() {
+                    fallback
+                } else {
+                    store
+                        .load_rules()
+                        .unwrap_or_default()
+                        .iter()
+                        .find(|r| {
+                            r.enabled
+                                && r.applies_to(feed_id.as_str())
+                                && pixeltorrent::rules::title_matches_rule(r, title.as_str())
+                        })
+                        .map(|r| r.layout.resolve(fallback))
+                        .unwrap_or(fallback)
+                }
+            };
             if link.starts_with("magnet:") {
                 *lock_add(&shared) = Some(PendingSource::Magnet(link));
-                open_add_window(&shared);
+                open_add_window_with(&shared, Some(layout));
                 return;
             }
             if !(link.starts_with("http://") || link.starts_with("https://")) {
@@ -2612,7 +3348,7 @@ fn main() {
             w.set_status("fetching torrent…".into());
             let sent = lock_requests(&shared)
                 .as_ref()
-                .is_some_and(|tx| tx.send(WorkerRequest::FetchHit { link }).is_ok());
+                .is_some_and(|tx| tx.send(WorkerRequest::FetchHit { link, layout }).is_ok());
             if !sent {
                 w.set_status("hit download failed: worker unavailable".into());
             }
@@ -2639,12 +3375,16 @@ fn main() {
                 let mut poll_now = false;
                 while let Ok(request) = request_rx.try_recv() {
                     match request {
-                        WorkerRequest::FetchHit { link } => {
+                        WorkerRequest::FetchHit { link, layout } => {
                             let http = shared.http.clone();
                             let tx = event_tx.clone();
                             std::thread::spawn(move || {
                                 let result = http.fetch_bytes(&link);
-                                let _ = tx.send(WorkerEvent::HitFetched { link, result });
+                                let _ = tx.send(WorkerEvent::HitFetched {
+                                    link,
+                                    result,
+                                    layout,
+                                });
                             });
                         }
                         WorkerRequest::PollFeeds => poll_now = true,
@@ -2712,7 +3452,11 @@ fn main() {
                                     .mark_error(&id, format!("metadata fetch failed: {e}"));
                             }
                         }
-                        WorkerEvent::HitFetched { link, result } => match result {
+                        WorkerEvent::HitFetched {
+                            link,
+                            result,
+                            layout,
+                        } => match result {
                             Ok(bytes) => {
                                 let name = commands::torrent_name_from_url(&link);
                                 let weak = weak.clone();
@@ -2721,7 +3465,7 @@ fn main() {
                                     if weak.upgrade().is_some() {
                                         *lock_add(&shared2) =
                                             Some(PendingSource::Torrent { name, bytes });
-                                        open_add_window(&shared2);
+                                        open_add_window_with(&shared2, Some(layout));
                                     }
                                 });
                             }
@@ -2888,9 +3632,15 @@ fn main() {
                 }
                 if poll_now || tick.is_multiple_of(poll_secs) {
                     let now = rss::now_unix();
-                    let feeds: Vec<Feed> = lock_store(&shared).load_feeds().unwrap_or_default();
+                    let (feeds, rules): (Vec<Feed>, Vec<pixeltorrent::rules::DownloadRule>) = {
+                        let store = lock_store(&shared);
+                        (
+                            store.load_feeds().unwrap_or_default(),
+                            store.load_rules().unwrap_or_default(),
+                        )
+                    };
                     // Network phase with no lock held.
-                    let results = rss::fetch_all(&*shared.http, &feeds, now);
+                    let results = rss::fetch_all_with_rules(&*shared.http, &feeds, &rules, now);
                     // Store phase: seen keys and search cache, plus a series
                     // snapshot for this tick.
                     let (pending, fetch_errors, series_list) = {
@@ -2939,12 +3689,17 @@ fn main() {
                         let mut engine = lock_engine(&shared);
                         let store = lock_store(&shared);
                         let settings = store.load_settings().unwrap_or_default();
+                        let default_layout = settings.ui.layout();
+                        let start_paused = settings.start_paused;
                         let rule_of = |feed_id: &str| -> Option<String> {
                             feeds
                                 .iter()
                                 .find(|f| f.id == feed_id)
                                 .map(|f| f.rule_dir.clone())
                                 .filter(|d| !d.trim().is_empty())
+                        };
+                        let rule_for = |feed_id: &str, title: &str| {
+                            commands::matching_rule(&rules, feed_id, title)
                         };
                         let mut working = series_list;
                         let mut dirty: HashSet<usize> = HashSet::new();
@@ -2958,9 +3713,24 @@ fn main() {
                                     &settings,
                                     rule_of(&item.feed_id).as_deref(),
                                 );
+                                let layout = rule_for(&item.feed_id, &item.title)
+                                    .map(|r| r.layout.resolve(default_layout))
+                                    .unwrap_or(default_layout);
                                 let out = match bytes {
-                                    None => apply_magnet(&mut engine, &item.link, &dir),
-                                    Some(b) => apply_torrent_bytes(&mut engine, b, &dir),
+                                    None => apply_magnet(
+                                        &mut engine,
+                                        &item.link,
+                                        &dir,
+                                        layout,
+                                        start_paused,
+                                    ),
+                                    Some(b) => apply_torrent_bytes(
+                                        &mut engine,
+                                        b,
+                                        &dir,
+                                        layout,
+                                        start_paused,
+                                    ),
                                 };
                                 if let Err(e) = out {
                                     problems.push(format!("feed {}: {}", item.feed_id, e));
@@ -2996,8 +3766,20 @@ fn main() {
                                     let dir =
                                         commands::resolve_save_dir(&settings, folder.as_deref());
                                     let out = match bytes {
-                                        None => apply_magnet(&mut engine, &item.link, &dir),
-                                        Some(b) => apply_torrent_bytes(&mut engine, b, &dir),
+                                        None => apply_magnet(
+                                            &mut engine,
+                                            &item.link,
+                                            &dir,
+                                            default_layout,
+                                            start_paused,
+                                        ),
+                                        Some(b) => apply_torrent_bytes(
+                                            &mut engine,
+                                            b,
+                                            &dir,
+                                            default_layout,
+                                            start_paused,
+                                        ),
                                     };
                                     match out {
                                         Ok(id) => {
@@ -3038,6 +3820,8 @@ fn main() {
                                             Some(hp.folder.as_str())
                                         },
                                     ),
+                                    default_layout,
+                                    start_paused,
                                 ) {
                                     Ok(id) => {
                                         series_poll::complete_hold_download(
@@ -3070,7 +3854,13 @@ fn main() {
                                     Some(hp.folder.as_str())
                                 },
                             );
-                            match apply_torrent_bytes(&mut engine, bytes, &dir) {
+                            match apply_torrent_bytes(
+                                &mut engine,
+                                bytes,
+                                &dir,
+                                default_layout,
+                                start_paused,
+                            ) {
                                 Ok(id) => {
                                     series_poll::complete_hold_download(
                                         &mut working[hp.series_index],

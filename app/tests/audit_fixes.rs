@@ -5,6 +5,7 @@ use pixeltorrent::engine::{
     AddOptions, Backend, Engine, EngineCaps, EngineError, FileInfo, PeerRow, TorrentStats,
 };
 use pixeltorrent::peersession::ListedFile;
+use pixeltorrent::store::ContentLayout;
 use pixeltorrent::store::Store;
 use pixeltorrent::tags::Tags;
 use std::collections::{HashMap, HashSet};
@@ -194,7 +195,7 @@ fn remove_flat_job_with_delete_data_deletes_only_its_files() {
             "job".into(),
             save.to_string_lossy().into_owned(),
             AddOptions {
-                flat: true,
+                layout: ContentLayout::NoSubfolder,
                 ..Default::default()
             },
         )
@@ -254,7 +255,7 @@ fn flat_remove_without_handle_uses_remembered_torrent_bytes() {
             "job".into(),
             save.to_string_lossy().into_owned(),
             AddOptions {
-                flat: true,
+                layout: ContentLayout::NoSubfolder,
                 paused: true,
                 ..Default::default()
             },
@@ -314,7 +315,7 @@ fn flat_remove_skips_paths_claimed_by_another_job() {
                 id.to_owned(),
                 save.to_string_lossy().into_owned(),
                 AddOptions {
-                    flat: true,
+                    layout: ContentLayout::NoSubfolder,
                     ..Default::default()
                 },
             )
@@ -348,7 +349,7 @@ fn flat_remove_without_handle_or_source_reports_error() {
             "job".into(),
             save.to_string_lossy().into_owned(),
             AddOptions {
-                flat: true,
+                layout: ContentLayout::NoSubfolder,
                 paused: true,
                 ..Default::default()
             },

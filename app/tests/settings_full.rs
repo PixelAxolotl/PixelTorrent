@@ -3,7 +3,7 @@ use pixeltorrent::commands::{
     SettingsInput,
 };
 use pixeltorrent::engine::{Backend, Engine, EngineCaps, EngineError, JobState, TorrentStats};
-use pixeltorrent::store::{Settings, Store};
+use pixeltorrent::store::{ContentLayout, Settings, Store};
 use std::cell::RefCell;
 use std::collections::HashSet;
 use std::path::PathBuf;
@@ -55,7 +55,7 @@ fn full_input(save_path: &str) -> SettingsInput {
         blocklist_url: String::new(),
         start_paused: false,
         tracker_url: "https://example.com/trackers.txt".into(),
-        save_in_folder: true,
+        content_layout: "subfolder".into(),
     }
 }
 
@@ -333,6 +333,16 @@ fn apply_settings_applies_live_effects() {
     let s = apply_settings(&mut engine, &store, &reduced).unwrap();
     assert!(s.speed_reduced);
     assert_eq!(*engine.backend().caps.borrow(), (100, 50));
+
+    // Content layout default round-trips through the settings page.
+    let mut flat = full_input(&save);
+    flat.content_layout = "no_subfolder".into();
+    let s = apply_settings(&mut engine, &store, &flat).unwrap();
+    assert_eq!(s.ui.layout(), ContentLayout::NoSubfolder);
+    assert_eq!(
+        store.load_settings().unwrap().ui.layout(),
+        ContentLayout::NoSubfolder
+    );
 
     // Bad values leave stored settings untouched.
     let mut bad = full_input(&save);

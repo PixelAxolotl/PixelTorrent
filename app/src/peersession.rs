@@ -302,16 +302,16 @@ impl PeerSession {
                 } else {
                     PathBuf::from(spec.output_dir)
                 };
-                let folder = if spec.folder.is_empty() {
-                    infohash.to_owned()
+                // Empty means `Original`: the torrent's own layout under the
+                // base dir itself (multi-file keeps its root folder,
+                // single-file lands directly). "." (`NoSubfolder`) joins to
+                // the same base; the torrent structure beneath is preserved.
+                let output_folder = if spec.folder.is_empty() {
+                    base.to_string_lossy().into_owned()
                 } else {
-                    spec.folder
+                    base.join(&spec.folder).to_string_lossy().into_owned()
                 };
-                (
-                    Some(base.join(folder).to_string_lossy().into_owned()),
-                    spec.only_files,
-                    spec.file_priorities,
-                )
+                (Some(output_folder), spec.only_files, spec.file_priorities)
             }
             None => (guard(&self.pending_dirs).remove(infohash), None, None),
         };
