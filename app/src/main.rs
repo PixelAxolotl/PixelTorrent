@@ -1,3 +1,7 @@
+// GUI subsystem: launch straight into the window without a console. Excluded
+// from test builds so the test harness still prints to the terminal.
+#![cfg_attr(not(test), windows_subsystem = "windows")]
+
 slint::include_modules!();
 
 use pixeltorrent::commands::{self, CmdError, SortField, StatusCounts, StatusFilter};
