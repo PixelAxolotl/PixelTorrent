@@ -1148,7 +1148,7 @@ export component Main inherits Window {
 
     header-menu-requested(x, y) => {
         root.header-menu-x = min(max(0px, x - root.absolute-position.x), root.width - 250px);
-        root.header-menu-y = min(max(0px, y - root.absolute-position.y), root.height - 346px);
+        root.header-menu-y = min(max(0px, y - root.absolute-position.y), root.height - (root.compact-view ? 346px : 212px));
         header-menu.show();
     }
 
@@ -1596,6 +1596,44 @@ export component Main inherits Window {
                                         height: 1px;
                                         width: parent.width;
                                         background: Theme.border;
+                                    }
+                                }
+
+                                // Sort bar (shown in expanded mode, where header columns don't apply)
+                                if !root.compact-view: Rectangle {
+                                    height: 28px;
+                                    background: Theme.surface;
+
+                                    HorizontalLayout {
+                                        spacing: 6px;
+                                        padding-left: 10px;
+                                        padding-right: 10px;
+                                        Text {
+                                            text: "SORT: " + (root.sort-by == "queue" ? "Queue" : root.sort-by == "name" ? "Name" : root.sort-by == "status" ? "Status" : root.sort-by == "size" ? "Size" : root.sort-by == "progress" ? "Progress" : root.sort-by == "down" ? "Down" : root.sort-by == "up" ? "Up" : root.sort-by == "peers" ? "Peers" : root.sort-by == "eta" ? "ETA" : root.sort-by == "ratio" ? "Ratio" : "Added") + (root.sort-desc ? " ▼" : " ▲");
+                                            font-size: 10px;
+                                            font-weight: 700;
+                                            letter-spacing: 0.5px;
+                                            color: #93c5fd;
+                                            vertical-alignment: center;
+                                            overflow: elide;
+                                        }
+                                    }
+
+                                    Rectangle {
+                                        y: parent.height - 1px;
+                                        height: 1px;
+                                        width: parent.width;
+                                        background: Theme.border;
+                                    }
+
+                                    sort-bar-ta := TouchArea {
+                                        mouse-cursor: pointer;
+                                        clicked => { root.sort-direction-toggled(); }
+                                        pointer-event(event) => {
+                                            if event.button == PointerEventButton.right && event.kind == PointerEventKind.down {
+                                                root.header-menu-requested(self.absolute-position.x, self.absolute-position.y + 30px);
+                                            }
+                                        }
                                     }
                                 }
 
@@ -3227,7 +3265,7 @@ export component Main inherits Window {
         x: root.header-menu-x;
         y: root.header-menu-y;
         width: 250px;
-        height: 346px;
+        height: root.compact-view ? 346px : 212px;
         close-policy: PopupClosePolicy.close-on-click-outside;
 
         Rectangle {
@@ -3346,82 +3384,85 @@ export component Main inherits Window {
                         }
                     }
                 }
-                Rectangle {
-                    height: 7px;
-                    background: transparent;
+                if root.compact-view: VerticalLayout {
+                    spacing: 1px;
                     Rectangle {
-                        y: 3px;
-                        height: 1px;
-                        width: parent.width;
-                        background: Theme.border-subtle;
-                    }
-                }
-                Text {
-                    height: 22px;
-                    text: "COLUMNS";
-                    font-size: 9px;
-                    font-weight: 700;
-                    letter-spacing: 0.8px;
-                    color: Theme.text-dim;
-                    vertical-alignment: center;
-                }
-                GridLayout {
-                    spacing: 2px;
-                    horizontal-stretch: 1;
-                    Row {
-                        ToggleItem {
-                            label: "Status";
-                            horizontal-stretch: 1;
-                            checked: root.show-status;
-                            toggled(v) => { root.column-toggled("status", v); }
-                        }
-                        ToggleItem {
-                            label: "Progress";
-                            horizontal-stretch: 1;
-                            checked: root.show-progress;
-                            toggled(v) => { root.column-toggled("progress", v); }
+                        height: 7px;
+                        background: transparent;
+                        Rectangle {
+                            y: 3px;
+                            height: 1px;
+                            width: parent.width;
+                            background: Theme.border-subtle;
                         }
                     }
-                    Row {
-                        ToggleItem {
-                            label: "Size";
-                            horizontal-stretch: 1;
-                            checked: root.show-size;
-                            toggled(v) => { root.column-toggled("size", v); }
-                        }
-                        ToggleItem {
-                            label: "Down";
-                            horizontal-stretch: 1;
-                            checked: root.show-down;
-                            toggled(v) => { root.column-toggled("down", v); }
-                        }
+                    Text {
+                        height: 22px;
+                        text: "COLUMNS";
+                        font-size: 9px;
+                        font-weight: 700;
+                        letter-spacing: 0.8px;
+                        color: Theme.text-dim;
+                        vertical-alignment: center;
                     }
-                    Row {
-                        ToggleItem {
-                            label: "Up";
-                            horizontal-stretch: 1;
-                            checked: root.show-up;
-                            toggled(v) => { root.column-toggled("up", v); }
+                    GridLayout {
+                        spacing: 2px;
+                        horizontal-stretch: 1;
+                        Row {
+                            ToggleItem {
+                                label: "Status";
+                                horizontal-stretch: 1;
+                                checked: root.show-status;
+                                toggled(v) => { root.column-toggled("status", v); }
+                            }
+                            ToggleItem {
+                                label: "Progress";
+                                horizontal-stretch: 1;
+                                checked: root.show-progress;
+                                toggled(v) => { root.column-toggled("progress", v); }
+                            }
                         }
-                        ToggleItem {
-                            label: "Peers";
-                            horizontal-stretch: 1;
-                            checked: root.show-peers;
-                            toggled(v) => { root.column-toggled("peers", v); }
+                        Row {
+                            ToggleItem {
+                                label: "Size";
+                                horizontal-stretch: 1;
+                                checked: root.show-size;
+                                toggled(v) => { root.column-toggled("size", v); }
+                            }
+                            ToggleItem {
+                                label: "Down";
+                                horizontal-stretch: 1;
+                                checked: root.show-down;
+                                toggled(v) => { root.column-toggled("down", v); }
+                            }
                         }
-                    }
-                    Row {
-                        ToggleItem {
-                            label: "ETA";
-                            horizontal-stretch: 1;
-                            checked: root.show-eta;
-                            toggled(v) => { root.column-toggled("eta", v); }
+                        Row {
+                            ToggleItem {
+                                label: "Up";
+                                horizontal-stretch: 1;
+                                checked: root.show-up;
+                                toggled(v) => { root.column-toggled("up", v); }
+                            }
+                            ToggleItem {
+                                label: "Peers";
+                                horizontal-stretch: 1;
+                                checked: root.show-peers;
+                                toggled(v) => { root.column-toggled("peers", v); }
+                            }
                         }
-                        ToggleItem {
-                            label: "Ratio";
-                            horizontal-stretch: 1;
-                            checked: root.show-ratio;
-                            toggled(v) => { root.column-toggled("ratio", v); }
+                        Row {
+                            ToggleItem {
+                                label: "ETA";
+                                horizontal-stretch: 1;
+                                checked: root.show-eta;
+                                toggled(v) => { root.column-toggled("eta", v); }
+                            }
+                            ToggleItem {
+                                label: "Ratio";
+                                horizontal-stretch: 1;
+                                checked: root.show-ratio;
+                                toggled(v) => { root.column-toggled("ratio", v); }
+                            }
                         }
                     }
                 }
