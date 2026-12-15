@@ -232,6 +232,10 @@ pub trait Backend {
     fn configure_add(&mut self, _infohash: &str, _spec: &AddSpec) {}
     /// Live speed caps in KiB/s; 0 means unlimited.
     fn apply_caps(&self, _down_kbps: u32, _up_kbps: u32) {}
+    /// Per-add tracker overrides for newly added torrents (disable flag plus
+    /// forced re-announce interval in seconds, 0 = default). Default ignores
+    /// it so existing backends keep compiling; PeerSession honours it.
+    fn set_tracker_add_options(&self, _disable: bool, _interval_secs: u64) {}
     fn add_torrent(&mut self, infohash: &str) -> Result<Self::Handle, EngineError>;
     fn restore_torrent(
         &mut self,
@@ -310,6 +314,8 @@ struct JobEntry<H> {
     uploaded_total: u64,
     last_uploaded: u64,
     added_at: u64,
+    /// When the job first reached Done; seeding-time goals count from here.
+    done_at: Option<u64>,
 }
 
 fn now_unix() -> u64 {
@@ -328,6 +334,9 @@ pub struct Engine<B: Backend> {
     pending_priorities: HashMap<String, Vec<usize>>,
     order: Vec<String>,
     share_ratio: f32,
+    seed_time_secs: u64,
+    /// When a seeding goal is met: remove the job (false pauses it).
+    seed_remove: bool,
 }
 
 impl<B: Backend> Engine<B> {
@@ -341,12 +350,29 @@ impl<B: Backend> Engine<B> {
             pending_priorities: HashMap::new(),
             order: Vec::new(),
             share_ratio: 0.0,
+            seed_time_secs: 0,
+            seed_remove: false,
         }
+    }
+
+    /// Live connection caps. Raising `max_active` admits waiting jobs.
+    pub fn set_caps(&mut self, caps: EngineCaps) {
+        self.caps = caps;
+        self.rebalance();
+        self.admit();
     }
 
     /// Seed-to-ratio goal; 0 disables. Read by `tick` (slice 3 Task 2).
     pub fn set_share_ratio(&mut self, ratio: f32) {
         self.share_ratio = ratio;
+    }
+
+    /// Seeding goals: ratio (0 disables), time in seconds (0 disables), and
+    /// what happens when either is met (remove, or pause when false).
+    pub fn set_seeding(&mut self, ratio: f32, time_secs: u64, remove: bool) {
+        self.share_ratio = ratio;
+        self.seed_time_secs = time_secs;
+        self.seed_remove = remove;
     }
 
     pub fn share_ratio(&self) -> f32 {
@@ -554,6 +580,7 @@ impl<B: Backend> Engine<B> {
                 uploaded_total: 0,
                 last_uploaded: 0,
                 added_at: now_unix(),
+                done_at: None,
             },
         );
         if !opts.paused {
@@ -605,6 +632,7 @@ impl<B: Backend> Engine<B> {
                 uploaded_total: 0,
                 last_uploaded: 0,
                 added_at: now_unix(),
+                done_at: None,
             },
         );
         if !paused {
@@ -1290,6 +1318,7 @@ impl<B: Backend> Engine<B> {
                     uploaded_total: file.uploaded_total,
                     last_uploaded: 0,
                     added_at: file.added_at,
+                    done_at: None,
                 },
             );
             if self.active_count() < self.caps.max_active as usize {
@@ -1327,6 +1356,7 @@ impl<B: Backend> Engine<B> {
                     uploaded_total: 0,
                     last_uploaded: 0,
                     added_at: 0,
+                    done_at: None,
                 },
             );
         }
@@ -1336,12 +1366,16 @@ impl<B: Backend> Engine<B> {
 
     pub fn tick(&mut self) {
         let ratio = self.share_ratio;
+        let time_limit = self.seed_time_secs;
+        let now = now_unix();
+        let mut pause_ids = Vec::new();
+        let mut remove_ids = Vec::new();
         for id in self.order.clone() {
             let handle = self.jobs.get(&id).and_then(|j| j.handle.clone());
             if let Some(handle) = handle {
                 let stats = self.backend.stats(&handle);
                 let session_up = self.backend.session_uploaded(&handle);
-                let mut pause = false;
+                let mut stop = false;
                 if let Some(job) = self.jobs.get_mut(&id) {
                     job.uploaded_total += session_up.saturating_sub(job.last_uploaded);
                     job.last_uploaded = session_up;
@@ -1350,19 +1384,50 @@ impl<B: Backend> Engine<B> {
                         && stats.downloaded_bytes >= stats.size_bytes
                     {
                         job.state = JobState::Done;
+                        job.done_at = Some(now);
                     }
-                    // Share goal: Done, non-empty, ratio met → pause once.
-                    // One-way: disabling the goal never auto-resumes.
-                    pause = ratio > 0.0
+                    // Seeding goals: ratio, time since done, or both. One-way:
+                    // disabling a goal never auto-resumes.
+                    let ratio_met = ratio > 0.0
                         && job.state == JobState::Done
                         && stats.size_bytes > 0
                         && job.uploaded_total as f32 >= ratio * stats.size_bytes as f32;
+                    let time_met = time_limit > 0
+                        && job.state == JobState::Done
+                        && job
+                            .done_at
+                            .is_some_and(|done| now.saturating_sub(done) >= time_limit);
+                    stop = ratio_met || time_met;
                     job.stats = stats;
                 }
-                if pause {
-                    let _ = self.backend.pause_torrent(&handle);
+                if stop {
+                    if self.seed_remove {
+                        remove_ids.push(id);
+                    } else {
+                        let _ = self.backend.pause_torrent(&handle);
+                        pause_ids.push(id);
+                    }
+                }
+            }
+        }
+        for id in pause_ids {
+            if let Some(job) = self.jobs.get_mut(&id) {
+                job.state = JobState::Paused;
+            }
+        }
+        // Remove without deleting data; failures surface as job errors.
+        for id in remove_ids {
+            let name = self
+                .jobs
+                .get(&id)
+                .map(|j| j.name.clone())
+                .unwrap_or_default();
+            match self.remove(&id, false) {
+                Ok(()) => {}
+                Err(e) => {
                     if let Some(job) = self.jobs.get_mut(&id) {
-                        job.state = JobState::Paused;
+                        job.state = JobState::Error;
+                        job.error = Some(format!("seed goal remove of {name}: {e}"));
                     }
                 }
             }

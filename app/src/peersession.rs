@@ -143,7 +143,45 @@ pub struct PeerSession {
     /// while the engine lock is held.
     resolved: Arc<Mutex<HashMap<String, Vec<u8>>>>,
     trackers: Arc<Mutex<Vec<String>>>,
+    /// Per-add tracker overrides from settings: disable flag plus an
+    /// optional forced re-announce interval. Applies to new adds only.
+    disable_trackers: Arc<Mutex<bool>>,
+    tracker_interval: Arc<Mutex<Option<std::time::Duration>>>,
     default_output: Arc<PathBuf>,
+}
+
+/// Session-level options from settings. Listener, DHT, LSD, IPv4 and the
+/// blocklist only take effect when the session is created (restart); speed
+/// caps are applied live right after creation, peer caps via the engine.
+pub fn session_options_from(settings: &crate::store::Settings) -> librqbit::SessionOptions {
+    use std::net::Ipv6Addr;
+    librqbit::SessionOptions {
+        dht: settings
+            .dht_enabled
+            .then(librqbit::DhtSessionConfig::default),
+        disable_trackers: settings.disable_trackers,
+        blocklist_url: if settings.blocklist_url.trim().is_empty() {
+            None
+        } else {
+            Some(settings.blocklist_url.trim().to_owned())
+        },
+        peer_limit: Some(settings.per_torrent_cap.max(1) as usize),
+        disable_local_service_discovery: !settings.lsd_enabled,
+        ipv4_only: settings.ipv4_only,
+        listen: settings.enable_incoming.then(|| librqbit::ListenerOptions {
+            mode: if settings.utp_enabled {
+                librqbit::ListenerMode::TcpAndUtp
+            } else {
+                librqbit::ListenerMode::TcpOnly
+            },
+            listen_addr: (Ipv6Addr::UNSPECIFIED, settings.listen_port).into(),
+            enable_upnp_port_forwarding: settings.upnp,
+            announce_port: (settings.listen_port != 0).then_some(settings.listen_port),
+            ipv4_only: settings.ipv4_only,
+            ..Default::default()
+        }),
+        ..Default::default()
+    }
 }
 
 impl PeerSession {
@@ -156,6 +194,28 @@ impl PeerSession {
             .block_on(librqbit::Session::new(default_output_folder.clone()))
             .map_err(|e| e.to_string())?;
         Ok(Self::wrap(rt, session, default_output_folder))
+    }
+
+    /// Session honoring the stored settings (listener, DHT, limits, ...).
+    pub fn new_with_settings(
+        default_output_folder: PathBuf,
+        settings: &crate::store::Settings,
+    ) -> Result<Self, String> {
+        let rt = tokio::runtime::Builder::new_multi_thread()
+            .enable_all()
+            .build()
+            .map_err(|e| e.to_string())?;
+        let session = rt
+            .block_on(librqbit::Session::new_with_opts(
+                default_output_folder.clone(),
+                session_options_from(settings),
+            ))
+            .map_err(|e| e.to_string())?;
+        let peer = Self::wrap(rt, session, default_output_folder);
+        peer.set_tracker_add_options(settings.disable_trackers, settings.tracker_interval_secs);
+        let (down, up) = crate::commands::effective_caps(settings);
+        peer.apply_caps(down, up);
+        Ok(peer)
     }
 
     /// Session without DHT, listeners, or trackers: never fights a running
@@ -195,6 +255,8 @@ impl PeerSession {
             pending_overwrite: Arc::new(Mutex::new(HashSet::new())),
             resolved: Arc::new(Mutex::new(HashMap::new())),
             trackers: Arc::new(Mutex::new(Vec::new())),
+            disable_trackers: Arc::new(Mutex::new(false)),
+            tracker_interval: Arc::new(Mutex::new(None)),
             default_output: Arc::new(default_output),
         }
     }
@@ -279,6 +341,8 @@ impl PeerSession {
             output_folder,
             only_files,
             file_priorities,
+            force_tracker_interval: *guard(&self.tracker_interval),
+            disable_trackers: *guard(&self.disable_trackers),
             trackers: if trackers.is_empty() {
                 None
             } else {
@@ -329,6 +393,12 @@ impl Backend for PeerSession {
         } else {
             pending.remove(infohash);
         }
+    }
+
+    fn set_tracker_add_options(&self, disable: bool, interval_secs: u64) {
+        *guard(&self.disable_trackers) = disable;
+        *guard(&self.tracker_interval) =
+            (interval_secs != 0).then(|| Duration::from_secs(interval_secs));
     }
 
     /// Global speed caps in KiB/s; 0 means unlimited. Applies immediately

@@ -1070,6 +1070,32 @@ export component Main inherits Window {
     in-out property <[TagMenuItem]> tag-menu;
     in-out property <string> tag-input;
     in-out property <bool> save-in-folder-default: true;
+    // Full settings form (persisted in settings.json).
+    in-out property <string> per-torrent-cap;
+    in-out property <string> total-cap;
+    in-out property <string> max-active;
+    in-out property <string> alt-down-cap;
+    in-out property <string> alt-up-cap;
+    in-out property <bool> speed-reduced: false;
+    in-out property <string> seed-time;
+    in-out property <bool> seed-remove: false;
+    in-out property <bool> listen-enabled: true;
+    in-out property <string> listen-port;
+    in-out property <bool> upnp-enabled: false;
+    in-out property <bool> ipv4-only: false;
+    in-out property <bool> utp-enabled: false;
+    in-out property <bool> dht-enabled: true;
+    in-out property <bool> lsd-enabled: true;
+    in-out property <bool> disable-trackers: false;
+    in-out property <string> tracker-interval;
+    in-out property <string> blocklist-url;
+    in-out property <bool> start-paused: false;
+    // Speed popup editors (copied from settings when the menu opens).
+    in-out property <string> preset-down;
+    in-out property <string> preset-up;
+    in-out property <string> preset-alt-down;
+    in-out property <string> preset-alt-up;
+    property <int> settings-section: 0;
 
     // Torrent table view preferences (persisted on the Rust side)
     in-out property <bool> compact-view: true;
@@ -1133,7 +1159,11 @@ export component Main inherits Window {
     callback select-feed-entry(string);
     callback filter-feed-entries(string);
     callback refresh-feeds();
-    callback save-settings(string, string, string, string, string, string, bool);
+    callback save-settings();
+    callback toggle-speed-mode();
+    callback set-speed-mode(bool);
+    callback prepare-speed-menu();
+    callback save-speed-preset();
     callback search(string);
     callback download-hit(string);
     callback select-job(string);
@@ -1232,22 +1262,33 @@ export component Main inherits Window {
                     }
                 }
 
-                // Live transfer summary
+                // Live transfer summary: click toggles Normal/Reduced,
+                // right-click opens the preset menu.
                 if root.summary-text != "": Rectangle {
                     height: 28px;
                     border-radius: 14px;
                     background: Theme.surface;
                     border-width: 1px;
-                    border-color: Theme.border;
+                    border-color: root.speed-reduced ? Theme.accent : Theme.border;
                     y: (parent.height - self.height) / 2;
                     HorizontalLayout {
                         padding-left: 12px;
                         padding-right: 12px;
                         Text {
-                            text: root.summary-text;
+                            text: (root.speed-reduced ? "🐢 " : "") + root.summary-text;
                             font-size: 12px;
                             color: Theme.text-muted;
                             vertical-alignment: center;
+                        }
+                    }
+                    TouchArea {
+                        mouse-cursor: pointer;
+                        clicked => { root.toggle-speed-mode(); }
+                        pointer-event(event) => {
+                            if event.button == PointerEventButton.right && event.kind == PointerEventKind.up {
+                                root.prepare-speed-menu();
+                                speed-menu.show();
+                            }
                         }
                     }
                 }
@@ -2948,145 +2989,378 @@ export component Main inherits Window {
                 }
             }
 
-            // TAB 3: SETTINGS
-            if root.active-tab == 3: ScrollView {
-                VerticalLayout {
-                    padding: 16px;
-                    spacing: 12px;
-                    alignment: start;
+            // TAB 3: SETTINGS (sectioned)
+            if root.active-tab == 3: HorizontalLayout {
+                spacing: 0px;
 
-                    SectionCard {
-                        title: "STORAGE";
-                        HorizontalLayout {
-                            spacing: 10px;
-                            Text {
-                                text: "Default save path";
-                                width: 190px;
-                                font-size: 12px;
-                                color: Theme.text-muted;
-                                vertical-alignment: center;
+                Rectangle {
+                    width: 170px;
+                    background: Theme.surface-alt;
+                    VerticalLayout {
+                        padding: 12px;
+                        spacing: 4px;
+                        alignment: start;
+                        NavTab {
+                            label: "Downloads";
+                            active: root.settings-section == 0;
+                            clicked => { root.settings-section = 0; }
+                        }
+                        NavTab {
+                            label: "Connection";
+                            active: root.settings-section == 1;
+                            clicked => { root.settings-section = 1; }
+                        }
+                        NavTab {
+                            label: "Speed";
+                            active: root.settings-section == 2;
+                            clicked => { root.settings-section = 2; }
+                        }
+                        NavTab {
+                            label: "BitTorrent";
+                            active: root.settings-section == 3;
+                            clicked => { root.settings-section = 3; }
+                        }
+                        NavTab {
+                            label: "RSS";
+                            active: root.settings-section == 4;
+                            clicked => { root.settings-section = 4; }
+                        }
+                        NavTab {
+                            label: "Seeding";
+                            active: root.settings-section == 5;
+                            clicked => { root.settings-section = 5; }
+                        }
+                    }
+                }
+
+                ScrollView {
+                    horizontal-stretch: 1;
+                    VerticalLayout {
+                        padding: 16px;
+                        spacing: 12px;
+                        alignment: start;
+
+                        if root.settings-section == 0: SectionCard {
+                            title: "DOWNLOADS";
+                            HorizontalLayout {
+                                spacing: 10px;
+                                Text {
+                                    text: "Default save path";
+                                    width: 190px;
+                                    font-size: 12px;
+                                    color: Theme.text-muted;
+                                    vertical-alignment: center;
+                                }
+                                PtInput {
+                                    text <=> root.save-path;
+                                    horizontal-stretch: 1;
+                                }
+                                PtButton {
+                                    text: "Browse…";
+                                    compact: true;
+                                    clicked => { root.browse-save-dir(); }
+                                }
                             }
-                            PtInput {
-                                text <=> root.save-path;
-                                horizontal-stretch: 1;
+                            PtCheck {
+                                text: "Save files in a folder named after the torrent by default";
+                                checked <=> root.save-in-folder-default;
+                            }
+                            Text {
+                                text: "Uncheck to save files directly in the destination folder.";
+                                font-size: 11px;
+                                color: Theme.text-dim;
+                                wrap: word-wrap;
+                            }
+                            PtCheck {
+                                text: "Start new downloads paused";
+                                checked <=> root.start-paused;
+                            }
+                        }
+
+                        if root.settings-section == 1: SectionCard {
+                            title: "CONNECTION";
+                            Text {
+                                text: "Changes here apply after restart.";
+                                font-size: 11px;
+                                color: Theme.warning;
+                                wrap: word-wrap;
+                            }
+                            PtCheck {
+                                text: "Enable incoming connections";
+                                checked <=> root.listen-enabled;
+                            }
+                            HorizontalLayout {
+                                spacing: 10px;
+                                Text {
+                                    text: "Listen port (0 = random)";
+                                    width: 190px;
+                                    font-size: 12px;
+                                    color: Theme.text-muted;
+                                    vertical-alignment: center;
+                                }
+                                PtInput {
+                                    text <=> root.listen-port;
+                                    horizontal-stretch: 1;
+                                }
+                            }
+                            PtCheck {
+                                text: "UPnP port forwarding";
+                                checked <=> root.upnp-enabled;
+                            }
+                            PtCheck {
+                                text: "IPv4 only";
+                                checked <=> root.ipv4-only;
+                            }
+                            PtCheck {
+                                text: "Enable uTP transport";
+                                checked <=> root.utp-enabled;
+                            }
+                        }
+
+                        if root.settings-section == 2: SectionCard {
+                            title: "SPEED";
+                            Text {
+                                text: root.speed-reduced ? "Live mode: Reduced 🐢 (left-click the top-right pill to switch)" : "Live mode: Normal (left-click the top-right pill to switch)";
+                                font-size: 11px;
+                                color: Theme.text-dim;
+                                wrap: word-wrap;
+                            }
+                            HorizontalLayout {
+                                spacing: 10px;
+                                Text {
+                                    text: "Download cap (KiB/s, 0 = ∞)";
+                                    width: 190px;
+                                    font-size: 12px;
+                                    color: Theme.text-muted;
+                                    vertical-alignment: center;
+                                }
+                                PtInput {
+                                    text <=> root.down-cap;
+                                    horizontal-stretch: 1;
+                                }
+                            }
+                            HorizontalLayout {
+                                spacing: 10px;
+                                Text {
+                                    text: "Upload cap (KiB/s, 0 = ∞)";
+                                    width: 190px;
+                                    font-size: 12px;
+                                    color: Theme.text-muted;
+                                    vertical-alignment: center;
+                                }
+                                PtInput {
+                                    text <=> root.up-cap;
+                                    horizontal-stretch: 1;
+                                }
+                            }
+                            HorizontalLayout {
+                                spacing: 10px;
+                                Text {
+                                    text: "Reduced down (KiB/s, 0 = ∞)";
+                                    width: 190px;
+                                    font-size: 12px;
+                                    color: Theme.text-muted;
+                                    vertical-alignment: center;
+                                }
+                                PtInput {
+                                    text <=> root.alt-down-cap;
+                                    horizontal-stretch: 1;
+                                }
+                            }
+                            HorizontalLayout {
+                                spacing: 10px;
+                                Text {
+                                    text: "Reduced up (KiB/s, 0 = ∞)";
+                                    width: 190px;
+                                    font-size: 12px;
+                                    color: Theme.text-muted;
+                                    vertical-alignment: center;
+                                }
+                                PtInput {
+                                    text <=> root.alt-up-cap;
+                                    horizontal-stretch: 1;
+                                }
+                            }
+                            Text {
+                                text: "Caps apply immediately. Right-click the top-right pill to edit presets without opening Settings.";
+                                font-size: 11px;
+                                color: Theme.text-dim;
+                                wrap: word-wrap;
+                            }
+                        }
+
+                        if root.settings-section == 3: SectionCard {
+                            title: "BITTORRENT";
+                            HorizontalLayout {
+                                spacing: 10px;
+                                Text {
+                                    text: "Peer connections per torrent";
+                                    width: 190px;
+                                    font-size: 12px;
+                                    color: Theme.text-muted;
+                                    vertical-alignment: center;
+                                }
+                                PtInput {
+                                    text <=> root.per-torrent-cap;
+                                    horizontal-stretch: 1;
+                                }
+                            }
+                            HorizontalLayout {
+                                spacing: 10px;
+                                Text {
+                                    text: "Total peer connections";
+                                    width: 190px;
+                                    font-size: 12px;
+                                    color: Theme.text-muted;
+                                    vertical-alignment: center;
+                                }
+                                PtInput {
+                                    text <=> root.total-cap;
+                                    horizontal-stretch: 1;
+                                }
+                            }
+                            HorizontalLayout {
+                                spacing: 10px;
+                                Text {
+                                    text: "Max active downloads";
+                                    width: 190px;
+                                    font-size: 12px;
+                                    color: Theme.text-muted;
+                                    vertical-alignment: center;
+                                }
+                                PtInput {
+                                    text <=> root.max-active;
+                                    horizontal-stretch: 1;
+                                }
+                            }
+                            PtCheck {
+                                text: "Enable DHT (applies after restart)";
+                                checked <=> root.dht-enabled;
+                            }
+                            PtCheck {
+                                text: "Local service discovery (applies after restart)";
+                                checked <=> root.lsd-enabled;
+                            }
+                            PtCheck {
+                                text: "Disable trackers (new downloads)";
+                                checked <=> root.disable-trackers;
+                            }
+                            HorizontalLayout {
+                                spacing: 10px;
+                                Text {
+                                    text: "Force tracker interval, s (0 = default, new downloads)";
+                                    width: 190px;
+                                    font-size: 12px;
+                                    color: Theme.text-muted;
+                                    vertical-alignment: center;
+                                }
+                                PtInput {
+                                    text <=> root.tracker-interval;
+                                    horizontal-stretch: 1;
+                                }
+                            }
+                            HorizontalLayout {
+                                spacing: 10px;
+                                Text {
+                                    text: "Blocklist URL (applies after restart)";
+                                    width: 190px;
+                                    font-size: 12px;
+                                    color: Theme.text-muted;
+                                    vertical-alignment: center;
+                                }
+                                PtInput {
+                                    text <=> root.blocklist-url;
+                                    horizontal-stretch: 1;
+                                }
+                            }
+                        }
+
+                        if root.settings-section == 4: SectionCard {
+                            title: "RSS & TRACKERS";
+                            HorizontalLayout {
+                                spacing: 10px;
+                                Text {
+                                    text: "Feed poll interval (seconds)";
+                                    width: 190px;
+                                    font-size: 12px;
+                                    color: Theme.text-muted;
+                                    vertical-alignment: center;
+                                }
+                                PtInput {
+                                    text <=> root.poll-secs;
+                                    horizontal-stretch: 1;
+                                }
+                            }
+                            HorizontalLayout {
+                                spacing: 10px;
+                                Text {
+                                    text: "Tracker list URL";
+                                    width: 190px;
+                                    font-size: 12px;
+                                    color: Theme.text-muted;
+                                    vertical-alignment: center;
+                                }
+                                PtInput {
+                                    text <=> root.tracker-url;
+                                    horizontal-stretch: 1;
+                                }
+                            }
+                        }
+
+                        if root.settings-section == 5: SectionCard {
+                            title: "SEEDING GOALS";
+                            HorizontalLayout {
+                                spacing: 10px;
+                                Text {
+                                    text: "Seed ratio goal (0 = off)";
+                                    width: 190px;
+                                    font-size: 12px;
+                                    color: Theme.text-muted;
+                                    vertical-alignment: center;
+                                }
+                                PtInput {
+                                    text <=> root.share-ratio;
+                                    horizontal-stretch: 1;
+                                }
+                            }
+                            HorizontalLayout {
+                                spacing: 10px;
+                                Text {
+                                    text: "Seed time, minutes (0 = off)";
+                                    width: 190px;
+                                    font-size: 12px;
+                                    color: Theme.text-muted;
+                                    vertical-alignment: center;
+                                }
+                                PtInput {
+                                    text <=> root.seed-time;
+                                    horizontal-stretch: 1;
+                                }
+                            }
+                            PtCheck {
+                                text: "Remove instead of pausing when a goal is met (keeps data)";
+                                checked <=> root.seed-remove;
+                            }
+                            Text {
+                                text: "Goals apply immediately and never auto-resume.";
+                                font-size: 11px;
+                                color: Theme.text-dim;
+                                wrap: word-wrap;
+                            }
+                        }
+
+                        HorizontalLayout {
+                            alignment: space-between;
+                            Text {
+                                text: "Engine limits: " + root.caps-text;
+                                font-size: 12px;
+                                color: Theme.text-dim;
+                                vertical-alignment: center;
                             }
                             PtButton {
-                                text: "Browse…";
-                                compact: true;
-                                clicked => { root.browse-save-dir(); }
-                            }
-                        }
-                        PtCheck {
-                            text: "Save files in a folder named after the torrent by default";
-                            checked <=> root.save-in-folder-default;
-                        }
-                        Text {
-                            text: "Uncheck to save files directly in the destination folder.";
-                            font-size: 11px;
-                            color: Theme.text-dim;
-                            wrap: word-wrap;
-                        }
-                    }
-
-                    SectionCard {
-                        title: "BANDWIDTH & SEEDING";
-                        HorizontalLayout {
-                            spacing: 10px;
-                            Text {
-                                text: "Download cap (KiB/s, 0 = ∞)";
-                                width: 190px;
-                                font-size: 12px;
-                                color: Theme.text-muted;
-                                vertical-alignment: center;
-                            }
-                            PtInput {
-                                text <=> root.down-cap;
-                                horizontal-stretch: 1;
-                            }
-                        }
-                        HorizontalLayout {
-                            spacing: 10px;
-                            Text {
-                                text: "Upload cap (KiB/s, 0 = ∞)";
-                                width: 190px;
-                                font-size: 12px;
-                                color: Theme.text-muted;
-                                vertical-alignment: center;
-                            }
-                            PtInput {
-                                text <=> root.up-cap;
-                                horizontal-stretch: 1;
-                            }
-                        }
-                        HorizontalLayout {
-                            spacing: 10px;
-                            Text {
-                                text: "Seed ratio goal (0 = off)";
-                                width: 190px;
-                                font-size: 12px;
-                                color: Theme.text-muted;
-                                vertical-alignment: center;
-                            }
-                            PtInput {
-                                text <=> root.share-ratio;
-                                horizontal-stretch: 1;
-                            }
-                        }
-                    }
-
-                    SectionCard {
-                        title: "RSS & TRACKERS";
-                        HorizontalLayout {
-                            spacing: 10px;
-                            Text {
-                                text: "Feed poll interval (seconds)";
-                                width: 190px;
-                                font-size: 12px;
-                                color: Theme.text-muted;
-                                vertical-alignment: center;
-                            }
-                            PtInput {
-                                text <=> root.poll-secs;
-                                horizontal-stretch: 1;
-                            }
-                        }
-                        HorizontalLayout {
-                            spacing: 10px;
-                            Text {
-                                text: "Tracker list URL";
-                                width: 190px;
-                                font-size: 12px;
-                                color: Theme.text-muted;
-                                vertical-alignment: center;
-                            }
-                            PtInput {
-                                text <=> root.tracker-url;
-                                horizontal-stretch: 1;
-                            }
-                        }
-                    }
-
-                    HorizontalLayout {
-                        alignment: space-between;
-                        Text {
-                            text: "Engine limits: " + root.caps-text;
-                            font-size: 12px;
-                            color: Theme.text-dim;
-                            vertical-alignment: center;
-                        }
-                        PtButton {
-                            text: "Save settings";
-                            variant: "primary";
-                            clicked => {
-                                root.save-settings(
-                                    root.poll-secs,
-                                    root.save-path,
-                                    root.down-cap,
-                                    root.up-cap,
-                                    root.share-ratio,
-                                    root.tracker-url,
-                                    root.save-in-folder-default
-                                );
+                                text: "Save settings";
+                                variant: "primary";
+                                clicked => { root.save-settings(); }
                             }
                         }
                     }
@@ -3470,6 +3744,141 @@ export component Main inherits Window {
                                 checked: root.show-ratio;
                                 toggled(v) => { root.column-toggled("ratio", v); }
                             }
+                        }
+                    }
+                }
+            }
+        }
+    }
+
+    // Speed preset menu: pick the live mode and edit both presets.
+    speed-menu := PopupWindow {
+        x: root.width - 340px;
+        y: 60px;
+        width: 320px;
+        height: 340px;
+        close-policy: PopupClosePolicy.close-on-click-outside;
+
+        Rectangle {
+            background: Theme.surface;
+            border-width: 1px;
+            border-color: Theme.border;
+            border-radius: Theme.radius-lg;
+
+            VerticalLayout {
+                padding: 10px;
+                spacing: 6px;
+
+                Text {
+                    text: "SPEED MODE";
+                    font-size: 9px;
+                    font-weight: 700;
+                    letter-spacing: 0.8px;
+                    color: Theme.text-dim;
+                }
+                MenuEntry {
+                    label: (root.speed-reduced ? "    Normal" : "✓ Normal");
+                    clicked => {
+                        root.set-speed-mode(false);
+                        speed-menu.close();
+                    }
+                }
+                MenuEntry {
+                    label: (root.speed-reduced ? "✓ Reduced 🐢" : "    Reduced 🐢");
+                    clicked => {
+                        root.set-speed-mode(true);
+                        speed-menu.close();
+                    }
+                }
+                Rectangle {
+                    height: 7px;
+                    background: transparent;
+                    Rectangle {
+                        y: 3px;
+                        height: 1px;
+                        width: parent.width;
+                        background: Theme.border-subtle;
+                    }
+                }
+                HorizontalLayout {
+                    spacing: 10px;
+                    Text {
+                        text: "Normal down (KiB/s)";
+                        width: 150px;
+                        font-size: 12px;
+                        color: Theme.text-muted;
+                        vertical-alignment: center;
+                    }
+                    PtInput {
+                        text <=> root.preset-down;
+                        horizontal-stretch: 1;
+                    }
+                }
+                HorizontalLayout {
+                    spacing: 10px;
+                    Text {
+                        text: "Normal up (KiB/s)";
+                        width: 150px;
+                        font-size: 12px;
+                        color: Theme.text-muted;
+                        vertical-alignment: center;
+                    }
+                    PtInput {
+                        text <=> root.preset-up;
+                        horizontal-stretch: 1;
+                    }
+                }
+                HorizontalLayout {
+                    spacing: 10px;
+                    Text {
+                        text: "Reduced down (KiB/s)";
+                        width: 150px;
+                        font-size: 12px;
+                        color: Theme.text-muted;
+                        vertical-alignment: center;
+                    }
+                    PtInput {
+                        text <=> root.preset-alt-down;
+                        horizontal-stretch: 1;
+                    }
+                }
+                HorizontalLayout {
+                    spacing: 10px;
+                    Text {
+                        text: "Reduced up (KiB/s)";
+                        width: 150px;
+                        font-size: 12px;
+                        color: Theme.text-muted;
+                        vertical-alignment: center;
+                    }
+                    PtInput {
+                        text <=> root.preset-alt-up;
+                        horizontal-stretch: 1;
+                    }
+                }
+                Text {
+                    text: "0 = unlimited.";
+                    font-size: 11px;
+                    color: Theme.text-dim;
+                }
+                HorizontalLayout {
+                    alignment: space-between;
+                    PtButton {
+                        text: "Speed settings…";
+                        compact: true;
+                        clicked => {
+                            speed-menu.close();
+                            root.active-tab = 3;
+                            root.settings-section = 2;
+                        }
+                    }
+                    PtButton {
+                        text: "Save presets";
+                        variant: "primary";
+                        compact: true;
+                        clicked => {
+                            root.save-speed-preset();
+                            speed-menu.close();
                         }
                     }
                 }
