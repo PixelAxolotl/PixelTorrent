@@ -53,6 +53,9 @@ pub struct PeerSession {
     limits: Arc<Mutex<HashMap<String, u32>>>,
     pending_dirs: Arc<Mutex<HashMap<String, String>>>,
     pending_specs: Arc<Mutex<HashMap<String, AddSpec>>>,
+    /// One-shot overwrite flags set via `set_import_overwrite`, consumed by
+    /// the next `add_torrent` for that infohash.
+    pending_overwrite: Arc<Mutex<HashSet<String>>>,
     /// Torrent bytes learned from a list-only resolve, keyed by infohash.
     /// Lets a magnet add start from metadata instead of waiting on the DHT
     /// while the engine lock is held.
@@ -107,6 +110,7 @@ impl PeerSession {
             limits: Arc::new(Mutex::new(HashMap::new())),
             pending_dirs: Arc::new(Mutex::new(HashMap::new())),
             pending_specs: Arc::new(Mutex::new(HashMap::new())),
+            pending_overwrite: Arc::new(Mutex::new(HashSet::new())),
             resolved: Arc::new(Mutex::new(HashMap::new())),
             trackers: Arc::new(Mutex::new(Vec::new())),
             default_output: Arc::new(default_output),
@@ -123,7 +127,6 @@ impl PeerSession {
     pub fn remember_source(&self, infohash: &str, source: Source) {
         guard(&self.sources).insert(infohash.to_owned(), source);
     }
-
     fn block<F>(&self, fut: F) -> F::Output
     where
         F: std::future::Future,
@@ -168,6 +171,12 @@ impl PeerSession {
             }
             None => (guard(&self.pending_dirs).remove(infohash), None, None),
         };
+        // A magnet is only added once its metadata is known: librqbit's
+        // add_torrent waits for metadata without a timeout, and that wait
+        // must never happen while the engine lock is held.
+        // Imports reuse the files qBittorrent already downloaded: an
+        // earlier `set_import_overwrite` upgrades this add to overwrite.
+        let overwrite = overwrite || guard(&self.pending_overwrite).remove(infohash);
         // A magnet is only added once its metadata is known: librqbit's
         // add_torrent waits for metadata without a timeout, and that wait
         // must never happen while the engine lock is held.
@@ -218,11 +227,26 @@ impl PeerSession {
     }
 }
 
+impl crate::engine::RememberSource for PeerSession {
+    fn remember_torrent_bytes(&self, infohash: &str, bytes: Vec<u8>) {
+        self.remember_source(infohash, Source::TorrentBytes { bytes });
+    }
+}
+
 impl Backend for PeerSession {
     type Handle = Option<Arc<librqbit::ManagedTorrent>>;
 
     fn configure_add(&mut self, infohash: &str, spec: &AddSpec) {
         guard(&self.pending_specs).insert(infohash.to_owned(), spec.clone());
+    }
+
+    fn set_import_overwrite(&mut self, infohash: &str, overwrite: bool) {
+        let mut pending = guard(&self.pending_overwrite);
+        if overwrite {
+            pending.insert(infohash.to_owned());
+        } else {
+            pending.remove(infohash);
+        }
     }
 
     /// Global speed caps in KiB/s; 0 means unlimited. Applies immediately

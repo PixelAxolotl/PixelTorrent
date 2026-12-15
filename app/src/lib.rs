@@ -7,5 +7,7 @@ pub mod qbimport;
 pub mod release;
 pub mod rss;
 pub mod series;
+pub mod series_poll;
 pub mod store;
+pub mod tags;
 pub mod trackers;

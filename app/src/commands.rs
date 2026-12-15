@@ -1,8 +1,10 @@
-use crate::engine::{AddOptions, Engine, EngineError, Job, JobDetails, JobState};
+use crate::engine::{AddOptions, Engine, EngineError, Job, JobDetails, JobState, RememberSource};
+use crate::qbimport::{scan_backup_dir, ImportPlan, Severity};
 use crate::series::{BatchPolicy, QualityProfile, Series};
 use crate::store::{series_id_for, CachedEntry, Feed, Settings, Store, StoreError, UiPrefs};
 use serde::Serialize;
 use std::collections::HashSet;
+use std::path::{Component, Path, PathBuf};
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize)]
 pub struct CmdError {
@@ -1020,4 +1022,208 @@ pub fn migrate_feeds_to_series_cmd(store: &Store) -> Result<usize, CmdError> {
         store.save_series(&existing).map_err(CmdError::from)?;
     }
     Ok(added)
+}
+
+// qBittorrent BT_backup import (planner output executed against the engine;
+// plain structs only, so later UI wiring needs no Slint types).
+
+fn bad_qbimport(msg: impl Into<String>) -> CmdError {
+    CmdError::new("bad_qbimport", msg)
+}
+
+/// Resolve the backup dir: a qBittorrent data dir containing `BT_backup`
+/// works, as does the `BT_backup` dir itself.
+pub fn resolve_qb_backup_dir(dir: &str) -> PathBuf {
+    let base = PathBuf::from(dir);
+    let nested = base.join("BT_backup");
+    if nested.is_dir() {
+        nested
+    } else {
+        base
+    }
+}
+
+#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize)]
+pub struct QbIssueRow {
+    pub text: String,
+    pub warning: bool,
+}
+
+/// One preview row per `.torrent` in the backup dir. `error` is `Some` for a
+/// corrupt torrent (nothing else in the row is usable); per-row planner
+/// issues never fail the whole preview.
+#[derive(Debug, Clone, Default, Serialize)]
+pub struct QbPreviewRow {
+    pub info_hash: String,
+    pub name: String,
+    pub torrent_path: String,
+    pub save_path: String,
+    pub content_root: String,
+    pub engine_layout_ok: bool,
+    pub already_added: bool,
+    pub paused: bool,
+    pub category: Option<String>,
+    pub tags: Option<String>,
+    pub total_files: usize,
+    pub present_files: usize,
+    pub missing_files: usize,
+    pub short_files: usize,
+    pub issues: Vec<QbIssueRow>,
+    pub error: Option<String>,
+}
+
+#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize)]
+pub struct QbImportSummary {
+    pub added: usize,
+    pub skipped: usize,
+    pub failed: usize,
+    pub problems: Vec<String>,
+}
+
+fn preview_row(plan: &ImportPlan, already_added: bool) -> QbPreviewRow {
+    let resume = plan.fast_resume.as_ref();
+    QbPreviewRow {
+        info_hash: plan.info_hash.clone(),
+        name: plan.name.clone(),
+        torrent_path: plan.torrent_path.to_string_lossy().into_owned(),
+        save_path: plan.save_path.clone(),
+        content_root: plan.content_root.to_string_lossy().into_owned(),
+        engine_layout_ok: plan.engine_layout_ok,
+        already_added,
+        paused: resume.is_some_and(|fr| fr.paused),
+        category: resume.and_then(|fr| fr.category.clone()),
+        tags: resume.and_then(|fr| fr.tags.clone()),
+        total_files: plan.file_check.total,
+        present_files: plan.file_check.present_full,
+        missing_files: plan.file_check.missing.len(),
+        short_files: plan.file_check.short.len(),
+        issues: plan
+            .issues
+            .iter()
+            .map(|issue| QbIssueRow {
+                text: issue.to_string(),
+                warning: !matches!(issue.severity(), Severity::Info),
+            })
+            .collect(),
+        error: None,
+    }
+}
+
+/// Folder override mapping a plan's content root into the engine layout:
+/// `None` means the engine default already fits, `Some(".")` means flat
+/// content directly under `save_path`, otherwise a path relative to it.
+/// Roots outside `save_path` fall back to the engine default (their files
+/// stay untouched; the torrent re-downloads).
+pub fn qb_folder_override(plan: &ImportPlan) -> Option<String> {
+    let save = Path::new(&plan.save_path);
+    if plan.content_root.as_path() == save {
+        return Some(".".to_owned());
+    }
+    if plan.content_root == save.join(crate::engine::data_folder_name(&plan.name, &plan.info_hash))
+    {
+        return None;
+    }
+    let rel = plan.content_root.strip_prefix(save).ok()?;
+    if rel.as_os_str().is_empty() {
+        return None;
+    }
+    let mut out = PathBuf::new();
+    for comp in rel.components() {
+        if let Component::Normal(part) = comp {
+            out.push(part);
+        }
+    }
+    if out.as_os_str().is_empty() {
+        return None;
+    }
+    Some(out.to_string_lossy().into_owned())
+}
+
+pub fn qb_import_preview<B: crate::engine::Backend>(
+    engine: &Engine<B>,
+    store: &Store,
+    backup_dir: &str,
+) -> Result<Vec<QbPreviewRow>, CmdError> {
+    let fallback = store.load_settings().map_err(CmdError::from)?.save_path;
+    let dir = resolve_qb_backup_dir(backup_dir);
+    let entries = scan_backup_dir(&dir, &fallback).map_err(|e| bad_qbimport(e.to_string()))?;
+    let known: HashSet<String> = engine.jobs().iter().map(|job| job.id.clone()).collect();
+    Ok(entries
+        .into_iter()
+        .map(|entry| match entry.result {
+            Ok(plan) => {
+                let already = known.contains(&plan.info_hash);
+                preview_row(&plan, already)
+            }
+            Err(e) => QbPreviewRow {
+                torrent_path: entry.torrent_path.to_string_lossy().into_owned(),
+                error: Some(e.to_string()),
+                ..Default::default()
+            },
+        })
+        .collect())
+}
+
+/// Re-scan `backup_dir` and add every plan (or only `selected` info hashes
+/// when given). Entries already in the engine or duplicated inside the scan
+/// are skipped; corrupt `.torrent` rows and per-add failures are reported
+/// and do not stop the rest. Missing/short data never blocks an add:
+/// librqbit hash-checks the existing files on start.
+pub fn qb_import_execute<B: crate::engine::Backend + RememberSource>(
+    engine: &mut Engine<B>,
+    store: &Store,
+    backup_dir: &str,
+    selected: Option<&[String]>,
+) -> Result<QbImportSummary, CmdError> {
+    let fallback = store.load_settings().map_err(CmdError::from)?.save_path;
+    let dir = resolve_qb_backup_dir(backup_dir);
+    let entries = scan_backup_dir(&dir, &fallback).map_err(|e| bad_qbimport(e.to_string()))?;
+    let mut summary = QbImportSummary::default();
+    let known: HashSet<String> = engine.jobs().iter().map(|job| job.id.clone()).collect();
+    let mut seen: HashSet<String> = HashSet::new();
+    for entry in entries {
+        let plan = match entry.result {
+            Ok(plan) => plan,
+            Err(e) => {
+                summary.failed += 1;
+                summary
+                    .problems
+                    .push(format!("{}: {e}", entry.torrent_path.display()));
+                continue;
+            }
+        };
+        if selected.is_some_and(|want| !want.contains(&plan.info_hash)) {
+            continue;
+        }
+        if known.contains(&plan.info_hash) || !seen.insert(plan.info_hash.clone()) {
+            summary.skipped += 1;
+            summary
+                .problems
+                .push(format!("{}: already in list", plan.info_hash));
+            continue;
+        }
+        let output_dir = plan.save_path.clone();
+        let folder = qb_folder_override(&plan);
+        let paused = plan.fast_resume.as_ref().is_some_and(|fr| fr.paused);
+        engine
+            .backend()
+            .remember_torrent_bytes(&plan.info_hash, plan.torrent_bytes.clone());
+        match engine.add_import(
+            plan.info_hash.clone(),
+            plan.name.clone(),
+            output_dir,
+            folder,
+            true,
+            paused,
+        ) {
+            Ok(()) => {
+                summary.added += 1;
+            }
+            Err(e) => {
+                summary.failed += 1;
+                summary.problems.push(format!("{}: {e}", plan.info_hash));
+            }
+        }
+    }
+    Ok(summary)
 }
