@@ -550,7 +550,7 @@ component ColumnHeader inherits Rectangle {
     in property <bool> desc: false;
     in property <bool> right: false;
     callback sort(string);
-    callback right-clicked();
+    callback right-clicked(length, length);
 
     height: 28px;
     background: ta.has-hover ? Theme.surface-hover : transparent;
@@ -582,7 +582,7 @@ component ColumnHeader inherits Rectangle {
         clicked => { root.sort(root.field); }
         pointer-event(event) => {
             if event.button == PointerEventButton.right && event.kind == PointerEventKind.down {
-                root.right-clicked();
+                root.right-clicked(self.absolute-position.x + ta.mouse-x, self.absolute-position.y + ta.mouse-y);
             }
         }
     }
@@ -1188,6 +1188,10 @@ export component Main inherits Window {
     property <length> menu-y: 0px;
     property <length> header-menu-x: 0px;
     property <length> header-menu-y: 0px;
+    property <length> header-menu-width: 250px;
+    // Single source for the header menu height: popup height and the
+    // on-screen clamp in header-menu-requested both use this.
+    property <length> header-menu-height: root.compact-view ? 346px : 212px;
     property <length> menu-tags-height:
         root.tag-menu.length == 0 ? 0px :
         root.tag-menu.length == 1 ? 30px :
@@ -1251,8 +1255,8 @@ export component Main inherits Window {
     callback header-menu-requested(length, length);
 
     header-menu-requested(x, y) => {
-        root.header-menu-x = min(max(0px, x - root.absolute-position.x), root.width - 250px);
-        root.header-menu-y = min(max(0px, y - root.absolute-position.y), root.height - (root.compact-view ? 346px : 212px));
+        root.header-menu-x = min(max(0px, x - root.absolute-position.x), root.width - root.header-menu-width);
+        root.header-menu-y = min(max(0px, y - root.absolute-position.y), root.height - root.header-menu-height);
         header-menu.show();
     }
 
@@ -1617,6 +1621,17 @@ export component Main inherits Window {
                                     height: 28px;
                                     background: Theme.surface;
 
+                                    // Catches right-clicks on padding/gaps between cells.
+                                    header-bg-ta := TouchArea {
+                                        width: parent.width;
+                                        height: parent.height;
+                                        pointer-event(event) => {
+                                            if event.button == PointerEventButton.right && event.kind == PointerEventKind.down {
+                                                root.header-menu-requested(self.absolute-position.x + self.mouse-x, self.absolute-position.y + self.mouse-y);
+                                            }
+                                        }
+                                    }
+
                                     HorizontalLayout {
                                         spacing: 6px;
                                         padding-left: 10px;
@@ -1629,7 +1644,7 @@ export component Main inherits Window {
                                             desc: root.sort-desc;
                                             horizontal-stretch: 1;
                                             sort(field) => { root.sort-field-selected(field); }
-                                            right-clicked => { root.header-menu-requested(self.absolute-position.x, self.absolute-position.y + 30px); }
+                                            right-clicked(x, y) => { root.header-menu-requested(x, y); }
                                         }
                                         if root.show-status: ColumnHeader {
                                             label: "STATUS";
@@ -1638,7 +1653,7 @@ export component Main inherits Window {
                                             desc: root.sort-desc;
                                             width: Theme.col-status;
                                             sort(field) => { root.sort-field-selected(field); }
-                                            right-clicked => { root.header-menu-requested(self.absolute-position.x, self.absolute-position.y + 30px); }
+                                            right-clicked(x, y) => { root.header-menu-requested(x, y); }
                                         }
                                         if root.show-progress: ColumnHeader {
                                             label: "PROGRESS";
@@ -1648,7 +1663,7 @@ export component Main inherits Window {
                                             width: Theme.col-progress;
                                             right: true;
                                             sort(field) => { root.sort-field-selected(field); }
-                                            right-clicked => { root.header-menu-requested(self.absolute-position.x, self.absolute-position.y + 30px); }
+                                            right-clicked(x, y) => { root.header-menu-requested(x, y); }
                                         }
                                         if root.show-size: ColumnHeader {
                                             label: "SIZE";
@@ -1658,7 +1673,7 @@ export component Main inherits Window {
                                             width: Theme.col-size;
                                             right: true;
                                             sort(field) => { root.sort-field-selected(field); }
-                                            right-clicked => { root.header-menu-requested(self.absolute-position.x, self.absolute-position.y + 30px); }
+                                            right-clicked(x, y) => { root.header-menu-requested(x, y); }
                                         }
                                         if root.show-down: ColumnHeader {
                                             label: "DOWN";
@@ -1668,7 +1683,7 @@ export component Main inherits Window {
                                             width: Theme.col-down;
                                             right: true;
                                             sort(field) => { root.sort-field-selected(field); }
-                                            right-clicked => { root.header-menu-requested(self.absolute-position.x, self.absolute-position.y + 30px); }
+                                            right-clicked(x, y) => { root.header-menu-requested(x, y); }
                                         }
                                         if root.show-up: ColumnHeader {
                                             label: "UP";
@@ -1678,7 +1693,7 @@ export component Main inherits Window {
                                             width: Theme.col-up;
                                             right: true;
                                             sort(field) => { root.sort-field-selected(field); }
-                                            right-clicked => { root.header-menu-requested(self.absolute-position.x, self.absolute-position.y + 30px); }
+                                            right-clicked(x, y) => { root.header-menu-requested(x, y); }
                                         }
                                         if root.show-peers: ColumnHeader {
                                             label: "PEERS";
@@ -1688,7 +1703,7 @@ export component Main inherits Window {
                                             width: Theme.col-peers;
                                             right: true;
                                             sort(field) => { root.sort-field-selected(field); }
-                                            right-clicked => { root.header-menu-requested(self.absolute-position.x, self.absolute-position.y + 30px); }
+                                            right-clicked(x, y) => { root.header-menu-requested(x, y); }
                                         }
                                         if root.show-eta: ColumnHeader {
                                             label: "ETA";
@@ -1698,7 +1713,7 @@ export component Main inherits Window {
                                             width: Theme.col-eta;
                                             right: true;
                                             sort(field) => { root.sort-field-selected(field); }
-                                            right-clicked => { root.header-menu-requested(self.absolute-position.x, self.absolute-position.y + 30px); }
+                                            right-clicked(x, y) => { root.header-menu-requested(x, y); }
                                         }
                                         if root.show-ratio: ColumnHeader {
                                             label: "RATIO";
@@ -1708,7 +1723,7 @@ export component Main inherits Window {
                                             width: Theme.col-ratio;
                                             right: true;
                                             sort(field) => { root.sort-field-selected(field); }
-                                            right-clicked => { root.header-menu-requested(self.absolute-position.x, self.absolute-position.y + 30px); }
+                                            right-clicked(x, y) => { root.header-menu-requested(x, y); }
                                         }
                                     }
 
@@ -1748,11 +1763,15 @@ export component Main inherits Window {
                                     }
 
                                     sort-bar-ta := TouchArea {
+                                        x: 0px;
+                                        y: 0px;
+                                        width: parent.width;
+                                        height: parent.height;
                                         mouse-cursor: pointer;
                                         clicked => { root.sort-direction-toggled(); }
                                         pointer-event(event) => {
                                             if event.button == PointerEventButton.right && event.kind == PointerEventKind.down {
-                                                root.header-menu-requested(self.absolute-position.x, self.absolute-position.y + 30px);
+                                                root.header-menu-requested(self.absolute-position.x + self.mouse-x, self.absolute-position.y + self.mouse-y);
                                             }
                                         }
                                     }
@@ -4096,8 +4115,8 @@ export component Main inherits Window {
     header-menu := PopupWindow {
         x: root.header-menu-x;
         y: root.header-menu-y;
-        width: 250px;
-        height: root.compact-view ? 346px : 212px;
+        width: root.header-menu-width;
+        height: root.header-menu-height;
         close-policy: PopupClosePolicy.close-on-click-outside;
 
         Rectangle {
@@ -4124,13 +4143,13 @@ export component Main inherits Window {
                     horizontal-stretch: 1;
                     Row {
                         SidebarItem {
-                            label: "Queue";
+                            label: (root.sort-by == "queue" ? "✓ " : "    ") + "Queue";
                             horizontal-stretch: 1;
                             active: root.sort-by == "queue";
                             clicked => { if (root.sort-by != "queue") { root.sort-field-selected("queue"); } }
                         }
                         SidebarItem {
-                            label: "Name";
+                            label: (root.sort-by == "name" ? "✓ " : "    ") + "Name";
                             horizontal-stretch: 1;
                             active: root.sort-by == "name";
                             clicked => { if (root.sort-by != "name") { root.sort-field-selected("name"); } }
@@ -4138,13 +4157,13 @@ export component Main inherits Window {
                     }
                     Row {
                         SidebarItem {
-                            label: "Status";
+                            label: (root.sort-by == "status" ? "✓ " : "    ") + "Status";
                             horizontal-stretch: 1;
                             active: root.sort-by == "status";
                             clicked => { if (root.sort-by != "status") { root.sort-field-selected("status"); } }
                         }
                         SidebarItem {
-                            label: "Size";
+                            label: (root.sort-by == "size" ? "✓ " : "    ") + "Size";
                             horizontal-stretch: 1;
                             active: root.sort-by == "size";
                             clicked => { if (root.sort-by != "size") { root.sort-field-selected("size"); } }
@@ -4152,13 +4171,13 @@ export component Main inherits Window {
                     }
                     Row {
                         SidebarItem {
-                            label: "Progress";
+                            label: (root.sort-by == "progress" ? "✓ " : "    ") + "Progress";
                             horizontal-stretch: 1;
                             active: root.sort-by == "progress";
                             clicked => { if (root.sort-by != "progress") { root.sort-field-selected("progress"); } }
                         }
                         SidebarItem {
-                            label: "Down";
+                            label: (root.sort-by == "down" ? "✓ " : "    ") + "Down";
                             horizontal-stretch: 1;
                             active: root.sort-by == "down";
                             clicked => { if (root.sort-by != "down") { root.sort-field-selected("down"); } }
@@ -4166,13 +4185,13 @@ export component Main inherits Window {
                     }
                     Row {
                         SidebarItem {
-                            label: "Up";
+                            label: (root.sort-by == "up" ? "✓ " : "    ") + "Up";
                             horizontal-stretch: 1;
                             active: root.sort-by == "up";
                             clicked => { if (root.sort-by != "up") { root.sort-field-selected("up"); } }
                         }
                         SidebarItem {
-                            label: "Peers";
+                            label: (root.sort-by == "peers" ? "✓ " : "    ") + "Peers";
                             horizontal-stretch: 1;
                             active: root.sort-by == "peers";
                             clicked => { if (root.sort-by != "peers") { root.sort-field-selected("peers"); } }
@@ -4180,13 +4199,13 @@ export component Main inherits Window {
                     }
                     Row {
                         SidebarItem {
-                            label: "ETA";
+                            label: (root.sort-by == "eta" ? "✓ " : "    ") + "ETA";
                             horizontal-stretch: 1;
                             active: root.sort-by == "eta";
                             clicked => { if (root.sort-by != "eta") { root.sort-field-selected("eta"); } }
                         }
                         SidebarItem {
-                            label: "Ratio";
+                            label: (root.sort-by == "ratio" ? "✓ " : "    ") + "Ratio";
                             horizontal-stretch: 1;
                             active: root.sort-by == "ratio";
                             clicked => { if (root.sort-by != "ratio") { root.sort-field-selected("ratio"); } }
@@ -4194,7 +4213,7 @@ export component Main inherits Window {
                     }
                     Row {
                         SidebarItem {
-                            label: "Added";
+                            label: (root.sort-by == "added" ? "✓ " : "    ") + "Added";
                             horizontal-stretch: 1;
                             active: root.sort-by == "added";
                             clicked => { if (root.sort-by != "added") { root.sort-field-selected("added"); } }
@@ -4203,13 +4222,13 @@ export component Main inherits Window {
                     }
                     Row {
                         SidebarItem {
-                            label: "Ascending";
+                            label: (!root.sort-desc ? "✓ " : "    ") + "Ascending";
                             horizontal-stretch: 1;
                             active: !root.sort-desc;
                             clicked => { if (root.sort-desc) { root.sort-direction-toggled(); } }
                         }
                         SidebarItem {
-                            label: "Descending";
+                            label: (root.sort-desc ? "✓ " : "    ") + "Descending";
                             horizontal-stretch: 1;
                             active: root.sort-desc;
                             clicked => { if (!root.sort-desc) { root.sort-direction-toggled(); } }
