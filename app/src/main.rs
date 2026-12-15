@@ -494,10 +494,9 @@ fn fmt_limit_kbps(kbps: u32) -> String {
 }
 
 fn fmt_avg(total_bytes: u64, active_secs: u64) -> String {
-    if active_secs == 0 {
-        "—".to_owned()
-    } else {
-        fmt_speed(total_bytes / active_secs)
+    match total_bytes.checked_div(active_secs) {
+        Some(avg) => fmt_speed(avg),
+        None => "—".to_owned(),
     }
 }
 
@@ -580,6 +579,13 @@ fn detail_view(engine: &Engine<PeerSession>, tags: &Tags, id: &str) -> Option<De
     general += &format!("\nDownload Limit: {}", fmt_limit_kbps(d.down_limit_kbps));
     general += &format!("\nUpload Limit: {}", fmt_limit_kbps(d.up_limit_kbps));
     general += &format!("\nShare Ratio: {:.2}", j.ratio);
+    general += &format!("\nWasted: {}", fmt_size(d.wasted_bytes));
+    general += &format!(
+        "\nPopularity: {}",
+        pixeltorrent::engine::popularity(j.ratio, d.active_secs)
+            .map(|p| format!("{p:.2}"))
+            .unwrap_or_else(|| "—".to_owned())
+    );
     general += "\n\nInformation";
     general += &format!("\nTotal Size: {}", fmt_size(j.size_bytes));
     general += &format!("\n{pieces_text}");

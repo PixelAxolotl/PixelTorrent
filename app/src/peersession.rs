@@ -408,15 +408,20 @@ impl Backend for PeerSession {
             return EngineStats::default();
         };
         let s = h.stats();
-        let (down_speed, up_speed, peers, seeds, peers_seen) = match s.live {
+        let (down_speed, up_speed, peers, seeds, peers_seen, wasted_bytes) = match s.live {
             Some(live) => (
                 live.download_speed.as_bytes(),
                 live.upload_speed.as_bytes(),
                 live.snapshot.peer_stats.live,
                 live.snapshot.peer_stats.live_seeders,
                 live.snapshot.peer_stats.seen,
+                // Fetched minus hash-checked: discarded bytes (upper bound,
+                // includes in-flight chunks).
+                live.snapshot
+                    .fetched_bytes
+                    .saturating_sub(live.snapshot.downloaded_and_checked_bytes),
             ),
-            None => (0, 0, 0, 0, 0),
+            None => (0, 0, 0, 0, 0, 0),
         };
         EngineStats {
             size_bytes: s.total_bytes,
@@ -426,6 +431,7 @@ impl Backend for PeerSession {
             peers,
             seeds,
             peers_seen,
+            wasted_bytes,
         }
     }
 

@@ -1,5 +1,5 @@
 use pixeltorrent::engine::{
-    downsample_pieces, format_duration_secs, Backend, Engine, EngineCaps, EngineError,
+    downsample_pieces, format_duration_secs, popularity, Backend, Engine, EngineCaps, EngineError,
     PieceBitfield, TorrentStats,
 };
 use pixeltorrent::peersession::ListedFile;
@@ -137,15 +137,16 @@ fn tick_accumulates_time_active_and_downloads() {
             peers: 3,
             seeds: 1,
             peers_seen: 7,
+            ..Default::default()
         },
         ..Default::default()
     });
     engine
         .add("aa".into(), "job".to_owned(), String::new())
         .unwrap();
-    engine.tick();
-    engine.tick();
-    engine.tick();
+    engine.tick_elapsed(1);
+    engine.tick_elapsed(1);
+    engine.tick_elapsed(1);
     let d = engine.details("aa").unwrap();
     assert_eq!(d.active_secs, 3);
     assert_eq!(d.seeded_secs, 0);
@@ -173,8 +174,8 @@ fn tick_marks_done_and_seeds() {
     engine
         .add("aa".into(), "job".to_owned(), String::new())
         .unwrap();
-    engine.tick();
-    engine.tick();
+    engine.tick_elapsed(1);
+    engine.tick_elapsed(1);
     let d = engine.details("aa").unwrap();
     assert_eq!(d.job.state, pixeltorrent::engine::JobState::Done);
     assert_eq!(d.active_secs, 2);
@@ -183,6 +184,66 @@ fn tick_marks_done_and_seeds() {
     let pieces = d.pieces.expect("pieces");
     assert_eq!(pieces.have, vec![true, true]);
     assert_eq!(pieces.piece_length, 512);
+}
+
+#[test]
+fn tick_elapsed_scales_accrual_and_clamps_sleep_gaps() {
+    let mut engine = engine_with(GeneralFake {
+        stats: TorrentStats {
+            size_bytes: 10_000,
+            downloaded_bytes: 1_000,
+            down_speed: 100,
+            ..Default::default()
+        },
+        ..Default::default()
+    });
+    engine
+        .add("aa".into(), "job".to_owned(), String::new())
+        .unwrap();
+    // A 3s gap accrues 3s of active time and 3s of downloads.
+    engine.tick_elapsed(3);
+    let d = engine.details("aa").unwrap();
+    assert_eq!(d.active_secs, 3);
+    assert_eq!(d.downloaded_session, 300);
+    assert_eq!(d.downloaded_total, 300);
+    // A sleep-length gap clamps instead of crediting hours of seeding.
+    engine.tick_elapsed(3600);
+    let d = engine.details("aa").unwrap();
+    assert_eq!(d.active_secs, 13);
+    assert_eq!(d.downloaded_total, 1300);
+    // A zero gap (first/rapid tick) accrues nothing.
+    engine.tick_elapsed(0);
+    let d = engine.details("aa").unwrap();
+    assert_eq!(d.active_secs, 13);
+    assert_eq!(d.downloaded_total, 1300);
+}
+
+#[test]
+fn popularity_needs_a_minute_and_divides_by_months() {
+    assert_eq!(popularity(3.0, 0), None);
+    assert_eq!(popularity(3.0, 59), None);
+    // One 30-day month of activity: popularity equals the ratio.
+    assert_eq!(popularity(2.0, 2_592_000), Some(2.0));
+    // Half a month doubles it.
+    assert_eq!(popularity(2.0, 1_296_000), Some(4.0));
+}
+
+#[test]
+fn wasted_bytes_reach_details() {
+    let mut engine = engine_with(GeneralFake {
+        stats: TorrentStats {
+            size_bytes: 10_000,
+            downloaded_bytes: 1_000,
+            wasted_bytes: 1234,
+            ..Default::default()
+        },
+        ..Default::default()
+    });
+    engine
+        .add("aa".into(), "job".to_owned(), String::new())
+        .unwrap();
+    engine.tick_elapsed(1);
+    assert_eq!(engine.details("aa").unwrap().wasted_bytes, 1234);
 }
 
 #[test]
@@ -208,8 +269,8 @@ fn time_active_survives_save_load() {
     engine
         .add("aa".into(), "job".to_owned(), String::new())
         .unwrap();
-    engine.tick();
-    engine.tick();
+    engine.tick_elapsed(1);
+    engine.tick_elapsed(1);
     engine.save_all().unwrap();
     let mut engine2 = Engine::new(
         GeneralFake::default(),

@@ -4,7 +4,7 @@ use serde::{Deserialize, Serialize};
 use std::collections::{HashMap, HashSet};
 use std::fmt;
 use std::io;
-use std::time::{SystemTime, UNIX_EPOCH};
+use std::time::{Instant, SystemTime, UNIX_EPOCH};
 
 #[derive(Debug)]
 pub enum EngineError {
@@ -150,6 +150,8 @@ pub struct JobDetails {
     pub up_limit_kbps: u32,
     /// Per-torrent peer cap currently applied.
     pub peer_limit: u32,
+    /// Fetched-but-discarded bytes (see `TorrentStats::wasted_bytes`).
+    pub wasted_bytes: u64,
 }
 
 #[derive(Debug, Clone, Copy)]
@@ -180,6 +182,9 @@ pub struct TorrentStats {
     pub seeds: u32,
     /// Total peers seen (connected or not).
     pub peers_seen: u32,
+    /// Fetched-but-discarded bytes (fetched minus hash-checked); includes
+    /// in-flight chunks, so it is an upper bound, not exact waste.
+    pub wasted_bytes: u64,
 }
 
 /// One have-bit per piece plus the default piece length in bytes.
@@ -267,6 +272,16 @@ pub fn data_folder_name(name: &str, infohash: &str) -> String {
         cleaned = format!("_{}", infohash.chars().take(12).collect::<String>());
     }
     cleaned
+}
+
+/// qBittorrent-style popularity: share ratio per month of time active.
+/// Returns `None` (shown as "—") until a minute of activity; months are
+/// 30-day months, matching qB.
+pub fn popularity(ratio: f32, active_secs: u64) -> Option<f32> {
+    if active_secs < 60 {
+        return None;
+    }
+    Some(ratio / (active_secs as f32 / 2_592_000.0))
 }
 
 /// Downsample a have-bitfield to `buckets` cells for the pieces bar: each
@@ -438,7 +453,11 @@ pub struct Engine<B: Backend> {
     pending_priorities: HashMap<String, Vec<usize>>,
     order: Vec<String>,
     share_ratio: f32,
+    last_tick: Option<Instant>,
 }
+
+// Gaps past this are treated as sleep/resume and not counted as active time.
+const MAX_TICK_GAP_SECS: u64 = 10;
 
 impl<B: Backend> Engine<B> {
     pub fn new(backend: B, store: Store, caps: EngineCaps) -> Self {
@@ -451,6 +470,7 @@ impl<B: Backend> Engine<B> {
             pending_priorities: HashMap::new(),
             order: Vec::new(),
             share_ratio: 0.0,
+            last_tick: None,
         }
     }
 
@@ -1013,6 +1033,7 @@ impl<B: Backend> Engine<B> {
             down_limit_kbps,
             up_limit_kbps,
             peer_limit: self.caps.per_torrent,
+            wasted_bytes: entry.stats.wasted_bytes,
         })
     }
 
@@ -1500,9 +1521,22 @@ impl<B: Backend> Engine<B> {
         Ok(warnings)
     }
 
-    /// Advance per-second accounting: uploaded/downloaded totals, time
-    /// active and time seeding. Callers tick once per second.
+    /// Advance accounting by the measured wall time since the last tick.
+    /// Callers tick roughly once per second.
     pub fn tick(&mut self) {
+        let now = Instant::now();
+        let elapsed = self
+            .last_tick
+            .map(|t| now.duration_since(t).as_secs())
+            .unwrap_or(0);
+        self.last_tick = Some(now);
+        self.tick_elapsed(elapsed);
+    }
+
+    /// Same as [`Engine::tick`] with an injected gap (deterministic tests).
+    /// Gaps clamp at `MAX_TICK_GAP_SECS`.
+    pub fn tick_elapsed(&mut self, elapsed: u64) {
+        let elapsed = elapsed.min(MAX_TICK_GAP_SECS);
         let ratio = self.share_ratio;
         for id in self.order.clone() {
             let handle = self.jobs.get(&id).and_then(|j| j.handle.clone());
@@ -1513,10 +1547,11 @@ impl<B: Backend> Engine<B> {
                 if let Some(job) = self.jobs.get_mut(&id) {
                     job.uploaded_total += session_up.saturating_sub(job.last_uploaded);
                     job.last_uploaded = session_up;
-                    // Speeds are bytes/sec and callers tick once per second.
-                    job.downloaded_session += stats.down_speed;
-                    job.downloaded_total += stats.down_speed;
-                    job.active_secs += 1;
+                    // Speeds are bytes/sec: scale by the measured gap.
+                    let gained = stats.down_speed.saturating_mul(elapsed);
+                    job.downloaded_session += gained;
+                    job.downloaded_total += gained;
+                    job.active_secs += elapsed;
                     if job.state == JobState::Active
                         && stats.size_bytes > 0
                         && stats.downloaded_bytes >= stats.size_bytes
@@ -1527,7 +1562,7 @@ impl<B: Backend> Engine<B> {
                         }
                     }
                     if job.state == JobState::Done {
-                        job.seeded_secs += 1;
+                        job.seeded_secs += elapsed;
                     }
                     // Share goal: Done, non-empty, ratio met → pause once.
                     // One-way: disabling the goal never auto-resumes.
