@@ -523,6 +523,7 @@ component ColumnHeader inherits Rectangle {
     in property <bool> desc: false;
     in property <bool> right: false;
     callback sort(string);
+    callback right-clicked();
 
     height: 28px;
     background: ta.has-hover ? Theme.surface-hover : transparent;
@@ -552,6 +553,11 @@ component ColumnHeader inherits Rectangle {
     ta := TouchArea {
         mouse-cursor: pointer;
         clicked => { root.sort(root.field); }
+        pointer-event(event) => {
+            if event.button == PointerEventButton.right && event.kind == PointerEventKind.down {
+                root.right-clicked();
+            }
+        }
     }
 }
 
@@ -1094,6 +1100,8 @@ export component Main inherits Window {
     property <bool> menu-job-paused: false;
     property <length> menu-x: 0px;
     property <length> menu-y: 0px;
+    property <length> header-menu-x: 0px;
+    property <length> header-menu-y: 0px;
     property <length> menu-tags-height:
         root.tag-menu.length == 0 ? 0px :
         root.tag-menu.length == 1 ? 30px :
@@ -1136,6 +1144,13 @@ export component Main inherits Window {
     callback sort-direction-toggled();
     callback toggle-compact-view();
     callback column-toggled(string, bool);
+    callback header-menu-requested(length, length);
+
+    header-menu-requested(x, y) => {
+        root.header-menu-x = min(max(0px, x - root.absolute-position.x), root.width - 250px);
+        root.header-menu-y = min(max(0px, y - root.absolute-position.y), root.height - 346px);
+        header-menu.show();
+    }
 
     VerticalLayout {
         spacing: 0px;
@@ -1455,222 +1470,6 @@ export component Main inherits Window {
                                     active: root.status-filter == "error";
                                     clicked => { root.status-filter-changed("error"); }
                                 }
-
-                                Rectangle {
-                                    height: 7px;
-                                    background: transparent;
-                                    Rectangle {
-                                        y: 3px;
-                                        height: 1px;
-                                        width: 100%;
-                                        background: Theme.border-subtle;
-                                    }
-                                }
-                                HorizontalLayout {
-                                    padding-left: 8px;
-                                    padding-right: 2px;
-                                    padding-bottom: 3px;
-                                    spacing: 4px;
-                                    alignment: space-between;
-                                    Text {
-                                        text: "SORT BY";
-                                        font-size: 9px;
-                                        font-weight: 700;
-                                        letter-spacing: 0.8px;
-                                        color: Theme.text-dim;
-                                        vertical-alignment: center;
-                                        horizontal-stretch: 1;
-                                    }
-                                    Rectangle {
-                                        height: 18px;
-                                        y: (parent.height - self.height) / 2;
-                                        border-radius: 4px;
-                                        background: dir-ta.has-hover ? Theme.surface-hover : transparent;
-                                        HorizontalLayout {
-                                            padding-left: 5px;
-                                            padding-right: 5px;
-                                            alignment: center;
-                                            Text {
-                                                text: root.sort-desc ? "DESC ▼" : "ASC ▲";
-                                                font-size: 9px;
-                                                font-weight: 700;
-                                                letter-spacing: 0.4px;
-                                                color: #93c5fd;
-                                                vertical-alignment: center;
-                                            }
-                                        }
-                                        dir-ta := TouchArea {
-                                            mouse-cursor: pointer;
-                                            clicked => { root.sort-direction-toggled(); }
-                                        }
-                                    }
-                                }
-                                GridLayout {
-                                    spacing: 2px;
-                                    horizontal-stretch: 1;
-                                    Row {
-                                        SidebarItem {
-                                            label: "Queue";
-                                            horizontal-stretch: 1;
-                                            active: root.sort-by == "queue";
-                                            clicked => { root.sort-field-selected("queue"); }
-                                        }
-                                        SidebarItem {
-                                            label: "Name";
-                                            horizontal-stretch: 1;
-                                            active: root.sort-by == "name";
-                                            clicked => { root.sort-field-selected("name"); }
-                                        }
-                                    }
-                                    Row {
-                                        SidebarItem {
-                                            label: "Status";
-                                            horizontal-stretch: 1;
-                                            active: root.sort-by == "status";
-                                            clicked => { root.sort-field-selected("status"); }
-                                        }
-                                        SidebarItem {
-                                            label: "Size";
-                                            horizontal-stretch: 1;
-                                            active: root.sort-by == "size";
-                                            clicked => { root.sort-field-selected("size"); }
-                                        }
-                                    }
-                                    Row {
-                                        SidebarItem {
-                                            label: "Progress";
-                                            horizontal-stretch: 1;
-                                            active: root.sort-by == "progress";
-                                            clicked => { root.sort-field-selected("progress"); }
-                                        }
-                                        SidebarItem {
-                                            label: "Down";
-                                            horizontal-stretch: 1;
-                                            active: root.sort-by == "down";
-                                            clicked => { root.sort-field-selected("down"); }
-                                        }
-                                    }
-                                    Row {
-                                        SidebarItem {
-                                            label: "Up";
-                                            horizontal-stretch: 1;
-                                            active: root.sort-by == "up";
-                                            clicked => { root.sort-field-selected("up"); }
-                                        }
-                                        SidebarItem {
-                                            label: "Peers";
-                                            horizontal-stretch: 1;
-                                            active: root.sort-by == "peers";
-                                            clicked => { root.sort-field-selected("peers"); }
-                                        }
-                                    }
-                                    Row {
-                                        SidebarItem {
-                                            label: "ETA";
-                                            horizontal-stretch: 1;
-                                            active: root.sort-by == "eta";
-                                            clicked => { root.sort-field-selected("eta"); }
-                                        }
-                                        SidebarItem {
-                                            label: "Ratio";
-                                            horizontal-stretch: 1;
-                                            active: root.sort-by == "ratio";
-                                            clicked => { root.sort-field-selected("ratio"); }
-                                        }
-                                    }
-                                    Row {
-                                        SidebarItem {
-                                            label: "Added";
-                                            horizontal-stretch: 1;
-                                            active: root.sort-by == "added";
-                                            clicked => { root.sort-field-selected("added"); }
-                                        }
-                                        Rectangle { background: transparent; }
-                                    }
-                                }
-
-                                Rectangle {
-                                    height: 7px;
-                                    background: transparent;
-                                    Rectangle {
-                                        y: 3px;
-                                        height: 1px;
-                                        width: 100%;
-                                        background: Theme.border-subtle;
-                                    }
-                                }
-                                HorizontalLayout {
-                                    padding-left: 8px;
-                                    padding-right: 6px;
-                                    padding-bottom: 3px;
-                                    Text {
-                                        text: "COLUMNS";
-                                        font-size: 9px;
-                                        font-weight: 700;
-                                        letter-spacing: 0.8px;
-                                        color: Theme.text-dim;
-                                    }
-                                }
-                                GridLayout {
-                                    spacing: 2px;
-                                    horizontal-stretch: 1;
-                                    Row {
-                                        ToggleItem {
-                                            label: "Status";
-                                            horizontal-stretch: 1;
-                                            checked: root.show-status;
-                                            toggled(v) => { root.column-toggled("status", v); }
-                                        }
-                                        ToggleItem {
-                                            label: "Progress";
-                                            horizontal-stretch: 1;
-                                            checked: root.show-progress;
-                                            toggled(v) => { root.column-toggled("progress", v); }
-                                        }
-                                    }
-                                    Row {
-                                        ToggleItem {
-                                            label: "Size";
-                                            horizontal-stretch: 1;
-                                            checked: root.show-size;
-                                            toggled(v) => { root.column-toggled("size", v); }
-                                        }
-                                        ToggleItem {
-                                            label: "Down";
-                                            horizontal-stretch: 1;
-                                            checked: root.show-down;
-                                            toggled(v) => { root.column-toggled("down", v); }
-                                        }
-                                    }
-                                    Row {
-                                        ToggleItem {
-                                            label: "Up";
-                                            horizontal-stretch: 1;
-                                            checked: root.show-up;
-                                            toggled(v) => { root.column-toggled("up", v); }
-                                        }
-                                        ToggleItem {
-                                            label: "Peers";
-                                            horizontal-stretch: 1;
-                                            checked: root.show-peers;
-                                            toggled(v) => { root.column-toggled("peers", v); }
-                                        }
-                                    }
-                                    Row {
-                                        ToggleItem {
-                                            label: "ETA";
-                                            horizontal-stretch: 1;
-                                            checked: root.show-eta;
-                                            toggled(v) => { root.column-toggled("eta", v); }
-                                        }
-                                        ToggleItem {
-                                            label: "Ratio";
-                                            horizontal-stretch: 1;
-                                            checked: root.show-ratio;
-                                            toggled(v) => { root.column-toggled("ratio", v); }
-                                        }
-                                    }
-                                }
                             }
                         }
                     }
@@ -1709,6 +1508,7 @@ export component Main inherits Window {
                                             desc: root.sort-desc;
                                             horizontal-stretch: 1;
                                             sort(field) => { root.sort-field-selected(field); }
+                                            right-clicked => { root.header-menu-requested(self.absolute-position.x, self.absolute-position.y + 30px); }
                                         }
                                         if root.show-status: ColumnHeader {
                                             label: "STATUS";
@@ -1717,6 +1517,7 @@ export component Main inherits Window {
                                             desc: root.sort-desc;
                                             width: Theme.col-status;
                                             sort(field) => { root.sort-field-selected(field); }
+                                            right-clicked => { root.header-menu-requested(self.absolute-position.x, self.absolute-position.y + 30px); }
                                         }
                                         if root.show-progress: ColumnHeader {
                                             label: "PROGRESS";
@@ -1726,6 +1527,7 @@ export component Main inherits Window {
                                             width: Theme.col-progress;
                                             right: true;
                                             sort(field) => { root.sort-field-selected(field); }
+                                            right-clicked => { root.header-menu-requested(self.absolute-position.x, self.absolute-position.y + 30px); }
                                         }
                                         if root.show-size: ColumnHeader {
                                             label: "SIZE";
@@ -1735,6 +1537,7 @@ export component Main inherits Window {
                                             width: Theme.col-size;
                                             right: true;
                                             sort(field) => { root.sort-field-selected(field); }
+                                            right-clicked => { root.header-menu-requested(self.absolute-position.x, self.absolute-position.y + 30px); }
                                         }
                                         if root.show-down: ColumnHeader {
                                             label: "DOWN";
@@ -1744,6 +1547,7 @@ export component Main inherits Window {
                                             width: Theme.col-down;
                                             right: true;
                                             sort(field) => { root.sort-field-selected(field); }
+                                            right-clicked => { root.header-menu-requested(self.absolute-position.x, self.absolute-position.y + 30px); }
                                         }
                                         if root.show-up: ColumnHeader {
                                             label: "UP";
@@ -1753,6 +1557,7 @@ export component Main inherits Window {
                                             width: Theme.col-up;
                                             right: true;
                                             sort(field) => { root.sort-field-selected(field); }
+                                            right-clicked => { root.header-menu-requested(self.absolute-position.x, self.absolute-position.y + 30px); }
                                         }
                                         if root.show-peers: ColumnHeader {
                                             label: "PEERS";
@@ -1762,6 +1567,7 @@ export component Main inherits Window {
                                             width: Theme.col-peers;
                                             right: true;
                                             sort(field) => { root.sort-field-selected(field); }
+                                            right-clicked => { root.header-menu-requested(self.absolute-position.x, self.absolute-position.y + 30px); }
                                         }
                                         if root.show-eta: ColumnHeader {
                                             label: "ETA";
@@ -1771,6 +1577,7 @@ export component Main inherits Window {
                                             width: Theme.col-eta;
                                             right: true;
                                             sort(field) => { root.sort-field-selected(field); }
+                                            right-clicked => { root.header-menu-requested(self.absolute-position.x, self.absolute-position.y + 30px); }
                                         }
                                         if root.show-ratio: ColumnHeader {
                                             label: "RATIO";
@@ -1780,6 +1587,7 @@ export component Main inherits Window {
                                             width: Theme.col-ratio;
                                             right: true;
                                             sort(field) => { root.sort-field-selected(field); }
+                                            right-clicked => { root.header-menu-requested(self.absolute-position.x, self.absolute-position.y + 30px); }
                                         }
                                     }
 
@@ -3408,6 +3216,213 @@ export component Main inherits Window {
                     clicked => {
                         root.remove-job-data(root.menu-job-id);
                         context-menu.close();
+                    }
+                }
+            }
+        }
+    }
+
+    // Sort-field and column menu for the torrent table header (stays open while toggling)
+    header-menu := PopupWindow {
+        x: root.header-menu-x;
+        y: root.header-menu-y;
+        width: 250px;
+        height: 346px;
+        close-policy: PopupClosePolicy.close-on-click-outside;
+
+        Rectangle {
+            background: Theme.surface;
+            border-width: 1px;
+            border-color: Theme.border;
+            border-radius: Theme.radius-lg;
+
+            VerticalLayout {
+                padding: 6px;
+                spacing: 1px;
+
+                Text {
+                    height: 22px;
+                    text: "SORT BY";
+                    font-size: 9px;
+                    font-weight: 700;
+                    letter-spacing: 0.8px;
+                    color: Theme.text-dim;
+                    vertical-alignment: center;
+                }
+                GridLayout {
+                    spacing: 2px;
+                    horizontal-stretch: 1;
+                    Row {
+                        SidebarItem {
+                            label: "Queue";
+                            horizontal-stretch: 1;
+                            active: root.sort-by == "queue";
+                            clicked => { if (root.sort-by != "queue") { root.sort-field-selected("queue"); } }
+                        }
+                        SidebarItem {
+                            label: "Name";
+                            horizontal-stretch: 1;
+                            active: root.sort-by == "name";
+                            clicked => { if (root.sort-by != "name") { root.sort-field-selected("name"); } }
+                        }
+                    }
+                    Row {
+                        SidebarItem {
+                            label: "Status";
+                            horizontal-stretch: 1;
+                            active: root.sort-by == "status";
+                            clicked => { if (root.sort-by != "status") { root.sort-field-selected("status"); } }
+                        }
+                        SidebarItem {
+                            label: "Size";
+                            horizontal-stretch: 1;
+                            active: root.sort-by == "size";
+                            clicked => { if (root.sort-by != "size") { root.sort-field-selected("size"); } }
+                        }
+                    }
+                    Row {
+                        SidebarItem {
+                            label: "Progress";
+                            horizontal-stretch: 1;
+                            active: root.sort-by == "progress";
+                            clicked => { if (root.sort-by != "progress") { root.sort-field-selected("progress"); } }
+                        }
+                        SidebarItem {
+                            label: "Down";
+                            horizontal-stretch: 1;
+                            active: root.sort-by == "down";
+                            clicked => { if (root.sort-by != "down") { root.sort-field-selected("down"); } }
+                        }
+                    }
+                    Row {
+                        SidebarItem {
+                            label: "Up";
+                            horizontal-stretch: 1;
+                            active: root.sort-by == "up";
+                            clicked => { if (root.sort-by != "up") { root.sort-field-selected("up"); } }
+                        }
+                        SidebarItem {
+                            label: "Peers";
+                            horizontal-stretch: 1;
+                            active: root.sort-by == "peers";
+                            clicked => { if (root.sort-by != "peers") { root.sort-field-selected("peers"); } }
+                        }
+                    }
+                    Row {
+                        SidebarItem {
+                            label: "ETA";
+                            horizontal-stretch: 1;
+                            active: root.sort-by == "eta";
+                            clicked => { if (root.sort-by != "eta") { root.sort-field-selected("eta"); } }
+                        }
+                        SidebarItem {
+                            label: "Ratio";
+                            horizontal-stretch: 1;
+                            active: root.sort-by == "ratio";
+                            clicked => { if (root.sort-by != "ratio") { root.sort-field-selected("ratio"); } }
+                        }
+                    }
+                    Row {
+                        SidebarItem {
+                            label: "Added";
+                            horizontal-stretch: 1;
+                            active: root.sort-by == "added";
+                            clicked => { if (root.sort-by != "added") { root.sort-field-selected("added"); } }
+                        }
+                        Rectangle { background: transparent; }
+                    }
+                    Row {
+                        SidebarItem {
+                            label: "Ascending";
+                            horizontal-stretch: 1;
+                            active: !root.sort-desc;
+                            clicked => { if (root.sort-desc) { root.sort-direction-toggled(); } }
+                        }
+                        SidebarItem {
+                            label: "Descending";
+                            horizontal-stretch: 1;
+                            active: root.sort-desc;
+                            clicked => { if (!root.sort-desc) { root.sort-direction-toggled(); } }
+                        }
+                    }
+                }
+                Rectangle {
+                    height: 7px;
+                    background: transparent;
+                    Rectangle {
+                        y: 3px;
+                        height: 1px;
+                        width: parent.width;
+                        background: Theme.border-subtle;
+                    }
+                }
+                Text {
+                    height: 22px;
+                    text: "COLUMNS";
+                    font-size: 9px;
+                    font-weight: 700;
+                    letter-spacing: 0.8px;
+                    color: Theme.text-dim;
+                    vertical-alignment: center;
+                }
+                GridLayout {
+                    spacing: 2px;
+                    horizontal-stretch: 1;
+                    Row {
+                        ToggleItem {
+                            label: "Status";
+                            horizontal-stretch: 1;
+                            checked: root.show-status;
+                            toggled(v) => { root.column-toggled("status", v); }
+                        }
+                        ToggleItem {
+                            label: "Progress";
+                            horizontal-stretch: 1;
+                            checked: root.show-progress;
+                            toggled(v) => { root.column-toggled("progress", v); }
+                        }
+                    }
+                    Row {
+                        ToggleItem {
+                            label: "Size";
+                            horizontal-stretch: 1;
+                            checked: root.show-size;
+                            toggled(v) => { root.column-toggled("size", v); }
+                        }
+                        ToggleItem {
+                            label: "Down";
+                            horizontal-stretch: 1;
+                            checked: root.show-down;
+                            toggled(v) => { root.column-toggled("down", v); }
+                        }
+                    }
+                    Row {
+                        ToggleItem {
+                            label: "Up";
+                            horizontal-stretch: 1;
+                            checked: root.show-up;
+                            toggled(v) => { root.column-toggled("up", v); }
+                        }
+                        ToggleItem {
+                            label: "Peers";
+                            horizontal-stretch: 1;
+                            checked: root.show-peers;
+                            toggled(v) => { root.column-toggled("peers", v); }
+                        }
+                    }
+                    Row {
+                        ToggleItem {
+                            label: "ETA";
+                            horizontal-stretch: 1;
+                            checked: root.show-eta;
+                            toggled(v) => { root.column-toggled("eta", v); }
+                        }
+                        ToggleItem {
+                            label: "Ratio";
+                            horizontal-stretch: 1;
+                            checked: root.show-ratio;
+                            toggled(v) => { root.column-toggled("ratio", v); }
+                        }
                     }
                 }
             }
