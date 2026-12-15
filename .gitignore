@@ -1,4 +1,4 @@
-src-tauri/target/
+app/target/
 node_modules/
 dist/
 .superpowers/

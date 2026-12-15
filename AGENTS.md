@@ -8,7 +8,7 @@ Windows desktop torrent/magnet downloader in Rust + Slint. Watches RSS feeds, ma
 
 ## Layout
 
-- `src-tauri/` — the entire Rust crate (`pixeltorrent`)
+- `app/` — the entire Rust crate (`pixeltorrent`)
   - `src/lib.rs` — module list: `commands`, `engine`, `peersession`, `rss`, `store`, `trackers`
   - `src/engine.rs` — job state, caps, queue, resume, saving
   - `src/peersession.rs` — librqbit backend, file listing, sources
@@ -20,11 +20,11 @@ Windows desktop torrent/magnet downloader in Rust + Slint. Watches RSS feeds, ma
   - `tests/` — integration tests, one file per area
 - `docs/designs/` — product design (`pixeltorrent.md`)
 - `docs/superpowers/` — plans, one file per slice
-- `src-tauri/gen/` — generated Slint/Tauri schemas, do not hand-edit
+- `app/gen/` — generated Slint/Tauri schemas, do not hand-edit
 
 ## Build, run, test
 
-Run from `src-tauri/`:
+Run from `app/`:
 
 ```powershell
 cargo build
@@ -34,7 +34,7 @@ cargo fmt --check
 cargo clippy --all-targets
 ```
 
-Cargo lives at `%USERPROFILE%\.cargo\bin\cargo.exe` and may not be on `PATH`; call it by full path if `cargo` is not found. Rust 1.100.1 is the current toolchain here. `src-tauri/target/` is build output and is gitignored.
+Cargo lives at `%USERPROFILE%\.cargo\bin\cargo.exe` and may not be on `PATH`; call it by full path if `cargo` is not found. Rust 1.100.1 is the current toolchain here. `app/target/` is build output and is gitignored.
 
 ## Standards
 
@@ -42,7 +42,7 @@ Cargo lives at `%USERPROFILE%\.cargo\bin\cargo.exe` and may not be on `PATH`; ca
 - Errors: typed enums per module (`StoreError`, `EngineError`), converted to `CmdError { code, message }` at the command layer; Display impls carry context. No `unwrap()` on user input or I/O in request paths. `fatal()`/`expect()` only for unrecoverable startup failures.
 - Lock order is `engine` then `store`; no lock is held across a network fetch (see the comment at the top of `src/main.rs`). Keep it that way.
 - Threads: the worker thread owns HTTP; UI updates go through `slint::invoke_from_event_loop`.
-- Tests: integration tests in `src-tauri/tests/`, one file per area, no network in tests. Run `cargo test` before committing.
+- Tests: integration tests in `app/tests/`, one file per area, no network in tests. Run `cargo test` before committing.
 - Dependencies: Rust edition 2021; `slint` for UI, `librqbit` for torrents. Do not add a crate for something the std or an existing dependency covers.
 - Persistence is plain JSON files under `%APPDATA%\pixeltorrent`; keep `Store::open` paths and the `StoreError::Corrupt` handling intact.
 - Docs: product changes update `docs/designs/pixeltorrent.md`; multi-step work gets a plan in `docs/superpowers/`.
@@ -50,4 +50,4 @@ Cargo lives at `%USERPROFILE%\.cargo\bin\cargo.exe` and may not be on `PATH`; ca
 
 ## Git ignored
 
-`src-tauri/target/`, `node_modules/`, `dist/`, `.superpowers/`
+`app/target/`, `node_modules/`, `dist/`, `.superpowers/`
