@@ -81,8 +81,75 @@ pub struct UiPrefs {
     pub show_ratio: bool,
     /// Default for the add dialog: put files in a folder named after the
     /// torrent (true) or directly in the chosen save path (false).
+    /// Superseded by `content_layout`; kept so old settings stay loadable.
     #[serde(default = "default_true")]
     pub save_in_folder: bool,
+    /// Preferred layout, written by the settings page and the add dialog.
+    /// `None` (old files) migrates from `save_in_folder`: false becomes
+    /// `NoSubfolder`, anything else `Subfolder`.
+    #[serde(default)]
+    pub content_layout: Option<ContentLayout>,
+}
+
+impl UiPrefs {
+    /// Effective layout: the stored choice, or the legacy bool for old files.
+    pub fn layout(&self) -> ContentLayout {
+        self.content_layout.unwrap_or(if self.save_in_folder {
+            ContentLayout::Subfolder
+        } else {
+            ContentLayout::NoSubfolder
+        })
+    }
+
+    /// Keep the legacy bool in sync so old readers still see the default.
+    pub fn set_layout(&mut self, layout: ContentLayout) {
+        self.content_layout = Some(layout);
+        self.save_in_folder = matches!(layout, ContentLayout::Subfolder);
+    }
+}
+
+/// Where a torrent's content lands, qBittorrent-style. `Original` keeps
+/// the torrent's own structure (multi-file keeps its root folder,
+/// single-file lands directly); `Subfolder` always wraps content in a
+/// folder named after the torrent; `NoSubfolder` puts content directly in
+/// the save dir (exact for single-file; multi-file keeps its internal
+/// root because librqbit preserves structure under the output folder).
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default, Serialize, Deserialize)]
+pub enum ContentLayout {
+    #[serde(rename = "original")]
+    Original,
+    #[serde(rename = "subfolder")]
+    #[default]
+    // Matches the long-standing behavior (always a torrent folder).
+    Subfolder,
+    #[serde(rename = "no_subfolder")]
+    NoSubfolder,
+}
+
+impl ContentLayout {
+    pub fn from_key(key: &str) -> Self {
+        match key.trim().to_lowercase().as_str() {
+            "original" => Self::Original,
+            "no_subfolder" | "no-subfolder" | "flat" | "none" => Self::NoSubfolder,
+            _ => Self::Subfolder,
+        }
+    }
+
+    pub fn as_key(self) -> &'static str {
+        match self {
+            Self::Original => "original",
+            Self::Subfolder => "subfolder",
+            Self::NoSubfolder => "no_subfolder",
+        }
+    }
+
+    pub fn label(self) -> &'static str {
+        match self {
+            Self::Original => "Original",
+            Self::Subfolder => "Create subfolder",
+            Self::NoSubfolder => "Don't create subfolder",
+        }
+    }
 }
 
 fn default_status_filter() -> String {
@@ -109,6 +176,7 @@ impl Default for UiPrefs {
             show_eta: true,
             show_ratio: true,
             save_in_folder: true,
+            content_layout: None,
         }
     }
 }
@@ -180,6 +248,10 @@ pub struct CachedEntry {
 pub struct Feed {
     pub id: String,
     pub url: String,
+    /// Optional display name for the feeds list. Empty means derive from
+    /// the filter or the feed host.
+    #[serde(default)]
+    pub name: String,
     pub filter: String,
     #[serde(default)]
     pub episodes: String,
@@ -210,6 +282,7 @@ impl Feed {
         Self {
             id: feed_id(url),
             url: url.to_owned(),
+            name: String::new(),
             filter: filter.to_owned(),
             episodes: String::new(),
             must: String::new(),
@@ -394,6 +467,104 @@ impl Store {
         let bytes = serde_json::to_vec_pretty(&map)?;
         Self::write_atomic(&self.feeds_path(), &bytes)?;
         Ok(true)
+    }
+
+    fn rules_path(&self) -> PathBuf {
+        self.dir.join("rules.json")
+    }
+
+    fn load_rule_map(&self) -> Result<BTreeMap<String, crate::rules::DownloadRule>, StoreError> {
+        let path = self.rules_path();
+        let Some(bytes) = Self::read_optional(&path)? else {
+            return Ok(BTreeMap::new());
+        };
+        if let Ok(map) = serde_json::from_slice(&bytes) {
+            return Ok(map);
+        }
+        let bak = Self::backup_path(&path);
+        if let Some(bak_bytes) = Self::read_optional(&bak)? {
+            if let Ok(map) =
+                serde_json::from_slice::<BTreeMap<String, crate::rules::DownloadRule>>(&bak_bytes)
+            {
+                let _ = Self::write_synced(&path, &bak_bytes);
+                return Ok(map);
+            }
+        }
+        Err(StoreError::Corrupt { path })
+    }
+
+    /// Download rules, sorted by id. Missing file means none yet; a corrupt
+    /// main file falls back to `rules.json.bak` like every other store file.
+    pub fn load_rules(&self) -> Result<Vec<crate::rules::DownloadRule>, StoreError> {
+        Ok(self.load_rule_map()?.into_values().collect())
+    }
+
+    pub fn save_rules(&self, rules: &[crate::rules::DownloadRule]) -> Result<(), StoreError> {
+        let map: BTreeMap<&str, &crate::rules::DownloadRule> =
+            rules.iter().map(|r| (r.id.as_str(), r)).collect();
+        let bytes = serde_json::to_vec_pretty(&map)?;
+        Self::write_atomic(&self.rules_path(), &bytes)
+    }
+
+    pub fn upsert_rule(&self, rule: &crate::rules::DownloadRule) -> Result<(), StoreError> {
+        let mut map = self.load_rule_map()?;
+        map.insert(rule.id.clone(), rule.clone());
+        let bytes = serde_json::to_vec_pretty(&map)?;
+        Self::write_atomic(&self.rules_path(), &bytes)
+    }
+
+    pub fn remove_rule(&self, id: &str) -> Result<bool, StoreError> {
+        let mut map = self.load_rule_map()?;
+        if map.remove(id).is_none() {
+            return Ok(false);
+        }
+        let bytes = serde_json::to_vec_pretty(&map)?;
+        Self::write_atomic(&self.rules_path(), &bytes)?;
+        Ok(true)
+    }
+
+    fn read_path(&self) -> PathBuf {
+        self.dir.join("read.json")
+    }
+
+    fn load_read_map(&self) -> Result<BTreeMap<String, Vec<String>>, StoreError> {
+        let path = self.read_path();
+        let Some(bytes) = Self::read_optional(&path)? else {
+            return Ok(BTreeMap::new());
+        };
+        if let Ok(map) = serde_json::from_slice(&bytes) {
+            return Ok(map);
+        }
+        let bak = Self::backup_path(&path);
+        if let Some(bak_bytes) = Self::read_optional(&bak)? {
+            if let Ok(map) = serde_json::from_slice::<BTreeMap<String, Vec<String>>>(&bak_bytes) {
+                let _ = Self::write_synced(&path, &bak_bytes);
+                return Ok(map);
+            }
+        }
+        Err(StoreError::Corrupt { path })
+    }
+
+    /// Read item keys per feed. Missing file means nothing read yet.
+    pub fn load_read(&self) -> Result<BTreeMap<String, Vec<String>>, StoreError> {
+        self.load_read_map()
+    }
+
+    /// Mark item keys as read for a feed. Unknown feeds are still recorded
+    /// so a removed-then-readded feed does not resurrect unread dots.
+    pub fn mark_items_read(&self, feed_id: &str, keys: &[String]) -> Result<(), StoreError> {
+        let mut map = self.load_read_map()?;
+        let list = map.entry(feed_id.to_owned()).or_default();
+        for key in keys {
+            if !list.iter().any(|k| k == key) {
+                list.push(key.clone());
+            }
+        }
+        if list.len() > 500 {
+            list.drain(..list.len() - 500);
+        }
+        let bytes = serde_json::to_vec_pretty(&map)?;
+        Self::write_atomic(&self.read_path(), &bytes)
     }
 
     fn queue_path(&self) -> PathBuf {

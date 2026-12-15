@@ -234,7 +234,7 @@ pub(crate) fn extract_episodes(title: &str) -> Vec<(Option<u32>, u32)> {
     out
 }
 
-fn spec_matches(spec: &EpisodeSpec, eps: &[(Option<u32>, u32)]) -> bool {
+pub fn spec_matches(spec: &EpisodeSpec, eps: &[(Option<u32>, u32)]) -> bool {
     match spec {
         EpisodeSpec::Any => true,
         EpisodeSpec::Single { s, e } => eps.iter().any(|(ps, pe)| pe == e && s == ps),
@@ -307,6 +307,18 @@ pub struct FetchedFeed {
 }
 
 fn poll_one<H: Http>(feed: &Feed, http: &H, now: u64) -> Result<FetchedFeed, String> {
+    poll_one_with_rules(feed, &[], http, now)
+}
+
+/// Rule-aware poll of one feed: when at least one enabled rule applies to
+/// the feed, items match against those rules; otherwise the feed's own
+/// fields decide (legacy path, so rule-less feeds keep working).
+fn poll_one_with_rules<H: Http>(
+    feed: &Feed,
+    rules: &[crate::rules::DownloadRule],
+    http: &H,
+    now: u64,
+) -> Result<FetchedFeed, String> {
     let xml = http.fetch(&feed.url)?;
     let parsed = feed_rs::parser::parse(xml.as_bytes()).map_err(|e| format!("parse: {e}"))?;
     // Invalid episode spec fails closed AND surfaces via the feed error
@@ -321,7 +333,9 @@ fn poll_one<H: Http>(feed: &Feed, http: &H, now: u64) -> Result<FetchedFeed, Str
     let mut seen = feed.last_seen;
     let mut fresh = Vec::new();
     let mut all = Vec::new();
-    if needle.is_empty()
+    let use_rules = rules.iter().any(|r| r.enabled && r.applies_to(&feed.id));
+    if !use_rules
+        && needle.is_empty()
         && feed.episodes.trim().is_empty()
         && feed.must.trim().is_empty()
         && feed.must_not.trim().is_empty()
@@ -355,7 +369,12 @@ fn poll_one<H: Http>(feed: &Feed, http: &H, now: u64) -> Result<FetchedFeed, Str
             key: key.clone(),
             time,
         });
-        if !title_matches(feed, &title) {
+        if use_rules {
+            // Applicable rules exist, so the legacy fallback never fires.
+            if !crate::rules::any_rule_matches(rules, &feed.id, &title, || false) {
+                continue;
+            }
+        } else if !title_matches(feed, &title) {
             continue;
         }
         if feed.seen.iter().any(|s| s == &key) {
@@ -421,9 +440,20 @@ pub type CandidateSet = (Vec<NewLink>, Vec<(String, String)>);
 /// Network phase of a poll: fetch and filter every feed. `feeds` is the
 /// caller's snapshot, so this can run with no store lock held.
 pub fn fetch_all<H: Http>(http: &H, feeds: &[Feed], now: u64) -> Vec<Result<FetchedFeed, String>> {
+    fetch_all_with_rules(http, feeds, &[], now)
+}
+
+/// Rule-aware network phase: items match against enabled rules applying to
+/// their feed, falling back to each feed's own fields when no rule applies.
+pub fn fetch_all_with_rules<H: Http>(
+    http: &H,
+    feeds: &[Feed],
+    rules: &[crate::rules::DownloadRule],
+    now: u64,
+) -> Vec<Result<FetchedFeed, String>> {
     feeds
         .iter()
-        .map(|feed| fetch_one(http, feed, now))
+        .map(|feed| poll_one_with_rules(feed, rules, http, now))
         .collect()
 }
 
@@ -477,7 +507,10 @@ pub fn fetch_candidates<H: Http>(
     now: u64,
 ) -> Result<CandidateSet, StoreError> {
     let feeds = store.load_feeds()?;
-    let results = fetch_all(http, &feeds, now);
+    // A corrupt rules file never fails a poll: matching falls back to each
+    // feed's own fields until rules load again.
+    let rules = store.load_rules().unwrap_or_default();
+    let results = fetch_all_with_rules(http, &feeds, &rules, now);
     Ok(commit_results(store, &feeds, results))
 }
 

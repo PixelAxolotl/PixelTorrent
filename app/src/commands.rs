@@ -1,7 +1,10 @@
 use crate::engine::{AddOptions, Engine, EngineError, Job, JobDetails, JobState, RememberSource};
 use crate::qbimport::{scan_backup_dir, ImportPlan, Severity};
+use crate::rules::{DownloadRule, FacetFilter, FacetOptions, SimpleFacets};
 use crate::series::{BatchPolicy, QualityProfile, Series};
-use crate::store::{series_id_for, CachedEntry, Feed, Settings, Store, StoreError, UiPrefs};
+use crate::store::{
+    series_id_for, CachedEntry, ContentLayout, Feed, Settings, Store, StoreError, UiPrefs,
+};
 use serde::Serialize;
 use std::collections::HashSet;
 use std::path::{Component, Path, PathBuf};
@@ -206,8 +209,20 @@ pub fn staged_add_options(
             .iter()
             .any(|p| *p != 1)
             .then(|| priority_order(files, checked, priority)),
-        flat: false,
+        // Placeholder: the Add dialog always overwrites this with the
+        // chosen layout before committing.
+        layout: ContentLayout::Subfolder,
     }
+}
+
+/// Global default layout for adds that bypass the Add dialog (RSS
+/// auto-download, manual feed downloads). Unreadable settings fall back to
+/// the historical behavior.
+pub fn default_layout(store: &Store) -> ContentLayout {
+    store
+        .load_settings()
+        .map(|s| s.ui.layout())
+        .unwrap_or_default()
 }
 
 /// Raw text fields from the settings page.
@@ -219,7 +234,7 @@ pub struct SettingsInput {
     pub up_cap: String,
     pub share_ratio: String,
     pub tracker_url: String,
-    pub save_in_folder: bool,
+    pub content_layout: String,
 }
 
 /// Parse the settings form over the stored settings, validate, persist, and
@@ -252,7 +267,9 @@ pub fn apply_settings<B: crate::engine::Backend>(
     settings.up_cap_kbps = parse_u32("up-cap", &input.up_cap)?;
     settings.share_ratio = parse_f32("share-ratio", &input.share_ratio)?;
     settings.tracker_list_url = input.tracker_url.clone();
-    settings.ui.save_in_folder = input.save_in_folder;
+    settings
+        .ui
+        .set_layout(ContentLayout::from_key(&input.content_layout));
     save_settings(store, &settings)?;
     engine
         .backend()
@@ -314,9 +331,11 @@ pub fn commit_torrent_bytes<B: crate::engine::Backend>(
     bytes: &[u8],
     save_dir: &str,
     only: Option<HashSet<usize>>,
+    layout: ContentLayout,
 ) -> Result<String, CmdError> {
     let opts = AddOptions {
         only_files: only.filter(|set| !set.is_empty()),
+        layout,
         ..Default::default()
     };
     commit_torrent_bytes_with(engine, bytes, save_dir, opts)
@@ -350,28 +369,47 @@ pub fn add_magnet<B: crate::engine::Backend>(
     engine: &mut Engine<B>,
     link: &str,
     save_dir: &str,
+    layout: ContentLayout,
 ) -> Result<String, CmdError> {
-    add_magnet_with(engine, link, save_dir, AddOptions::default())
+    add_magnet_with(
+        engine,
+        link,
+        save_dir,
+        AddOptions {
+            layout,
+            ..Default::default()
+        },
+    )
 }
 
 pub fn add_file<B: crate::engine::Backend>(
     engine: &mut Engine<B>,
     path: &str,
     save_dir: &str,
+    layout: ContentLayout,
 ) -> Result<String, CmdError> {
     if !path.ends_with(".torrent") {
         return Err(bad_file("file must end with .torrent"));
     }
     let bytes = std::fs::read(path).map_err(|_| bad_file("unreadable .torrent file"))?;
-    add_torrent_bytes(engine, &bytes, save_dir)
+    add_torrent_bytes(engine, &bytes, save_dir, layout)
 }
 
 pub fn add_torrent_bytes<B: crate::engine::Backend>(
     engine: &mut Engine<B>,
     bytes: &[u8],
     save_dir: &str,
+    layout: ContentLayout,
 ) -> Result<String, CmdError> {
-    add_torrent_bytes_with(engine, bytes, save_dir, AddOptions::default())
+    add_torrent_bytes_with(
+        engine,
+        bytes,
+        save_dir,
+        AddOptions {
+            layout,
+            ..Default::default()
+        },
+    )
 }
 
 fn add_torrent_bytes_with<B: crate::engine::Backend>(
@@ -884,37 +922,302 @@ pub fn remove_feed(store: &Store, id: &str) -> Result<bool, CmdError> {
     store.remove_feed(id).map_err(CmdError::from)
 }
 
+/// Add a feed subscription: URL plus an optional display name. Matching
+/// lives in download rules now, so no filter fields here.
+pub fn add_feed_subscription(store: &Store, url: &str, name: &str) -> Result<String, CmdError> {
+    validate_feed_url(url)?;
+    let mut feed = Feed::new(url, "");
+    feed.name = name.trim().to_owned();
+    let id = feed.id.clone();
+    store.add_feed(&feed).map_err(CmdError::from)?;
+    Ok(id)
+}
+
+/// Rename a feed subscription. The URL is immutable (it is the feed id).
+pub fn rename_feed(store: &Store, id: &str, name: &str) -> Result<(), CmdError> {
+    let feeds = store.load_feeds().map_err(CmdError::from)?;
+    let Some(mut feed) = feeds.into_iter().find(|f| f.id == id) else {
+        return Err(CmdError::new("not_found", "feed not found"));
+    };
+    feed.name = name.trim().to_owned();
+    store.add_feed(&feed).map_err(CmdError::from)
+}
+
 /// Cached entries for one feed, newest first, optionally filtered by a
-/// case-insensitive title substring.
+/// case-insensitive multi-word query (all words must match, any order) and
+/// parsed-release facets.
 pub fn feed_entries(
     store: &Store,
     feed_id: &str,
     query: &str,
 ) -> Result<Vec<CachedEntry>, CmdError> {
-    let needle = query.trim().to_lowercase();
+    feed_entries_filtered(store, feed_id, query, &FacetFilter::default())
+}
+
+pub fn feed_entries_filtered(
+    store: &Store,
+    feed_id: &str,
+    query: &str,
+    facets: &FacetFilter,
+) -> Result<Vec<CachedEntry>, CmdError> {
     let mut list = store.load_entry_cache(feed_id).map_err(CmdError::from)?;
-    if !needle.is_empty() {
-        list.retain(|e| e.title.to_lowercase().contains(&needle));
-    }
+    list.retain(|e| {
+        crate::rules::all_words_hit(&e.title, query)
+            && crate::rules::facet_matches(&e.title, facets)
+    });
     list.sort_by(|a, b| b.time.cmp(&a.time).then_with(|| a.title.cmp(&b.title)));
     Ok(list)
 }
 
 pub fn search_entries(store: &Store, query: &str) -> Result<Vec<CachedEntry>, CmdError> {
-    let needle = query.trim().to_lowercase();
-    if needle.is_empty() {
+    search_entries_filtered(store, query, &FacetFilter::default())
+}
+
+/// Multi-word search across all cached feeds: every word must appear in the
+/// title (case-insensitive, any order), plus optional facet narrowing.
+pub fn search_entries_filtered(
+    store: &Store,
+    query: &str,
+    facets: &FacetFilter,
+) -> Result<Vec<CachedEntry>, CmdError> {
+    if query.trim().is_empty() && facets.is_empty() {
         return Ok(Vec::new());
     }
     let mut hits = Vec::new();
     for (_, entries) in store.load_all_entry_caches().map_err(CmdError::from)? {
         for e in entries {
-            if e.title.to_lowercase().contains(&needle) {
+            if crate::rules::all_words_hit(&e.title, query)
+                && crate::rules::facet_matches(&e.title, facets)
+            {
                 hits.push(e);
             }
         }
     }
     hits.sort_by(|a, b| b.time.cmp(&a.time).then_with(|| a.title.cmp(&b.title)));
     Ok(hits)
+}
+
+// Download rules (the RSS Downloader): persisted in rules.json,
+// independent of feeds, each with its own feed checklist.
+
+fn bad_rule(msg: impl Into<String>) -> CmdError {
+    CmdError::new("bad_rule", msg)
+}
+
+/// Raw text fields for a download rule form.
+#[derive(Debug, Clone, Default)]
+pub struct RuleInput {
+    pub name: String,
+    pub show: String,
+    pub episodes: String,
+    pub must: String,
+    pub must_not: String,
+    pub rule_dir: String,
+    pub min_quality: String,
+    pub resolution: String,
+    pub source: String,
+    pub video_codec: String,
+    pub audio_codec: String,
+    pub version: String,
+    pub group: String,
+    pub use_regex: bool,
+    pub ignore_days: String,
+    pub layout: String,
+    pub enabled: bool,
+    pub feed_ids: Vec<String>,
+}
+
+fn apply_rule_input(
+    rule: &mut DownloadRule,
+    input: &RuleInput,
+    store: &Store,
+) -> Result<(), CmdError> {
+    let name = input.name.trim();
+    if name.is_empty() {
+        return Err(bad_rule("name must be non-empty"));
+    }
+    // Feed checklist must reference known feeds, so a removed feed cannot
+    // linger in a rule and silently narrow it.
+    if !input.feed_ids.is_empty() {
+        let feeds = store.load_feeds().map_err(CmdError::from)?;
+        for id in &input.feed_ids {
+            if !feeds.iter().any(|f| &f.id == id) {
+                return Err(bad_rule("rule applies to an unknown feed"));
+            }
+        }
+    }
+    let ignore_days = input.ignore_days.trim();
+    let ignore_days = if ignore_days.is_empty() {
+        0
+    } else {
+        ignore_days
+            .parse::<u64>()
+            .map_err(|_| bad_rule("ignore-days must be a number"))?
+    };
+    rule.name = name.to_owned();
+    rule.enabled = input.enabled;
+    rule.show = input.show.trim().to_owned();
+    rule.episodes = input.episodes.trim().to_owned();
+    rule.must = input.must.trim().to_owned();
+    rule.must_not = input.must_not.trim().to_owned();
+    rule.rule_dir = input.rule_dir.trim().to_owned();
+    rule.min_quality = input.min_quality.trim().to_owned();
+    rule.resolution = input.resolution.trim().to_owned();
+    rule.source = input.source.trim().to_owned();
+    rule.video_codec = input.video_codec.trim().to_owned();
+    rule.audio_codec = input.audio_codec.trim().to_owned();
+    rule.version = input.version.trim().to_owned();
+    rule.group = input.group.trim().to_owned();
+    rule.use_regex = input.use_regex;
+    rule.ignore_days = ignore_days;
+    rule.layout = crate::rules::RuleLayout::from_key(&input.layout);
+    rule.feed_ids = input.feed_ids.clone();
+    Ok(())
+}
+
+pub fn list_rules(store: &Store) -> Result<Vec<DownloadRule>, CmdError> {
+    let mut rules = store.load_rules().map_err(CmdError::from)?;
+    rules.sort_by_key(|a| a.name.to_lowercase());
+    Ok(rules)
+}
+
+pub fn add_rule(store: &Store, input: &RuleInput) -> Result<String, CmdError> {
+    let mut rule = DownloadRule::new(&input.name);
+    apply_rule_input(&mut rule, input, store)?;
+    if store
+        .load_rules()
+        .map_err(CmdError::from)?
+        .iter()
+        .any(|r| r.id == rule.id)
+    {
+        return Err(CmdError::new("duplicate", "rule already exists"));
+    }
+    let id = rule.id.clone();
+    store.upsert_rule(&rule).map_err(CmdError::from)?;
+    Ok(id)
+}
+
+pub fn update_rule(store: &Store, id: &str, input: &RuleInput) -> Result<(), CmdError> {
+    let mut rules = store.load_rules().map_err(CmdError::from)?;
+    let Some(rule) = rules.iter_mut().find(|r| r.id == id) else {
+        return Err(CmdError::new("not_found", "rule not found"));
+    };
+    apply_rule_input(rule, input, store)?;
+    store.upsert_rule(rule).map_err(CmdError::from)
+}
+
+pub fn remove_rule(store: &Store, id: &str) -> Result<bool, CmdError> {
+    store.remove_rule(id).map_err(CmdError::from)
+}
+
+pub fn toggle_rule(store: &Store, id: &str, enabled: bool) -> Result<(), CmdError> {
+    let mut rules = store.load_rules().map_err(CmdError::from)?;
+    let Some(rule) = rules.iter_mut().find(|r| r.id == id) else {
+        return Err(CmdError::new("not_found", "rule not found"));
+    };
+    rule.enabled = enabled;
+    store.upsert_rule(rule).map_err(CmdError::from)
+}
+
+/// Copy a rule under "<name> copy", keeping its feeds and filters.
+pub fn duplicate_rule(store: &Store, id: &str) -> Result<String, CmdError> {
+    let rules = store.load_rules().map_err(CmdError::from)?;
+    let Some(rule) = rules.iter().find(|r| r.id == id) else {
+        return Err(CmdError::new("not_found", "rule not found"));
+    };
+    let mut copy = rule.clone();
+    copy.name = format!("{} copy", rule.name);
+    copy.id = DownloadRule::new(&copy.name).id;
+    if rules.iter().any(|r| r.id == copy.id) {
+        copy.id = format!("{}-{}", copy.id, rule.id);
+    }
+    let id = copy.id.clone();
+    store.upsert_rule(&copy).map_err(CmdError::from)?;
+    Ok(id)
+}
+
+/// Move per-feed rule fields into standalone rules (one per feed that had
+/// any rule field set). Idempotent: existing rule ids are skipped.
+/// Returns the number of rules created.
+pub fn migrate_feed_rules(store: &Store) -> Result<usize, CmdError> {
+    let feeds = store.load_feeds().map_err(CmdError::from)?;
+    let existing = store.load_rules().map_err(CmdError::from)?;
+    let have: std::collections::HashSet<String> = existing.iter().map(|r| r.id.clone()).collect();
+    let mut added = 0;
+    for rule in crate::rules::migrate_feeds_to_rules(&feeds) {
+        if have.contains(&rule.id) {
+            continue;
+        }
+        store.upsert_rule(&rule).map_err(CmdError::from)?;
+        added += 1;
+    }
+    Ok(added)
+}
+
+/// Layout one rule's downloads land in: its override, or the global
+/// default when the rule says `Default`.
+pub fn rule_layout_for(store: &Store, rule: &DownloadRule) -> ContentLayout {
+    rule.layout.resolve(default_layout(store))
+}
+
+/// First enabled rule applying to this feed whose filters match the title.
+/// The poll worker and manual downloads use it for the dir/layout override.
+pub fn matching_rule<'a>(
+    rules: &'a [DownloadRule],
+    feed_id: &str,
+    title: &str,
+) -> Option<&'a DownloadRule> {
+    rules
+        .iter()
+        .find(|r| r.enabled && r.applies_to(feed_id) && crate::rules::title_matches_rule(r, title))
+}
+
+/// Titles from the selected feeds' caches that match `rule`, newest first,
+/// capped for preview rendering.
+pub fn rule_preview(
+    store: &Store,
+    rule: &DownloadRule,
+    limit: usize,
+) -> Result<Vec<CachedEntry>, CmdError> {
+    let mut out = Vec::new();
+    let caches = store.load_all_entry_caches().map_err(CmdError::from)?;
+    for (feed_id, entries) in &caches {
+        if !rule.applies_to(feed_id) {
+            continue;
+        }
+        for e in entries {
+            if crate::rules::title_matches_rule(rule, &e.title) {
+                out.push(e.clone());
+            }
+        }
+    }
+    out.sort_by(|a, b| b.time.cmp(&a.time).then_with(|| a.title.cmp(&b.title)));
+    out.truncate(limit);
+    Ok(out)
+}
+
+/// Distinct parsed values across the selected feeds' caches, for the
+/// simple-mode tick boxes. Empty `feed_ids` means all feeds.
+pub fn facet_options_for_feeds(
+    store: &Store,
+    feed_ids: &[String],
+) -> Result<FacetOptions, CmdError> {
+    let mut titles: Vec<String> = Vec::new();
+    for (feed_id, entries) in store.load_all_entry_caches().map_err(CmdError::from)? {
+        if !feed_ids.is_empty() && !feed_ids.iter().any(|id| id == &feed_id) {
+            continue;
+        }
+        for e in &entries {
+            titles.push(e.title.clone());
+        }
+    }
+    let refs: Vec<&str> = titles.iter().map(String::as_str).collect();
+    Ok(crate::rules::facets_from_titles(&refs))
+}
+
+/// Apply simple-mode tick boxes to a rule.
+pub fn apply_simple_facets(rule: &mut DownloadRule, facets: &SimpleFacets) {
+    crate::rules::simple_to_rule(rule, facets);
 }
 
 pub fn get_settings(store: &Store) -> Result<Settings, CmdError> {

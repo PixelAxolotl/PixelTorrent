@@ -104,6 +104,7 @@ fn add_feed_rejects_id_collision_with_different_url() {
     let first = Feed {
         id: "deadbeef".into(),
         url: "https://a.example/rss".into(),
+        name: String::new(),
         filter: "x".into(),
         episodes: String::new(),
         must: String::new(),
@@ -121,6 +122,7 @@ fn add_feed_rejects_id_collision_with_different_url() {
     let second = Feed {
         id: "deadbeef".into(),
         url: "https://b.example/rss".into(),
+        name: String::new(),
         filter: "x".into(),
         episodes: String::new(),
         must: String::new(),

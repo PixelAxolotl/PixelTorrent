@@ -3,6 +3,7 @@ use pixeltorrent::commands::{
     resume_job, save_settings, CmdError,
 };
 use pixeltorrent::engine::{Backend, Engine, EngineCaps, EngineError, TorrentStats};
+use pixeltorrent::store::ContentLayout;
 use pixeltorrent::store::{Settings, Store};
 use std::path::PathBuf;
 use std::sync::atomic::{AtomicU64, Ordering};
@@ -142,7 +143,7 @@ fn rejects_bad_magnet() {
         "",
     ] {
         assert_eq!(
-            code_of(add_magnet(&mut engine, link, "")),
+            code_of(add_magnet(&mut engine, link, "", ContentLayout::Subfolder)),
             "bad_magnet",
             "{link}"
         );
@@ -150,7 +151,12 @@ fn rejects_bad_magnet() {
     for suffix in ["&dn=.", "&dn=.."] {
         let link = format!("magnet:?xt=urn:btih:{GOOD_HASH}{suffix}");
         assert_eq!(
-            code_of(add_magnet(&mut engine, link.as_str(), "")),
+            code_of(add_magnet(
+                &mut engine,
+                link.as_str(),
+                "",
+                ContentLayout::Subfolder
+            )),
             "bad_magnet",
             "{suffix}"
         );
@@ -160,12 +166,12 @@ fn rejects_bad_magnet() {
 #[test]
 fn accepts_valid_magnet_with_decoded_name() {
     let (mut engine, _) = setup();
-    let id = add_magnet(&mut engine, &good_magnet(), "").unwrap();
+    let id = add_magnet(&mut engine, &good_magnet(), "", ContentLayout::Subfolder).unwrap();
     assert_eq!(id, GOOD_HASH);
     let jobs = list_jobs(&engine).unwrap();
     assert_eq!(jobs.len(), 1);
     assert_eq!(jobs[0].name, "Show S01E01");
-    let again = add_magnet(&mut engine, &good_magnet(), "").unwrap();
+    let again = add_magnet(&mut engine, &good_magnet(), "", ContentLayout::Subfolder).unwrap();
     assert_eq!(again, GOOD_HASH);
     assert_eq!(list_jobs(&engine).unwrap().len(), 1);
 }
@@ -173,13 +179,26 @@ fn accepts_valid_magnet_with_decoded_name() {
 #[test]
 fn rejects_bad_file_suffix_or_unreadable_file() {
     let (mut engine, _) = setup();
-    assert_eq!(code_of(add_file(&mut engine, "x.txt", "")), "bad_file");
     assert_eq!(
-        code_of(add_file(&mut engine, "x.torrent.bak", "")),
+        code_of(add_file(&mut engine, "x.txt", "", ContentLayout::Subfolder)),
         "bad_file"
     );
     assert_eq!(
-        code_of(add_file(&mut engine, "no-such-file.torrent", "")),
+        code_of(add_file(
+            &mut engine,
+            "x.torrent.bak",
+            "",
+            ContentLayout::Subfolder
+        )),
+        "bad_file"
+    );
+    assert_eq!(
+        code_of(add_file(
+            &mut engine,
+            "no-such-file.torrent",
+            "",
+            ContentLayout::Subfolder
+        )),
         "bad_file"
     );
 }
@@ -291,7 +310,13 @@ fn unknown_ids_return_not_found() {
 #[test]
 fn add_with_dir_then_pause_composes() {
     let (mut engine, _) = setup();
-    let id = add_magnet(&mut engine, &good_magnet(), "somedir").unwrap();
+    let id = add_magnet(
+        &mut engine,
+        &good_magnet(),
+        "somedir",
+        ContentLayout::Subfolder,
+    )
+    .unwrap();
     pause_job(&mut engine, &id).unwrap();
     let job = list_jobs(&engine)
         .unwrap()
@@ -391,6 +416,7 @@ fn commit_adds_job_and_applies_selection() {
         &bytes,
         "",
         Some(std::collections::HashSet::from([0])),
+        ContentLayout::Subfolder,
     )
     .unwrap();
     assert!(engine.jobs().iter().any(|j| j.id == id));

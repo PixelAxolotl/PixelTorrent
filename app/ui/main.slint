@@ -1,4 +1,4 @@
-import { ListView, ScrollView } from "std-widgets.slint";
+import { ListView, ScrollView, ComboBox } from "std-widgets.slint";
 
 struct JobRow {
     id: string,
@@ -31,9 +31,36 @@ struct FeedProviderRow {
 
 struct FeedItemRow {
     key: string,
+    feed-id: string,
+    link: string,
     title: string,
     badges: string,
     meta: string,
+    unread: bool,
+}
+
+struct FacetRow {
+    index: int,
+    category: string,
+    value: string,
+    checked: bool,
+}
+
+struct DlRuleRow {
+    id: string,
+    name: string,
+    enabled: bool,
+}
+
+struct DlFeedRow {
+    id: string,
+    name: string,
+    checked: bool,
+}
+
+struct DlPreviewRow {
+    header: bool,
+    text: string,
 }
 
 struct FeedBadgeRow {
@@ -832,7 +859,7 @@ export component AddWindow inherits Window {
     in-out property <string> source-summary;
     in-out property <string> save-dir;
     in-out property <bool> paused;
-    in-out property <bool> save-in-folder: true;
+    in-out property <string> content-layout: "subfolder";
     in-out property <[FileRow]> files;
     in-out property <bool> files-visible;
     in-out property <bool> files-fetching;
@@ -881,12 +908,26 @@ export component AddWindow inherits Window {
                     clicked => { root.browse(); }
                 }
             }
-            PtCheck {
-                text: "Save files in a folder named after the torrent";
-                checked <=> root.save-in-folder;
+            HorizontalLayout {
+                spacing: 8px;
+                Text {
+                    text: "Content layout";
+                    width: 190px;
+                    font-size: 12px;
+                    color: Theme.text-muted;
+                    vertical-alignment: center;
+                }
+                ComboBox {
+                    horizontal-stretch: 1;
+                    model: ["Original", "Create subfolder", "Don't create subfolder"];
+                    current-index: root.content-layout == "original" ? 0 : root.content-layout == "no_subfolder" ? 2 : 1;
+                    selected(text) => {
+                        root.content-layout = text == "Original" ? "original" : text == "Don't create subfolder" ? "no_subfolder" : "subfolder";
+                    }
+                }
             }
             Text {
-                text: "Turn off to save files directly in the destination folder.";
+                text: "Original keeps the torrent's own folders; subfolder wraps content in a folder named after the torrent.";
                 font-size: 11px;
                 color: Theme.text-dim;
                 wrap: word-wrap;
@@ -1022,6 +1063,7 @@ export component Main inherits Window {
     in-out property <string> feed-current-subtitle;
     in-out property <string> feed-item-query;
     in-out property <bool> feed-detail-has-item;
+    in-out property <string> feed-detail-feed-id;
     in-out property <string> feed-detail-title;
     in-out property <string> feed-detail-link;
     in-out property <string> feed-detail-meta;
@@ -1035,17 +1077,7 @@ export component Main inherits Window {
     in-out property <string> feed-form-id;
     in-out property <string> feed-form-error;
     in-out property <string> feed-url;
-    in-out property <string> feed-filter;
-    in-out property <string> feed-episodes;
-    in-out property <string> feed-must;
-    in-out property <string> feed-must-not;
-    in-out property <string> feed-rule-dir;
-    in-out property <string> feed-min-quality: "Any";
-    in-out property <string> feed-source: "Any";
-    in-out property <string> feed-video: "Any";
-    in-out property <string> feed-audio: "Any";
-    in-out property <string> feed-version: "Any";
-    in-out property <string> feed-group;
+    in-out property <string> feed-name;
     in-out property <string> poll-secs;
     in-out property <string> save-path;
     in-out property <string> caps-text;
@@ -1055,6 +1087,33 @@ export component Main inherits Window {
     in-out property <string> tracker-url;
     in-out property <string> search-query;
     in-out property <[SearchRow]> search-hits;
+    in-out property <[FacetRow]> search-facets;
+    // RSS downloader dialog state
+    in-out property <bool> dl-open;
+    in-out property <[DlRuleRow]> dl-rules;
+    in-out property <string> dl-selected-id;
+    in-out property <string> dl-name;
+    in-out property <string> dl-show;
+    in-out property <[string]> dl-suggest;
+    in-out property <string> dl-episodes;
+    in-out property <string> dl-must;
+    in-out property <string> dl-must-not;
+    in-out property <string> dl-dir;
+    in-out property <string> dl-min-quality: "Any";
+    in-out property <string> dl-source: "Any";
+    in-out property <string> dl-video: "Any";
+    in-out property <string> dl-audio: "Any";
+    in-out property <string> dl-version: "Any";
+    in-out property <string> dl-group;
+    in-out property <string> dl-resolution: "Any";
+    in-out property <bool> dl-use-regex;
+    in-out property <string> dl-ignore-days: "0";
+    in-out property <string> dl-layout: "default";
+    in-out property <bool> dl-simple: true;
+    in-out property <[FacetRow]> dl-facets;
+    in-out property <[DlFeedRow]> dl-feeds;
+    in-out property <[DlPreviewRow]> dl-preview;
+    in-out property <string> dl-error;
     in-out property <string> filter-text;
     in-out property <string> selected-id;
     in-out property <string> detail-general;
@@ -1063,7 +1122,7 @@ export component Main inherits Window {
     in-out property <[DetailFileRow]> detail-files;
     in-out property <[TagMenuItem]> tag-menu;
     in-out property <string> tag-input;
-    in-out property <bool> save-in-folder-default: true;
+    in-out property <string> content-layout-default: "subfolder";
 
     // Torrent table view preferences (persisted on the Rust side)
     in-out property <bool> compact-view: true;
@@ -1116,7 +1175,7 @@ export component Main inherits Window {
     callback show-in-folder(string);
     callback toggle-tag(string, string);
     callback create-tag(string, string);
-    callback save-feed(string, string, string, string, string, string, string, string, string, string, string, string, string);
+    callback save-feed(string, string, string);
     callback remove-feed(string);
     callback new-feed();
     callback edit-feed(string);
@@ -1124,9 +1183,23 @@ export component Main inherits Window {
     callback select-feed-entry(string);
     callback filter-feed-entries(string);
     callback refresh-feeds();
-    callback save-settings(string, string, string, string, string, string, bool);
+    callback mark-items-read();
+    callback open-downloader();
+    callback close-downloader();
+    callback dl-add-rule();
+    callback dl-select-rule(string);
+    callback dl-toggle-rule(string);
+    callback dl-delete-rule(string);
+    callback dl-duplicate-rule(string);
+    callback dl-save-rule();
+    callback dl-field-changed();
+    callback dl-toggle-facet(int);
+    callback dl-toggle-dl-feed(string);
+    callback dl-suggest-pick(string);
+    callback search-toggle-facet(int);
+    callback save-settings(string, string, string, string, string, string, string);
     callback search(string);
-    callback download-hit(string);
+    callback download-hit(string, string, string);
     callback select-job(string);
     callback clear-selection();
     callback toggle-file(string, int, bool);
@@ -2306,6 +2379,18 @@ export component Main inherits Window {
                                 y: (parent.height - self.height) / 2;
                                 clicked => { root.refresh-feeds(); }
                             }
+                            PtButton {
+                                text: "Mark items read";
+                                compact: true;
+                                y: (parent.height - self.height) / 2;
+                                clicked => { root.mark-items-read(); }
+                            }
+                            PtButton {
+                                text: "RSS Downloader…";
+                                compact: true;
+                                y: (parent.height - self.height) / 2;
+                                clicked => { root.open-downloader(); }
+                            }
                             Text {
                                 text: "New matches auto-download.";
                                 font-size: 11px;
@@ -2370,7 +2455,7 @@ export component Main inherits Window {
                                             text: "Edit";
                                             compact: true;
                                             y: (parent.height - self.height) / 2;
-                                            enabled: root.selected-feed-id != "";
+                                            enabled: root.selected-feed-id != "" && root.selected-feed-id != "all" && root.selected-feed-id != "unread";
                                             clicked => { root.edit-feed(root.selected-feed-id); }
                                         }
                                         PtButton {
@@ -2378,7 +2463,7 @@ export component Main inherits Window {
                                             compact: true;
                                             y: (parent.height - self.height) / 2;
                                             variant: "danger";
-                                            enabled: root.selected-feed-id != "";
+                                            enabled: root.selected-feed-id != "" && root.selected-feed-id != "all" && root.selected-feed-id != "unread";
                                             clicked => { root.remove-feed(root.selected-feed-id); }
                                         }
                                     }
@@ -2387,7 +2472,7 @@ export component Main inherits Window {
                                 if root.feed-providers.length == 0: EmptyState {
                                     vertical-stretch: 1;
                                     title: "No feeds yet";
-                                    subtitle: "Use New subscription to add an RSS feed and its auto-download rule.";
+                                    subtitle: "Use New subscription to add an RSS feed. Auto-download rules live in RSS Downloader.";
                                 }
 
                                 if root.feed-providers.length > 0: ListView {
@@ -2523,6 +2608,7 @@ export component Main inherits Window {
                                         TouchArea {
                                             mouse-cursor: pointer;
                                             clicked => { root.select-feed-entry(item.key); }
+                                            double-clicked => { root.download-hit(item.link, item.feed-id, item.title); }
                                         }
 
                                         VerticalLayout {
@@ -2533,7 +2619,7 @@ export component Main inherits Window {
                                             alignment: center;
 
                                             Text {
-                                                text: item.title;
+                                                text: (item.unread ? "● " : "") + item.title;
                                                 font-size: 12px;
                                                 color: item.key == root.selected-feed-entry ? #e0edff : Theme.text;
                                                 overflow: elide;
@@ -2726,7 +2812,7 @@ export component Main inherits Window {
                                             variant: "primary";
                                             horizontal-stretch: 1;
                                             enabled: root.feed-detail-link != "";
-                                            clicked => { root.download-hit(root.feed-detail-link); }
+                                            clicked => { root.download-hit(root.feed-detail-link, root.feed-detail-feed-id, root.feed-detail-title); }
                                         }
                                     }
                                 }
@@ -2814,137 +2900,23 @@ export component Main inherits Window {
                                         VerticalLayout {
                                             horizontal-stretch: 1;
                                             spacing: 4px;
-                                            Text { text: "Name filter"; font-size: 11px; color: Theme.text-muted; }
+                                            Text { text: "Display name (optional)"; font-size: 11px; color: Theme.text-muted; }
                                             PtInput {
-                                                placeholder-text: "Show name substring";
-                                                text <=> root.feed-filter;
+                                                placeholder-text: "My feed";
+                                                text <=> root.feed-name;
                                                 horizontal-stretch: 1;
                                             }
                                         }
                                     }
-
-                                    HorizontalLayout {
-                                        spacing: 10px;
-                                        VerticalLayout {
-                                            horizontal-stretch: 1;
-                                            spacing: 4px;
-                                            Text { text: "Episodes"; font-size: 11px; color: Theme.text-muted; }
-                                            PtInput {
-                                                placeholder-text: "S01E02, S01E02-E08, S01, E02";
-                                                text <=> root.feed-episodes;
-                                                horizontal-stretch: 1;
-                                            }
-                                        }
-                                        VerticalLayout {
-                                            horizontal-stretch: 1;
-                                            spacing: 4px;
-                                            Text { text: "Rule save directory (optional)"; font-size: 11px; color: Theme.text-muted; }
-                                            PtInput {
-                                                placeholder-text: "Override default download folder";
-                                                text <=> root.feed-rule-dir;
-                                                horizontal-stretch: 1;
-                                            }
-                                        }
-                                    }
-
-                                    Rectangle { height: 1px; background: Theme.border-subtle; }
 
                                     Text {
-                                        text: "SMART RELEASE MATCHING";
-                                        font-size: 11px;
-                                        font-weight: 600;
-                                        color: Theme.text-muted;
-                                    }
-                                    Text {
-                                        text: "Read from parsed release tags. New matching items download automatically; Any skips a field.";
+                                        text: "Matching rules live in RSS Downloader. New items download automatically when an enabled rule matches.";
                                         font-size: 11px;
                                         color: Theme.text-dim;
                                         wrap: word-wrap;
                                     }
 
-                                    HorizontalLayout {
-                                        spacing: 8px;
-                                        FormLabel { text: "Min quality"; }
-                                        ChoiceChips {
-                                            options: ["Any", "SD", "HD", "UHD"];
-                                            value: root.feed-min-quality;
-                                            changed(v) => { root.feed-min-quality = v; }
-                                        }
-                                    }
-
-                                    HorizontalLayout {
-                                        spacing: 8px;
-                                        FormLabel { text: "Source"; }
-                                        ChoiceChips {
-                                            options: ["Any", "WEB-DL", "WEBRip", "BluRay", "HDTV", "DVDRip"];
-                                            value: root.feed-source;
-                                            changed(v) => { root.feed-source = v; }
-                                        }
-                                    }
-
-                                    HorizontalLayout {
-                                        spacing: 8px;
-                                        FormLabel { text: "Video codec"; }
-                                        ChoiceChips {
-                                            options: ["Any", "HEVC", "H.264", "AV1"];
-                                            value: root.feed-video;
-                                            changed(v) => { root.feed-video = v; }
-                                        }
-                                    }
-
-                                    HorizontalLayout {
-                                        spacing: 8px;
-                                        FormLabel { text: "Audio codec"; }
-                                        ChoiceChips {
-                                            options: ["Any", "AAC", "FLAC", "EAC3", "AC3", "DTS", "Opus"];
-                                            value: root.feed-audio;
-                                            changed(v) => { root.feed-audio = v; }
-                                        }
-                                    }
-
-                                    HorizontalLayout {
-                                        spacing: 8px;
-                                        FormLabel { text: "Version"; }
-                                        ChoiceChips {
-                                            options: ["Any", "OV", "DUB", "DUAL", "MULTI"];
-                                            value: root.feed-version;
-                                            changed(v) => { root.feed-version = v; }
-                                        }
-                                    }
-
-                                    HorizontalLayout {
-                                        spacing: 10px;
-                                        VerticalLayout {
-                                            horizontal-stretch: 1;
-                                            spacing: 4px;
-                                            Text { text: "Release group (optional)"; font-size: 11px; color: Theme.text-muted; }
-                                            PtInput {
-                                                placeholder-text: "Erai-raws, SubsPlease...";
-                                                text <=> root.feed-group;
-                                                horizontal-stretch: 1;
-                                            }
-                                        }
-                                        VerticalLayout {
-                                            horizontal-stretch: 1;
-                                            spacing: 4px;
-                                            Text { text: "Must contain (optional)"; font-size: 11px; color: Theme.text-muted; }
-                                            PtInput {
-                                                placeholder-text: "Exact substring";
-                                                text <=> root.feed-must;
-                                                horizontal-stretch: 1;
-                                            }
-                                        }
-                                        VerticalLayout {
-                                            horizontal-stretch: 1;
-                                            spacing: 4px;
-                                            Text { text: "Must not contain (optional)"; font-size: 11px; color: Theme.text-muted; }
-                                            PtInput {
-                                                placeholder-text: "CAM, TS";
-                                                text <=> root.feed-must-not;
-                                                horizontal-stretch: 1;
-                                            }
-                                        }
-                                    }
+                                    Rectangle { height: 1px; background: Theme.border-subtle; }
 
                                     if root.feed-form-error != "": Text {
                                         text: root.feed-form-error;
@@ -2975,24 +2947,551 @@ export component Main inherits Window {
                                         }
                                     }
                                     PtButton {
-                                        text: root.feed-form-mode == "add" ? "Add subscription" : "Save rule";
+                                        text: root.feed-form-mode == "add" ? "Add subscription" : "Save";
                                         variant: "primary";
                                         clicked => {
                                             root.save-feed(
                                                 root.feed-form-id,
                                                 root.feed-url,
-                                                root.feed-filter,
-                                                root.feed-episodes,
-                                                root.feed-must,
-                                                root.feed-must-not,
-                                                root.feed-rule-dir,
-                                                root.feed-min-quality,
-                                                root.feed-source,
-                                                root.feed-video,
-                                                root.feed-audio,
-                                                root.feed-version,
-                                                root.feed-group
+                                                root.feed-name
                                             );
+                                        }
+                                    }
+                                }
+                            }
+                        }
+                    }
+                }
+                // RSS Downloader modal: rules list, rule editor, live preview
+                if root.dl-open: Rectangle {
+                    x: 0;
+                    y: 0;
+                    width: parent.width;
+                    height: parent.height;
+                    background: #b8000000;
+
+                    TouchArea { clicked => {} }
+
+                    Rectangle {
+                        x: (parent.width - self.width) / 2;
+                        y: (parent.height - self.height) / 2;
+                        width: parent.width - 40px;
+                        height: parent.height - 24px;
+                        background: Theme.surface;
+                        border-width: 1px;
+                        border-color: Theme.border;
+                        border-radius: Theme.radius-lg;
+                        clip: true;
+
+                        VerticalLayout {
+                            spacing: 0px;
+
+                            Rectangle {
+                                height: 50px;
+                                background: Theme.surface-alt;
+
+                                HorizontalLayout {
+                                    padding-left: 16px;
+                                    padding-right: 10px;
+                                    spacing: 8px;
+
+                                    Text {
+                                        text: "RSS Downloader";
+                                        font-size: 14px;
+                                        font-weight: 600;
+                                        color: Theme.text;
+                                        vertical-alignment: center;
+                                        horizontal-stretch: 1;
+                                    }
+                                    PtButton {
+                                        text: root.dl-simple ? "Advanced" : "Simple";
+                                        compact: true;
+                                        y: (parent.height - self.height) / 2;
+                                        clicked => {
+                                            root.dl-simple = !root.dl-simple;
+                                            root.dl-field-changed();
+                                        }
+                                    }
+                                    PtButton {
+                                        text: "Close";
+                                        compact: true;
+                                        y: (parent.height - self.height) / 2;
+                                        clicked => { root.close-downloader(); }
+                                    }
+                                }
+                            }
+
+                            HorizontalLayout {
+                                padding: 12px;
+                                spacing: 12px;
+                                vertical-stretch: 1;
+
+                                // LEFT: rules
+                                Rectangle {
+                                    width: 208px;
+                                    background: Theme.surface-alt;
+                                    border-width: 1px;
+                                    border-color: Theme.border;
+                                    border-radius: Theme.radius-lg;
+                                    clip: true;
+
+                                    VerticalLayout {
+                                        spacing: 0px;
+
+                                        HorizontalLayout {
+                                            padding: 8px;
+                                            spacing: 6px;
+                                            PtButton {
+                                                text: "Add";
+                                                compact: true;
+                                                horizontal-stretch: 1;
+                                                clicked => { root.dl-add-rule(); }
+                                            }
+                                            PtButton {
+                                                text: "Duplicate";
+                                                compact: true;
+                                                horizontal-stretch: 1;
+                                                clicked => { root.dl-duplicate-rule(root.dl-selected-id); }
+                                            }
+                                            PtButton {
+                                                text: "Delete";
+                                                compact: true;
+                                                variant: "danger";
+                                                horizontal-stretch: 1;
+                                                clicked => { root.dl-delete-rule(root.dl-selected-id); }
+                                            }
+                                        }
+
+                                        ListView {
+                                            vertical-stretch: 1;
+                                            for rule in root.dl-rules: Rectangle {
+                                                height: 40px;
+                                                background: rule.id == root.dl-selected-id ? Theme.surface-selected : transparent;
+
+                                                HorizontalLayout {
+                                                    padding-left: 8px;
+                                                    padding-right: 8px;
+                                                    spacing: 8px;
+
+                                                    TouchArea {
+                                                        width: 24px;
+                                                        mouse-cursor: pointer;
+                                                        clicked => { root.dl-toggle-rule(rule.id); }
+                                                        Text {
+                                                            text: rule.enabled ? "☑" : "☐";
+                                                            font-size: 14px;
+                                                            color: Theme.text-dim;
+                                                            vertical-alignment: center;
+                                                            horizontal-alignment: center;
+                                                        }
+                                                    }
+                                                    TouchArea {
+                                                        horizontal-stretch: 1;
+                                                        mouse-cursor: pointer;
+                                                        clicked => { root.dl-select-rule(rule.id); }
+                                                        Text {
+                                                            text: rule.name;
+                                                            font-size: 12px;
+                                                            color: rule.id == root.dl-selected-id ? #93c5fd : Theme.text;
+                                                            vertical-alignment: center;
+                                                            overflow: elide;
+                                                        }
+                                                    }
+                                                }
+
+                                                Rectangle {
+                                                    y: parent.height - 1px;
+                                                    height: 1px;
+                                                    width: parent.width;
+                                                    background: Theme.border-subtle;
+                                                }
+                                            }
+                                        }
+                                    }
+                                }
+
+                                // MIDDLE: rule editor
+                                Rectangle {
+                                    horizontal-stretch: 1;
+                                    background: Theme.surface-alt;
+                                    border-width: 1px;
+                                    border-color: Theme.border;
+                                    border-radius: Theme.radius-lg;
+                                    clip: true;
+
+                                    VerticalLayout {
+                                        spacing: 0px;
+
+                                        ScrollView {
+                                            vertical-stretch: 1;
+
+                                            VerticalLayout {
+                                                padding: 14px;
+                                                spacing: 10px;
+
+                                                if root.dl-selected-id == "": EmptyState {
+                                                    title: "No rule selected";
+                                                    subtitle: "Add a rule on the left, then edit it here.";
+                                                }
+
+                                                if root.dl-selected-id != "": VerticalLayout {
+                                                    spacing: 10px;
+
+                                                    VerticalLayout {
+                                                        spacing: 4px;
+                                                        Text { text: "Rule name"; font-size: 11px; color: Theme.text-muted; }
+                                                        PtInput {
+                                                            placeholder-text: "My rule";
+                                                            text <=> root.dl-name;
+                                                            horizontal-stretch: 1;
+                                                        }
+                                                    }
+
+                                                    if root.dl-simple: VerticalLayout {
+                                                        spacing: 8px;
+                                                        Text {
+                                                            text: "Tick boxes to build the rule. Multiple ticks in one group mean OR.";
+                                                            font-size: 11px;
+                                                            color: Theme.text-dim;
+                                                            wrap: word-wrap;
+                                                        }
+                                                        VerticalLayout {
+                                                            spacing: 4px;
+                                                            Text { text: "Show name"; font-size: 11px; color: Theme.text-muted; }
+                                                            PtInput {
+                                                                placeholder-text: "Type to filter suggestions";
+                                                                text <=> root.dl-show;
+                                                                edited(t) => { root.dl-field-changed(); }
+                                                                horizontal-stretch: 1;
+                                                            }
+                                                        }
+                                                        if root.dl-suggest.length > 0: VerticalLayout {
+                                                            spacing: 0px;
+                                                            for s in root.dl-suggest: Rectangle {
+                                                                height: 28px;
+                                                                TouchArea {
+                                                                    mouse-cursor: pointer;
+                                                                    clicked => { root.dl-suggest-pick(s); }
+                                                                }
+                                                                Text {
+                                                                    text: s;
+                                                                    font-size: 11px;
+                                                                    color: #93c5fd;
+                                                                    vertical-alignment: center;
+                                                                    overflow: elide;
+                                                                }
+                                                            }
+                                                        }
+                                                        for facet in root.dl-facets: HorizontalLayout {
+                                                            spacing: 8px;
+                                                            TouchArea {
+                                                                width: 24px;
+                                                                mouse-cursor: pointer;
+                                                                clicked => { root.dl-toggle-facet(facet.index); }
+                                                                Text {
+                                                                    text: facet.checked ? "☑" : "☐";
+                                                                    font-size: 14px;
+                                                                    color: Theme.text-dim;
+                                                                    vertical-alignment: center;
+                                                                    horizontal-alignment: center;
+                                                                }
+                                                            }
+                                                            Text {
+                                                                text: facet.category + ": " + facet.value;
+                                                                font-size: 11px;
+                                                                color: Theme.text;
+                                                                vertical-alignment: center;
+                                                                overflow: elide;
+                                                            }
+                                                        }
+                                                    }
+
+                                                    if !root.dl-simple: VerticalLayout {
+                                                        spacing: 10px;
+                                                        HorizontalLayout {
+                                                            spacing: 10px;
+                                                            VerticalLayout {
+                                                                horizontal-stretch: 1;
+                                                                spacing: 4px;
+                                                                Text { text: "Must contain"; font-size: 11px; color: Theme.text-muted; }
+                                                                PtInput {
+                                                                    text <=> root.dl-must;
+                                                                    edited(t) => { root.dl-field-changed(); }
+                                                                    horizontal-stretch: 1;
+                                                                }
+                                                            }
+                                                            VerticalLayout {
+                                                                horizontal-stretch: 1;
+                                                                spacing: 4px;
+                                                                Text { text: "Must not contain"; font-size: 11px; color: Theme.text-muted; }
+                                                                PtInput {
+                                                                    text <=> root.dl-must-not;
+                                                                    edited(t) => { root.dl-field-changed(); }
+                                                                    horizontal-stretch: 1;
+                                                                }
+                                                            }
+                                                        }
+                                                        VerticalLayout {
+                                                            spacing: 4px;
+                                                            Text { text: "Show name"; font-size: 11px; color: Theme.text-muted; }
+                                                            PtInput {
+                                                                text <=> root.dl-show;
+                                                                edited(t) => { root.dl-field-changed(); }
+                                                                horizontal-stretch: 1;
+                                                            }
+                                                        }
+                                                        VerticalLayout {
+                                                            spacing: 4px;
+                                                            Text { text: "Episodes"; font-size: 11px; color: Theme.text-muted; }
+                                                            PtInput {
+                                                                placeholder-text: "S01E02, S01E02-E08, S01, E02";
+                                                                text <=> root.dl-episodes;
+                                                                edited(t) => { root.dl-field-changed(); }
+                                                                horizontal-stretch: 1;
+                                                            }
+                                                        }
+                                                        HorizontalLayout {
+                                                            spacing: 8px;
+                                                            FormLabel { text: "Min quality"; }
+                                                            ChoiceChips {
+                                                                options: ["Any", "SD", "HD", "UHD"];
+                                                                value: root.dl-min-quality;
+                                                                changed(v) => { root.dl-min-quality = v; root.dl-field-changed(); }
+                                                            }
+                                                        }
+                                                        HorizontalLayout {
+                                                            spacing: 8px;
+                                                            FormLabel { text: "Resolution"; }
+                                                            ChoiceChips {
+                                                                options: ["Any", "SD", "HD", "720p", "1080p", "2160p", "4K"];
+                                                                value: root.dl-resolution;
+                                                                changed(v) => { root.dl-resolution = v; root.dl-field-changed(); }
+                                                            }
+                                                        }
+                                                        HorizontalLayout {
+                                                            spacing: 8px;
+                                                            FormLabel { text: "Source"; }
+                                                            ChoiceChips {
+                                                                options: ["Any", "WEB-DL", "WEBRip", "BluRay", "HDTV", "DVDRip"];
+                                                                value: root.dl-source;
+                                                                changed(v) => { root.dl-source = v; root.dl-field-changed(); }
+                                                            }
+                                                        }
+                                                        HorizontalLayout {
+                                                            spacing: 8px;
+                                                            FormLabel { text: "Video codec"; }
+                                                            ChoiceChips {
+                                                                options: ["Any", "HEVC", "H.264", "AV1"];
+                                                                value: root.dl-video;
+                                                                changed(v) => { root.dl-video = v; root.dl-field-changed(); }
+                                                            }
+                                                        }
+                                                        HorizontalLayout {
+                                                            spacing: 8px;
+                                                            FormLabel { text: "Audio codec"; }
+                                                            ChoiceChips {
+                                                                options: ["Any", "AAC", "FLAC", "EAC3", "AC3", "DTS", "Opus"];
+                                                                value: root.dl-audio;
+                                                                changed(v) => { root.dl-audio = v; root.dl-field-changed(); }
+                                                            }
+                                                        }
+                                                        HorizontalLayout {
+                                                            spacing: 8px;
+                                                            FormLabel { text: "Version"; }
+                                                            ChoiceChips {
+                                                                options: ["Any", "OV", "DUB", "DUAL", "MULTI"];
+                                                                value: root.dl-version;
+                                                                changed(v) => { root.dl-version = v; root.dl-field-changed(); }
+                                                            }
+                                                        }
+                                                        VerticalLayout {
+                                                            spacing: 4px;
+                                                            Text { text: "Release group (optional)"; font-size: 11px; color: Theme.text-muted; }
+                                                            PtInput {
+                                                                text <=> root.dl-group;
+                                                                edited(t) => { root.dl-field-changed(); }
+                                                                horizontal-stretch: 1;
+                                                            }
+                                                        }
+                                                    }
+
+                                                    Rectangle { height: 1px; background: Theme.border-subtle; }
+
+                                                    VerticalLayout {
+                                                        spacing: 4px;
+                                                        Text { text: "Save path (optional, overrides default)"; font-size: 11px; color: Theme.text-muted; }
+                                                        PtInput {
+                                                            text <=> root.dl-dir;
+                                                            horizontal-stretch: 1;
+                                                        }
+                                                    }
+                                                    HorizontalLayout {
+                                                        spacing: 8px;
+                                                        FormLabel { text: "Content layout"; }
+                                                        ChoiceChips {
+                                                            options: ["default", "original", "subfolder", "no_subfolder"];
+                                                            value: root.dl-layout;
+                                                            changed(v) => { root.dl-layout = v; }
+                                                        }
+                                                    }
+                                                    HorizontalLayout {
+                                                        spacing: 10px;
+                                                        VerticalLayout {
+                                                            horizontal-stretch: 1;
+                                                            spacing: 4px;
+                                                            Text { text: "Use regex"; font-size: 11px; color: Theme.text-muted; }
+                                                            TouchArea {
+                                                                mouse-cursor: pointer;
+                                                                clicked => { root.dl-use-regex = !root.dl-use-regex; }
+                                                                Text {
+                                                                    text: root.dl-use-regex ? "☑ enabled" : "☐ disabled";
+                                                                    font-size: 11px;
+                                                                    color: Theme.text;
+                                                                    vertical-alignment: center;
+                                                                }
+                                                            }
+                                                        }
+                                                        VerticalLayout {
+                                                            horizontal-stretch: 1;
+                                                            spacing: 4px;
+                                                            Text { text: "Ignore matches for N days"; font-size: 11px; color: Theme.text-muted; }
+                                                            PtInput {
+                                                                placeholder-text: "0";
+                                                                text <=> root.dl-ignore-days;
+                                                                horizontal-stretch: 1;
+                                                            }
+                                                        }
+                                                    }
+
+                                                    Rectangle { height: 1px; background: Theme.border-subtle; }
+
+                                                    Text {
+                                                        text: "APPLY RULE TO FEEDS";
+                                                        font-size: 11px;
+                                                        font-weight: 600;
+                                                        color: Theme.text-muted;
+                                                    }
+                                                    for feed in root.dl-feeds: HorizontalLayout {
+                                                        spacing: 8px;
+                                                        TouchArea {
+                                                            width: 24px;
+                                                            mouse-cursor: pointer;
+                                                            clicked => { root.dl-toggle-dl-feed(feed.id); }
+                                                            Text {
+                                                                text: feed.checked ? "☑" : "☐";
+                                                                font-size: 14px;
+                                                                color: Theme.text-dim;
+                                                                vertical-alignment: center;
+                                                                horizontal-alignment: center;
+                                                            }
+                                                        }
+                                                        Text {
+                                                            text: feed.name;
+                                                            font-size: 11px;
+                                                            color: Theme.text;
+                                                            vertical-alignment: center;
+                                                            overflow: elide;
+                                                        }
+                                                    }
+
+                                                    if root.dl-error != "": Text {
+                                                        text: root.dl-error;
+                                                        font-size: 11px;
+                                                        color: Theme.danger;
+                                                        wrap: word-wrap;
+                                                    }
+                                                }
+                                            }
+                                        }
+
+                                        Rectangle {
+                                            height: 50px;
+                                            background: Theme.surface;
+
+                                            Rectangle {
+                                                y: 0;
+                                                height: 1px;
+                                                width: parent.width;
+                                                background: Theme.border-subtle;
+                                            }
+
+                                            HorizontalLayout {
+                                                padding-left: 14px;
+                                                padding-right: 14px;
+                                                padding-top: 9px;
+                                                padding-bottom: 9px;
+                                                spacing: 8px;
+                                                alignment: end;
+                                                PtButton {
+                                                    text: "Save rule";
+                                                    variant: "primary";
+                                                    enabled: root.dl-selected-id != "";
+                                                    clicked => { root.dl-save-rule(); }
+                                                }
+                                            }
+                                        }
+                                    }
+                                }
+
+                                // RIGHT: live preview
+                                Rectangle {
+                                    width: 300px;
+                                    background: Theme.surface-alt;
+                                    border-width: 1px;
+                                    border-color: Theme.border;
+                                    border-radius: Theme.radius-lg;
+                                    clip: true;
+
+                                    VerticalLayout {
+                                        spacing: 0px;
+
+                                        Rectangle {
+                                            height: 44px;
+                                            background: Theme.surface;
+                                            HorizontalLayout {
+                                                padding-left: 12px;
+                                                padding-right: 8px;
+                                                Text {
+                                                    text: "MATCHING ARTICLES";
+                                                    font-size: 11px;
+                                                    font-weight: 600;
+                                                    color: Theme.text-muted;
+                                                    vertical-alignment: center;
+                                                    horizontal-stretch: 1;
+                                                }
+                                            }
+                                            Rectangle {
+                                                y: parent.height - 1px;
+                                                height: 1px;
+                                                width: parent.width;
+                                                background: Theme.border-subtle;
+                                            }
+                                        }
+
+                                        ListView {
+                                            vertical-stretch: 1;
+                                            for row in root.dl-preview: Rectangle {
+                                                height: row.header ? 30px : 44px;
+                                                background: row.header ? Theme.surface : transparent;
+                                                Text {
+                                                    x: 12px;
+                                                    width: parent.width - 24px;
+                                                    height: parent.height;
+                                                    text: row.text;
+                                                    font-size: row.header ? 11px : 12px;
+                                                    font-weight: row.header ? 600 : 400;
+                                                    color: row.header ? Theme.text-muted : Theme.text;
+                                                    vertical-alignment: center;
+                                                    overflow: elide;
+                                                    wrap: row.header ? no-wrap : word-wrap;
+                                                }
+                                                Rectangle {
+                                                    y: parent.height - 1px;
+                                                    height: 1px;
+                                                    width: parent.width;
+                                                    background: Theme.border-subtle;
+                                                }
+                                            }
                                         }
                                     }
                                 }
@@ -3027,6 +3526,44 @@ export component Main inherits Window {
                             variant: "primary";
                             compact: true;
                             clicked => { root.search(root.search-query); }
+                        }
+                    }
+                }
+
+                if root.search-facets.length > 0: Rectangle {
+                    background: Theme.surface;
+                    border-width: 1px;
+                    border-color: Theme.border;
+                    border-radius: Theme.radius-lg;
+                    clip: true;
+                    height: 120px;
+
+                    ScrollView {
+                        VerticalLayout {
+                            padding: 8px;
+                            spacing: 2px;
+                            for facet in root.search-facets: HorizontalLayout {
+                                spacing: 8px;
+                                TouchArea {
+                                    width: 24px;
+                                    mouse-cursor: pointer;
+                                    clicked => { root.search-toggle-facet(facet.index); }
+                                    Text {
+                                        text: facet.checked ? "☑" : "☐";
+                                        font-size: 13px;
+                                        color: Theme.text-dim;
+                                        vertical-alignment: center;
+                                        horizontal-alignment: center;
+                                    }
+                                }
+                                Text {
+                                    text: facet.category + ": " + facet.value;
+                                    font-size: 11px;
+                                    color: Theme.text;
+                                    vertical-alignment: center;
+                                    overflow: elide;
+                                }
+                            }
                         }
                     }
                 }
@@ -3081,7 +3618,7 @@ export component Main inherits Window {
                                     variant: "primary";
                                     compact: true;
                                     y: (parent.height - self.height) / 2;
-                                    clicked => { root.download-hit(hit.link); }
+                                    clicked => { root.download-hit(hit.link, "", ""); }
                                 }
                             }
                             Rectangle {
@@ -3123,15 +3660,23 @@ export component Main inherits Window {
                                 clicked => { root.browse-save-dir(); }
                             }
                         }
-                        PtCheck {
-                            text: "Save files in a folder named after the torrent by default";
-                            checked <=> root.save-in-folder-default;
-                        }
-                        Text {
-                            text: "Uncheck to save files directly in the destination folder.";
-                            font-size: 11px;
-                            color: Theme.text-dim;
-                            wrap: word-wrap;
+                        HorizontalLayout {
+                            spacing: 10px;
+                            Text {
+                                text: "Content layout";
+                                width: 190px;
+                                font-size: 12px;
+                                color: Theme.text-muted;
+                                vertical-alignment: center;
+                            }
+                            ComboBox {
+                                horizontal-stretch: 1;
+                                model: ["Original", "Create subfolder", "Don't create subfolder"];
+                                current-index: root.content-layout-default == "original" ? 0 : root.content-layout-default == "no_subfolder" ? 2 : 1;
+                                selected(text) => {
+                                    root.content-layout-default = text == "Original" ? "original" : text == "Don't create subfolder" ? "no_subfolder" : "subfolder";
+                                }
+                            }
                         }
                     }
 
@@ -3232,7 +3777,7 @@ export component Main inherits Window {
                                     root.up-cap,
                                     root.share-ratio,
                                     root.tracker-url,
-                                    root.save-in-folder-default
+                                    root.content-layout-default
                                 );
                             }
                         }
