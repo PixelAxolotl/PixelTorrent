@@ -47,8 +47,70 @@ impl From<serde_json::Error> for StoreError {
     }
 }
 
+fn default_true() -> bool {
+    true
+}
+
+/// Persisted view preferences for the torrent table and sidebar.
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+pub struct UiPrefs {
+    #[serde(default = "default_true")]
+    pub compact_view: bool,
+    #[serde(default = "default_status_filter")]
+    pub status_filter: String,
+    #[serde(default = "default_sort_by")]
+    pub sort_by: String,
+    #[serde(default)]
+    pub sort_desc: bool,
+    #[serde(default = "default_true")]
+    pub show_status: bool,
+    #[serde(default)]
+    pub show_size: bool,
+    #[serde(default = "default_true")]
+    pub show_progress: bool,
+    #[serde(default = "default_true")]
+    pub show_down: bool,
+    #[serde(default = "default_true")]
+    pub show_up: bool,
+    #[serde(default)]
+    pub show_peers: bool,
+    #[serde(default = "default_true")]
+    pub show_eta: bool,
+    #[serde(default = "default_true")]
+    pub show_ratio: bool,
+}
+
+fn default_status_filter() -> String {
+    "all".to_owned()
+}
+
+fn default_sort_by() -> String {
+    "queue".to_owned()
+}
+
+impl Default for UiPrefs {
+    fn default() -> Self {
+        Self {
+            compact_view: true,
+            status_filter: default_status_filter(),
+            sort_by: default_sort_by(),
+            sort_desc: false,
+            show_status: true,
+            show_size: false,
+            show_progress: true,
+            show_down: true,
+            show_up: true,
+            show_peers: false,
+            show_eta: true,
+            show_ratio: true,
+        }
+    }
+}
+
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 pub struct Settings {
+    #[serde(default)]
+    pub ui: UiPrefs,
     pub per_torrent_cap: u32,
     pub total_cap: u32,
     pub max_active: u32,
@@ -82,6 +144,7 @@ fn default_tracker_list_url() -> String {
 impl Default for Settings {
     fn default() -> Self {
         Self {
+            ui: UiPrefs::default(),
             per_torrent_cap: 50,
             total_cap: 200,
             max_active: 5,

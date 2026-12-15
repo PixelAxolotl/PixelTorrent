@@ -4,6 +4,7 @@ use serde::{Deserialize, Serialize};
 use std::collections::{HashMap, HashSet};
 use std::fmt;
 use std::io;
+use std::time::{SystemTime, UNIX_EPOCH};
 
 #[derive(Debug)]
 pub enum EngineError {
@@ -73,6 +74,9 @@ pub struct Job {
     pub eta_secs: Option<u64>,
     pub state: JobState,
     pub error: Option<String>,
+    pub uploaded_total: u64,
+    pub ratio: f32,
+    pub added_at: u64,
 }
 
 /// One connected peer: the snapshot exposes byte totals, not speeds.
@@ -222,6 +226,8 @@ struct ResumeFile {
     output_dir: Option<String>,
     #[serde(default)]
     uploaded_total: u64,
+    #[serde(default)]
+    added_at: u64,
 }
 
 struct JobEntry<H> {
@@ -235,6 +241,14 @@ struct JobEntry<H> {
     stats: TorrentStats,
     uploaded_total: u64,
     last_uploaded: u64,
+    added_at: u64,
+}
+
+fn now_unix() -> u64 {
+    SystemTime::now()
+        .duration_since(UNIX_EPOCH)
+        .map(|d| d.as_secs())
+        .unwrap_or(0)
 }
 
 pub struct Engine<B: Backend> {
@@ -464,6 +478,7 @@ impl<B: Backend> Engine<B> {
                 stats: TorrentStats::default(),
                 uploaded_total: 0,
                 last_uploaded: 0,
+                added_at: now_unix(),
             },
         );
         if !opts.paused {
@@ -504,6 +519,7 @@ impl<B: Backend> Engine<B> {
                 Some(job.output_dir.clone())
             },
             uploaded_total: job.uploaded_total,
+            added_at: job.added_at,
             backend,
         };
         let bytes = serde_json::to_vec_pretty(&file)?;
@@ -910,6 +926,7 @@ impl<B: Backend> Engine<B> {
                     stats: TorrentStats::default(),
                     uploaded_total: file.uploaded_total,
                     last_uploaded: 0,
+                    added_at: file.added_at,
                 },
             );
             if self.active_count() < self.caps.max_active as usize {
@@ -945,6 +962,7 @@ impl<B: Backend> Engine<B> {
                     stats: TorrentStats::default(),
                     uploaded_total: 0,
                     last_uploaded: 0,
+                    added_at: 0,
                 },
             );
         }
@@ -1006,17 +1024,25 @@ impl<B: Backend> Engine<B> {
                     } else {
                         None
                     };
+                let ratio = if stats.size_bytes > 0 {
+                    job.uploaded_total as f32 / stats.size_bytes as f32
+                } else {
+                    0.0
+                };
                 Some(Job {
                     id: id.clone(),
                     name: job.name.clone(),
-                    size_bytes: if live { stats.size_bytes } else { 0 },
-                    progress: if live { progress } else { 0.0 },
+                    size_bytes: stats.size_bytes,
+                    progress,
                     down_speed: if live { stats.down_speed } else { 0 },
                     up_speed: if live { stats.up_speed } else { 0 },
                     peers: if live { stats.peers } else { 0 },
                     eta_secs,
                     state: job.state,
                     error: job.error.clone(),
+                    uploaded_total: job.uploaded_total,
+                    ratio,
+                    added_at: job.added_at,
                 })
             })
             .collect()

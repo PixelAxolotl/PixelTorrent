@@ -1,10 +1,14 @@
+// GUI subsystem: launch straight into the window without a console. Excluded
+// from test builds so the test harness still prints to the terminal.
+#![cfg_attr(not(test), windows_subsystem = "windows")]
+
 slint::include_modules!();
 
-use pixeltorrent::commands::{self, CmdError};
+use pixeltorrent::commands::{self, CmdError, SortField, StatusCounts, StatusFilter};
 use pixeltorrent::engine::{AddOptions, Backend, Engine, EngineCaps, Job, JobState};
 use pixeltorrent::peersession::{ListedFile, PeerSession, Source};
 use pixeltorrent::rss::{self, NewLink, RealHttp};
-use pixeltorrent::store::{Feed, Store};
+use pixeltorrent::store::{Feed, Store, UiPrefs};
 use pixeltorrent::trackers;
 use slint::{ComponentHandle, ModelRc, VecModel};
 use std::collections::{HashMap, HashSet};
@@ -15,7 +19,7 @@ use std::sync::{Arc, Mutex, MutexGuard};
 use std::time::Duration;
 
 // Lock order everywhere: engine, then store, then the leaf state locks
-// (files, add, add_window, files_window, main_window, filter, selected).
+// (files, add, add_window, files_window, main_window, view, selected).
 // Never take engine/store/files while holding a leaf lock, and never hold
 // any lock across a network fetch or a magnet metadata resolve. Background
 // magnet resolves run on cloned PeerSession handles and report back through
@@ -34,8 +38,16 @@ struct Shared {
     main_window: Mutex<Option<slint::Weak<Main>>>,
     add: Mutex<Option<PendingSource>>,
     add_window: Mutex<Option<slint::Weak<AddWindow>>>,
-    filter: Mutex<String>,
+    view: Mutex<ViewState>,
     selected: Mutex<Option<String>>,
+}
+
+/// Live torrent-table view: persisted preferences plus the transient name
+/// filter typed in the control bar.
+#[derive(Clone)]
+struct ViewState {
+    prefs: UiPrefs,
+    filter: String,
 }
 
 /// What the add window is adding.
@@ -196,6 +208,37 @@ fn job_row(job: &Job) -> JobRow {
     } else {
         parts.join(" · ")
     };
+    let active = job.state == JobState::Active;
+    let size_text = if job.size_bytes > 0 {
+        fmt_size(job.size_bytes)
+    } else {
+        "—".to_owned()
+    };
+    let down_text = if active {
+        fmt_speed(job.down_speed)
+    } else {
+        "—".to_owned()
+    };
+    let up_text = if active {
+        fmt_speed(job.up_speed)
+    } else {
+        "—".to_owned()
+    };
+    let peers_text = if active {
+        job.peers.to_string()
+    } else {
+        "—".to_owned()
+    };
+    let eta_text = if active {
+        job.eta_secs.map(fmt_eta).unwrap_or_else(|| "—".to_owned())
+    } else {
+        "—".to_owned()
+    };
+    let ratio_text = if job.size_bytes > 0 {
+        format!("{:.2}", job.ratio)
+    } else {
+        "—".to_owned()
+    };
     JobRow {
         id: job.id.clone().into(),
         name: job.name.clone().into(),
@@ -204,6 +247,12 @@ fn job_row(job: &Job) -> JobRow {
         progress: (job.progress / 100.0).clamp(0.0, 1.0),
         progress_text: format!("{:.1}%", job.progress).into(),
         info: info.into(),
+        size_text: size_text.into(),
+        down_text: down_text.into(),
+        up_text: up_text.into(),
+        peers_text: peers_text.into(),
+        eta_text: eta_text.into(),
+        ratio_text: ratio_text.into(),
     }
 }
 
@@ -231,6 +280,64 @@ fn jobs_model(jobs: &[Job]) -> ModelRc<JobRow> {
     ModelRc::new(Rc::new(VecModel::from(
         jobs.iter().map(job_row).collect::<Vec<_>>(),
     )))
+}
+
+/// Snapshot the view state without holding the lock past the clone.
+fn view_snapshot(shared: &Arc<Shared>) -> ViewState {
+    lock_view(shared).clone()
+}
+
+/// Filter/sort `jobs` for the table and push every view-dependent property to
+/// the Slint window. Callers hold the engine lock; no store lock is needed.
+fn apply_view(window: &Main, jobs: &[Job], view: &ViewState) {
+    let counts: StatusCounts = commands::status_counts(jobs);
+    let status = StatusFilter::from_key(&view.prefs.status_filter);
+    let sort = SortField::from_key(&view.prefs.sort_by);
+    let filtered = commands::query_jobs(jobs, &view.filter, status, sort, view.prefs.sort_desc);
+    window.set_jobs(jobs_model(&filtered));
+    window.set_summary_text(summary_text(jobs).into());
+
+    window.set_count_all(counts.all as i32);
+    window.set_count_active(counts.active as i32);
+    window.set_count_queued(counts.queued as i32);
+    window.set_count_paused(counts.paused as i32);
+    window.set_count_done(counts.done as i32);
+    window.set_count_error(counts.error as i32);
+
+    window.set_compact_view(view.prefs.compact_view);
+    window.set_status_filter(view.prefs.status_filter.clone().into());
+    window.set_sort_by(view.prefs.sort_by.clone().into());
+    window.set_sort_desc(view.prefs.sort_desc);
+    window.set_show_status(view.prefs.show_status);
+    window.set_show_size(view.prefs.show_size);
+    window.set_show_progress(view.prefs.show_progress);
+    window.set_show_down(view.prefs.show_down);
+    window.set_show_up(view.prefs.show_up);
+    window.set_show_peers(view.prefs.show_peers);
+    window.set_show_eta(view.prefs.show_eta);
+    window.set_show_ratio(view.prefs.show_ratio);
+
+    let selected = window.get_selected_id();
+    let paused = jobs
+        .iter()
+        .find(|j| j.id == selected.as_str())
+        .is_some_and(|j| j.state == JobState::Paused);
+    window.set_selected_paused(paused);
+}
+
+/// Rebuild the torrent table from engine state and the current view snapshot.
+fn recompute_jobs(window: &Main, shared: &Arc<Shared>) {
+    let view = view_snapshot(shared);
+    let engine = lock_engine(shared);
+    apply_view(window, &engine.jobs(), &view);
+}
+
+/// Persist UI preferences after the view lock has been released.
+fn persist_prefs(shared: &Arc<Shared>, window: &Main, prefs: &UiPrefs) {
+    let store = lock_store(shared);
+    if let Err(e) = commands::save_ui_prefs(&store, prefs.clone()) {
+        window.set_status(format!("ui preferences not saved: {}", e.message).into());
+    }
 }
 
 fn remember_magnet(engine: &mut Engine<PeerSession>, link: &str) -> Result<String, String> {
@@ -326,8 +433,8 @@ fn lock_add(shared: &Arc<Shared>) -> MutexGuard<'_, Option<PendingSource>> {
     shared.add.lock().unwrap_or_else(|e| e.into_inner())
 }
 
-fn lock_filter(shared: &Arc<Shared>) -> MutexGuard<'_, String> {
-    shared.filter.lock().unwrap_or_else(|e| e.into_inner())
+fn lock_view(shared: &Arc<Shared>) -> MutexGuard<'_, ViewState> {
+    shared.view.lock().unwrap_or_else(|e| e.into_inner())
 }
 
 fn lock_selected(shared: &Arc<Shared>) -> MutexGuard<'_, Option<String>> {
@@ -346,6 +453,7 @@ struct DetailView {
     general: String,
     peers: Vec<DetailPeerRow>,
     files: Vec<DetailFileRow>,
+    paused: bool,
 }
 
 fn detail_view(engine: &Engine<PeerSession>, id: &str) -> Option<DetailView> {
@@ -408,11 +516,13 @@ fn detail_view(engine: &Engine<PeerSession>, id: &str) -> Option<DetailView> {
         general,
         peers,
         files,
+        paused: j.state == JobState::Paused,
     })
 }
 
 fn clear_details(w: &Main) {
     w.set_selected_id("".into());
+    w.set_selected_paused(false);
     w.set_detail_general("".into());
     w.set_detail_peers(ModelRc::new(Rc::new(VecModel::from(
         Vec::<DetailPeerRow>::new(),
@@ -426,6 +536,7 @@ fn push_details(w: &Main, shared: &Arc<Shared>, engine: &Engine<PeerSession>, id
     match detail_view(engine, id) {
         Some(v) => {
             w.set_selected_id(id.into());
+            w.set_selected_paused(v.paused);
             w.set_detail_general(v.general.into());
             w.set_detail_peers(ModelRc::new(Rc::new(VecModel::from(v.peers))));
             w.set_detail_files(ModelRc::new(Rc::new(VecModel::from(v.files))));
@@ -489,7 +600,7 @@ fn confirm_add(shared: &Arc<Shared>, pending: PendingSource, dir: String, paused
             if !stage_magnet(shared, &w, &store, &id, &link) {
                 return;
             }
-            refresh(&w, &engine, &store);
+            refresh(&w, shared, &engine, &store);
         }
     }
 }
@@ -525,7 +636,7 @@ fn confirm_torrent_bytes(
                 }
             }
             w.set_status("".into());
-            refresh(w, engine, store);
+            refresh(w, shared, engine, store);
         }
         Ok(commands::StagedAdd::Single { id }) => {
             engine.backend().remember_source(
@@ -543,7 +654,7 @@ fn confirm_torrent_bytes(
                     finish_add(w, store, &dir);
                     hide_add_window(shared);
                     *lock_add(shared) = None;
-                    refresh(w, engine, store);
+                    refresh(w, shared, engine, store);
                 }
                 Err(e) => w.set_status(e.message.into()),
             }
@@ -845,7 +956,7 @@ fn refresh_main(shared: &Arc<Shared>) {
     let Some(w) = main else { return };
     let engine = lock_engine(shared);
     let store = lock_store(shared);
-    refresh(&w, &engine, &store);
+    refresh(&w, shared, &engine, &store);
 }
 
 fn open_files_window(shared: &Arc<Shared>) {
@@ -984,10 +1095,15 @@ fn finish_add(w: &Main, store: &Store, dir: &str) {
     w.set_status("".into());
 }
 
-fn refresh(window: &Main, engine: &Engine<PeerSession>, store: &Store) {
+fn refresh(window: &Main, shared: &Arc<Shared>, engine: &Engine<PeerSession>, store: &Store) {
     let jobs = engine.jobs();
-    window.set_jobs(jobs_model(&jobs));
-    window.set_summary_text(summary_text(&jobs).into());
+    let view = view_snapshot(shared);
+    apply_view(window, &jobs, &view);
+    let selected = window.get_selected_id();
+    if !selected.is_empty() && !jobs.iter().any(|j| j.id == selected.as_str()) {
+        clear_details(window);
+        *lock_selected(shared) = None;
+    }
     let mut problems = Vec::new();
     match store.load_feeds() {
         Ok(feeds) => {
@@ -1138,7 +1254,10 @@ fn main() {
         main_window: Mutex::new(None),
         add: Mutex::new(None),
         add_window: Mutex::new(None),
-        filter: Mutex::new(String::new()),
+        view: Mutex::new(ViewState {
+            prefs: settings.ui.clone(),
+            filter: String::new(),
+        }),
         selected: Mutex::new(None),
     });
 
@@ -1147,7 +1266,7 @@ fn main() {
     {
         let engine = lock_engine(&shared);
         let store = lock_store(&shared);
-        refresh(&window, &engine, &store);
+        refresh(&window, &shared, &engine, &store);
     }
     let mut startup_problems: Vec<String> = Vec::new();
     if let Some(notice) = settings_notice {
@@ -1172,7 +1291,7 @@ fn main() {
                 match $run(&mut engine, &store, &id) {
                     Ok(()) => {
                         w.set_status("".into());
-                        refresh(&w, &engine, &store);
+                        refresh(&w, &shared, &engine, &store);
                     }
                     Err(e) => w.set_status(e.message.into()),
                 }
@@ -1236,7 +1355,7 @@ fn main() {
             let engine = lock_engine(&shared);
             let store = lock_store(&shared);
             if stage_magnet(&shared, &w, &store, &id, &link) {
-                refresh(&w, &engine, &store);
+                refresh(&w, &shared, &engine, &store);
             }
         });
     }
@@ -1324,7 +1443,7 @@ fn main() {
                     w.set_feed_must_not("".into());
                     w.set_feed_rule_dir("".into());
                     w.set_status("".into());
-                    refresh(&w, &engine, &store);
+                    refresh(&w, &shared, &engine, &store);
                 }
                 Err(e) => w.set_status(e.message.into()),
             }
@@ -1341,7 +1460,7 @@ fn main() {
             match commands::remove_feed(&store, id.as_ref()) {
                 Ok(_) => {
                     w.set_status("".into());
-                    refresh(&w, &engine, &store);
+                    refresh(&w, &shared, &engine, &store);
                 }
                 Err(e) => w.set_status(e.message.into()),
             }
@@ -1388,17 +1507,104 @@ fn main() {
         let weak = window.as_weak();
         let shared = shared.clone();
         window.on_filter_changed(move |text| {
-            let needle = text.to_string().to_lowercase();
-            *lock_filter(&shared) = needle.clone();
-            if let Some(w) = weak.upgrade() {
-                let engine = lock_engine(&shared);
-                let filtered: Vec<Job> = engine
-                    .jobs()
-                    .into_iter()
-                    .filter(|j| needle.is_empty() || j.name.to_lowercase().contains(&needle))
-                    .collect();
-                w.set_jobs(jobs_model(&filtered));
+            let Some(w) = weak.upgrade() else { return };
+            {
+                let mut view = lock_view(&shared);
+                view.filter = text.to_string();
             }
+            recompute_jobs(&w, &shared);
+        });
+    }
+
+    {
+        let weak = window.as_weak();
+        let shared = shared.clone();
+        window.on_status_filter_changed(move |key| {
+            let Some(w) = weak.upgrade() else { return };
+            let key = StatusFilter::from_key(key.as_ref()).as_key().to_owned();
+            let prefs = {
+                let mut view = lock_view(&shared);
+                view.prefs.status_filter = key;
+                view.prefs.clone()
+            };
+            persist_prefs(&shared, &w, &prefs);
+            recompute_jobs(&w, &shared);
+        });
+    }
+
+    {
+        let weak = window.as_weak();
+        let shared = shared.clone();
+        window.on_sort_field_selected(move |key| {
+            let Some(w) = weak.upgrade() else { return };
+            let field = SortField::from_key(key.as_ref());
+            let prefs = {
+                let mut view = lock_view(&shared);
+                if view.prefs.sort_by == field.as_key() {
+                    view.prefs.sort_desc = !view.prefs.sort_desc;
+                } else {
+                    view.prefs.sort_by = field.as_key().to_owned();
+                    view.prefs.sort_desc = field.default_desc();
+                }
+                view.prefs.clone()
+            };
+            persist_prefs(&shared, &w, &prefs);
+            recompute_jobs(&w, &shared);
+        });
+    }
+
+    {
+        let weak = window.as_weak();
+        let shared = shared.clone();
+        window.on_sort_direction_toggled(move || {
+            let Some(w) = weak.upgrade() else { return };
+            let prefs = {
+                let mut view = lock_view(&shared);
+                view.prefs.sort_desc = !view.prefs.sort_desc;
+                view.prefs.clone()
+            };
+            persist_prefs(&shared, &w, &prefs);
+            recompute_jobs(&w, &shared);
+        });
+    }
+
+    {
+        let weak = window.as_weak();
+        let shared = shared.clone();
+        window.on_toggle_compact_view(move || {
+            let Some(w) = weak.upgrade() else { return };
+            let prefs = {
+                let mut view = lock_view(&shared);
+                view.prefs.compact_view = !view.prefs.compact_view;
+                view.prefs.clone()
+            };
+            persist_prefs(&shared, &w, &prefs);
+            recompute_jobs(&w, &shared);
+        });
+    }
+
+    {
+        let weak = window.as_weak();
+        let shared = shared.clone();
+        window.on_column_toggled(move |key, visible| {
+            let Some(w) = weak.upgrade() else { return };
+            let prefs = {
+                let mut view = lock_view(&shared);
+                match key.as_ref() {
+                    "status" => view.prefs.show_status = visible,
+                    "size" => view.prefs.show_size = visible,
+                    "progress" => view.prefs.show_progress = visible,
+                    "down" => view.prefs.show_down = visible,
+                    "up" => view.prefs.show_up = visible,
+                    "peers" => view.prefs.show_peers = visible,
+                    "eta" => view.prefs.show_eta = visible,
+                    "ratio" => view.prefs.show_ratio = visible,
+                    _ => {}
+                }
+                view.prefs.clone()
+            };
+            persist_prefs(&shared, &w, &prefs);
+            recompute_jobs(&w, &shared);
         });
     }
 
@@ -1421,7 +1627,7 @@ fn main() {
                 match commands::apply_settings(&mut engine, &store, &input) {
                     Ok(_) => {
                         w.set_status("".into());
-                        refresh(&w, &engine, &store);
+                        refresh(&w, &shared, &engine, &store);
                     }
                     Err(e) => w.set_status(e.message.into()),
                 }
@@ -1584,18 +1790,22 @@ fn main() {
                         },
                     }
                 }
-                let (rows, summary) = {
+                let (rows, summary, counts) = {
                     let mut engine = lock_engine(&shared);
                     engine.tick();
                     let all_jobs = engine.jobs();
+                    let view = view_snapshot(&shared);
                     let summary = summary_text(&all_jobs);
-                    let needle = lock_filter(&shared).clone();
-                    let rows = all_jobs
-                        .iter()
-                        .filter(|j| needle.is_empty() || j.name.to_lowercase().contains(&needle))
-                        .map(job_row)
-                        .collect::<Vec<_>>();
-                    (rows, summary)
+                    let counts = commands::status_counts(&all_jobs);
+                    let filtered = commands::query_jobs(
+                        &all_jobs,
+                        &view.filter,
+                        StatusFilter::from_key(&view.prefs.status_filter),
+                        SortField::from_key(&view.prefs.sort_by),
+                        view.prefs.sort_desc,
+                    );
+                    let rows = filtered.iter().map(job_row).collect::<Vec<_>>();
+                    (rows, summary, counts)
                 };
                 // Details for the selected id only: peer snapshots stay bounded.
                 let detail = {
@@ -1798,9 +2008,16 @@ fn main() {
                     if let Some(w) = weak.upgrade() {
                         w.set_jobs(ModelRc::new(Rc::new(VecModel::from(rows))));
                         w.set_summary_text(summary.into());
+                        w.set_count_all(counts.all as i32);
+                        w.set_count_active(counts.active as i32);
+                        w.set_count_queued(counts.queued as i32);
+                        w.set_count_paused(counts.paused as i32);
+                        w.set_count_done(counts.done as i32);
+                        w.set_count_error(counts.error as i32);
                         match detail {
                             DetailUpdate::Show(id, v) => {
                                 w.set_selected_id(id.into());
+                                w.set_selected_paused(v.paused);
                                 w.set_detail_general(v.general.into());
                                 w.set_detail_peers(ModelRc::new(Rc::new(VecModel::from(v.peers))));
                                 w.set_detail_files(ModelRc::new(Rc::new(VecModel::from(v.files))));

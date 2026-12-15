@@ -1,5 +1,5 @@
-use crate::engine::{AddOptions, Engine, EngineError, Job, JobDetails};
-use crate::store::{CachedEntry, Feed, Settings, Store, StoreError};
+use crate::engine::{AddOptions, Engine, EngineError, Job, JobDetails, JobState};
+use crate::store::{CachedEntry, Feed, Settings, Store, StoreError, UiPrefs};
 use serde::Serialize;
 use std::collections::HashSet;
 
@@ -416,6 +416,228 @@ pub fn remove_job<B: crate::engine::Backend>(
 
 pub fn list_jobs<B: crate::engine::Backend>(engine: &Engine<B>) -> Result<Vec<Job>, CmdError> {
     Ok(engine.jobs())
+}
+
+/// Library filter chosen in the sidebar.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum StatusFilter {
+    All,
+    Active,
+    Queued,
+    Paused,
+    Done,
+    Error,
+}
+
+impl StatusFilter {
+    pub fn from_key(key: &str) -> Self {
+        match key {
+            "active" => Self::Active,
+            "queued" => Self::Queued,
+            "paused" => Self::Paused,
+            "done" => Self::Done,
+            "error" => Self::Error,
+            _ => Self::All,
+        }
+    }
+
+    pub fn as_key(self) -> &'static str {
+        match self {
+            Self::All => "all",
+            Self::Active => "active",
+            Self::Queued => "queued",
+            Self::Paused => "paused",
+            Self::Done => "done",
+            Self::Error => "error",
+        }
+    }
+}
+
+/// Column or preset used to order the torrent table.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum SortField {
+    Queue,
+    Name,
+    Status,
+    Size,
+    Progress,
+    DownSpeed,
+    UpSpeed,
+    Peers,
+    Eta,
+    Ratio,
+    Added,
+}
+
+impl SortField {
+    pub fn from_key(key: &str) -> Self {
+        match key {
+            "name" => Self::Name,
+            "status" => Self::Status,
+            "size" => Self::Size,
+            "progress" => Self::Progress,
+            "down" => Self::DownSpeed,
+            "up" => Self::UpSpeed,
+            "peers" => Self::Peers,
+            "eta" => Self::Eta,
+            "ratio" => Self::Ratio,
+            "added" => Self::Added,
+            _ => Self::Queue,
+        }
+    }
+
+    pub fn as_key(self) -> &'static str {
+        match self {
+            Self::Queue => "queue",
+            Self::Name => "name",
+            Self::Status => "status",
+            Self::Size => "size",
+            Self::Progress => "progress",
+            Self::DownSpeed => "down",
+            Self::UpSpeed => "up",
+            Self::Peers => "peers",
+            Self::Eta => "eta",
+            Self::Ratio => "ratio",
+            Self::Added => "added",
+        }
+    }
+
+    /// Direction picked when switching to this field: biggest/fastest first,
+    /// alphabetical or queue order first for text-like fields.
+    pub fn default_desc(self) -> bool {
+        matches!(
+            self,
+            Self::Size
+                | Self::Progress
+                | Self::DownSpeed
+                | Self::UpSpeed
+                | Self::Peers
+                | Self::Ratio
+                | Self::Added
+        )
+    }
+}
+
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
+pub struct StatusCounts {
+    pub all: usize,
+    pub active: usize,
+    pub queued: usize,
+    pub paused: usize,
+    pub done: usize,
+    pub error: usize,
+}
+
+fn state_rank(state: JobState) -> u8 {
+    match state {
+        JobState::Active => 0,
+        JobState::Queued => 1,
+        JobState::Paused => 2,
+        JobState::Error => 3,
+        JobState::Done => 4,
+    }
+}
+
+pub fn status_counts(jobs: &[Job]) -> StatusCounts {
+    let mut counts = StatusCounts {
+        all: jobs.len(),
+        ..Default::default()
+    };
+    for job in jobs {
+        match job.state {
+            JobState::Active => counts.active += 1,
+            JobState::Queued => counts.queued += 1,
+            JobState::Paused => counts.paused += 1,
+            JobState::Done => counts.done += 1,
+            JobState::Error => counts.error += 1,
+        }
+    }
+    counts
+}
+
+fn matches_status(job: &Job, status: StatusFilter) -> bool {
+    match status {
+        StatusFilter::All => true,
+        StatusFilter::Active => job.state == JobState::Active,
+        StatusFilter::Queued => job.state == JobState::Queued,
+        StatusFilter::Paused => job.state == JobState::Paused,
+        StatusFilter::Done => job.state == JobState::Done,
+        StatusFilter::Error => job.state == JobState::Error,
+    }
+}
+
+fn compare_eta(a: Option<u64>, b: Option<u64>, desc: bool) -> std::cmp::Ordering {
+    use std::cmp::Ordering;
+    match (a, b) {
+        (Some(x), Some(y)) => {
+            let ord = x.cmp(&y);
+            if desc {
+                ord.reverse()
+            } else {
+                ord
+            }
+        }
+        // Jobs without an ETA always sink to the bottom.
+        (Some(_), None) => Ordering::Less,
+        (None, Some(_)) => Ordering::Greater,
+        (None, None) => Ordering::Equal,
+    }
+}
+
+/// Filter and order a job snapshot for the torrent table.
+pub fn query_jobs(
+    jobs: &[Job],
+    text_filter: &str,
+    status: StatusFilter,
+    sort_by: SortField,
+    desc: bool,
+) -> Vec<Job> {
+    use std::cmp::Ordering;
+    let needle = text_filter.to_lowercase();
+    let mut out: Vec<Job> = jobs
+        .iter()
+        .filter(|j| matches_status(j, status))
+        .filter(|j| needle.is_empty() || j.name.to_lowercase().contains(&needle))
+        .cloned()
+        .collect();
+    if sort_by == SortField::Queue {
+        if desc {
+            out.reverse();
+        }
+        return out;
+    }
+    out.sort_by(|a, b| {
+        let primary = match sort_by {
+            SortField::Queue => Ordering::Equal,
+            SortField::Name => a.name.to_lowercase().cmp(&b.name.to_lowercase()),
+            SortField::Status => state_rank(a.state).cmp(&state_rank(b.state)),
+            SortField::Size => a.size_bytes.cmp(&b.size_bytes),
+            SortField::Progress => a.progress.total_cmp(&b.progress),
+            SortField::DownSpeed => a.down_speed.cmp(&b.down_speed),
+            SortField::UpSpeed => a.up_speed.cmp(&b.up_speed),
+            SortField::Peers => a.peers.cmp(&b.peers),
+            SortField::Eta => compare_eta(a.eta_secs, b.eta_secs, desc),
+            SortField::Ratio => a.ratio.total_cmp(&b.ratio),
+            SortField::Added => a.added_at.cmp(&b.added_at),
+        };
+        let oriented = if sort_by == SortField::Eta || !desc {
+            primary
+        } else {
+            primary.reverse()
+        };
+        oriented
+            .then_with(|| a.name.to_lowercase().cmp(&b.name.to_lowercase()))
+            .then_with(|| a.id.cmp(&b.id))
+    });
+    out
+}
+
+/// Persist UI preferences without touching the rest of the settings.
+pub fn save_ui_prefs(store: &Store, prefs: UiPrefs) -> Result<UiPrefs, CmdError> {
+    let mut settings = store.load_settings().map_err(CmdError::from)?;
+    settings.ui = prefs.clone();
+    store.save_settings(&settings).map_err(CmdError::from)?;
+    Ok(prefs)
 }
 
 pub fn details_job<B: crate::engine::Backend>(

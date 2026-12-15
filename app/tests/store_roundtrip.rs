@@ -42,6 +42,7 @@ fn settings_save_and_load_round_trip() {
     let dir = fresh_dir();
     let store = Store::open(&dir).unwrap();
     let settings = Settings {
+        ui: Default::default(),
         per_torrent_cap: 10,
         total_cap: 20,
         max_active: 2,
