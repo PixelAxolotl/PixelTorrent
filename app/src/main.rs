@@ -4,9 +4,12 @@
 
 slint::include_modules!();
 
+use pixeltorrent::blocklist;
 use pixeltorrent::commands::{self, CmdError, SortField, StatusCounts, StatusFilter};
 use pixeltorrent::engine::{AddOptions, Backend, Engine, EngineCaps, Job, JobState};
-use pixeltorrent::peersession::{ListedFile, PeerSession, Source};
+use pixeltorrent::geoip;
+use pixeltorrent::net;
+use pixeltorrent::peersession::{ListedFile, PeerSession, SessionConfig, Source};
 use pixeltorrent::release;
 use pixeltorrent::rss::{self, NewLink, RealHttp};
 use pixeltorrent::rules::{self, DownloadRule, FacetFilter, SimpleFacets};
@@ -651,7 +654,12 @@ fn detail_view(engine: &Engine<PeerSession>, tags: &Tags, id: &str) -> Option<De
         .peers
         .iter()
         .map(|p| DetailPeerRow {
-            country: "—".into(),
+            country: if p.country.trim().is_empty() {
+                "-".to_owned()
+            } else {
+                p.country.clone()
+            }
+            .into(),
             addr: p.addr.clone().into(),
             port: if p.port == 0 {
                 "—".to_owned()
@@ -2226,11 +2234,19 @@ fn refresh(window: &Main, shared: &Arc<Shared>, engine: &Engine<PeerSession>, st
             window.set_start_paused(settings.start_paused);
             window.set_tracker_url(settings.tracker_list_url.clone().into());
             window.set_content_layout_default(settings.ui.layout().as_key().into());
+            window.set_natpmp_enabled(settings.natpmp_enabled);
+            window.set_proxy_url(settings.proxy_url.clone().into());
+            window.set_proxy_all(settings.proxy_all);
+            window.set_blocklist_enabled(settings.blocklist_enabled);
+            window.set_blocklist_path(settings.blocklist_path.clone().into());
+            window.set_geoip_enabled(settings.geoip_enabled);
+            window.set_geoip_db_path(settings.geoip_db_path.clone().into());
             let mode = if settings.speed_reduced {
                 "Reduced"
             } else {
                 "Normal"
             };
+            window.set_listen_port(settings.listen_port.to_string().into());
             window.set_caps_text(
                 format!(
                     "{mode} · per-torrent {} · total {} · max active {}",
@@ -2342,11 +2358,70 @@ fn main() {
             settings.save_path
         ));
     }
-    let backend = match PeerSession::new_with_settings(settings.save_path.clone().into(), &settings)
-    {
-        Ok(b) => b,
-        Err(e) => fatal(format!("cannot start torrent session: {e}")),
+    let proxy_plan = match net::proxy_plan(&settings.proxy_url, settings.proxy_all) {
+        Ok(plan) => plan,
+        Err(e) => fatal(format!("invalid proxy settings: {e}")),
     };
+    let http = Arc::new(match RealHttp::with_proxy(proxy_plan.http_proxy_url()) {
+        Ok(h) => h,
+        Err(e) => fatal(format!("cannot start http client: {e}")),
+    });
+    let mut startup_network_problems: Vec<String> = Vec::new();
+    // The blocklist applies when enabled, or when a legacy URL is set
+    // (older settings had no enable switch). The prepared normalized copy
+    // is handed to the session; failures block everything (fail closed).
+    let blocklist_active = settings.blocklist_enabled || !settings.blocklist_url.trim().is_empty();
+    let blocklist_path = if blocklist_active {
+        let out = dir.join("blocklist.normalized.txt");
+        let fetch = |url: &str| http.fetch_bytes_limit(url, 64 * 1024 * 1024);
+        match blocklist::prepare(
+            true,
+            &settings.blocklist_path,
+            &settings.blocklist_url,
+            &out,
+            &fetch,
+        ) {
+            Ok(path) => path,
+            Err(e) => {
+                // Fail closed: an enabled blocklist that cannot load blocks
+                // every peer instead of letting traffic through.
+                eprintln!("pixeltorrent: blocklist failed, denying all peers: {e}");
+                startup_network_problems.push(format!("blocklist failed ({e}); all peers blocked"));
+                if let Err(we) = blocklist::write_normalized(&out, &blocklist::deny_all()) {
+                    fatal(format!("cannot write fail-closed blocklist: {we}"));
+                }
+                Some(out)
+            }
+        }
+    } else {
+        None
+    };
+    let geoip = if settings.geoip_enabled {
+        match geoip::GeoIp::open(std::path::Path::new(settings.geoip_db_path.trim())) {
+            Ok(db) => Some(Arc::new(db)),
+            Err(e) => {
+                eprintln!("pixeltorrent: geoip database unavailable: {e}");
+                startup_network_problems.push(format!("geoip unavailable: {e}"));
+                None
+            }
+        }
+    } else {
+        None
+    };
+    let mut session_config = SessionConfig::from_settings(&settings);
+    session_config.blocklist_path = blocklist_path;
+    session_config.proxy = proxy_plan;
+    session_config.geoip = geoip;
+    let backend =
+        match PeerSession::new_with_config(settings.save_path.clone().into(), session_config) {
+            Ok(b) => b,
+            Err(e) => fatal(format!("cannot start torrent session: {e}")),
+        };
+    // Speed caps are session-live (the session build does not apply them).
+    {
+        let (down, up) = commands::effective_caps(&settings);
+        backend.apply_caps(down, up);
+    }
     if let Ok(Some(raw)) = store.load_trackers() {
         backend.set_trackers(trackers::parse_tracker_list(&raw));
     }
@@ -2366,10 +2441,6 @@ fn main() {
     for warning in &resume_warnings {
         eprintln!("pixeltorrent: resume: {warning}");
     }
-    let http = Arc::new(match RealHttp::new() {
-        Ok(h) => h,
-        Err(e) => fatal(format!("cannot start http client: {e}")),
-    });
     let (request_tx, request_rx) = mpsc::channel::<WorkerRequest>();
     let (initial_tags, tags_notice) = match store.load_tags() {
         Ok(tags) => (tags, None),
@@ -2402,6 +2473,7 @@ fn main() {
         refresh(&window, &shared, &engine, &store);
     }
     let mut startup_problems: Vec<String> = Vec::new();
+    startup_problems.extend(startup_network_problems);
     if let Some(notice) = settings_notice {
         startup_problems.push(notice);
     }
@@ -3240,6 +3312,13 @@ fn main() {
                 disable_trackers: w.get_disable_trackers(),
                 tracker_interval_secs: w.get_tracker_interval().to_string(),
                 blocklist_url: w.get_blocklist_url().to_string(),
+                natpmp_enabled: w.get_natpmp_enabled(),
+                proxy_url: w.get_proxy_url().to_string(),
+                proxy_all: w.get_proxy_all(),
+                blocklist_enabled: w.get_blocklist_enabled(),
+                blocklist_path: w.get_blocklist_path().to_string(),
+                geoip_enabled: w.get_geoip_enabled(),
+                geoip_db_path: w.get_geoip_db_path().to_string(),
                 start_paused: w.get_start_paused(),
                 tracker_url: w.get_tracker_url().to_string(),
                 content_layout: w.get_content_layout_default().to_string(),

@@ -216,7 +216,8 @@ pub struct Settings {
     pub enable_incoming: bool,
     #[serde(default)]
     pub listen_port: u16,
-    #[serde(default)]
+    /// UPnP port forwarding. Still loads files written as `upnp_enabled`.
+    #[serde(default, alias = "upnp_enabled")]
     pub upnp: bool,
     #[serde(default)]
     pub ipv4_only: bool,
@@ -256,6 +257,27 @@ pub struct Settings {
     // cleared, so reopening the Downloader never resurrects them.
     #[serde(default)]
     pub rules_migrated: bool,
+    // NAT-PMP mapping, proxy isolation, blocklist files and GeoIP are all
+    // opt-in; the session picks them up on restart.
+    #[serde(default)]
+    pub natpmp_enabled: bool,
+    /// SOCKS5 or HTTP proxy URL; empty disables proxying.
+    #[serde(default)]
+    pub proxy_url: String,
+    /// Route all traffic through the proxy (fail-closed isolation). Requires
+    /// a socks5:// or socks5h:// proxy; ignored when `proxy_url` is empty.
+    #[serde(default = "default_true")]
+    pub proxy_all: bool,
+    #[serde(default)]
+    pub blocklist_enabled: bool,
+    /// Local blocklist file (PeerGuardian, eMule DAT, plain IP/CIDR).
+    #[serde(default)]
+    pub blocklist_path: String,
+    #[serde(default)]
+    pub geoip_enabled: bool,
+    /// Path to a MaxMind DB (.mmdb) country database.
+    #[serde(default)]
+    pub geoip_db_path: String,
 }
 
 fn default_tracker_list_url() -> String {
@@ -296,6 +318,13 @@ impl Default for Settings {
             trackers_failures: 0,
             trackers_retry_at: 0,
             rules_migrated: false,
+            natpmp_enabled: false,
+            proxy_url: String::new(),
+            proxy_all: true,
+            blocklist_enabled: false,
+            blocklist_path: String::new(),
+            geoip_enabled: false,
+            geoip_db_path: String::new(),
         }
     }
 }

@@ -24,6 +24,12 @@ pub fn fetch_error_message(url: &str, status: Option<u16>, fallback: &str) -> St
 
 impl RealHttp {
     pub fn new() -> Result<Self, String> {
+        Self::with_proxy(None)
+    }
+
+    /// Build the client with an optional `socks5://` or `http://` proxy.
+    /// Empty/None disables proxying.
+    pub fn with_proxy(proxy_url: Option<&str>) -> Result<Self, String> {
         let rt = tokio::runtime::Builder::new_current_thread()
             .enable_all()
             .build()
@@ -37,15 +43,25 @@ impl RealHttp {
                 "application/rss+xml, application/atom+xml, application/xml;q=0.9, */*;q=0.8",
             ),
         );
-        let client = reqwest::Client::builder()
+        let mut builder = reqwest::Client::builder()
             .user_agent("Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/131.0.0.0 Safari/537.36")
             .default_headers(headers)
-            .timeout(std::time::Duration::from_secs(15))
-            .build()
-            .map_err(|e| e.to_string())?;
+            .timeout(std::time::Duration::from_secs(15));
+        if let Some(url) = proxy_url.map(str::trim).filter(|u| !u.is_empty()) {
+            let proxy = reqwest::Proxy::all(url).map_err(|e| format!("invalid proxy URL: {e}"))?;
+            builder = builder.proxy(proxy);
+        }
+        let client = builder.build().map_err(|e| e.to_string())?;
         Ok(Self { rt, client })
     }
+
     pub fn fetch_bytes(&self, url: &str) -> Result<Vec<u8>, String> {
+        self.fetch_bytes_limit(url, MAX_BODY)
+    }
+
+    /// Fetch with an explicit body cap (used for blocklists, which are much
+    /// larger than RSS feeds).
+    pub fn fetch_bytes_limit(&self, url: &str, max: usize) -> Result<Vec<u8>, String> {
         debug_assert!(
             tokio::runtime::Handle::try_current().is_err(),
             "RealHttp::fetch_bytes must not run inside a Tokio runtime"
@@ -63,14 +79,14 @@ impl RealHttp {
                 return Err(message);
             }
             if let Some(len) = resp.content_length() {
-                if len > MAX_BODY as u64 {
-                    return Err("download exceeds 1 MB".to_owned());
+                if len > max as u64 {
+                    return Err(format!("download exceeds {max} bytes"));
                 }
             }
             let mut out = Vec::new();
             while let Some(chunk) = resp.chunk().await.map_err(|e| e.to_string())? {
-                if out.len() + chunk.len() > MAX_BODY {
-                    return Err("download exceeds 1 MB".to_owned());
+                if out.len() + chunk.len() > max {
+                    return Err(format!("download exceeds {max} bytes"));
                 }
                 out.extend_from_slice(&chunk);
             }
