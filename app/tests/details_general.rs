@@ -1,6 +1,6 @@
 use pixeltorrent::engine::{
-    downsample_pieces, format_duration_secs, popularity, Backend, Engine, EngineCaps, EngineError,
-    PieceBitfield, TorrentStats,
+    display_wasted, downsample_pieces, format_duration_secs, popularity, Backend, Engine,
+    EngineCaps, EngineError, JobState, PieceBitfield, TorrentStats,
 };
 use pixeltorrent::peersession::ListedFile;
 use pixeltorrent::store::Store;
@@ -216,6 +216,14 @@ fn tick_elapsed_scales_accrual_and_clamps_sleep_gaps() {
     let d = engine.details("aa").unwrap();
     assert_eq!(d.active_secs, 13);
     assert_eq!(d.downloaded_total, 1300);
+}
+
+#[test]
+fn display_wasted_hidden_while_actively_downloading() {
+    assert_eq!(display_wasted(JobState::Active, 1234), None);
+    assert_eq!(display_wasted(JobState::Done, 1234), Some(1234));
+    assert_eq!(display_wasted(JobState::Paused, 1234), Some(1234));
+    assert_eq!(display_wasted(JobState::Queued, 0), Some(0));
 }
 
 #[test]

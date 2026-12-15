@@ -579,7 +579,12 @@ fn detail_view(engine: &Engine<PeerSession>, tags: &Tags, id: &str) -> Option<De
     general += &format!("\nDownload Limit: {}", fmt_limit_kbps(d.down_limit_kbps));
     general += &format!("\nUpload Limit: {}", fmt_limit_kbps(d.up_limit_kbps));
     general += &format!("\nShare Ratio: {:.2}", j.ratio);
-    general += &format!("\nWasted: {}", fmt_size(d.wasted_bytes));
+    general += &format!(
+        "\nWasted: {}",
+        pixeltorrent::engine::display_wasted(j.state, d.wasted_bytes)
+            .map(fmt_size)
+            .unwrap_or_else(|| "—".to_owned())
+    );
     general += &format!(
         "\nPopularity: {}",
         pixeltorrent::engine::popularity(j.ratio, d.active_secs)

@@ -274,6 +274,17 @@ pub fn data_folder_name(name: &str, infohash: &str) -> String {
     cleaned
 }
 
+/// Wasted bytes for display: hidden while `Active`, because fetched bytes
+/// include in-flight chunks and read nonzero mid-download. Returns `None`
+/// ("—") for actively downloading jobs.
+pub fn display_wasted(state: JobState, wasted_bytes: u64) -> Option<u64> {
+    if state == JobState::Active {
+        None
+    } else {
+        Some(wasted_bytes)
+    }
+}
+
 /// qBittorrent-style popularity: share ratio per month of time active.
 /// Returns `None` (shown as "—") until a minute of activity; months are
 /// 30-day months, matching qB.
