@@ -3750,15 +3750,34 @@ fn main() {
                 }
                 if poll_now || tick.is_multiple_of(poll_secs) {
                     let now = rss::now_unix();
-                    let (feeds, rules): (Vec<Feed>, Vec<pixeltorrent::rules::DownloadRule>) = {
+                    // Migrate legacy per-feed fields before matching, so the
+                    // legacy fallback only ever sees converted feeds.
+                    let (feeds, rules, rules_ok): (
+                        Vec<Feed>,
+                        Vec<pixeltorrent::rules::DownloadRule>,
+                        bool,
+                    ) = {
                         let store = lock_store(&shared);
-                        (
-                            store.load_feeds().unwrap_or_default(),
-                            store.load_rules().unwrap_or_default(),
-                        )
+                        if let Err(e) = commands::migrate_feed_rules(&store) {
+                            problems.push(format!("rule migration failed: {}", e.message));
+                        }
+                        let feeds = store.load_feeds().unwrap_or_default();
+                        match store.load_rules() {
+                            Ok(rules) => (feeds, rules, true),
+                            Err(e) => {
+                                problems.push(format!("rules unreadable: {e}"));
+                                (feeds, Vec::new(), false)
+                            }
+                        }
                     };
-                    // Network phase with no lock held.
-                    let results = rss::fetch_all_with_rules(&*shared.http, &feeds, &rules, now);
+                    // Network phase with no lock held. A corrupt rules file
+                    // fails closed: without rules no match is trustworthy,
+                    // and the legacy feed fields must not decide alone.
+                    let results = if rules_ok {
+                        rss::fetch_all_with_rules(&*shared.http, &feeds, &rules, now)
+                    } else {
+                        Vec::new()
+                    };
                     // Store phase: seen keys and search cache, plus a series
                     // snapshot for this tick.
                     let (pending, fetch_errors, series_list) = {
@@ -3809,15 +3828,8 @@ fn main() {
                         let settings = store.load_settings().unwrap_or_default();
                         let default_layout = settings.ui.layout();
                         let start_paused = settings.start_paused;
-                        let rule_of = |feed_id: &str| -> Option<String> {
-                            feeds
-                                .iter()
-                                .find(|f| f.id == feed_id)
-                                .map(|f| f.rule_dir.clone())
-                                .filter(|d| !d.trim().is_empty())
-                        };
                         let rule_for = |feed_id: &str, title: &str| {
-                            commands::matching_rule(&rules, feed_id, title)
+                            pixeltorrent::rules::matching_rule_due(&rules, feed_id, title, now)
                         };
                         let mut working = series_list;
                         let mut dirty: HashSet<usize> = HashSet::new();
@@ -3825,13 +3837,11 @@ fn main() {
                             let Some(plan) =
                                 series_poll::plan_for_item(&working, &feeds, item, now)
                             else {
-                                // No owning series: legacy feed-filter path.
-                                // Rule dir (RSS intake only) wins over last-used/global.
-                                let dir = commands::resolve_save_dir(
-                                    &settings,
-                                    rule_of(&item.feed_id).as_deref(),
-                                );
-                                let layout = rule_for(&item.feed_id, &item.title)
+                                // No owning series: rule-filtered path. The
+                                // matched rule's dir/layout wins over global.
+                                let matched = rule_for(&item.feed_id, &item.title);
+                                let dir = commands::rule_save_dir(&settings, matched);
+                                let layout = matched
                                     .map(|r| r.layout.resolve(default_layout))
                                     .unwrap_or(default_layout);
                                 let out = match bytes {
@@ -3850,9 +3860,30 @@ fn main() {
                                         start_paused,
                                     ),
                                 };
-                                if let Err(e) = out {
-                                    problems.push(format!("feed {}: {}", item.feed_id, e));
-                                    failed.push((item.feed_id.clone(), item.key.clone()));
+                                match out {
+                                    Ok(_) => {
+                                        // Cooldown bookkeeping: the next poll
+                                        // skips this rule for `ignore_days`.
+                                        if let Some(r) = matched {
+                                            if r.ignore_days > 0 {
+                                                if let Ok(mut all) = store.load_rules() {
+                                                    if let Some(rr) =
+                                                        all.iter_mut().find(|x| x.id == r.id)
+                                                    {
+                                                        rr.last_matched_at = Some(now);
+                                                        if let Err(e) = store.upsert_rule(rr) {
+                                                            problems
+                                                                .push(format!("rule save: {e}"));
+                                                        }
+                                                    }
+                                                }
+                                            }
+                                        }
+                                    }
+                                    Err(e) => {
+                                        problems.push(format!("feed {}: {}", item.feed_id, e));
+                                        failed.push((item.feed_id.clone(), item.key.clone()));
+                                    }
                                 }
                                 continue;
                             };
@@ -3874,10 +3905,11 @@ fn main() {
                                 // Owned and rejected: stay staged, no download.
                                 JobAction::Ignore => {}
                                 JobAction::Add | JobAction::Upgrade => {
-                                    // Series folder wins over the feed rule
-                                    // dir; empty falls back as usual.
+                                    // Series folder wins over the matched
+                                    // rule's dir; empty falls back as usual.
                                     let folder = if plan.folder.trim().is_empty() {
-                                        rule_of(&item.feed_id)
+                                        rule_for(&item.feed_id, &item.title)
+                                            .map(|r| r.rule_dir.clone())
                                     } else {
                                         Some(plan.folder.clone())
                                     };

@@ -302,9 +302,10 @@ impl PeerSession {
                 } else {
                     PathBuf::from(spec.output_dir)
                 };
-                // Empty means `Original`: the torrent's own layout under the
-                // base dir itself (multi-file keeps its root folder,
-                // single-file lands directly). "." (`NoSubfolder`) joins to
+                // Empty means `Original` single-file: content lands directly
+                // under the base dir. Multi-file `Original` jobs always carry
+                // a real folder (the engine resolves it at add/admit time),
+                // so this arm never sees them. "." (`NoSubfolder`) joins to
                 // the same base; the torrent structure beneath is preserved.
                 let output_folder = if spec.folder.is_empty() {
                     base.to_string_lossy().into_owned()

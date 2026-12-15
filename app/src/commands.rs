@@ -1160,6 +1160,20 @@ fn apply_rule_input(
             .parse::<u64>()
             .map_err(|_| bad_rule("ignore-days must be a number"))?
     };
+    // Fail closed: a typo must surface, not silently match nothing (or,
+    // for an unknown quality label, silently match everything).
+    if !input.episodes.trim().is_empty() {
+        crate::rss::parse_episode_spec(&input.episodes)
+            .map_err(|e| bad_rule(format!("bad episode spec: {e}")))?;
+    }
+    if !input.min_quality.trim().is_empty()
+        && crate::release::Quality::from_label(&input.min_quality).is_none()
+    {
+        return Err(bad_rule(format!(
+            "unknown quality: {}",
+            input.min_quality.trim()
+        )));
+    }
     rule.name = name.to_owned();
     rule.enabled = input.enabled;
     rule.show = input.show.trim().to_owned();
@@ -1243,9 +1257,15 @@ pub fn duplicate_rule(store: &Store, id: &str) -> Result<String, CmdError> {
 }
 
 /// Move per-feed rule fields into standalone rules (one per feed that had
-/// any rule field set). Idempotent: existing rule ids are skipped.
-/// Returns the number of rules created.
+/// any rule field set). Runs once: a settings marker skips later calls, and
+/// the feeds' legacy fields are cleared in the same pass so disabled or
+/// deleted rules can never match via the legacy fallback again, nor be
+/// resurrected by a re-run. Returns the number of rules created.
 pub fn migrate_feed_rules(store: &Store) -> Result<usize, CmdError> {
+    let mut settings = store.load_settings().map_err(CmdError::from)?;
+    if settings.rules_migrated {
+        return Ok(0);
+    }
     let feeds = store.load_feeds().map_err(CmdError::from)?;
     let existing = store.load_rules().map_err(CmdError::from)?;
     let have: std::collections::HashSet<String> = existing.iter().map(|r| r.id.clone()).collect();
@@ -1257,7 +1277,47 @@ pub fn migrate_feed_rules(store: &Store) -> Result<usize, CmdError> {
         store.upsert_rule(&rule).map_err(CmdError::from)?;
         added += 1;
     }
+    for mut feed in feeds {
+        let legacy = !feed.filter.trim().is_empty()
+            || !feed.episodes.trim().is_empty()
+            || !feed.must.trim().is_empty()
+            || !feed.must_not.trim().is_empty()
+            || !feed.rule_dir.trim().is_empty()
+            || !feed.min_quality.trim().is_empty()
+            || !feed.source.trim().is_empty()
+            || !feed.video_codec.trim().is_empty()
+            || !feed.audio_codec.trim().is_empty()
+            || !feed.version.trim().is_empty()
+            || !feed.group.trim().is_empty();
+        if !legacy {
+            continue;
+        }
+        feed.filter.clear();
+        feed.episodes.clear();
+        feed.must.clear();
+        feed.must_not.clear();
+        feed.rule_dir.clear();
+        feed.min_quality.clear();
+        feed.source.clear();
+        feed.video_codec.clear();
+        feed.audio_codec.clear();
+        feed.version.clear();
+        feed.group.clear();
+        store.add_feed(&feed).map_err(CmdError::from)?;
+    }
+    settings.rules_migrated = true;
+    store.save_settings(&settings).map_err(CmdError::from)?;
     Ok(added)
+}
+
+/// Save dir for an auto-download: the matched rule's dir, else the
+/// settings default. The feed's own `rule_dir` is legacy (cleared by the
+/// rule migration) and is not consulted.
+pub fn rule_save_dir(settings: &Settings, rule: Option<&DownloadRule>) -> String {
+    let override_dir = rule
+        .map(|r| r.rule_dir.as_str())
+        .filter(|d| !d.trim().is_empty());
+    resolve_save_dir(settings, override_dir)
 }
 
 /// Layout one rule's downloads land in: its override, or the global
