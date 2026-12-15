@@ -8,6 +8,8 @@
 
 **Tech Stack:** Rust, librqbit 9.1 (`Limits::set_download_bps / set_upload_bps`, synchronous), Slint 1.
 
+**Status:** Task 1 done (caps, suite 97 green). Task 2 done (share goal, suite 101 green). Task 3 done (queue order: move_up/down, resume keeps position, settings.queue_order persistence, Up/Down buttons, suite 105 green, app relaunched). Slice 4 untouched.
+
 **Spec:** `docs/superpowers/specs/2026-12-15-pixeltorrent-growth-design.md` (slice 3 + builder answers 4–6).
 
 ## Global Constraints

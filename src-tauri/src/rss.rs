@@ -91,38 +91,227 @@ fn supported_link(link: &str) -> bool {
     (link.starts_with("http://") || link.starts_with("https://")) && path.ends_with(".torrent")
 }
 
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum EpisodeSpec {
+    Any,
+    Single { s: Option<u32>, e: u32 },
+    Range { s: Option<u32>, a: u32, b: u32 },
+    Season(u32),
+}
+
+fn parse_num(part: &str) -> Result<u32, String> {
+    part.parse::<u32>()
+        .map_err(|_| format!("bad number in episode spec: {part}"))
+}
+
+pub fn parse_episode_spec(s: &str) -> Result<EpisodeSpec, String> {
+    let t = s.trim().to_uppercase();
+    if t.is_empty() {
+        return Ok(EpisodeSpec::Any);
+    }
+    // Season pack: S01.
+    if let Some(rest) = t.strip_prefix('S') {
+        if !rest.is_empty() && rest.bytes().all(|b| b.is_ascii_digit()) {
+            return Ok(EpisodeSpec::Season(parse_num(rest)?));
+        }
+    }
+    // Bare episode: E02 (any season).
+    if let Some(rest) = t.strip_prefix('E') {
+        if !rest.is_empty() && rest.bytes().all(|b| b.is_ascii_digit()) {
+            return Ok(EpisodeSpec::Single {
+                s: None,
+                e: parse_num(rest)?,
+            });
+        }
+    }
+    // SnnEnn[-Enn|-nn].
+    let Some(after_s) = t.strip_prefix('S') else {
+        return Err(format!("bad episode spec: {s}"));
+    };
+    let Some((season_part, mut rest)) = after_s.split_once('E') else {
+        return Err(format!("bad episode spec: {s}"));
+    };
+    if season_part.is_empty() || !season_part.bytes().all(|b| b.is_ascii_digit()) {
+        return Err(format!("bad episode spec: {s}"));
+    }
+    let season = parse_num(season_part)?;
+    let (start_part, end_part) = match rest.split_once('-') {
+        Some((a, b)) => (a, Some(b)),
+        None => (rest, None),
+    };
+    if start_part.is_empty() || !start_part.bytes().all(|b| b.is_ascii_digit()) {
+        return Err(format!("bad episode spec: {s}"));
+    }
+    let a = parse_num(start_part)?;
+    let Some(end_part) = end_part else {
+        return Ok(EpisodeSpec::Single {
+            s: Some(season),
+            e: a,
+        });
+    };
+    rest = end_part;
+    let end_digits = rest.strip_prefix('E').unwrap_or(rest);
+    if end_digits.is_empty() || !end_digits.bytes().all(|b| b.is_ascii_digit()) {
+        return Err(format!("bad episode spec: {s}"));
+    }
+    let b = parse_num(end_digits)?;
+    if b < a {
+        return Err(format!("bad episode spec range: {s}"));
+    }
+    Ok(EpisodeSpec::Range {
+        s: Some(season),
+        a,
+        b,
+    })
+}
+
+/// Episode pairs from a release title: (season, episode), season None for
+/// bare E-numbers. Scans SnnEnn(..Enn)?, Enn and Snn tokens case-insensitively.
+/// Date tokens (YYYY-MM-DD) are ignored: in v1 they never satisfy a spec,
+/// so dated titles only match an empty spec.
+fn extract_episodes(title: &str) -> Vec<(Option<u32>, u32)> {
+    let mut out = Vec::new();
+    for token in title
+        .to_uppercase()
+        .split(|c: char| !c.is_ascii_alphanumeric())
+    {
+        if token.is_empty() {
+            continue;
+        }
+        if let Some(after_s) = token.strip_prefix('S') {
+            let mut parts = after_s.split('E');
+            let Some(season_part) = parts.next() else {
+                continue;
+            };
+            if season_part.is_empty() || !season_part.bytes().all(|b| b.is_ascii_digit()) {
+                continue;
+            }
+            let Ok(season) = season_part.parse::<u32>() else {
+                continue;
+            };
+            let mut any = false;
+            for ep in parts {
+                if !ep.is_empty() && ep.bytes().all(|b| b.is_ascii_digit()) {
+                    if let Ok(e) = ep.parse::<u32>() {
+                        out.push((Some(season), e));
+                        any = true;
+                    }
+                }
+            }
+            if !any {
+                out.push((Some(season), u32::MAX));
+            }
+            continue;
+        }
+        if let Some(after_e) = token.strip_prefix('E') {
+            for ep in after_e.split('E') {
+                if !ep.is_empty() && ep.bytes().all(|b| b.is_ascii_digit()) {
+                    if let Ok(e) = ep.parse::<u32>() {
+                        out.push((None, e));
+                    }
+                }
+            }
+        }
+    }
+    out
+}
+
+fn spec_matches(spec: &EpisodeSpec, eps: &[(Option<u32>, u32)]) -> bool {
+    match spec {
+        EpisodeSpec::Any => true,
+        EpisodeSpec::Single { s, e } => eps.iter().any(|(ps, pe)| pe == e && s == ps),
+        EpisodeSpec::Range { s, a, b } => {
+            eps.iter().any(|(ps, pe)| (*a..=*b).contains(pe) && s == ps)
+        }
+        EpisodeSpec::Season(season) => eps.iter().any(|(ps, _)| ps == &Some(*season)),
+    }
+}
+
+fn words(list: &str) -> Vec<String> {
+    list.split(',')
+        .map(|w| w.trim().to_lowercase())
+        .filter(|w| !w.is_empty())
+        .collect()
+}
+
+pub fn title_matches(feed: &Feed, title: &str) -> bool {
+    let lower = title.to_lowercase();
+    let new_fields_empty = feed.episodes.trim().is_empty()
+        && feed.must.trim().is_empty()
+        && feed.must_not.trim().is_empty();
+    if new_fields_empty {
+        // Legacy path: exact substring behavior, byte-for-byte.
+        let needle = feed.filter.trim().to_lowercase();
+        return needle.is_empty() || lower.contains(&needle);
+    }
+    let show = feed.filter.trim().to_lowercase();
+    if !show.is_empty() && !lower.contains(&show) {
+        return false;
+    }
+    let spec = match parse_episode_spec(&feed.episodes) {
+        Ok(spec) => spec,
+        Err(_) => return false,
+    };
+    if !spec_matches(&spec, &extract_episodes(title)) {
+        return false;
+    }
+    for w in words(&feed.must) {
+        if !lower.contains(&w) {
+            return false;
+        }
+    }
+    for w in words(&feed.must_not) {
+        if lower.contains(&w) {
+            return false;
+        }
+    }
+    true
+}
+
 pub struct NewLink {
     pub feed_id: String,
     pub link: String,
     pub title: String,
     pub key: String,
+    pub time: u64,
 }
 
 pub struct FetchedFeed {
     pub seen: Option<u64>,
     pub fresh: Vec<NewLink>,
+    pub all: Vec<NewLink>,
     pub baselining: bool,
 }
 
 fn poll_one<H: Http>(feed: &Feed, http: &H, now: u64) -> Result<FetchedFeed, String> {
     let xml = http.fetch(&feed.url)?;
     let parsed = feed_rs::parser::parse(xml.as_bytes()).map_err(|e| format!("parse: {e}"))?;
+    // Invalid episode spec fails closed AND surfaces via the feed error
+    // channel, so a typo never silently matches nothing forever.
+    if !feed.episodes.trim().is_empty() {
+        if let Err(e) = parse_episode_spec(&feed.episodes) {
+            return Err(format!("feed {}: bad episode spec: {e}", feed.id));
+        }
+    }
     let needle = feed.filter.trim().to_lowercase();
     let baselining = feed.last_seen.is_none() && feed.seen.is_empty();
     let mut seen = feed.last_seen;
     let mut fresh = Vec::new();
-    if needle.is_empty() {
+    let mut all = Vec::new();
+    if needle.is_empty()
+        && feed.episodes.trim().is_empty()
+        && feed.must.trim().is_empty()
+        && feed.must_not.trim().is_empty()
+    {
         return Ok(FetchedFeed {
             seen,
             fresh,
+            all,
             baselining,
         });
     }
     for entry in &parsed.entries {
         let title = entry.title.clone().map(|t| t.content).unwrap_or_default();
-        if !title.to_lowercase().contains(&needle) {
-            continue;
-        }
         let Some(link) = entry.links.first().map(|l| l.href.clone()) else {
             continue;
         };
@@ -134,6 +323,17 @@ fn poll_one<H: Http>(feed: &Feed, http: &H, now: u64) -> Result<FetchedFeed, Str
         } else {
             entry.id.clone()
         };
+        let time = entry_time(entry).map(|t| t.min(now)).unwrap_or(now);
+        all.push(NewLink {
+            feed_id: feed.id.clone(),
+            link: link.clone(),
+            title: title.clone(),
+            key: key.clone(),
+            time,
+        });
+        if !title_matches(feed, &title) {
+            continue;
+        }
         if feed.seen.iter().any(|s| s == &key) {
             continue;
         }
@@ -145,11 +345,13 @@ fn poll_one<H: Http>(feed: &Feed, http: &H, now: u64) -> Result<FetchedFeed, Str
             link,
             title,
             key,
+            time,
         });
     }
     Ok(FetchedFeed {
         seen,
         fresh,
+        all,
         baselining,
     })
 }
@@ -205,6 +407,20 @@ pub fn fetch_candidates<H: Http>(
                 let keys: Vec<String> = fetched.fresh.iter().map(|item| item.key.clone()).collect();
                 match commit_feed(store, &feed.id, fetched.seen, &keys) {
                     Ok(true) => {
+                        let entries: Vec<crate::store::CachedEntry> = fetched
+                            .all
+                            .iter()
+                            .map(|item| crate::store::CachedEntry {
+                                title: item.title.clone(),
+                                link: item.link.clone(),
+                                time: item.time,
+                                key: item.key.clone(),
+                            })
+                            .collect();
+                        if let Err(e) = store.save_entry_cache(&feed.id, &entries) {
+                            // Cache never fails a poll: record it, items still process.
+                            errors.push((feed.id.clone(), format!("cache: {e}")));
+                        }
                         if !fetched.baselining {
                             links.extend(fetched.fresh);
                         }

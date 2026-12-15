@@ -1,4 +1,6 @@
-use pixeltorrent::engine::{Backend, Engine, EngineCaps, EngineError, JobState, TorrentStats};
+use pixeltorrent::engine::{
+    Backend, Engine, EngineCaps, EngineError, JobState, PeerRow, TorrentStats,
+};
 use pixeltorrent::peersession::ListedFile;
 use pixeltorrent::store::{Settings, Store};
 use std::collections::{HashMap, HashSet};
@@ -28,6 +30,8 @@ struct FakeBackend {
     pub restored: Vec<(String, Vec<u8>)>,
     pub only_calls: Vec<(usize, HashSet<usize>)>,
     pub only: Option<Vec<usize>>,
+    pub prio_calls: Vec<(usize, Vec<usize>)>,
+    pub prio: Option<Vec<usize>>,
     pub stats: TorrentStats,
     pub sources: HashMap<String, Vec<u8>>,
     fail_add: bool,
@@ -109,6 +113,29 @@ impl Backend for FakeBackend {
 
     fn set_only_files(&mut self, handle: &usize, only: &HashSet<usize>) {
         self.only_calls.push((*handle, only.clone()));
+    }
+    fn current_priorities(&self, _handle: &usize) -> Option<Vec<usize>> {
+        self.prio.clone()
+    }
+
+    fn set_file_priorities(&mut self, handle: &usize, order: &[usize]) {
+        self.prio_calls.push((*handle, order.to_vec()));
+    }
+
+    fn peer_rows(&self, _handle: &usize) -> Vec<PeerRow> {
+        Vec::new()
+    }
+
+    fn file_progress(&self, _handle: &usize) -> Vec<u64> {
+        Vec::new()
+    }
+
+    fn session_uploaded(&self, _handle: &usize) -> u64 {
+        0
+    }
+
+    fn resolve_files(&self, _link: &str) -> Result<Vec<ListedFile>, EngineError> {
+        Err(EngineError::Backend("unimplemented".to_owned()))
     }
 
     fn stats(&self, _handle: &usize) -> TorrentStats {
@@ -406,15 +433,41 @@ fn failed_backend_remove_keeps_job_and_data() {
 }
 
 #[test]
+fn remove_drops_job_when_data_delete_fails() {
+    // A data-dir cleanup failure (locked files, odd entries) must never
+    // strand the job: the backend copy is already gone, so keeping our
+    // record would block re-adding ("already in list") while deleting
+    // again fails ("not in db").
+    let dir = fresh_dir();
+    let settings = Settings {
+        save_path: dir.join("downloads").to_string_lossy().into_owned(),
+        ..Default::default()
+    };
+    let store = Store::open(&dir).unwrap();
+    store.save_settings(&settings).unwrap();
+    let mut engine = Engine::new(FakeBackend::with_peers(5), store, caps(50, 200, 5));
+    // A plain file where the torrent dir should be: remove_dir_all fails.
+    std::fs::create_dir_all(dir.join("downloads")).unwrap();
+    std::fs::write(dir.join("downloads").join("show"), b"x").unwrap();
+    engine
+        .add("aa".into(), "show".to_owned(), String::new())
+        .unwrap();
+    assert!(engine.remove("aa", true).is_err());
+    assert!(engine.jobs().is_empty());
+    engine
+        .add("aa".into(), "show".to_owned(), String::new())
+        .unwrap();
+    assert_eq!(state_of(&engine, "aa"), JobState::Active);
+}
+
+#[test]
 fn set_only_files_forwards_to_live_handle() {
     let dir = fresh_dir();
     let mut engine = engine_in(&dir, caps(50, 200, 5), FakeBackend::default());
     engine
         .add("aa".to_owned(), "job".to_owned(), String::new())
         .unwrap();
-    engine
-        .set_only_files("aa", HashSet::from([0, 2]))
-        .unwrap();
+    engine.set_only_files("aa", HashSet::from([0, 2])).unwrap();
     assert_eq!(
         engine.backend().only_calls,
         vec![(0, HashSet::from([0, 2]))]
@@ -439,6 +492,33 @@ fn set_only_files_applies_when_queued_job_admits() {
 }
 
 #[test]
+fn set_file_priorities_forwards_to_live_handle() {
+    let dir = fresh_dir();
+    let mut engine = engine_in(&dir, caps(50, 200, 5), FakeBackend::default());
+    engine
+        .add("aa".to_owned(), "job".to_owned(), String::new())
+        .unwrap();
+    engine.set_file_priorities("aa", vec![2, 0, 1]).unwrap();
+    assert_eq!(engine.backend().prio_calls, vec![(0, vec![2, 0, 1])]);
+}
+
+#[test]
+fn set_file_priorities_applies_when_queued_job_admits() {
+    let dir = fresh_dir();
+    let mut engine = engine_in(&dir, caps(50, 200, 1), FakeBackend::default());
+    engine
+        .add("a1".to_owned(), "one".to_owned(), String::new())
+        .unwrap();
+    engine
+        .add("a2".to_owned(), "two".to_owned(), String::new())
+        .unwrap();
+    engine.set_file_priorities("a2", vec![1, 0]).unwrap();
+    assert!(engine.backend().prio_calls.is_empty());
+    engine.pause("a1").unwrap();
+    assert_eq!(engine.backend().prio_calls, vec![(1, vec![1, 0])]);
+}
+
+#[test]
 fn file_selection_unknown_id_errors() {
     let dir = fresh_dir();
     let mut engine = engine_in(&dir, caps(50, 200, 5), FakeBackend::default());
@@ -455,8 +535,10 @@ fn file_selection_unknown_id_errors() {
 #[test]
 fn selected_files_reflects_backend_state() {
     let dir = fresh_dir();
-    let mut backend = FakeBackend::default();
-    backend.only = Some(vec![1]);
+    let backend = FakeBackend {
+        only: Some(vec![1]),
+        ..Default::default()
+    };
     let mut engine = engine_in(&dir, caps(50, 200, 5), backend);
     engine
         .add("aa".to_owned(), "job".to_owned(), String::new())

@@ -56,7 +56,9 @@ fn must_and_must_not_words() { /* 1080p required, CAM excluded */ }
 
 - [ ] **Step 2: Run to verify they fail.** Expected: FAIL.
 - [ ] **Step 3: Implement.** Title episode extraction: scan for `SnnEnn(-Enn)?`, `Enn`, `Snn` (case-insensitive), and `YYYY-MM-DD` (matches only `Any`/empty spec in v1 — note the deviation). Invalid spec in a feed → treat as match-nothing AND surface `feed {id}: bad episode spec` via the existing fetch-error problem channel (return the error from `fetch_one`, not silent).
-- [ ] **Step 4: Run tests + gates.** Expected: green (all pre-existing rss tests still pass).
+- [x] **Step 4: Run tests + gates.** Expected: green (all pre-existing rss tests still pass).
+
+**Status:** Task 1 done (spec parsing + matching, rss_matches 18/18). Task 2 done (add_feed 7 fields, worker rule-dir override, Feeds tab fields + spec summary, suite 111 green, clippy clean, app relaunched on new binary). Slice 4 complete.
 
 ### Task 2: Worker rule-dir + UI fields
 

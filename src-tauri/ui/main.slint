@@ -12,11 +12,198 @@ struct FeedRow {
     text: string,
 }
 
+struct SearchRow {
+    title: string,
+    info: string,
+    link: string,
+}
+
+struct DetailPeerRow {
+    addr: string,
+    client: string,
+    info: string,
+}
+
+struct DetailFileRow {
+    index: int,
+    name: string,
+    info: string,
+    included: bool,
+}
+
 struct FileRow {
     index: int,
     path: string,
     size: string,
+    priority: string,
     checked: bool,
+}
+
+export component AddWindow inherits Window {
+    title: "Add torrent";
+    preferred-width: 560px;
+    preferred-height: 480px;
+
+    in-out property <string> source-summary;
+    in-out property <string> save-dir;
+    in-out property <bool> paused;
+    in-out property <[FileRow]> files;
+    in-out property <bool> files-visible;
+    in-out property <bool> files-fetching;
+    in-out property <string> files-selected-size;
+
+    callback browse();
+    callback confirm();
+    callback cancel();
+    callback toggle-file(int);
+    callback cycle-priority(int);
+    callback select-all-files();
+    callback select-none-files();
+
+    VerticalBox {
+        padding: 16px;
+        spacing: 8px;
+        Text { text: "Add torrent"; }
+        Text {
+            text: root.source-summary;
+            overflow: elide;
+        }
+        HorizontalBox {
+            spacing: 8px;
+            Text { text: "Save to:"; }
+            LineEdit {
+                text <=> root.save-dir;
+                horizontal-stretch: 1;
+            }
+            Button {
+                text: "Browse…";
+                clicked => { root.browse(); }
+            }
+        }
+        HorizontalBox {
+            spacing: 8px;
+            Text { text: "Start paused"; }
+            CheckBox { checked <=> root.paused; }
+        }
+        if root.files-visible: Text { text: "Files:"; }
+        if root.files-visible && root.files-fetching: Text {
+            text: "Fetching file list…";
+        }
+        if root.files-visible: ListView {
+            vertical-stretch: 1;
+            for f in files: HorizontalBox {
+                CheckBox {
+                    checked: f.checked;
+                    toggled => { root.toggle-file(f.index); }
+                }
+                Text {
+                    text: f.path;
+                    horizontal-stretch: 1;
+                    overflow: elide;
+                }
+                Text { text: f.size; }
+                Button {
+                    text: f.priority;
+                    clicked => { root.cycle-priority(f.index); }
+                }
+            }
+        }
+        if root.files-visible: HorizontalBox {
+            spacing: 8px;
+            Button {
+                text: "All";
+                clicked => { root.select-all-files(); }
+            }
+            Button {
+                text: "None";
+                clicked => { root.select-none-files(); }
+            }
+            Text {
+                text: root.files-selected-size;
+                horizontal-stretch: 1;
+            }
+        }
+        HorizontalBox {
+            alignment: end;
+            spacing: 8px;
+            Button {
+                text: "Cancel";
+                clicked => { root.cancel(); }
+            }
+            Button {
+                text: "Add";
+                clicked => { root.confirm(); }
+            }
+        }
+    }
+}
+export component FilesWindow inherits Window {
+    title: "Choose files";
+    preferred-width: 620px;
+    preferred-height: 480px;
+
+    in-out property <[FileRow]> files;
+    in-out property <string> files-title;
+    in-out property <bool> files-fetching;
+    in-out property <string> files-selected-size;
+
+    callback toggle-file(int);
+    callback cycle-priority(int);
+    callback select-all-files();
+    callback select-none-files();
+    callback files-confirm();
+    callback files-cancel();
+
+    VerticalBox {
+        padding: 16px;
+        spacing: 8px;
+        Text { text: root.files-title; }
+        if root.files-fetching: Text { text: "Fetching file list…"; }
+        ListView {
+            vertical-stretch: 1;
+            for f in files: HorizontalBox {
+                CheckBox {
+                    checked: f.checked;
+                    toggled => { root.toggle-file(f.index); }
+                }
+                Text {
+                    text: f.path;
+                    horizontal-stretch: 1;
+                    overflow: elide;
+                }
+                Text { text: f.size; }
+                Button {
+                    text: f.priority;
+                    clicked => { root.cycle-priority(f.index); }
+                }
+            }
+        }
+        HorizontalBox {
+            Button {
+                text: "All";
+                clicked => { root.select-all-files(); }
+            }
+            Button {
+                text: "None";
+                clicked => { root.select-none-files(); }
+            }
+            Text {
+                text: root.files-selected-size;
+                horizontal-stretch: 1;
+            }
+        }
+        HorizontalBox {
+            alignment: end;
+            Button {
+                text: "Cancel";
+                clicked => { root.files-cancel(); }
+            }
+            Button {
+                text: "Download";
+                clicked => { root.files-confirm(); }
+            }
+        }
+    }
 }
 
 export component Main inherits Window {
@@ -30,39 +217,43 @@ export component Main inherits Window {
     in-out property <[FeedRow]> feeds;
     in-out property <string> feed-url;
     in-out property <string> feed-filter;
+    in-out property <string> feed-episodes;
+    in-out property <string> feed-must;
+    in-out property <string> feed-must-not;
+    in-out property <string> feed-rule-dir;
     in-out property <string> poll-secs;
     in-out property <string> save-path;
     in-out property <string> caps-text;
-    in-out property <bool> show-add-dialog;
-    in-out property <string> dialog-source;
-    in-out property <bool> dialog-is-file;
-    in-out property <string> dialog-dir;
-    in-out property <bool> dialog-paused;
-    in-out property <[FileRow]> files;
-    in-out property <bool> show-files-dialog;
-    in-out property <string> files-title;
-    in-out property <bool> files-fetching;
-    in-out property <string> files-selected-size;
-
-    callback toggle-file(int);
-    callback select-all-files();
-    callback select-none-files();
-    callback files-confirm();
-    callback files-cancel();
-    callback open-files(string);
+    in-out property <string> down-cap;
+    in-out property <string> up-cap;
+    in-out property <string> share-ratio;
+    in-out property <string> tracker-url;
+    in-out property <string> search-query;
+    in-out property <[SearchRow]> search-hits;
+    in-out property <string> filter-text;
+    in-out property <string> selected-id;
+    in-out property <string> detail-general;
+    in-out property <[DetailPeerRow]> detail-peers;
+    in-out property <[DetailFileRow]> detail-files;
 
     callback add-magnet(string);
     callback add-file();
-    callback browse-dialog-dir();
-    callback add-confirm();
+    callback open-files(string);
     callback browse-save-dir();
     callback pause-job(string);
     callback resume-job(string);
     callback remove-job(string);
     callback remove-job-data(string);
-    callback add-feed(string, string);
+    callback move-job-up(string);
+    callback move-job-down(string);
+    callback add-feed(string, string, string, string, string, string);
     callback remove-feed(string);
-    callback save-settings(string, string);
+    callback save-settings(string, string, string, string, string, string);
+    callback search(string);
+    callback download-hit(string);
+    callback select-job(string);
+    callback toggle-file(string, int, bool);
+    callback filter-changed(string);
 
     VerticalBox {
         TabWidget {
@@ -85,42 +276,130 @@ export component Main inherits Window {
                         clicked => { root.add-file(); }
                     }
                 }
+                HorizontalBox {
+                    LineEdit {
+                        placeholder-text: "Filter by name…";
+                        text <=> root.filter-text;
+                        edited(text) => { root.filter-changed(text); }
+                        horizontal-stretch: 1;
+                    }
+                }
                 ListView {
-                    for job in jobs: HorizontalBox {
-                        VerticalBox {
-                            horizontal-stretch: 1;
-                            Text {
-                                text: job.name;
-                            }
-                            ProgressIndicator {
-                                progress: job.progress;
-                            }
-                            Text {
-                                text: job.info;
+                    vertical-stretch: 1;
+                    for job in jobs: TouchArea {
+                        clicked => { root.select-job(job.id); }
+                        Rectangle {
+                            background: root.selected-id == job.id ? #334155 : transparent;
+                            HorizontalBox {
+                                VerticalBox {
+                                    horizontal-stretch: 1;
+                                    Text {
+                                        text: job.name;
+                                        overflow: elide;
+                                    }
+                                    ProgressIndicator {
+                                        progress: job.progress;
+                                    }
+                                    Text {
+                                        text: job.info;
+                                        overflow: elide;
+                                    }
+                                }
+                                VerticalBox {
+                                    Button {
+                                        text: "Pause";
+                                        clicked => { root.pause-job(job.id); }
+                                    }
+                                    Button {
+                                        text: "Resume";
+                                        clicked => { root.resume-job(job.id); }
+                                    }
+                                }
+                                VerticalBox {
+                                    Button {
+                                        text: "Remove";
+                                        clicked => { root.remove-job(job.id); }
+                                    }
+                                    Button {
+                                        text: "Remove+data";
+                                        clicked => { root.remove-job-data(job.id); }
+                                    }
+                                    Button {
+                                        text: "Files…";
+                                        clicked => { root.open-files(job.id); }
+                                    }
+                                }
+                                VerticalBox {
+                                    Button {
+                                        text: "Up";
+                                        clicked => { root.move-job-up(job.id); }
+                                    }
+                                    Button {
+                                        text: "Down";
+                                        clicked => { root.move-job-down(job.id); }
+                                    }
+                                }
                             }
                         }
+                    }
+                }
+                Text {
+                    text: "Details";
+                    visible: root.selected-id != "";
+                }
+                TabWidget {
+                    visible: root.selected-id != "";
+                    vertical-stretch: 1;
+                    Tab {
+                        title: "General";
                         VerticalBox {
-                            Button {
-                                text: "Pause";
-                                clicked => { root.pause-job(job.id); }
-                            }
-                            Button {
-                                text: "Resume";
-                                clicked => { root.resume-job(job.id); }
+                            Text {
+                                text: root.detail-general;
+                                wrap: word-wrap;
                             }
                         }
-                        VerticalBox {
-                            Button {
-                                text: "Remove";
-                                clicked => { root.remove-job(job.id); }
+                    }
+                    Tab {
+                        title: "Peers";
+                        ListView {
+                            for p in detail-peers: HorizontalBox {
+                                VerticalBox {
+                                    horizontal-stretch: 1;
+                                    Text {
+                                        text: p.addr;
+                                        overflow: elide;
+                                    }
+                                    Text {
+                                        text: p.info;
+                                        overflow: elide;
+                                    }
+                                }
+                                Text {
+                                    text: p.client;
+                                    overflow: elide;
+                                }
                             }
-                            Button {
-                                text: "Remove+data";
-                                clicked => { root.remove-job-data(job.id); }
-                            }
-                            Button {
-                                text: "Files…";
-                                clicked => { root.open-files(job.id); }
+                        }
+                    }
+                    Tab {
+                        title: "Files";
+                        ListView {
+                            for f in detail-files: HorizontalBox {
+                                CheckBox {
+                                    checked: f.included;
+                                    toggled => { root.toggle-file(root.selected-id, f.index, self.checked); }
+                                }
+                                VerticalBox {
+                                    horizontal-stretch: 1;
+                                    Text {
+                                        text: f.name;
+                                        overflow: elide;
+                                    }
+                                    Text {
+                                        text: f.info;
+                                        overflow: elide;
+                                    }
+                                }
                             }
                         }
                     }
@@ -141,9 +420,33 @@ export component Main inherits Window {
                         text <=> root.feed-filter;
                         horizontal-stretch: 1;
                     }
+                }
+                HorizontalBox {
+                    LineEdit {
+                        placeholder-text: "Episodes (S01E02, E02-E08, S01)";
+                        text <=> root.feed-episodes;
+                        horizontal-stretch: 1;
+                    }
+                    LineEdit {
+                        placeholder-text: "Must (a, b)";
+                        text <=> root.feed-must;
+                        horizontal-stretch: 1;
+                    }
+                    LineEdit {
+                        placeholder-text: "Must-not (c, d)";
+                        text <=> root.feed-must-not;
+                        horizontal-stretch: 1;
+                    }
+                }
+                HorizontalBox {
+                    LineEdit {
+                        placeholder-text: "Rule dir (optional)";
+                        text <=> root.feed-rule-dir;
+                        horizontal-stretch: 1;
+                    }
                     Button {
                         text: "Add feed";
-                        clicked => { root.add-feed(root.feed-url, root.feed-filter); }
+                        clicked => { root.add-feed(root.feed-url, root.feed-filter, root.feed-episodes, root.feed-must, root.feed-must-not, root.feed-rule-dir); }
                     }
                 }
                 ListView {
@@ -151,6 +454,7 @@ export component Main inherits Window {
                         Text {
                             text: feed.text;
                             horizontal-stretch: 1;
+                            overflow: elide;
                         }
                         Button {
                             text: "Remove";
@@ -164,9 +468,7 @@ export component Main inherits Window {
             title: "Settings";
             VerticalBox {
                 HorizontalBox {
-                    Text {
-                        text: "Save path:";
-                    }
+                    Text { text: "Save path:"; }
                     LineEdit {
                         text <=> root.save-path;
                         horizontal-stretch: 1;
@@ -176,127 +478,84 @@ export component Main inherits Window {
                         clicked => { root.browse-save-dir(); }
                     }
                 }
+                HorizontalBox {
+                    Text { text: "Poll seconds:"; }
+                    LineEdit {
+                        text <=> root.poll-secs;
+                        horizontal-stretch: 1;
+                    }
+                }
+                HorizontalBox {
+                    Text { text: "Down cap KiB/s (0 = unlimited):"; }
+                    LineEdit {
+                        text <=> root.down-cap;
+                        horizontal-stretch: 1;
+                    }
+                }
+                HorizontalBox {
+                    Text { text: "Up cap KiB/s (0 = unlimited):"; }
+                    LineEdit {
+                        text <=> root.up-cap;
+                        horizontal-stretch: 1;
+                    }
+                }
+                HorizontalBox {
+                    Text { text: "Seed ratio (0 = off):"; }
+                    LineEdit {
+                        text <=> root.share-ratio;
+                        horizontal-stretch: 1;
+                    }
+                }
+                HorizontalBox {
+                    Text { text: "Tracker list URL:"; }
+                    LineEdit {
+                        text <=> root.tracker-url;
+                        horizontal-stretch: 1;
+                    }
+                }
                 Text {
                     text: root.caps-text;
                 }
+                Button {
+                    text: "Save settings";
+                    clicked => { root.save-settings(root.poll-secs, root.save-path, root.down-cap, root.up-cap, root.share-ratio, root.tracker-url); }
+                }
+            }
+        }
+        Tab {
+            title: "Search";
+            VerticalBox {
                 HorizontalBox {
-                    Text {
-                        text: "Poll seconds:";
-                    }
                     LineEdit {
-                        text <=> root.poll-secs;
+                        placeholder-text: "Search cached feed entries…";
+                        text <=> root.search-query;
+                        horizontal-stretch: 1;
                     }
                     Button {
-                        text: "Save";
-                        clicked => { root.save-settings(root.poll-secs, root.save-path); }
+                        text: "Search";
+                        clicked => { root.search(root.search-query); }
                     }
                 }
-            }
-        }
-    }
-    if root.show-add-dialog: Rectangle {
-        background: #00000080;
-        HorizontalBox {
-            VerticalBox { horizontal-stretch: 1; }
-            VerticalBox {
-                alignment: center;
-                Rectangle {
-                    background: white;
-                    border-radius: 6px;
-                    VerticalBox {
-                        padding: 16px;
-                        spacing: 8px;
-                        Text { text: "Add torrent"; }
-                        Text { text: root.dialog-source; }
-                        HorizontalBox {
-                            Text { text: "Save to:"; }
-                            LineEdit {
-                                text <=> root.dialog-dir;
-                                horizontal-stretch: 1;
-                            }
-                            Button {
-                                text: "Browse…";
-                                clicked => { root.browse-dialog-dir(); }
-                            }
-                        }
-                        HorizontalBox {
-                            Text { text: "Start paused"; }
-                            CheckBox { checked <=> root.dialog-paused; }
-                        }
-                        HorizontalBox {
-                            alignment: end;
-                            Button {
-                                text: "Cancel";
-                                clicked => { root.show-add-dialog = false; }
-                            }
-                            Button {
-                                text: "Add";
-                                clicked => { root.add-confirm(); }
-                            }
-                        }
-                    }
-                }
-            }
-            VerticalBox { horizontal-stretch: 1; }
-        }
-    }
-    if root.show-files-dialog: Rectangle {
-        background: #00000080;
-        HorizontalBox {
-            VerticalBox { horizontal-stretch: 1; }
-            VerticalBox {
-                alignment: center;
-                Rectangle {
-                    background: white;
-                    border-radius: 6px;
-                    VerticalBox {
-                        padding: 16px;
-                        spacing: 8px;
-                        Text { text: root.files-title; }
-                        if root.files-fetching: Text { text: "Fetching file list…"; }
-                        ListView {
-                            vertical-stretch: 1;
-                            for f in files: HorizontalBox {
-                                CheckBox {
-                                    checked: f.checked;
-                                    toggled => { root.toggle-file(f.index); }
-                                }
-                                Text {
-                                    text: f.path;
-                                    horizontal-stretch: 1;
-                                }
-                                Text { text: f.size; }
-                            }
-                        }
-                        HorizontalBox {
-                            Button {
-                                text: "All";
-                                clicked => { root.select-all-files(); }
-                            }
-                            Button {
-                                text: "None";
-                                clicked => { root.select-none-files(); }
+                ListView {
+                    for hit in search-hits: HorizontalBox {
+                        VerticalBox {
+                            horizontal-stretch: 1;
+                            Text {
+                                text: hit.title;
+                                overflow: elide;
                             }
                             Text {
-                                text: root.files-selected-size;
-                                horizontal-stretch: 1;
+                                text: hit.info;
+                                overflow: elide;
                             }
                         }
-                        HorizontalBox {
-                            alignment: end;
-                            Button {
-                                text: "Cancel";
-                                clicked => { root.files-cancel(); }
-                            }
-                            Button {
-                                text: "Download";
-                                clicked => { root.files-confirm(); }
-                            }
+                        Button {
+                            text: "Download";
+                            clicked => { root.download-hit(hit.link); }
                         }
                     }
                 }
             }
-            VerticalBox { horizontal-stretch: 1; }
         }
     }
     Text {

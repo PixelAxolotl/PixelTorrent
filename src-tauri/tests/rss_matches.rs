@@ -418,3 +418,97 @@ fn failed_intake_retries_next_poll() {
     assert!(report.errors.is_empty());
     assert_eq!(added, vec![link_a.to_owned()]);
 }
+
+use pixeltorrent::rss::{parse_episode_spec, title_matches, EpisodeSpec};
+
+#[test]
+fn episode_spec_forms() {
+    assert_eq!(parse_episode_spec(""), Ok(EpisodeSpec::Any));
+    assert_eq!(
+        parse_episode_spec("S01E02"),
+        Ok(EpisodeSpec::Single { s: Some(1), e: 2 })
+    );
+    assert_eq!(
+        parse_episode_spec("s1e2"),
+        Ok(EpisodeSpec::Single { s: Some(1), e: 2 })
+    );
+    assert_eq!(
+        parse_episode_spec("E02"),
+        Ok(EpisodeSpec::Single { s: None, e: 2 })
+    );
+    assert_eq!(
+        parse_episode_spec("S01E02-E08"),
+        Ok(EpisodeSpec::Range {
+            s: Some(1),
+            a: 2,
+            b: 8
+        })
+    );
+    assert_eq!(
+        parse_episode_spec("S01E02-08"),
+        Ok(EpisodeSpec::Range {
+            s: Some(1),
+            a: 2,
+            b: 8
+        })
+    );
+    assert_eq!(parse_episode_spec("S01"), Ok(EpisodeSpec::Season(1)));
+    assert!(parse_episode_spec("garbage").is_err());
+    assert!(parse_episode_spec("S01E02-E01").is_err());
+}
+
+#[test]
+fn legacy_filter_unchanged_when_new_fields_empty() {
+    let feed = Feed::new("https://example.com/rss", "show");
+    assert!(title_matches(&feed, "Show S01E01"));
+    assert!(title_matches(&feed, "SHOW special"));
+    assert!(!title_matches(&feed, "other thing"));
+}
+
+#[test]
+fn multi_episode_title_matches_overlap() {
+    let mut feed = Feed::new("https://example.com/rss", "show");
+    feed.episodes = "S01E01-E02".to_owned();
+    assert!(title_matches(&feed, "Show S01E02E03"));
+    assert!(!title_matches(&feed, "Show S01E05E06"));
+}
+
+#[test]
+fn invalid_spec_matches_nothing_and_surfaces_error() {
+    let dir = fresh_dir();
+    let store = Store::open(&dir).unwrap();
+    let url = "https://example.com/rss";
+    let mut feed = Feed::new(url, "show");
+    feed.episodes = "garbage".to_owned();
+    feed.last_seen = Some(OLD);
+    store.add_feed(&feed).unwrap();
+    let http = FakeHttp {
+        pages: HashMap::from([(
+            url.to_owned(),
+            channel(&item(
+                "Show S01E01",
+                "magnet:?xt=urn:btih:aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa",
+            )),
+        )]),
+        ..Default::default()
+    };
+    let mut added = Vec::new();
+    let report = poll_feeds(&store, &http, NOW, &mut ok_sink(&mut added)).unwrap();
+    assert!(added.is_empty());
+    assert_eq!(report.errors.len(), 1);
+    assert!(
+        report.errors[0].1.contains("bad episode spec"),
+        "{}",
+        report.errors[0].1
+    );
+}
+
+#[test]
+fn must_and_must_not_words() {
+    let mut feed = Feed::new("https://example.com/rss", "");
+    feed.must = "1080p".to_owned();
+    feed.must_not = "CAM, TS".to_owned();
+    assert!(title_matches(&feed, "Show S01E01 1080p"));
+    assert!(!title_matches(&feed, "Show S01E01 1080p CAM"));
+    assert!(!title_matches(&feed, "Show S01E01 720p"));
+}

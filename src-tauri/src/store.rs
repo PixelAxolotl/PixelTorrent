@@ -60,6 +60,16 @@ pub struct Settings {
     pub tracker_list_url: String,
     #[serde(default)]
     pub trackers_updated_at: u64,
+    #[serde(default)]
+    pub down_cap_kbps: u32,
+    #[serde(default)]
+    pub up_cap_kbps: u32,
+    // Seed-to-ratio goal; 0 disables. Applied in the worker tick.
+    #[serde(default)]
+    pub share_ratio: f32,
+    // Manual queue order (job ids, top first); unknown ids append at end.
+    #[serde(default)]
+    pub queue_order: Vec<String>,
 }
 
 fn default_tracker_list_url() -> String {
@@ -77,8 +87,20 @@ impl Default for Settings {
             last_used_dir: String::new(),
             tracker_list_url: default_tracker_list_url(),
             trackers_updated_at: 0,
+            down_cap_kbps: 0,
+            up_cap_kbps: 0,
+            share_ratio: 0.0,
+            queue_order: Vec::new(),
         }
     }
+}
+
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+pub struct CachedEntry {
+    pub title: String,
+    pub link: String,
+    pub time: u64,
+    pub key: String,
 }
 
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
@@ -86,6 +108,14 @@ pub struct Feed {
     pub id: String,
     pub url: String,
     pub filter: String,
+    #[serde(default)]
+    pub episodes: String,
+    #[serde(default)]
+    pub must: String,
+    #[serde(default)]
+    pub must_not: String,
+    #[serde(default)]
+    pub rule_dir: String,
     pub last_seen: Option<u64>,
     pub seen: Vec<String>,
 }
@@ -96,6 +126,10 @@ impl Feed {
             id: feed_id(url),
             url: url.to_owned(),
             filter: filter.to_owned(),
+            episodes: String::new(),
+            must: String::new(),
+            must_not: String::new(),
+            rule_dir: String::new(),
             last_seen: None,
             seen: Vec::new(),
         }
@@ -226,6 +260,65 @@ impl Store {
         let bytes = serde_json::to_vec_pretty(&map)?;
         Self::write_atomic(&self.feeds_path(), &bytes)?;
         Ok(true)
+    }
+
+    /// Manual queue order (job ids, top first). Lives in settings.json;
+    /// ids the queue doesn't know append at the end on load.
+    pub fn load_queue(&self) -> Result<Vec<String>, StoreError> {
+        Ok(self.load_settings()?.queue_order)
+    }
+
+    pub fn save_queue(&self, order: &[String]) -> Result<(), StoreError> {
+        let mut settings = self.load_settings()?;
+        settings.queue_order = order.to_vec();
+        self.save_settings(&settings)
+    }
+
+    fn cache_path(&self) -> PathBuf {
+        self.dir.join("search_cache.json")
+    }
+
+    fn load_cache_map(&self) -> Result<BTreeMap<String, Vec<CachedEntry>>, StoreError> {
+        match Self::read_optional(&self.cache_path())? {
+            None => Ok(BTreeMap::new()),
+            Some(bytes) => serde_json::from_slice(&bytes).map_err(|_| StoreError::Corrupt {
+                path: self.cache_path(),
+            }),
+        }
+    }
+
+    /// Merge entries into a feed's search cache keyed by entry key, capping
+    /// at 200 per feed and evicting the oldest by time.
+    pub fn save_entry_cache(
+        &self,
+        feed_id: &str,
+        entries: &[CachedEntry],
+    ) -> Result<(), StoreError> {
+        let mut map = self.load_cache_map()?;
+        let list = map.entry(feed_id.to_owned()).or_default();
+        for e in entries {
+            if let Some(slot) = list.iter_mut().find(|old| old.key == e.key) {
+                if e.time >= slot.time {
+                    *slot = e.clone();
+                }
+            } else {
+                list.push(e.clone());
+            }
+        }
+        if list.len() > 200 {
+            list.sort_by_key(|e| e.time);
+            list.drain(..list.len() - 200);
+        }
+        let bytes = serde_json::to_vec_pretty(&map)?;
+        Self::write_atomic(&self.cache_path(), &bytes)
+    }
+
+    pub fn load_entry_cache(&self, feed_id: &str) -> Result<Vec<CachedEntry>, StoreError> {
+        Ok(self.load_cache_map()?.remove(feed_id).unwrap_or_default())
+    }
+
+    pub fn load_all_entry_caches(&self) -> Result<Vec<(String, Vec<CachedEntry>)>, StoreError> {
+        Ok(self.load_cache_map()?.into_iter().collect())
     }
 
     pub fn save_resume(&self, infohash: &str, data: &[u8]) -> Result<(), StoreError> {

@@ -48,6 +48,7 @@ pub struct PeerSession {
     sources: Mutex<HashMap<String, Source>>,
     limits: Mutex<HashMap<String, u32>>,
     pending_dirs: Mutex<HashMap<String, String>>,
+    trackers: Mutex<Vec<String>>,
 }
 
 impl PeerSession {
@@ -91,7 +92,27 @@ impl PeerSession {
             sources: Mutex::new(HashMap::new()),
             limits: Mutex::new(HashMap::new()),
             pending_dirs: Mutex::new(HashMap::new()),
+            trackers: Mutex::new(Vec::new()),
         }
+    }
+
+    /// Extra trackers merged into every added torrent (refreshed daily from
+    /// the trackerslist URL). Applies to new adds and restarts; live
+    /// torrents keep the list they started with.
+    pub fn set_trackers(&self, list: Vec<String>) {
+        *guard(&self.trackers) = list;
+    }
+
+    /// Global speed caps in KiB/s; 0 means unlimited. Applies immediately
+    /// to in-flight torrents, not just new adds.
+    pub fn apply_caps(&self, down_kbps: u32, up_kbps: u32) {
+        use std::num::NonZeroU32;
+        self.session
+            .ratelimits
+            .set_download_bps(NonZeroU32::new(down_kbps.saturating_mul(1000)));
+        self.session
+            .ratelimits
+            .set_upload_bps(NonZeroU32::new(up_kbps.saturating_mul(1000)));
     }
 
     pub fn remember_source(&self, infohash: &str, source: Source) {
@@ -120,10 +141,16 @@ impl PeerSession {
             .copied()
             .map(|l| l as usize);
         let output_folder = guard(&self.pending_dirs).remove(infohash);
+        let trackers = guard(&self.trackers).clone();
         let opts = librqbit::AddTorrentOptions {
             peer_limit: limit,
             overwrite: true,
             output_folder,
+            trackers: if trackers.is_empty() {
+                None
+            } else {
+                Some(trackers)
+            },
             ..Default::default()
         };
         let add = match source {
@@ -270,6 +297,80 @@ impl Backend for PeerSession {
             if let Err(e) = self.block(self.session.update_only_files(handle, only)) {
                 eprintln!("pixeltorrent: update_only_files failed: {e:#}");
             }
+        }
+    }
+
+    fn peer_rows(&self, handle: &Self::Handle) -> Vec<crate::engine::PeerRow> {
+        let Some(h) = handle.as_ref() else {
+            return Vec::new();
+        };
+        let Some(live) = h.live() else {
+            return Vec::new();
+        };
+        let snap = live.per_peer_stats_snapshot(Default::default());
+        let mut rows: Vec<crate::engine::PeerRow> = snap
+            .peers
+            .into_iter()
+            .map(|(addr, stats)| crate::engine::PeerRow {
+                addr,
+                client: stats.client_name.unwrap_or_else(|| "unknown".to_owned()),
+                downloaded_bytes: stats.counters.fetched_bytes,
+                uploaded_bytes: stats.counters.uploaded_bytes,
+            })
+            .collect();
+        rows.sort_by(|a, b| a.addr.cmp(&b.addr));
+        rows
+    }
+
+    fn file_progress(&self, handle: &Self::Handle) -> Vec<u64> {
+        handle
+            .as_ref()
+            .map(|h| h.stats().file_progress)
+            .unwrap_or_default()
+    }
+
+    fn session_uploaded(&self, handle: &Self::Handle) -> u64 {
+        handle
+            .as_ref()
+            .map(|h| h.stats().uploaded_bytes)
+            .unwrap_or(0)
+    }
+
+    fn current_priorities(&self, handle: &Self::Handle) -> Option<Vec<usize>> {
+        handle.as_ref().and_then(|h| h.file_priorities())
+    }
+
+    fn set_file_priorities(&mut self, handle: &Self::Handle, order: &[usize]) {
+        if let Some(handle) = handle.as_ref() {
+            if let Err(e) = self.block(self.session.update_file_priorities(handle, order)) {
+                eprintln!("pixeltorrent: update_file_priorities failed: {e:#}");
+            }
+        }
+    }
+
+    fn resolve_files(&self, link: &str) -> Result<Vec<ListedFile>, EngineError> {
+        let opts = librqbit::AddTorrentOptions {
+            list_only: true,
+            ..Default::default()
+        };
+        let add = librqbit::AddTorrent::from_url(link.to_owned());
+        let resp = self
+            .block(self.session.add_torrent(add, Some(opts)))
+            .map_err(|e| EngineError::Backend(format!("resolve magnet: {e:#}")))?;
+        match resp {
+            librqbit::AddTorrentResponse::ListOnly(list) => Ok(list
+                .info
+                .iter_file_details()
+                .enumerate()
+                .map(|(index, fd)| ListedFile {
+                    index,
+                    path: fd.filename.to_pathbuf().to_string_lossy().into_owned(),
+                    len: fd.len,
+                })
+                .collect()),
+            _ => Err(EngineError::Backend(
+                "expected list-only response".to_owned(),
+            )),
         }
     }
 }

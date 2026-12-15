@@ -23,6 +23,7 @@ PixelTorrent fixes this by accepting `.torrent` files and magnet links, watching
 *   Client uses many parallel peer connections per torrent and across torrents to use available bandwidth.
 *   User can pause, resume, and remove downloads. Paused data stays on disk.
 *   User sees status per download: size, progress, speed, peers, ETA.
+*   User can choose which files to download before starting, and change the choice later.
 
 ## Non-Goals (v1 only, see Future Improvements for later)
 
@@ -50,6 +51,12 @@ PixelTorrent has four parts: intake, RSS watch, engine, and view. Intake takes a
 ```
 
 Intake: parses `.torrent` files and magnet links into one job record with info-hash, name, and save path. Magnet must start with `magnet:?xt=`, file must end in `.torrent`, names stay inside the save path. Rejects bad links with a named error.
+
+File selection: `.torrent` files list their files before the job is added, so the
+add dialog offers checkboxes (all on; single-file torrents skip the dialog). Magnets
+carry no file list until peers deliver metadata, so the job is added first and the
+dialog fills in when metadata arrives. Confirming applies the selection; a per-job
+Files button re-opens the dialog later with the current selection checked.
 
 RSS match: stores feed URL, poll time (default 300s), and text filter per feed. On each poll it fetches the feed (10s timeout, 1MB cap), lists new items, keeps items whose title matches the filter (substring, case-insensitive), and sends the link to intake. It skips items already added. Tracker announces are capped at 3 attempts per source per job start; the 300s poll is the RSS backoff. Dedupe key is info-hash; the seen-set is pruned when its job is removed.
 
