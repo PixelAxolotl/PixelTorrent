@@ -394,15 +394,27 @@ pub fn unstage_key(store: &Store, feed_id: &str, key: &str) -> Result<(), StoreE
 
 pub type CandidateSet = (Vec<NewLink>, Vec<(String, String)>);
 
-pub fn fetch_candidates<H: Http>(
+/// Network phase of a poll: fetch and filter every feed. `feeds` is the
+/// caller's snapshot, so this can run with no store lock held.
+pub fn fetch_all<H: Http>(http: &H, feeds: &[Feed], now: u64) -> Vec<Result<FetchedFeed, String>> {
+    feeds
+        .iter()
+        .map(|feed| fetch_one(http, feed, now))
+        .collect()
+}
+
+/// Store phase of a poll: commit seen keys and the search cache for the
+/// results of `fetch_all`, and return fresh non-baseline links plus per-feed
+/// errors. Re-reads nothing from the network.
+pub fn commit_results(
     store: &Store,
-    http: &H,
-    now: u64,
-) -> Result<CandidateSet, StoreError> {
+    feeds: &[Feed],
+    results: Vec<Result<FetchedFeed, String>>,
+) -> CandidateSet {
     let mut links = Vec::new();
     let mut errors = Vec::new();
-    for feed in store.load_feeds()? {
-        match fetch_one(http, &feed, now) {
+    for (feed, result) in feeds.iter().zip(results) {
+        match result {
             Ok(fetched) => {
                 let keys: Vec<String> = fetched.fresh.iter().map(|item| item.key.clone()).collect();
                 match commit_feed(store, &feed.id, fetched.seen, &keys) {
@@ -432,7 +444,17 @@ pub fn fetch_candidates<H: Http>(
             Err(e) => errors.push((feed.id.clone(), e)),
         }
     }
-    Ok((links, errors))
+    (links, errors)
+}
+
+pub fn fetch_candidates<H: Http>(
+    store: &Store,
+    http: &H,
+    now: u64,
+) -> Result<CandidateSet, StoreError> {
+    let feeds = store.load_feeds()?;
+    let results = fetch_all(http, &feeds, now);
+    Ok(commit_results(store, &feeds, results))
 }
 
 pub fn poll_feeds<H: Http>(

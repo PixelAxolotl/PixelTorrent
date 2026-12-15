@@ -512,3 +512,54 @@ fn must_and_must_not_words() {
     assert!(!title_matches(&feed, "Show S01E01 1080p CAM"));
     assert!(!title_matches(&feed, "Show S01E01 720p"));
 }
+
+#[test]
+fn fetch_all_then_commit_results_matches_poll_feeds() {
+    use pixeltorrent::rss::{commit_results, fetch_all};
+    let dir_a = fresh_dir();
+    let dir_b = fresh_dir();
+    let store_a = Store::open(&dir_a).unwrap();
+    let store_b = Store::open(&dir_b).unwrap();
+    let url = "https://example.com/rss";
+    feed_with_baseline(&store_a, url, "show", OLD);
+    feed_with_baseline(&store_b, url, "show", OLD);
+    let http = FakeHttp {
+        pages: HashMap::from([(
+            url.to_owned(),
+            channel(&format!(
+                "{}{}",
+                item(
+                    "Show S01E01",
+                    "magnet:?xt=urn:btih:aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa"
+                ),
+                item(
+                    "Show S01E02",
+                    "magnet:?xt=urn:btih:bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb"
+                ),
+            )),
+        )]),
+        ..Default::default()
+    };
+    let mut added_a = Vec::new();
+    let report = poll_feeds(&store_a, &http, NOW, &mut ok_sink(&mut added_a)).unwrap();
+    // Split form: network phase without the store lock, then commit phase.
+    let feeds = store_b.load_feeds().unwrap();
+    let results = fetch_all(&http, &feeds, NOW);
+    let (links, errors) = commit_results(&store_b, &feeds, results);
+    assert!(report.errors.is_empty());
+    assert!(errors.is_empty());
+    assert_eq!(
+        links.iter().map(|l| l.link.clone()).collect::<Vec<_>>(),
+        added_a
+    );
+    assert_eq!(links.len(), report.added.len());
+    let snapshot = |store: &Store| {
+        store
+            .load_feeds()
+            .unwrap()
+            .into_iter()
+            .map(|f| (f.id, f.last_seen, f.seen))
+            .collect::<Vec<_>>()
+    };
+    assert_eq!(snapshot(&store_b), snapshot(&store_a));
+}

@@ -10,6 +10,9 @@ pub enum EngineError {
     UnknownId(String),
     Duplicate(String),
     BadResume(String),
+    /// Backend cannot start this job yet (for example a magnet without
+    /// metadata). Not an error: the job stays queued and is retried.
+    NotReady(String),
     Backend(String),
     Store(StoreError),
 }
@@ -20,6 +23,7 @@ impl fmt::Display for EngineError {
             EngineError::UnknownId(id) => write!(f, "unknown job: {id}"),
             EngineError::Duplicate(id) => write!(f, "job already exists: {id}"),
             EngineError::BadResume(id) => write!(f, "unreadable resume for job: {id}"),
+            EngineError::NotReady(id) => write!(f, "waiting for metadata: {id}"),
             EngineError::Backend(e) => write!(f, "backend error: {e}"),
             EngineError::Store(e) => write!(f, "store error: {e}"),
         }
@@ -124,8 +128,66 @@ pub struct TorrentStats {
     pub peers: u32,
 }
 
+/// Where and how a new torrent is added. Passed to the backend right before
+/// `add_torrent`/`restore_torrent` so options apply from the first byte:
+/// paused, file selection and priorities never start a full download first.
+#[derive(Debug, Clone, PartialEq, Eq, Default)]
+pub struct AddSpec {
+    /// Chosen save folder (may be empty: backend default).
+    pub output_dir: String,
+    /// Single per-torrent folder name inside `output_dir`.
+    pub folder: String,
+    /// Sorted file indices to download; `None` means all files.
+    pub only_files: Option<Vec<usize>>,
+    pub file_priorities: Option<Vec<usize>>,
+}
+
+/// Per-add options. Defaults are "start now, all files, default order".
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
+pub struct AddOptions {
+    pub paused: bool,
+    pub only_files: Option<HashSet<usize>>,
+    pub priorities: Option<Vec<usize>>,
+}
+
+/// Folder name for one torrent inside the save folder: the torrent name
+/// reduced to a single safe path component.
+pub fn data_folder_name(name: &str, infohash: &str) -> String {
+    let cleaned: String = name
+        .chars()
+        .map(|c| match c {
+            '/' | '\\' | ':' | '*' | '?' | '"' | '<' | '>' | '|' => '_',
+            c if c.is_control() => '_',
+            c => c,
+        })
+        .collect();
+    let mut cleaned = cleaned.trim().trim_end_matches(['.', ' ']).to_string();
+    if cleaned.chars().count() > 120 {
+        cleaned = cleaned.chars().take(120).collect();
+        cleaned = cleaned.trim_end_matches(['.', ' ']).to_string();
+    }
+    let stem = cleaned
+        .split('.')
+        .next()
+        .unwrap_or("")
+        .trim()
+        .to_ascii_uppercase();
+    let reserved = matches!(stem.as_str(), "CON" | "PRN" | "AUX" | "NUL")
+        || (stem.len() == 4
+            && (stem.starts_with("COM") || stem.starts_with("LPT"))
+            && stem.as_bytes()[3].is_ascii_digit());
+    if cleaned.is_empty() || cleaned == "." || cleaned == ".." || reserved {
+        cleaned = format!("_{}", infohash.chars().take(12).collect::<String>());
+    }
+    cleaned
+}
+
 pub trait Backend {
     type Handle: Clone;
+    /// Options collected for the next add/restore of this infohash.
+    fn configure_add(&mut self, _infohash: &str, _spec: &AddSpec) {}
+    /// Live speed caps in KiB/s; 0 means unlimited.
+    fn apply_caps(&self, _down_kbps: u32, _up_kbps: u32) {}
     fn add_torrent(&mut self, infohash: &str) -> Result<Self::Handle, EngineError>;
     fn restore_torrent(
         &mut self,
@@ -165,6 +227,8 @@ struct ResumeFile {
 struct JobEntry<H> {
     name: String,
     output_dir: String,
+    /// Per-torrent folder inside `output_dir` that holds this job's data.
+    folder: String,
     state: JobState,
     error: Option<String>,
     handle: Option<H>,
@@ -249,6 +313,24 @@ impl<B: Backend> Engine<B> {
                 self.backend.set_output_dir(id, dir);
             }
         }
+        let spec = {
+            let job = self
+                .jobs
+                .get(id)
+                .ok_or_else(|| EngineError::UnknownId(id.to_owned()))?;
+            let only_files = self.pending_only.get(id).map(|set| {
+                let mut v: Vec<usize> = set.iter().copied().collect();
+                v.sort_unstable();
+                v
+            });
+            AddSpec {
+                output_dir: job.output_dir.clone(),
+                folder: job.folder.clone(),
+                only_files,
+                file_priorities: self.pending_priorities.get(id).cloned(),
+            }
+        };
+        self.backend.configure_add(id, &spec);
         let handle = match &resume {
             Some(file) => match &file.backend {
                 Some(value) => {
@@ -278,25 +360,34 @@ impl<B: Backend> Engine<B> {
     }
 
     fn admit(&mut self) {
+        // Jobs whose metadata is not ready stay queued and are skipped for
+        // the rest of this pass so other queued jobs can still start.
+        let mut waiting: HashSet<String> = HashSet::new();
         while self.active_count() < self.caps.max_active as usize {
             let next = self
                 .order
                 .iter()
                 .find(|id| {
-                    self.jobs
-                        .get(*id)
-                        .is_some_and(|j| j.state == JobState::Queued)
+                    !waiting.contains(*id)
+                        && self
+                            .jobs
+                            .get(*id)
+                            .is_some_and(|j| j.state == JobState::Queued)
                 })
                 .cloned();
             match next {
-                Some(id) => {
-                    if let Err(e) = self.admit_one(&id, None) {
+                Some(id) => match self.admit_one(&id, None) {
+                    Ok(()) => {}
+                    Err(EngineError::NotReady(_)) => {
+                        waiting.insert(id);
+                    }
+                    Err(e) => {
                         if let Some(job) = self.jobs.get_mut(&id) {
                             job.state = JobState::Error;
                             job.error = Some(e.to_string());
                         }
                     }
-                }
+                },
                 None => break,
             }
         }
@@ -329,19 +420,45 @@ impl<B: Backend> Engine<B> {
         name: String,
         output_dir: String,
     ) -> Result<(), EngineError> {
+        self.add_with_options(infohash, name, output_dir, AddOptions::default())
+    }
+
+    /// Add a job with its start options. Paused adds stay `Paused` without
+    /// touching the backend; file selection and priorities reach the backend
+    /// through `AddSpec` on admission, so deselected files are never fetched.
+    pub fn add_with_options(
+        &mut self,
+        infohash: String,
+        name: String,
+        output_dir: String,
+        opts: AddOptions,
+    ) -> Result<(), EngineError> {
         if self.jobs.contains_key(&infohash) {
             return Err(EngineError::Duplicate(infohash));
         }
         if !output_dir.is_empty() {
             self.backend.set_output_dir(&infohash, output_dir.clone());
         }
+        if let Some(only) = opts.only_files {
+            self.pending_only.insert(infohash.clone(), only);
+        }
+        if let Some(order) = opts.priorities {
+            self.pending_priorities.insert(infohash.clone(), order);
+        }
+        let folder = data_folder_name(&name, &infohash);
+        let state = if opts.paused {
+            JobState::Paused
+        } else {
+            JobState::Queued
+        };
         self.order.push(infohash.clone());
         self.jobs.insert(
             infohash,
             JobEntry {
                 name,
                 output_dir,
-                state: JobState::Queued,
+                folder,
+                state,
                 error: None,
                 handle: None,
                 stats: TorrentStats::default(),
@@ -349,8 +466,25 @@ impl<B: Backend> Engine<B> {
                 last_uploaded: 0,
             },
         );
-        self.admit();
+        if !opts.paused {
+            self.admit();
+        }
         Ok(())
+    }
+
+    /// Queued jobs that have no backend handle yet, with their source bytes.
+    /// Lets the UI fetch magnet metadata off the lock so admission does not wait.
+    pub fn queued_sources(&self) -> Vec<(String, Vec<u8>)> {
+        self.order
+            .iter()
+            .filter_map(|id| {
+                let job = self.jobs.get(id)?;
+                if job.state != JobState::Queued || job.handle.is_some() {
+                    return None;
+                }
+                Some((id.clone(), self.backend.source_data(id)?))
+            })
+            .collect()
     }
 
     fn save_job_resume(&self, id: &str, job: &JobEntry<B::Handle>) -> Result<(), EngineError> {
@@ -408,13 +542,27 @@ impl<B: Backend> Engine<B> {
         if self
             .jobs
             .get(id)
-            .is_some_and(|j| j.state == JobState::Paused)
+            .is_some_and(|j| matches!(j.state, JobState::Paused | JobState::Error))
         {
             // Keep queue position: state flips in place, no push-to-end.
-            self.jobs.get_mut(id).expect("checked above").state = JobState::Queued;
+            // Error jobs retry the same way: clear the error and re-admit.
+            let job = self.jobs.get_mut(id).expect("checked above");
+            job.state = JobState::Queued;
+            job.error = None;
             self.admit();
         }
         Ok(())
+    }
+
+    /// Put a queued job without a backend handle into `Error` with a message.
+    /// The user can retry it with `resume`, and admission is not affected.
+    pub fn mark_error(&mut self, id: &str, message: String) {
+        if let Some(job) = self.jobs.get_mut(id) {
+            if job.state == JobState::Queued && job.handle.is_none() {
+                job.state = JobState::Error;
+                job.error = Some(message);
+            }
+        }
     }
 
     fn move_job(&mut self, id: &str, delta: i32) -> Result<(), EngineError> {
@@ -615,7 +763,7 @@ impl<B: Backend> Engine<B> {
             .jobs
             .get(id)
             .ok_or_else(|| EngineError::UnknownId(id.to_owned()))?;
-        let name = job.name.clone();
+        let folder = job.folder.clone();
         let data_base: Option<String> = if delete_data {
             let base = if job.output_dir.is_empty() {
                 let settings = self.store.load_settings()?;
@@ -645,7 +793,7 @@ impl<B: Backend> Engine<B> {
             problem = Some(e.into());
         }
         if let Some(base) = data_base.as_deref() {
-            if let Err(e) = Self::safe_remove_dir(base, &name) {
+            if let Err(e) = Self::safe_remove_dir(base, &folder) {
                 if problem.is_none() {
                     problem = Some(e);
                 }
@@ -660,14 +808,24 @@ impl<B: Backend> Engine<B> {
         Ok(())
     }
 
-    fn safe_remove_dir(save_path: &str, name: &str) -> Result<(), EngineError> {
-        let target = std::path::Path::new(save_path).join(name);
+    fn safe_remove_dir(save_path: &str, folder: &str) -> Result<(), EngineError> {
+        // Only a single normal path component can be removed: never the save
+        // folder itself, never a parent or a nested path.
+        let mut comps = std::path::Path::new(folder).components();
+        if !matches!(
+            (comps.next(), comps.next()),
+            (Some(std::path::Component::Normal(_)), None)
+        ) {
+            return Ok(());
+        }
+        let target = std::path::Path::new(save_path).join(folder);
         if !target.exists() {
             return Ok(());
         }
         let base = std::fs::canonicalize(save_path).map_err(StoreError::Io)?;
         let canon = std::fs::canonicalize(&target).map_err(StoreError::Io)?;
-        if canon != base && canon.starts_with(&base) {
+        // Only a directory is removed: a plain file at that name is not ours.
+        if canon != base && canon.starts_with(&base) && canon.is_dir() {
             std::fs::remove_dir_all(&canon).map_err(StoreError::Io)?;
         }
         Ok(())
@@ -675,40 +833,77 @@ impl<B: Backend> Engine<B> {
 
     pub fn save_all(&mut self) -> Result<(), EngineError> {
         let ids: Vec<String> = self.order.clone();
+        let mut first_err: Option<EngineError> = None;
         for id in ids {
-            let job = self.jobs.get(&id).expect("collected above");
-            self.save_job_resume(&id, job)?;
+            let Some(job) = self.jobs.get(&id) else {
+                continue;
+            };
+            if let Err(e) = self.save_job_resume(&id, job) {
+                if first_err.is_none() {
+                    first_err = Some(e);
+                }
+            }
         }
-        self.store.save_queue(&self.order)?;
-        Ok(())
+        // The queue is saved even when one resume failed, so a single bad
+        // job cannot wipe the order of all the others.
+        if let Err(e) = self.store.save_queue(&self.order) {
+            if first_err.is_none() {
+                first_err = Some(e.into());
+            }
+        }
+        match first_err {
+            Some(e) => Err(e),
+            None => Ok(()),
+        }
     }
 
-    pub fn load_resumes(&mut self) -> Result<(), EngineError> {
+    /// Load saved resumes. A resume that cannot be read is shown as an
+    /// `Error` job (and reported in the returned warnings) instead of hiding
+    /// every other job. Returns one warning per unreadable resume.
+    pub fn load_resumes(&mut self) -> Result<Vec<String>, EngineError> {
         let mut pending = Vec::new();
+        let mut broken: Vec<(String, String)> = Vec::new();
+        let mut warnings = Vec::new();
         for id in self.store.list_resumes()? {
             if self.jobs.contains_key(&id) {
                 continue;
             }
-            let bytes = self.store.load_resume(&id)?;
-            let file: ResumeFile =
-                serde_json::from_slice(&bytes).map_err(|_| EngineError::BadResume(id.clone()))?;
-            pending.push((id, file));
+            let bytes = match self.store.load_resume(&id) {
+                Ok(bytes) => bytes,
+                Err(e) => {
+                    let msg = format!("unreadable resume: {e}");
+                    warnings.push(format!("{id}: {msg}"));
+                    broken.push((id, msg));
+                    continue;
+                }
+            };
+            match serde_json::from_slice::<ResumeFile>(&bytes) {
+                Ok(file) => pending.push((id, file)),
+                Err(e) => {
+                    let msg = format!("unreadable resume: {e}");
+                    warnings.push(format!("{id}: {msg}"));
+                    broken.push((id, msg));
+                }
+            }
         }
         // Saved queue order first; resumes the queue doesn't know append.
         let saved = self.store.load_queue().unwrap_or_default();
-        pending.sort_by_key(|(id, _)| {
+        let position = |id: &str| {
             saved
                 .iter()
                 .position(|known| known == id)
                 .unwrap_or(usize::MAX)
-        });
+        };
+        pending.sort_by_key(|(id, _)| position(id));
         for (id, file) in pending {
             self.order.push(id.clone());
+            let folder = data_folder_name(&file.name, &id);
             self.jobs.insert(
                 id.clone(),
                 JobEntry {
                     name: file.name.clone(),
                     output_dir: file.output_dir.clone().unwrap_or_default(),
+                    folder,
                     state: JobState::Queued,
                     error: None,
                     handle: None,
@@ -718,16 +913,43 @@ impl<B: Backend> Engine<B> {
                 },
             );
             if self.active_count() < self.caps.max_active as usize {
-                if let Err(e) = self.admit_one(&id, Some(file)) {
-                    if let Some(job) = self.jobs.get_mut(&id) {
-                        job.state = JobState::Error;
-                        job.error = Some(e.to_string());
+                match self.admit_one(&id, Some(file)) {
+                    Ok(()) => {}
+                    Err(EngineError::NotReady(_)) => {}
+                    Err(e) => {
+                        if let Some(job) = self.jobs.get_mut(&id) {
+                            job.state = JobState::Error;
+                            job.error = Some(e.to_string());
+                        }
                     }
                 }
             }
         }
+        broken.sort_by_key(|(id, _)| position(id));
+        for (id, error) in broken {
+            if self.jobs.contains_key(&id) {
+                continue;
+            }
+            self.order.push(id.clone());
+            let folder = data_folder_name(&id, &id);
+            let name = id.clone();
+            self.jobs.insert(
+                id,
+                JobEntry {
+                    name,
+                    output_dir: String::new(),
+                    folder,
+                    state: JobState::Error,
+                    error: Some(error),
+                    handle: None,
+                    stats: TorrentStats::default(),
+                    uploaded_total: 0,
+                    last_uploaded: 0,
+                },
+            );
+        }
         self.rebalance();
-        Ok(())
+        Ok(warnings)
     }
 
     pub fn tick(&mut self) {

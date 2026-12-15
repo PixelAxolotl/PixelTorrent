@@ -1,7 +1,8 @@
-use crate::engine::{Backend, EngineError, TorrentStats as EngineStats};
+use crate::engine::{AddSpec, Backend, EngineError, TorrentStats as EngineStats};
 use std::collections::{HashMap, HashSet};
 use std::path::PathBuf;
-use std::sync::{Mutex, MutexGuard};
+use std::sync::{Arc, Mutex, MutexGuard};
+use std::time::Duration;
 
 #[derive(Debug, Clone, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
 pub enum Source {
@@ -42,13 +43,22 @@ fn guard<'a, T>(m: &'a Mutex<T>) -> MutexGuard<'a, T> {
     m.lock().unwrap_or_else(|e| e.into_inner())
 }
 
+/// Cheap to clone: every field is shared. Clones are used to resolve magnet
+/// metadata on background threads without holding the engine lock.
+#[derive(Clone)]
 pub struct PeerSession {
-    rt: tokio::runtime::Runtime,
-    session: std::sync::Arc<librqbit::Session>,
-    sources: Mutex<HashMap<String, Source>>,
-    limits: Mutex<HashMap<String, u32>>,
-    pending_dirs: Mutex<HashMap<String, String>>,
-    trackers: Mutex<Vec<String>>,
+    rt: Arc<tokio::runtime::Runtime>,
+    session: Arc<librqbit::Session>,
+    sources: Arc<Mutex<HashMap<String, Source>>>,
+    limits: Arc<Mutex<HashMap<String, u32>>>,
+    pending_dirs: Arc<Mutex<HashMap<String, String>>>,
+    pending_specs: Arc<Mutex<HashMap<String, AddSpec>>>,
+    /// Torrent bytes learned from a list-only resolve, keyed by infohash.
+    /// Lets a magnet add start from metadata instead of waiting on the DHT
+    /// while the engine lock is held.
+    resolved: Arc<Mutex<HashMap<String, Vec<u8>>>>,
+    trackers: Arc<Mutex<Vec<String>>>,
+    default_output: Arc<PathBuf>,
 }
 
 impl PeerSession {
@@ -58,9 +68,9 @@ impl PeerSession {
             .build()
             .map_err(|e| e.to_string())?;
         let session = rt
-            .block_on(librqbit::Session::new(default_output_folder))
+            .block_on(librqbit::Session::new(default_output_folder.clone()))
             .map_err(|e| e.to_string())?;
-        Ok(Self::wrap(rt, session))
+        Ok(Self::wrap(rt, session, default_output_folder))
     }
 
     /// Session without DHT, listeners, or trackers: never fights a running
@@ -78,21 +88,28 @@ impl PeerSession {
         };
         let session = rt
             .block_on(librqbit::Session::new_with_opts(
-                default_output_folder,
+                default_output_folder.clone(),
                 opts,
             ))
             .map_err(|e| e.to_string())?;
-        Ok(Self::wrap(rt, session))
+        Ok(Self::wrap(rt, session, default_output_folder))
     }
 
-    fn wrap(rt: tokio::runtime::Runtime, session: std::sync::Arc<librqbit::Session>) -> Self {
+    fn wrap(
+        rt: tokio::runtime::Runtime,
+        session: Arc<librqbit::Session>,
+        default_output: PathBuf,
+    ) -> Self {
         Self {
-            rt,
+            rt: Arc::new(rt),
             session,
-            sources: Mutex::new(HashMap::new()),
-            limits: Mutex::new(HashMap::new()),
-            pending_dirs: Mutex::new(HashMap::new()),
-            trackers: Mutex::new(Vec::new()),
+            sources: Arc::new(Mutex::new(HashMap::new())),
+            limits: Arc::new(Mutex::new(HashMap::new())),
+            pending_dirs: Arc::new(Mutex::new(HashMap::new())),
+            pending_specs: Arc::new(Mutex::new(HashMap::new())),
+            resolved: Arc::new(Mutex::new(HashMap::new())),
+            trackers: Arc::new(Mutex::new(Vec::new())),
+            default_output: Arc::new(default_output),
         }
     }
 
@@ -101,18 +118,6 @@ impl PeerSession {
     /// torrents keep the list they started with.
     pub fn set_trackers(&self, list: Vec<String>) {
         *guard(&self.trackers) = list;
-    }
-
-    /// Global speed caps in KiB/s; 0 means unlimited. Applies immediately
-    /// to in-flight torrents, not just new adds.
-    pub fn apply_caps(&self, down_kbps: u32, up_kbps: u32) {
-        use std::num::NonZeroU32;
-        self.session
-            .ratelimits
-            .set_download_bps(NonZeroU32::new(down_kbps.saturating_mul(1000)));
-        self.session
-            .ratelimits
-            .set_upload_bps(NonZeroU32::new(up_kbps.saturating_mul(1000)));
     }
 
     pub fn remember_source(&self, infohash: &str, source: Source) {
@@ -134,18 +139,55 @@ impl PeerSession {
         &self,
         infohash: &str,
         source: &Source,
-    ) -> Result<Option<std::sync::Arc<librqbit::ManagedTorrent>>, EngineError> {
+        overwrite: bool,
+    ) -> Result<Option<Arc<librqbit::ManagedTorrent>>, EngineError> {
         let backend_err = |e| EngineError::Backend(format!("add {infohash}: {e:#}"));
         let limit = guard(&self.limits)
             .get(infohash)
             .copied()
             .map(|l| l as usize);
-        let output_folder = guard(&self.pending_dirs).remove(infohash);
         let trackers = guard(&self.trackers).clone();
+        let spec = guard(&self.pending_specs).remove(infohash);
+        let (output_folder, only_files, file_priorities) = match spec {
+            Some(spec) => {
+                let base = if spec.output_dir.trim().is_empty() {
+                    self.default_output.as_path().to_path_buf()
+                } else {
+                    PathBuf::from(spec.output_dir)
+                };
+                let folder = if spec.folder.is_empty() {
+                    infohash.to_owned()
+                } else {
+                    spec.folder
+                };
+                (
+                    Some(base.join(folder).to_string_lossy().into_owned()),
+                    spec.only_files,
+                    spec.file_priorities,
+                )
+            }
+            None => (guard(&self.pending_dirs).remove(infohash), None, None),
+        };
+        // A magnet is only added once its metadata is known: librqbit's
+        // add_torrent waits for metadata without a timeout, and that wait
+        // must never happen while the engine lock is held.
+        let add = match source {
+            Source::Magnet { .. } => {
+                let Some(bytes) = guard(&self.resolved).get(infohash).cloned() else {
+                    return Err(EngineError::NotReady(infohash.to_owned()));
+                };
+                librqbit::AddTorrent::from_bytes(bytes::Bytes::from(bytes))
+            }
+            Source::TorrentBytes { bytes } => {
+                librqbit::AddTorrent::from_bytes(bytes::Bytes::from(bytes.clone()))
+            }
+        };
         let opts = librqbit::AddTorrentOptions {
             peer_limit: limit,
-            overwrite: true,
+            overwrite,
             output_folder,
+            only_files,
+            file_priorities,
             trackers: if trackers.is_empty() {
                 None
             } else {
@@ -153,15 +195,20 @@ impl PeerSession {
             },
             ..Default::default()
         };
-        let add = match source {
-            Source::Magnet { link } => librqbit::AddTorrent::from_url(link.clone()),
-            Source::TorrentBytes { bytes } => {
-                librqbit::AddTorrent::from_bytes(bytes::Bytes::from(bytes.clone()))
-            }
+        // The timeout future is built inside `block` so it runs on the runtime.
+        let fut = async {
+            tokio::time::timeout(
+                Duration::from_secs(60),
+                self.session.add_torrent(add, Some(opts)),
+            )
+            .await
         };
-        let resp = self
-            .block(self.session.add_torrent(add, Some(opts)))
-            .map_err(backend_err)?;
+        let resp = match self.block(fut) {
+            Err(_) => {
+                return Err(EngineError::Backend(format!("add {infohash}: timed out")));
+            }
+            Ok(res) => res.map_err(backend_err)?,
+        };
         match resp.into_handle() {
             Some(handle) => Ok(Some(handle)),
             None => Err(EngineError::Backend(format!(
@@ -172,7 +219,23 @@ impl PeerSession {
 }
 
 impl Backend for PeerSession {
-    type Handle = Option<std::sync::Arc<librqbit::ManagedTorrent>>;
+    type Handle = Option<Arc<librqbit::ManagedTorrent>>;
+
+    fn configure_add(&mut self, infohash: &str, spec: &AddSpec) {
+        guard(&self.pending_specs).insert(infohash.to_owned(), spec.clone());
+    }
+
+    /// Global speed caps in KiB/s; 0 means unlimited. Applies immediately
+    /// to in-flight torrents, not just new adds.
+    fn apply_caps(&self, down_kbps: u32, up_kbps: u32) {
+        use std::num::NonZeroU32;
+        self.session
+            .ratelimits
+            .set_download_bps(NonZeroU32::new(down_kbps.saturating_mul(1000)));
+        self.session
+            .ratelimits
+            .set_upload_bps(NonZeroU32::new(up_kbps.saturating_mul(1000)));
+    }
 
     fn add_torrent(&mut self, infohash: &str) -> Result<Self::Handle, EngineError> {
         let Some(source) = guard(&self.sources).get(infohash).cloned() else {
@@ -180,7 +243,8 @@ impl Backend for PeerSession {
                 "no remembered source for {infohash}"
             )));
         };
-        self.add_with_source(infohash, &source)
+        // New adds never overwrite files that already exist on disk.
+        self.add_with_source(infohash, &source, false)
     }
 
     fn restore_torrent(
@@ -191,7 +255,8 @@ impl Backend for PeerSession {
         match decode_source(resume) {
             Ok(source) => {
                 guard(&self.sources).insert(infohash.to_owned(), source.clone());
-                self.add_with_source(infohash, &source)
+                // Restored jobs continue their own partial files.
+                self.add_with_source(infohash, &source, true)
             }
             Err(_) => Err(EngineError::BadResume(infohash.to_owned())),
         }
@@ -294,6 +359,16 @@ impl Backend for PeerSession {
 
     fn set_only_files(&mut self, handle: &Self::Handle, only: &HashSet<usize>) {
         if let Some(handle) = handle.as_ref() {
+            let mut want: Vec<usize> = only.iter().copied().collect();
+            want.sort_unstable();
+            // Already applied at add time: nothing left to change.
+            let current = handle.only_files().map(|mut cur| {
+                cur.sort_unstable();
+                cur
+            });
+            if current.as_deref() == Some(want.as_slice()) {
+                return;
+            }
             if let Err(e) = self.block(self.session.update_only_files(handle, only)) {
                 eprintln!("pixeltorrent: update_only_files failed: {e:#}");
             }
@@ -342,6 +417,10 @@ impl Backend for PeerSession {
 
     fn set_file_priorities(&mut self, handle: &Self::Handle, order: &[usize]) {
         if let Some(handle) = handle.as_ref() {
+            // Already applied at add time: nothing left to change.
+            if handle.file_priorities().as_deref() == Some(order) {
+                return;
+            }
             if let Err(e) = self.block(self.session.update_file_priorities(handle, order)) {
                 eprintln!("pixeltorrent: update_file_priorities failed: {e:#}");
             }
@@ -354,20 +433,34 @@ impl Backend for PeerSession {
             ..Default::default()
         };
         let add = librqbit::AddTorrent::from_url(link.to_owned());
-        let resp = self
-            .block(self.session.add_torrent(add, Some(opts)))
-            .map_err(|e| EngineError::Backend(format!("resolve magnet: {e:#}")))?;
+        let fut = async {
+            tokio::time::timeout(
+                Duration::from_secs(20),
+                self.session.add_torrent(add, Some(opts)),
+            )
+            .await
+        };
+        let resp = match self.block(fut) {
+            Err(_) => {
+                return Err(EngineError::Backend("resolve magnet: timed out".to_owned()));
+            }
+            Ok(res) => res.map_err(|e| EngineError::Backend(format!("resolve magnet: {e:#}")))?,
+        };
         match resp {
-            librqbit::AddTorrentResponse::ListOnly(list) => Ok(list
-                .info
-                .iter_file_details()
-                .enumerate()
-                .map(|(index, fd)| ListedFile {
-                    index,
-                    path: fd.filename.to_pathbuf().to_string_lossy().into_owned(),
-                    len: fd.len,
-                })
-                .collect()),
+            librqbit::AddTorrentResponse::ListOnly(list) => {
+                guard(&self.resolved)
+                    .insert(list.info_hash.as_string(), list.torrent_bytes.to_vec());
+                Ok(list
+                    .info
+                    .iter_file_details()
+                    .enumerate()
+                    .map(|(index, fd)| ListedFile {
+                        index,
+                        path: fd.filename.to_pathbuf().to_string_lossy().into_owned(),
+                        len: fd.len,
+                    })
+                    .collect())
+            }
             _ => Err(EngineError::Backend(
                 "expected list-only response".to_owned(),
             )),
