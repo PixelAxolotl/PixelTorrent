@@ -9,6 +9,8 @@ use pixeltorrent::engine::{AddOptions, Backend, Engine, EngineCaps, Job, JobStat
 use pixeltorrent::peersession::{ListedFile, PeerSession, Source};
 use pixeltorrent::release;
 use pixeltorrent::rss::{self, NewLink, RealHttp};
+use pixeltorrent::series::{record_episode, JobAction};
+use pixeltorrent::series_poll;
 use pixeltorrent::store::{CachedEntry, Feed, Store, UiPrefs};
 use pixeltorrent::trackers;
 use slint::{ComponentHandle, ModelRc, VecModel};
@@ -1447,10 +1449,10 @@ fn apply_magnet(
     engine: &mut Engine<PeerSession>,
     link: &str,
     save_dir: &str,
-) -> Result<(), String> {
-    remember_magnet(engine, link)?;
+) -> Result<String, String> {
+    let id = remember_magnet(engine, link)?;
     commands::add_magnet(engine, link, save_dir)
-        .map(|_| ())
+        .map(|_| id)
         .map_err(|e| e.message)
 }
 
@@ -1458,7 +1460,7 @@ fn apply_torrent_bytes(
     engine: &mut Engine<PeerSession>,
     bytes: &[u8],
     save_dir: &str,
-) -> Result<(), String> {
+) -> Result<String, String> {
     let id = librqbit::torrent_from_bytes(bytes)
         .map(|m| m.info_hash.as_string())
         .map_err(|e| e.to_string())?;
@@ -1469,7 +1471,7 @@ fn apply_torrent_bytes(
         },
     );
     commands::commit_torrent_bytes(engine, bytes, save_dir, None)
-        .map(|_| ())
+        .map(|_| id)
         .map_err(|e| e.message)
 }
 
@@ -2380,13 +2382,17 @@ fn main() {
                     }
                 }
                 if poll_now || tick.is_multiple_of(poll_secs) {
+                    let now = rss::now_unix();
                     let feeds: Vec<Feed> = lock_store(&shared).load_feeds().unwrap_or_default();
                     // Network phase with no lock held.
-                    let results = rss::fetch_all(&*shared.http, &feeds, rss::now_unix());
-                    // Store phase: seen keys and search cache.
-                    let (pending, fetch_errors) = {
+                    let results = rss::fetch_all(&*shared.http, &feeds, now);
+                    // Store phase: seen keys and search cache, plus a series
+                    // snapshot for this tick.
+                    let (pending, fetch_errors, series_list) = {
                         let store = lock_store(&shared);
-                        rss::commit_results(&store, &feeds, results)
+                        let (pending, fetch_errors) = rss::commit_results(&store, &feeds, results);
+                        let series_list = store.load_series().unwrap_or_default();
+                        (pending, fetch_errors, series_list)
                     };
                     for (feed_id, e) in fetch_errors {
                         problems.push(format!("feed {feed_id}: {e}"));
@@ -2406,7 +2412,24 @@ fn main() {
                             }
                         }
                     }
-                    if !ready.is_empty() {
+                    // Prefetch torrent bytes for expired holds (snapshot for
+                    // fetch only; revalidated against the working copy below).
+                    let mut hold_bytes: HashMap<String, Vec<u8>> = HashMap::new();
+                    let mut hold_links: Vec<String> = Vec::new();
+                    for hp in series_poll::expired_hold_plans(&series_list, now) {
+                        if !hp.link.starts_with("magnet:") && !hold_bytes.contains_key(&hp.link) {
+                            hold_links.push(hp.link.clone());
+                        }
+                    }
+                    for link in &hold_links {
+                        match shared.http.fetch_bytes(link) {
+                            Ok(bytes) => {
+                                hold_bytes.insert(link.clone(), bytes);
+                            }
+                            Err(e) => problems.push(format!("series hold: {e}")),
+                        }
+                    }
+                    if !ready.is_empty() || !hold_links.is_empty() {
                         let mut engine = lock_engine(&shared);
                         let store = lock_store(&shared);
                         let settings = store.load_settings().unwrap_or_default();
@@ -2417,19 +2440,150 @@ fn main() {
                                 .map(|f| f.rule_dir.clone())
                                 .filter(|d| !d.trim().is_empty())
                         };
+                        let mut working = series_list;
+                        let mut dirty: HashSet<usize> = HashSet::new();
                         for (item, bytes) in &ready {
-                            // Rule dir (RSS intake only) wins over last-used/global.
+                            let Some(plan) =
+                                series_poll::plan_for_item(&working, &feeds, item, now)
+                            else {
+                                // No owning series: legacy feed-filter path.
+                                // Rule dir (RSS intake only) wins over last-used/global.
+                                let dir = commands::resolve_save_dir(
+                                    &settings,
+                                    rule_of(&item.feed_id).as_deref(),
+                                );
+                                let out = match bytes {
+                                    None => apply_magnet(&mut engine, &item.link, &dir),
+                                    Some(b) => apply_torrent_bytes(&mut engine, b, &dir),
+                                };
+                                if let Err(e) = out {
+                                    problems.push(format!("feed {}: {}", item.feed_id, e));
+                                    failed.push((item.feed_id.clone(), item.key.clone()));
+                                }
+                                continue;
+                            };
+                            let idx = plan.series_index;
+                            match plan.decision.action {
+                                // Owned but waiting: record provisionally, no
+                                // download. The feed key stays staged.
+                                JobAction::Hold => {
+                                    record_episode(
+                                        &mut working[idx],
+                                        &plan.decision,
+                                        "",
+                                        &item.title,
+                                        &item.link,
+                                        now,
+                                    );
+                                    dirty.insert(idx);
+                                }
+                                // Owned and rejected: stay staged, no download.
+                                JobAction::Ignore => {}
+                                JobAction::Add | JobAction::Upgrade => {
+                                    // Series folder wins over the feed rule
+                                    // dir; empty falls back as usual.
+                                    let folder = if plan.folder.trim().is_empty() {
+                                        rule_of(&item.feed_id)
+                                    } else {
+                                        Some(plan.folder.clone())
+                                    };
+                                    let dir =
+                                        commands::resolve_save_dir(&settings, folder.as_deref());
+                                    let out = match bytes {
+                                        None => apply_magnet(&mut engine, &item.link, &dir),
+                                        Some(b) => apply_torrent_bytes(&mut engine, b, &dir),
+                                    };
+                                    match out {
+                                        Ok(id) => {
+                                            record_episode(
+                                                &mut working[idx],
+                                                &plan.decision,
+                                                &id,
+                                                &item.title,
+                                                &item.link,
+                                                now,
+                                            );
+                                            dirty.insert(idx);
+                                        }
+                                        Err(e) => {
+                                            problems.push(format!(
+                                                "series {}: {}",
+                                                plan.series_title, e
+                                            ));
+                                            failed.push((item.feed_id.clone(), item.key.clone()));
+                                        }
+                                    }
+                                }
+                            }
+                        }
+                        // Expired holds download even with no fresh feed item.
+                        // Recomputed against the working copy so items handled
+                        // above win over the stored held link.
+                        for hp in series_poll::expired_hold_plans(&working, now) {
+                            if hp.link.starts_with("magnet:") {
+                                match apply_magnet(
+                                    &mut engine,
+                                    &hp.link,
+                                    &commands::resolve_save_dir(
+                                        &settings,
+                                        if hp.folder.trim().is_empty() {
+                                            None
+                                        } else {
+                                            Some(hp.folder.as_str())
+                                        },
+                                    ),
+                                ) {
+                                    Ok(id) => {
+                                        series_poll::complete_hold_download(
+                                            &mut working[hp.series_index],
+                                            &hp.decision,
+                                            &id,
+                                            &hp.title,
+                                            &hp.link,
+                                            now,
+                                        );
+                                        dirty.insert(hp.series_index);
+                                    }
+                                    Err(e) => {
+                                        problems.push(format!("series {}: {e}", hp.series_title))
+                                    }
+                                }
+                                continue;
+                            }
+                            let Some(bytes) = hold_bytes.get(&hp.link) else {
+                                // Fetch already failed (or the hold is new this
+                                // tick): the state is untouched, retry next tick.
+                                continue;
+                            };
+                            // Series folder wins; empty falls back to global.
                             let dir = commands::resolve_save_dir(
                                 &settings,
-                                rule_of(&item.feed_id).as_deref(),
+                                if hp.folder.trim().is_empty() {
+                                    None
+                                } else {
+                                    Some(hp.folder.as_str())
+                                },
                             );
-                            let out = match bytes {
-                                None => apply_magnet(&mut engine, &item.link, &dir),
-                                Some(b) => apply_torrent_bytes(&mut engine, b, &dir),
-                            };
-                            if let Err(e) = out {
-                                problems.push(format!("feed {}: {}", item.feed_id, e));
-                                failed.push((item.feed_id.clone(), item.key.clone()));
+                            match apply_torrent_bytes(&mut engine, bytes, &dir) {
+                                Ok(id) => {
+                                    series_poll::complete_hold_download(
+                                        &mut working[hp.series_index],
+                                        &hp.decision,
+                                        &id,
+                                        &hp.title,
+                                        &hp.link,
+                                        now,
+                                    );
+                                    dirty.insert(hp.series_index);
+                                }
+                                Err(e) => {
+                                    problems.push(format!("series {}: {e}", hp.series_title));
+                                }
+                            }
+                        }
+                        for idx in &dirty {
+                            if let Err(e) = store.upsert_series(&working[*idx]) {
+                                problems.push(format!("series: save: {e}"));
                             }
                         }
                     }

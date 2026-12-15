@@ -1,0 +1,367 @@
+use pixeltorrent::rss::NewLink;
+use pixeltorrent::series::{evaluate_candidate, record_episode, JobAction, Series};
+use pixeltorrent::series_poll::{
+    complete_hold_download, expired_hold_plans, owning_series, plan_for_item,
+};
+use pixeltorrent::store::Feed;
+
+fn series_with(title: &str) -> Series {
+    Series::new("s1", title)
+}
+
+fn feed(url: &str) -> Feed {
+    Feed::new(url, "")
+}
+
+fn item(feed_id: &str, title: &str, link: &str) -> NewLink {
+    NewLink {
+        feed_id: feed_id.to_owned(),
+        link: link.to_owned(),
+        title: title.to_owned(),
+        key: link.to_owned(),
+        time: 1000,
+    }
+}
+
+#[test]
+fn new_episode_plans_add() {
+    let s = series_with("Show");
+    let f = feed("https://example.com/rss");
+    let it = item(&f.id, "Show S01E01 1080p", "magnet:a");
+    let plan = plan_for_item(
+        std::slice::from_ref(&s),
+        std::slice::from_ref(&f),
+        &it,
+        1000,
+    )
+    .expect("owned");
+    assert_eq!(plan.decision.action, JobAction::Add);
+    assert_eq!(plan.decision.reason, "new-episode");
+    assert_eq!(plan.decision.keys, vec!["S01E01".to_owned()]);
+}
+
+#[test]
+fn duplicate_plans_ignore_but_stays_owned() {
+    let mut s = series_with("Show");
+    let d = evaluate_candidate(&s, "Show S01E01 1080p", 1000);
+    record_episode(&mut s, &d, "job1", "Show S01E01 1080p", "magnet:a", 1000);
+    let f = feed("https://example.com/rss");
+    let it = item(&f.id, "Show S01E01 1080p", "magnet:a");
+    // Still owned (no legacy double download) but ignored; the feed key
+    // stays staged because the worker only unstages on intake failure.
+    let plan = plan_for_item(
+        std::slice::from_ref(&s),
+        std::slice::from_ref(&f),
+        &it,
+        2000,
+    )
+    .expect("owned");
+    assert_eq!(plan.decision.action, JobAction::Ignore);
+    assert_eq!(plan.decision.reason, "duplicate");
+}
+
+#[test]
+fn preferred_upgrade_inside_window_then_cap() {
+    let mut s = series_with("Show");
+    s.profile.wait_hours = 24;
+    s.profile.preferred_groups = vec!["Good".to_owned()];
+    let f = feed("https://example.com/rss");
+    let hold = item(&f.id, "[Okay] Show - 01 [1080p]", "magnet:a");
+    let plan = plan_for_item(
+        std::slice::from_ref(&s),
+        std::slice::from_ref(&f),
+        &hold,
+        1000,
+    )
+    .expect("owned");
+    assert_eq!(plan.decision.action, JobAction::Hold);
+    record_episode(&mut s, &plan.decision, "", &hold.title, &hold.link, 1000);
+    // Preferred group replaces the hold as Add, upgrade unspent.
+    let pref = item(&f.id, "[Good] Show - 01 [1080p]", "magnet:b");
+    let plan = plan_for_item(
+        std::slice::from_ref(&s),
+        std::slice::from_ref(&f),
+        &pref,
+        2000,
+    )
+    .expect("owned");
+    assert_eq!(plan.decision.action, JobAction::Add);
+    record_episode(
+        &mut s,
+        &plan.decision,
+        "job2",
+        &pref.title,
+        &pref.link,
+        2000,
+    );
+    assert!(!s.episodes["E01"].upgraded);
+    // Genuinely better release upgrades.
+    let best = item(&f.id, "[Best] Show - 01 [2160p]", "magnet:c");
+    let plan = plan_for_item(
+        std::slice::from_ref(&s),
+        std::slice::from_ref(&f),
+        &best,
+        3000,
+    )
+    .expect("owned");
+    assert_eq!(plan.decision.action, JobAction::Upgrade);
+    record_episode(
+        &mut s,
+        &plan.decision,
+        "job3",
+        &best.title,
+        &best.link,
+        3000,
+    );
+    // The single upgrade is now spent.
+    let late = item(&f.id, "[Late] Show - 01 [2160p]", "magnet:d");
+    let plan = plan_for_item(
+        std::slice::from_ref(&s),
+        std::slice::from_ref(&f),
+        &late,
+        4000,
+    )
+    .expect("owned");
+    assert_eq!(plan.decision.action, JobAction::Ignore);
+    assert_eq!(plan.decision.reason, "already-upgraded");
+}
+
+#[test]
+fn hold_expiry_promotes_held_episode() {
+    let mut s = series_with("Show");
+    s.profile.wait_hours = 1;
+    s.profile.preferred_groups = vec!["Good".to_owned()];
+    let f = feed("https://example.com/rss");
+    let hold = item(&f.id, "[Okay] Show - 01 [1080p]", "magnet:a");
+    let plan = plan_for_item(
+        std::slice::from_ref(&s),
+        std::slice::from_ref(&f),
+        &hold,
+        1000,
+    )
+    .expect("owned");
+    assert_eq!(plan.decision.action, JobAction::Hold);
+    record_episode(&mut s, &plan.decision, "", &hold.title, &hold.link, 1000);
+    // Inside the window there is no expiry plan.
+    assert!(expired_hold_plans(&[s.clone()], 2000).is_empty());
+    // Past the window the worker downloads the held link.
+    let plans = expired_hold_plans(&[s.clone()], 1000 + 7200);
+    assert_eq!(plans.len(), 1);
+    assert_eq!(plans[0].decision.action, JobAction::Add);
+    assert_eq!(plans[0].decision.reason, "hold-expired");
+    assert_eq!(plans[0].link, "magnet:a");
+    complete_hold_download(
+        &mut s,
+        &plans[0].decision,
+        "job1",
+        &plans[0].title,
+        &plans[0].link,
+        1000 + 7200,
+    );
+    let st = &s.episodes["E01"];
+    assert_eq!(st.job_id, "job1");
+    assert!(st.pending_upgrade_until.is_none());
+    assert!(st.held_title.is_none());
+    // No second expiry plan for the same episode.
+    assert!(expired_hold_plans(&[s.clone()], 1000 + 7300).is_empty());
+    // A late preferred release can still upgrade the downloaded episode.
+    let pref = item(&f.id, "[Good] Show - 01 [1080p]", "magnet:b");
+    let plan = plan_for_item(
+        std::slice::from_ref(&s),
+        std::slice::from_ref(&f),
+        &pref,
+        1000 + 7400,
+    )
+    .expect("owned");
+    assert_eq!(plan.decision.action, JobAction::Upgrade);
+}
+
+#[test]
+fn expired_wait_without_improvement_is_ignored() {
+    let mut s = series_with("Show");
+    s.profile.wait_hours = 1;
+    let d = evaluate_candidate(&s, "Show S01E01 1080p", 1000);
+    record_episode(&mut s, &d, "job1", "Show S01E01 1080p", "magnet:a", 1000);
+    let f = feed("https://example.com/rss");
+    // Same quality, no preferred group, past the window: nothing to do.
+    let late = item(&f.id, "[Other] Show S01E01 1080p", "magnet:b");
+    let plan = plan_for_item(
+        std::slice::from_ref(&s),
+        std::slice::from_ref(&f),
+        &late,
+        1000 + 7200,
+    )
+    .expect("owned");
+    assert_eq!(plan.decision.action, JobAction::Ignore);
+    assert_eq!(plan.decision.reason, "wait-expired");
+}
+
+#[test]
+fn absolute_numbering_hint_only_for_next_episode() {
+    let mut s = series_with("Show");
+    s.last_episode = Some((Some(1), 12));
+    let f = feed("https://example.com/rss");
+    let next = item(&f.id, "[Group] Show - 13 [1080p]", "magnet:a");
+    let plan = plan_for_item(
+        std::slice::from_ref(&s),
+        std::slice::from_ref(&f),
+        &next,
+        1000,
+    )
+    .expect("owned");
+    assert!(plan.decision.keys.iter().any(|k| k == "S01E13"));
+    let jump = item(&f.id, "[Group] Show - 25 [1080p]", "magnet:b");
+    let plan = plan_for_item(
+        std::slice::from_ref(&s),
+        std::slice::from_ref(&f),
+        &jump,
+        1000,
+    )
+    .expect("owned");
+    assert_eq!(plan.decision.keys, vec!["E25".to_owned()]);
+}
+
+#[test]
+fn feed_urls_restrict_which_feeds_match() {
+    let mut s = series_with("Show");
+    s.feed_urls = vec!["https://example.com/a".to_owned()];
+    let fa = feed("https://example.com/a");
+    let fb = feed("https://example.com/b");
+    let ia = item(&fa.id, "Show S01E01 1080p", "magnet:a");
+    let ib = item(&fb.id, "Show S01E01 1080p", "magnet:b");
+    assert!(plan_for_item(&[s.clone()], &[fa.clone(), fb.clone()], &ia, 1000).is_some());
+    // Feed B is not in the series list: legacy path stays responsible.
+    assert!(plan_for_item(
+        std::slice::from_ref(&s),
+        std::slice::from_ref(&fb),
+        &ib,
+        1000
+    )
+    .is_none());
+    // Empty feed_urls means every feed matches.
+    let mut any = series_with("Show");
+    any.feed_urls.clear();
+    let ib2 = item(&fb.id, "Show S01E01 1080p", "magnet:b");
+    assert!(plan_for_item(
+        std::slice::from_ref(&any),
+        std::slice::from_ref(&fb),
+        &ib2,
+        1000
+    )
+    .is_some());
+}
+
+#[test]
+fn unmatched_titles_stay_on_legacy_path() {
+    let s = series_with("Frieren");
+    let f = feed("https://example.com/rss");
+    let it = item(&f.id, "Apothecary S01E01 1080p", "magnet:x");
+    assert!(plan_for_item(
+        std::slice::from_ref(&s),
+        std::slice::from_ref(&f),
+        &it,
+        1000
+    )
+    .is_none());
+    assert!(expired_hold_plans(&[], 1000).is_empty());
+}
+
+#[test]
+fn unmonitored_series_never_owns() {
+    let mut s = series_with("Show");
+    s.monitored = false;
+    let f = feed("https://example.com/rss");
+    let it = item(&f.id, "Show S01E01 1080p", "magnet:a");
+    assert!(plan_for_item(
+        std::slice::from_ref(&s),
+        std::slice::from_ref(&f),
+        &it,
+        1000
+    )
+    .is_none());
+    assert!(owning_series(&[], Some("https://example.com/rss"), "Show S01E01").is_none());
+}
+
+#[test]
+fn duplicate_series_pick_deterministic_winner() {
+    let a = Series::new("b-id", "Show");
+    let b = Series::new("a-id", "Show");
+    let f = feed("https://example.com/rss");
+    let title = "Show S01E01 1080p";
+    // Lower (id, title) wins regardless of slice order.
+    let ab = vec![a.clone(), b.clone()];
+    let ba = vec![b, a];
+    let first = owning_series(&ab, Some(&f.url), title).map(|i| ab[i].id.clone());
+    let second = owning_series(&ba, Some(&f.url), title).map(|i| ba[i].id.clone());
+    assert_eq!(first, second);
+    assert_eq!(first.as_deref(), Some("a-id"));
+}
+
+#[test]
+fn partial_batch_adds_only_unseen_keys() {
+    let mut s = series_with("Show");
+    let d = evaluate_candidate(&s, "Show S01E01 1080p", 1000);
+    record_episode(&mut s, &d, "job1", "Show S01E01 1080p", "magnet:a", 1000);
+    let f = feed("https://example.com/rss");
+    let batch = item(&f.id, "Show S01E01-E02 1080p", "magnet:b");
+    let plan = plan_for_item(
+        std::slice::from_ref(&s),
+        std::slice::from_ref(&f),
+        &batch,
+        2000,
+    )
+    .expect("owned");
+    assert_eq!(plan.decision.action, JobAction::Add);
+    assert_eq!(plan.decision.reason, "partial-batch");
+    assert_eq!(plan.decision.keys, vec!["S01E02".to_owned()]);
+}
+
+#[test]
+fn avoided_group_is_owned_but_ignored() {
+    let mut s = series_with("Show");
+    s.profile.avoided_groups = vec!["Bad".to_owned()];
+    let f = feed("https://example.com/rss");
+    let it = item(&f.id, "[Bad] Show - 01 [1080p]", "magnet:a");
+    // Owned so legacy must not download it, but ignored by profile.
+    let plan = plan_for_item(
+        std::slice::from_ref(&s),
+        std::slice::from_ref(&f),
+        &it,
+        1000,
+    )
+    .expect("owned");
+    assert_eq!(plan.decision.action, JobAction::Ignore);
+    assert_eq!(plan.decision.reason, "avoided-group");
+}
+
+#[test]
+fn hold_expiry_cleans_stale_hint_key() {
+    // Hold stored under S01E13 via season hint; a later episode advanced
+    // last_episode so re-evaluation keys it season-less. Completing the
+    // download must not leave the stale key behind to re-trigger.
+    let mut s = series_with("Show");
+    s.profile.wait_hours = 1;
+    s.profile.preferred_groups = vec!["Good".to_owned()];
+    s.last_episode = Some((Some(1), 12));
+    let d = evaluate_candidate(&s, "[Okay] Show - 13 [1080p]", 1000);
+    assert_eq!(d.keys, vec!["S01E13".to_owned()]);
+    record_episode(&mut s, &d, "", "[Okay] Show - 13 [1080p]", "magnet:a", 1000);
+    s.last_episode = Some((Some(1), 14));
+    let plans = expired_hold_plans(&[s.clone()], 1000 + 7200);
+    assert_eq!(plans.len(), 1);
+    // Pinned to the stored key even though the season hint drifted.
+    assert_eq!(plans[0].decision.keys, vec!["S01E13".to_owned()]);
+    complete_hold_download(
+        &mut s,
+        &plans[0].decision,
+        "job1",
+        &plans[0].title,
+        &plans[0].link,
+        1000 + 7200,
+    );
+    assert_eq!(s.episodes.len(), 1);
+    let only = s.episodes.values().next().unwrap();
+    assert_eq!(only.job_id, "job1");
+    // The held episode downloaded exactly once: no further expiry plans.
+    assert!(expired_hold_plans(std::slice::from_ref(&s), 1000 + 7300).is_empty());
+}

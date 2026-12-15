@@ -205,6 +205,10 @@ pub trait Backend {
     fn set_output_dir(&mut self, infohash: &str, dir: String);
     fn source_data(&self, infohash: &str) -> Option<Vec<u8>>;
     fn file_list(&self, handle: &Self::Handle) -> Option<Vec<ListedFile>>;
+    /// One-shot overwrite flag for the next add of this infohash (imports
+    /// reuse existing files and hash-check them). Default ignores it so
+    /// existing backends keep compiling; PeerSession honours it.
+    fn set_import_overwrite(&mut self, _infohash: &str, _overwrite: bool) {}
     fn current_only(&self, handle: &Self::Handle) -> Option<Vec<usize>>;
     fn set_only_files(&mut self, handle: &Self::Handle, only: &HashSet<usize>);
     fn current_priorities(&self, handle: &Self::Handle) -> Option<Vec<usize>>;
@@ -218,12 +222,22 @@ pub trait Backend {
     fn resume_data(&self, handle: &Self::Handle) -> Vec<u8>;
 }
 
+/// Backends that can remember `.torrent` bytes for a later add (imports add
+/// through the engine, but the bytes live in the backend like other sources).
+pub trait RememberSource {
+    fn remember_torrent_bytes(&self, infohash: &str, bytes: Vec<u8>);
+}
+
 #[derive(Debug, Clone, Serialize, Deserialize)]
 struct ResumeFile {
     name: String,
     backend: Option<serde_json::Value>,
     #[serde(default)]
     output_dir: Option<String>,
+    // Per-torrent folder override (e.g. "." for flat qB layouts). Older
+    // resume files lack it and fall back to `data_folder_name`.
+    #[serde(default)]
+    folder: Option<String>,
     #[serde(default)]
     uploaded_total: u64,
     #[serde(default)]
@@ -235,6 +249,8 @@ struct JobEntry<H> {
     output_dir: String,
     /// Per-torrent folder inside `output_dir` that holds this job's data.
     folder: String,
+    /// Import adds pass overwrite so existing files are reused and checked.
+    overwrite: bool,
     state: JobState,
     error: Option<String>,
     handle: Option<H>,
@@ -345,6 +361,8 @@ impl<B: Backend> Engine<B> {
             }
         };
         self.backend.configure_add(id, &spec);
+        let overwrite = self.jobs.get(id).map(|job| job.overwrite).unwrap_or(false);
+        self.backend.set_import_overwrite(id, overwrite);
         let handle = match &resume {
             Some(file) => match &file.backend {
                 Some(value) => {
@@ -472,6 +490,7 @@ impl<B: Backend> Engine<B> {
                 name,
                 output_dir,
                 folder,
+                overwrite: false,
                 state,
                 error: None,
                 handle: None,
@@ -482,6 +501,57 @@ impl<B: Backend> Engine<B> {
             },
         );
         if !opts.paused {
+            self.admit();
+        }
+        Ok(())
+    }
+
+    /// Import add: `folder` overrides the engine default (`None` means
+    /// `data_folder_name`, `Some(".")` puts flat content directly under
+    /// `output_dir`); `overwrite` reuses existing files with a hash check.
+    /// Paused imports keep the overwrite flag in the job so it still applies
+    /// when the job is resumed and admitted later.
+    pub fn add_import(
+        &mut self,
+        infohash: String,
+        name: String,
+        output_dir: String,
+        folder: Option<String>,
+        overwrite: bool,
+        paused: bool,
+    ) -> Result<(), EngineError> {
+        if self.jobs.contains_key(&infohash) {
+            return Err(EngineError::Duplicate(infohash));
+        }
+        if !output_dir.is_empty() {
+            self.backend.set_output_dir(&infohash, output_dir.clone());
+        }
+        let folder = folder
+            .filter(|f| !f.is_empty())
+            .unwrap_or_else(|| data_folder_name(&name, &infohash));
+        let state = if paused {
+            JobState::Paused
+        } else {
+            JobState::Queued
+        };
+        self.order.push(infohash.clone());
+        self.jobs.insert(
+            infohash,
+            JobEntry {
+                name,
+                output_dir,
+                folder,
+                overwrite,
+                state,
+                error: None,
+                handle: None,
+                stats: TorrentStats::default(),
+                uploaded_total: 0,
+                last_uploaded: 0,
+                added_at: now_unix(),
+            },
+        );
+        if !paused {
             self.admit();
         }
         Ok(())
@@ -518,6 +588,7 @@ impl<B: Backend> Engine<B> {
             } else {
                 Some(job.output_dir.clone())
             },
+            folder: Some(job.folder.clone()),
             uploaded_total: job.uploaded_total,
             added_at: job.added_at,
             backend,
@@ -913,13 +984,18 @@ impl<B: Backend> Engine<B> {
         pending.sort_by_key(|(id, _)| position(id));
         for (id, file) in pending {
             self.order.push(id.clone());
-            let folder = data_folder_name(&file.name, &id);
+            let folder = file
+                .folder
+                .clone()
+                .filter(|f| !f.is_empty())
+                .unwrap_or_else(|| data_folder_name(&file.name, &id));
             self.jobs.insert(
                 id.clone(),
                 JobEntry {
                     name: file.name.clone(),
                     output_dir: file.output_dir.clone().unwrap_or_default(),
                     folder,
+                    overwrite: false,
                     state: JobState::Queued,
                     error: None,
                     handle: None,
@@ -956,6 +1032,7 @@ impl<B: Backend> Engine<B> {
                     name,
                     output_dir: String::new(),
                     folder,
+                    overwrite: false,
                     state: JobState::Error,
                     error: Some(error),
                     handle: None,

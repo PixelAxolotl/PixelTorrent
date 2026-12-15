@@ -591,6 +591,35 @@ impl Store {
         Ok(true)
     }
 
+    fn tags_path(&self) -> PathBuf {
+        self.dir.join("tags.json")
+    }
+
+    /// User-defined tag names and per-job assignments. Missing file means
+    /// none yet; a corrupt main file falls back to `tags.json.bak`.
+    pub fn load_tags(&self) -> Result<crate::tags::Tags, StoreError> {
+        let path = self.tags_path();
+        let Some(bytes) = Self::read_optional(&path)? else {
+            return Ok(crate::tags::Tags::default());
+        };
+        if let Ok(tags) = serde_json::from_slice(&bytes) {
+            return Ok(tags);
+        }
+        let bak = Self::backup_path(&path);
+        if let Some(bak_bytes) = Self::read_optional(&bak)? {
+            if let Ok(tags) = serde_json::from_slice::<crate::tags::Tags>(&bak_bytes) {
+                let _ = Self::write_synced(&path, &bak_bytes);
+                return Ok(tags);
+            }
+        }
+        Err(StoreError::Corrupt { path })
+    }
+
+    pub fn save_tags(&self, tags: &crate::tags::Tags) -> Result<(), StoreError> {
+        let bytes = serde_json::to_vec_pretty(tags)?;
+        Self::write_atomic(&self.tags_path(), &bytes)
+    }
+
     fn trackers_path(&self) -> PathBuf {
         self.dir.join("trackers.txt")
     }
