@@ -244,20 +244,58 @@ fn resume_saves_and_reloads_across_instances() {
 }
 
 #[test]
-fn corrupt_resume_fails_load() {
+fn corrupt_resume_is_an_error_job_and_other_jobs_still_load() {
     let dir = fresh_dir();
-    let engine = engine_in(&dir, caps(50, 200, 5), FakeBackend::with_peers(5));
-    let resumes = dir.join("resumes");
-    std::fs::create_dir_all(&resumes).unwrap();
-    std::fs::write(resumes.join("aa.json"), b"{ not json").unwrap();
+    let mut engine = engine_in(&dir, caps(50, 200, 5), FakeBackend::with_peers(5));
+    engine
+        .add("aa".into(), "good".to_owned(), String::new())
+        .unwrap();
+    engine.save_all().unwrap();
     drop(engine);
+    // A corrupt resume without a backup: must not hide the good job.
+    std::fs::write(dir.join("resumes").join("bb.json"), b"{ not json").unwrap();
     let mut engine2 = engine_in(&dir, caps(50, 200, 5), FakeBackend::with_peers(5));
-    let err = engine2.load_resumes().unwrap_err();
-    assert!(matches!(
-        err,
-        EngineError::Store(pixeltorrent::store::StoreError::Corrupt { .. })
-    ));
-    assert!(engine2.jobs().is_empty());
+    let warnings = engine2.load_resumes().unwrap();
+    assert_eq!(warnings.len(), 1);
+    assert!(
+        warnings[0].starts_with("bb:"),
+        "warning names the job: {warnings:?}"
+    );
+    let jobs = engine2.jobs();
+    assert_eq!(jobs.len(), 2);
+    let good = jobs.iter().find(|j| j.id == "aa").unwrap();
+    assert_eq!(good.name, "good");
+    assert_eq!(good.state, JobState::Active);
+    let bad = jobs.iter().find(|j| j.id == "bb").unwrap();
+    assert_eq!(bad.state, JobState::Error);
+    assert!(bad.error.as_deref().unwrap().contains("unreadable resume"));
+    // Saving keeps going past the broken job and preserves the whole order.
+    engine2.save_all().unwrap();
+    let queue = Store::open(&dir).unwrap().load_queue().unwrap();
+    assert_eq!(queue, vec!["aa".to_owned(), "bb".to_owned()]);
+}
+
+#[test]
+fn error_job_retries_on_resume() {
+    let dir = fresh_dir();
+    let mut engine = engine_in(&dir, caps(50, 200, 1), FakeBackend::with_peers(5));
+    engine
+        .add("aa".into(), "one".to_owned(), String::new())
+        .unwrap();
+    engine
+        .add("bb".into(), "two".to_owned(), String::new())
+        .unwrap();
+    // Simulate an admission failure after which the job sits in Error.
+    engine.mark_error("bb", "metadata fetch failed: timed out".into());
+    assert_eq!(state_of(&engine, "bb"), JobState::Error);
+    assert!(engine.jobs()[1].error.is_some());
+    // Resume clears the error and re-queues it.
+    engine.resume("bb").unwrap();
+    assert_eq!(state_of(&engine, "bb"), JobState::Queued);
+    assert!(engine.jobs()[1].error.is_none());
+    // When a slot frees up the retried job is admitted.
+    engine.pause("aa").unwrap();
+    assert_eq!(state_of(&engine, "bb"), JobState::Active);
 }
 
 #[test]
@@ -446,18 +484,31 @@ fn remove_drops_job_when_data_delete_fails() {
     let store = Store::open(&dir).unwrap();
     store.save_settings(&settings).unwrap();
     let mut engine = Engine::new(FakeBackend::with_peers(5), store, caps(50, 200, 5));
-    // A plain file where the torrent dir should be: remove_dir_all fails.
-    std::fs::create_dir_all(dir.join("downloads")).unwrap();
-    std::fs::write(dir.join("downloads").join("show"), b"x").unwrap();
     engine
         .add("aa".into(), "show".to_owned(), String::new())
         .unwrap();
+    engine.save_all().unwrap();
+    // Make resume removal fail on every platform: a directory sits where the
+    // resume file was.
+    let resume = dir.join("resumes").join("aa.json");
+    std::fs::remove_file(&resume).unwrap();
+    std::fs::create_dir_all(&resume).unwrap();
     assert!(engine.remove("aa", true).is_err());
     assert!(engine.jobs().is_empty());
+    std::fs::remove_dir_all(&resume).unwrap();
     engine
         .add("aa".into(), "show".to_owned(), String::new())
         .unwrap();
     assert_eq!(state_of(&engine, "aa"), JobState::Active);
+    // A plain file at the data-folder name is not ours: remove succeeds and
+    // leaves it alone.
+    std::fs::create_dir_all(dir.join("downloads")).unwrap();
+    std::fs::write(dir.join("downloads").join("two"), b"x").unwrap();
+    engine
+        .add("cc".into(), "two".to_owned(), String::new())
+        .unwrap();
+    engine.remove("cc", true).unwrap();
+    assert!(dir.join("downloads").join("two").is_file());
 }
 
 #[test]

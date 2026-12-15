@@ -1,33 +1,84 @@
 slint::include_modules!();
 
-use pixeltorrent::commands::{self, CmdError};
-use pixeltorrent::engine::{Engine, EngineCaps, Job, JobState};
+use pixeltorrent::commands::{self, CmdError, SortField, StatusCounts, StatusFilter};
+use pixeltorrent::engine::{AddOptions, Backend, Engine, EngineCaps, Job, JobState};
 use pixeltorrent::peersession::{ListedFile, PeerSession, Source};
 use pixeltorrent::rss::{self, NewLink, RealHttp};
-use pixeltorrent::store::{CachedEntry, Feed, Settings, Store};
+use pixeltorrent::store::{Feed, Store, UiPrefs};
 use pixeltorrent::trackers;
 use slint::{ComponentHandle, ModelRc, VecModel};
-use std::collections::HashSet;
+use std::collections::{HashMap, HashSet};
 use std::path::PathBuf;
 use std::rc::Rc;
+use std::sync::mpsc::{self, Sender};
 use std::sync::{Arc, Mutex, MutexGuard};
 use std::time::Duration;
 
-// Lock order everywhere: engine, then store. The http client is only
-// touched by the worker thread, so it needs no lock. The worker never
-// holds a lock across a network fetch: snapshot feeds, fetch, commit,
-// then intake under the engine lock alone.
+// Lock order everywhere: engine, then store, then the leaf state locks
+// (files, add, add_window, files_window, main_window, view, selected).
+// Never take engine/store/files while holding a leaf lock, and never hold
+// any lock across a network fetch or a magnet metadata resolve. Background
+// magnet resolves run on cloned PeerSession handles and report back through
+// the worker's event channel.
 struct Shared {
     engine: Mutex<Engine<PeerSession>>,
     store: Mutex<Store>,
-    http: RealHttp,
+    /// Clone of the engine's session: resolves metadata off the engine lock.
+    backend: PeerSession,
+    /// Used by the worker (and its fetch threads) only, never on the UI thread.
+    http: Arc<RealHttp>,
+    /// Sends UI requests (hit download) to the worker loop.
+    requests: Mutex<Option<Sender<WorkerRequest>>>,
     files: Mutex<Option<FileDialogState>>,
     files_window: Mutex<Option<slint::Weak<FilesWindow>>>,
     main_window: Mutex<Option<slint::Weak<Main>>>,
-    add: Mutex<Option<(String, bool)>>,
+    add: Mutex<Option<PendingSource>>,
     add_window: Mutex<Option<slint::Weak<AddWindow>>>,
-    filter: Mutex<String>,
+    view: Mutex<ViewState>,
     selected: Mutex<Option<String>>,
+}
+
+/// Live torrent-table view: persisted preferences plus the transient name
+/// filter typed in the control bar.
+#[derive(Clone)]
+struct ViewState {
+    prefs: UiPrefs,
+    filter: String,
+}
+
+/// What the add window is adding.
+#[derive(Clone)]
+enum PendingSource {
+    Magnet(String),
+    File(String),
+    Torrent { name: String, bytes: Vec<u8> },
+}
+
+enum WorkerRequest {
+    FetchHit { link: String },
+}
+
+enum WorkerEvent {
+    DialogResolved {
+        seq: u64,
+        result: Result<Vec<ListedFile>, String>,
+    },
+    JobResolved {
+        id: String,
+        result: Result<(), String>,
+    },
+    HitFetched {
+        link: String,
+        result: Result<Vec<u8>, String>,
+    },
+}
+
+/// Metadata prefetch state for one queued job without a backend handle.
+#[derive(Default)]
+struct JobTry {
+    inflight: bool,
+    next_tick: u64,
+    fails: u32,
 }
 
 enum FileDialogKind {
@@ -66,30 +117,16 @@ fn prio_label(p: u8) -> &'static str {
     }
 }
 
-// Checked file ids, high priority first, filename order inside each class.
-fn priority_order(state: &FileDialogState) -> Vec<usize> {
-    let mut ids: Vec<usize> = state
-        .checked
-        .iter()
-        .enumerate()
-        .filter(|(_, c)| **c)
-        .map(|(i, _)| i)
-        .collect();
-    ids.sort_by(|a, b| {
-        let pa = state.priority.get(*a).copied().unwrap_or(1);
-        let pb = state.priority.get(*b).copied().unwrap_or(1);
-        pb.cmp(&pa)
-            .then_with(|| state.files[*a].path.cmp(&state.files[*b].path))
-    });
-    ids
-}
-
 fn lock_engine(shared: &Arc<Shared>) -> MutexGuard<'_, Engine<PeerSession>> {
     shared.engine.lock().unwrap_or_else(|e| e.into_inner())
 }
 
 fn lock_store(shared: &Arc<Shared>) -> MutexGuard<'_, Store> {
     shared.store.lock().unwrap_or_else(|e| e.into_inner())
+}
+
+fn lock_requests(shared: &Arc<Shared>) -> MutexGuard<'_, Option<Sender<WorkerRequest>>> {
+    shared.requests.lock().unwrap_or_else(|e| e.into_inner())
 }
 
 fn data_dir() -> PathBuf {
@@ -147,33 +184,156 @@ fn state_text(state: &JobState) -> &'static str {
 }
 
 fn job_row(job: &Job) -> JobRow {
-    let mut info = format!("{} · {:.1}%", state_text(&job.state), job.progress);
+    let mut parts: Vec<String> = Vec::new();
+    if job.size_bytes > 0 {
+        parts.push(fmt_size(job.size_bytes));
+    }
     if job.state == JobState::Active {
-        info += &format!(
-            " · {} down · {} up · {} peers",
-            fmt_speed(job.down_speed),
-            fmt_speed(job.up_speed),
-            job.peers
-        );
+        parts.push(format!("↓ {}", fmt_speed(job.down_speed)));
+        parts.push(format!("↑ {}", fmt_speed(job.up_speed)));
+        parts.push(format!("{} peers", job.peers));
         if let Some(eta) = job.eta_secs {
-            info += &format!(" · ETA {}", fmt_eta(eta));
+            parts.push(format!("ETA {}", fmt_eta(eta)));
         }
     }
     if let Some(e) = &job.error {
-        info += &format!(" · {e}");
+        parts.push(e.clone());
     }
+    let info = if parts.is_empty() {
+        state_text(&job.state).to_owned()
+    } else {
+        parts.join(" · ")
+    };
+    let active = job.state == JobState::Active;
+    let size_text = if job.size_bytes > 0 {
+        fmt_size(job.size_bytes)
+    } else {
+        "—".to_owned()
+    };
+    let down_text = if active {
+        fmt_speed(job.down_speed)
+    } else {
+        "—".to_owned()
+    };
+    let up_text = if active {
+        fmt_speed(job.up_speed)
+    } else {
+        "—".to_owned()
+    };
+    let peers_text = if active {
+        job.peers.to_string()
+    } else {
+        "—".to_owned()
+    };
+    let eta_text = if active {
+        job.eta_secs.map(fmt_eta).unwrap_or_else(|| "—".to_owned())
+    } else {
+        "—".to_owned()
+    };
+    let ratio_text = if job.size_bytes > 0 {
+        format!("{:.2}", job.ratio)
+    } else {
+        "—".to_owned()
+    };
     JobRow {
         id: job.id.clone().into(),
         name: job.name.clone().into(),
+        state: state_text(&job.state).into(),
+        is_paused: job.state == JobState::Paused,
         progress: (job.progress / 100.0).clamp(0.0, 1.0),
+        progress_text: format!("{:.1}%", job.progress).into(),
         info: info.into(),
+        size_text: size_text.into(),
+        down_text: down_text.into(),
+        up_text: up_text.into(),
+        peers_text: peers_text.into(),
+        eta_text: eta_text.into(),
+        ratio_text: ratio_text.into(),
     }
+}
+
+fn summary_text(jobs: &[Job]) -> String {
+    let down: u64 = jobs
+        .iter()
+        .filter(|j| j.state == JobState::Active)
+        .map(|j| j.down_speed)
+        .sum();
+    let up: u64 = jobs
+        .iter()
+        .filter(|j| j.state == JobState::Active)
+        .map(|j| j.up_speed)
+        .sum();
+    let active = jobs.iter().filter(|j| j.state == JobState::Active).count();
+    format!(
+        "↓ {} · ↑ {} · {} active",
+        fmt_speed(down),
+        fmt_speed(up),
+        active
+    )
 }
 
 fn jobs_model(jobs: &[Job]) -> ModelRc<JobRow> {
     ModelRc::new(Rc::new(VecModel::from(
         jobs.iter().map(job_row).collect::<Vec<_>>(),
     )))
+}
+
+/// Snapshot the view state without holding the lock past the clone.
+fn view_snapshot(shared: &Arc<Shared>) -> ViewState {
+    lock_view(shared).clone()
+}
+
+/// Filter/sort `jobs` for the table and push every view-dependent property to
+/// the Slint window. Callers hold the engine lock; no store lock is needed.
+fn apply_view(window: &Main, jobs: &[Job], view: &ViewState) {
+    let counts: StatusCounts = commands::status_counts(jobs);
+    let status = StatusFilter::from_key(&view.prefs.status_filter);
+    let sort = SortField::from_key(&view.prefs.sort_by);
+    let filtered = commands::query_jobs(jobs, &view.filter, status, sort, view.prefs.sort_desc);
+    window.set_jobs(jobs_model(&filtered));
+    window.set_summary_text(summary_text(jobs).into());
+
+    window.set_count_all(counts.all as i32);
+    window.set_count_active(counts.active as i32);
+    window.set_count_queued(counts.queued as i32);
+    window.set_count_paused(counts.paused as i32);
+    window.set_count_done(counts.done as i32);
+    window.set_count_error(counts.error as i32);
+
+    window.set_compact_view(view.prefs.compact_view);
+    window.set_status_filter(view.prefs.status_filter.clone().into());
+    window.set_sort_by(view.prefs.sort_by.clone().into());
+    window.set_sort_desc(view.prefs.sort_desc);
+    window.set_show_status(view.prefs.show_status);
+    window.set_show_size(view.prefs.show_size);
+    window.set_show_progress(view.prefs.show_progress);
+    window.set_show_down(view.prefs.show_down);
+    window.set_show_up(view.prefs.show_up);
+    window.set_show_peers(view.prefs.show_peers);
+    window.set_show_eta(view.prefs.show_eta);
+    window.set_show_ratio(view.prefs.show_ratio);
+
+    let selected = window.get_selected_id();
+    let paused = jobs
+        .iter()
+        .find(|j| j.id == selected.as_str())
+        .is_some_and(|j| j.state == JobState::Paused);
+    window.set_selected_paused(paused);
+}
+
+/// Rebuild the torrent table from engine state and the current view snapshot.
+fn recompute_jobs(window: &Main, shared: &Arc<Shared>) {
+    let view = view_snapshot(shared);
+    let engine = lock_engine(shared);
+    apply_view(window, &engine.jobs(), &view);
+}
+
+/// Persist UI preferences after the view lock has been released.
+fn persist_prefs(shared: &Arc<Shared>, window: &Main, prefs: &UiPrefs) {
+    let store = lock_store(shared);
+    if let Err(e) = commands::save_ui_prefs(&store, prefs.clone()) {
+        window.set_status(format!("ui preferences not saved: {}", e.message).into());
+    }
 }
 
 fn remember_magnet(engine: &mut Engine<PeerSession>, link: &str) -> Result<String, String> {
@@ -265,12 +425,12 @@ fn lock_main(shared: &Arc<Shared>) -> MutexGuard<'_, Option<slint::Weak<Main>>> 
     shared.main_window.lock().unwrap_or_else(|e| e.into_inner())
 }
 
-fn lock_add(shared: &Arc<Shared>) -> MutexGuard<'_, Option<(String, bool)>> {
+fn lock_add(shared: &Arc<Shared>) -> MutexGuard<'_, Option<PendingSource>> {
     shared.add.lock().unwrap_or_else(|e| e.into_inner())
 }
 
-fn lock_filter(shared: &Arc<Shared>) -> MutexGuard<'_, String> {
-    shared.filter.lock().unwrap_or_else(|e| e.into_inner())
+fn lock_view(shared: &Arc<Shared>) -> MutexGuard<'_, ViewState> {
+    shared.view.lock().unwrap_or_else(|e| e.into_inner())
 }
 
 fn lock_selected(shared: &Arc<Shared>) -> MutexGuard<'_, Option<String>> {
@@ -289,6 +449,7 @@ struct DetailView {
     general: String,
     peers: Vec<DetailPeerRow>,
     files: Vec<DetailFileRow>,
+    paused: bool,
 }
 
 fn detail_view(engine: &Engine<PeerSession>, id: &str) -> Option<DetailView> {
@@ -351,11 +512,13 @@ fn detail_view(engine: &Engine<PeerSession>, id: &str) -> Option<DetailView> {
         general,
         peers,
         files,
+        paused: j.state == JobState::Paused,
     })
 }
 
 fn clear_details(w: &Main) {
     w.set_selected_id("".into());
+    w.set_selected_paused(false);
     w.set_detail_general("".into());
     w.set_detail_peers(ModelRc::new(Rc::new(VecModel::from(
         Vec::<DetailPeerRow>::new(),
@@ -369,6 +532,7 @@ fn push_details(w: &Main, shared: &Arc<Shared>, engine: &Engine<PeerSession>, id
     match detail_view(engine, id) {
         Some(v) => {
             w.set_selected_id(id.into());
+            w.set_selected_paused(v.paused);
             w.set_detail_general(v.general.into());
             w.set_detail_peers(ModelRc::new(Rc::new(VecModel::from(v.peers))));
             w.set_detail_files(ModelRc::new(Rc::new(VecModel::from(v.files))));
@@ -393,60 +557,11 @@ fn hide_add_window(shared: &Arc<Shared>) {
     *lock_add_window(shared) = None;
 }
 
-fn hex_val(b: u8) -> Option<u8> {
-    match b {
-        b'0'..=b'9' => Some(b - b'0'),
-        b'a'..=b'f' => Some(b - b'a' + 10),
-        b'A'..=b'F' => Some(b - b'A' + 10),
-        _ => None,
-    }
-}
-
-fn percent_decode(s: &str) -> String {
-    let bytes = s.as_bytes();
-    let mut out: Vec<u8> = Vec::with_capacity(bytes.len());
-    let mut i = 0;
-    while i < bytes.len() {
-        if bytes[i] == b'%' && i + 2 < bytes.len() + 1 {
-            if let (Some(h), Some(l)) = (hex_val(bytes[i + 1]), hex_val(bytes[i + 2])) {
-                out.push(h * 16 + l);
-                i += 3;
-                continue;
-            }
-        }
-        out.push(bytes[i]);
-        i += 1;
-    }
-    String::from_utf8_lossy(&out).into_owned()
-}
-
-/// One-line display name for the add window: file name, magnet dn=, or truncated hash.
-fn add_summary(source: &str, is_file: bool) -> String {
-    if is_file {
-        std::path::Path::new(source)
-            .file_name()
-            .map(|n| n.to_string_lossy().into_owned())
-            .unwrap_or_else(|| source.to_owned())
-    } else {
-        let dn = source.split('&').find_map(|p| p.strip_prefix("dn="));
-        let base = dn.unwrap_or(source);
-        let decoded = percent_decode(&base.replace('+', " "));
-        if decoded.chars().count() > 80 {
-            format!("{}…", decoded.chars().take(80).collect::<String>())
-        } else {
-            decoded
-        }
-    }
-    .chars()
-    .take(120)
-    .collect()
-}
-
-fn confirm_add(shared: &Arc<Shared>, source: String, is_file: bool, dir: String, paused: bool) {
+fn confirm_add(shared: &Arc<Shared>, pending: PendingSource, dir: String, paused: bool) {
     let Some(w) = lock_main(shared).clone().and_then(|m| m.upgrade()) else {
         return;
     };
-    if source.trim().is_empty() || dir.trim().is_empty() {
+    if dir.trim().is_empty() {
         w.set_status("source and folder must be non-empty".into());
         return;
     }
@@ -456,68 +571,92 @@ fn confirm_add(shared: &Arc<Shared>, source: String, is_file: bool, dir: String,
     }
     let mut engine = lock_engine(shared);
     let store = lock_store(shared);
-    if is_file {
-        let bytes = match std::fs::read(&source) {
-            Ok(b) => b,
-            Err(_) => {
-                w.set_status("unreadable .torrent file".into());
+    match pending {
+        PendingSource::File(path) => {
+            let bytes = match std::fs::read(&path) {
+                Ok(b) => b,
+                Err(_) => {
+                    w.set_status("unreadable .torrent file".into());
+                    return;
+                }
+            };
+            confirm_torrent_bytes(shared, &w, &mut engine, &store, bytes, dir, paused);
+        }
+        PendingSource::Torrent { bytes, .. } => {
+            confirm_torrent_bytes(shared, &w, &mut engine, &store, bytes, dir, paused);
+        }
+        PendingSource::Magnet(link) => {
+            let id = match commands::check_magnet_new(&engine, &link) {
+                Ok(id) => id,
+                Err(e) => {
+                    w.set_status(e.message.into());
+                    return;
+                }
+            };
+            if !stage_magnet(shared, &w, &store, &id, &link) {
                 return;
             }
-        };
-        match commands::stage_torrent_bytes(&engine, &bytes) {
-            Ok(commands::StagedAdd::PickFiles { id, files }) => {
-                *lock_files(shared) = Some(FileDialogState {
-                    kind: FileDialogKind::NewFile {
-                        bytes,
-                        id,
-                        dir: dir.clone(),
-                        paused,
-                    },
-                    checked: vec![true; files.len()],
-                    priority: vec![1; files.len()],
-                    files,
-                    fetching: false,
-                });
-                if let Some(a) = lock_add_window(shared).clone().and_then(|a| a.upgrade()) {
-                    if let Some(state) = lock_files(shared).as_ref() {
-                        push_files_to_add(&a, state);
-                    }
-                }
-                w.set_status("".into());
-                refresh(&w, &engine, &store);
-            }
-            Ok(commands::StagedAdd::Single { id }) => {
-                engine.backend().remember_source(
-                    &id,
-                    Source::TorrentBytes {
-                        bytes: bytes.clone(),
-                    },
-                );
-                match commands::commit_torrent_bytes(&mut engine, &bytes, &dir, None) {
-                    Ok(_) => {
-                        finish_add(&w, &mut engine, &store, &dir, &id, paused);
-                        hide_add_window(shared);
-                        *lock_add(shared) = None;
-                        refresh(&w, &engine, &store);
-                    }
-                    Err(e) => w.set_status(e.message.into()),
+            refresh(&w, shared, &engine, &store);
+        }
+    }
+}
+
+/// Commit .torrent bytes: multi-file opens the file chooser, single-file
+/// adds immediately with paused applied at add time.
+fn confirm_torrent_bytes(
+    shared: &Arc<Shared>,
+    w: &Main,
+    engine: &mut Engine<PeerSession>,
+    store: &Store,
+    bytes: Vec<u8>,
+    dir: String,
+    paused: bool,
+) {
+    match commands::stage_torrent_bytes(engine, &bytes) {
+        Ok(commands::StagedAdd::PickFiles { id, files }) => {
+            *lock_files(shared) = Some(FileDialogState {
+                kind: FileDialogKind::NewFile {
+                    bytes,
+                    id,
+                    dir,
+                    paused,
+                },
+                checked: vec![true; files.len()],
+                priority: vec![1; files.len()],
+                files,
+                fetching: false,
+            });
+            if let Some(a) = lock_add_window(shared).clone().and_then(|a| a.upgrade()) {
+                if let Some(state) = lock_files(shared).as_ref() {
+                    push_files_to_add(&a, state);
                 }
             }
-            Err(e) => w.set_status(e.message.into()),
+            w.set_status("".into());
+            refresh(w, shared, engine, store);
         }
-        return;
-    }
-    let id = match commands::check_magnet_new(&engine, &source) {
-        Ok(id) => id,
-        Err(e) => {
-            w.set_status(e.message.into());
-            return;
+        Ok(commands::StagedAdd::Single { id }) => {
+            engine.backend().remember_source(
+                &id,
+                Source::TorrentBytes {
+                    bytes: bytes.clone(),
+                },
+            );
+            let opts = AddOptions {
+                paused,
+                ..Default::default()
+            };
+            match commands::commit_torrent_bytes_with(engine, &bytes, &dir, opts) {
+                Ok(_) => {
+                    finish_add(w, store, &dir);
+                    hide_add_window(shared);
+                    *lock_add(shared) = None;
+                    refresh(w, shared, engine, store);
+                }
+                Err(e) => w.set_status(e.message.into()),
+            }
         }
-    };
-    if !stage_magnet(shared, &w, &store, &id, &source) {
-        return;
+        Err(e) => w.set_status(e.message.into()),
     }
-    refresh(&w, &engine, &store);
 }
 
 // Validates nothing: the caller checked the magnet already. Creates the
@@ -579,47 +718,30 @@ fn commit_new_files(shared: &Arc<Shared>) {
     }
     let mut engine = lock_engine(shared);
     let store = lock_store(shared);
-    let prio: Option<Vec<usize>> = if state.priority.iter().any(|p| *p != 1) {
-        Some(priority_order(&state))
-    } else {
-        None
-    };
-    let ok = match state {
-        FileDialogState {
-            kind:
-                FileDialogKind::NewFile {
-                    bytes,
-                    id,
-                    dir,
-                    paused,
-                },
-            files,
-            checked,
-            ..
+    let FileDialogState {
+        kind,
+        files,
+        checked,
+        priority,
+        ..
+    } = state;
+    let ok = match kind {
+        FileDialogKind::NewFile {
+            bytes,
+            id,
+            dir,
+            paused,
         } => {
+            let opts = commands::staged_add_options(&files, &checked, &priority, paused);
             engine.backend().remember_source(
                 &id,
                 Source::TorrentBytes {
                     bytes: bytes.clone(),
                 },
             );
-            let only: HashSet<usize> = checked
-                .iter()
-                .enumerate()
-                .filter(|(_, c)| **c)
-                .map(|(i, _)| i)
-                .collect();
-            let select_all = only.len() == files.len();
-            let only = (!select_all).then_some(only);
-            match commands::commit_torrent_bytes(&mut engine, &bytes, &dir, only) {
+            match commands::commit_torrent_bytes_with(&mut engine, &bytes, &dir, opts) {
                 Ok(_) => {
-                    finish_add(&w, &mut engine, &store, &dir, &id, paused);
-                    if let Some(order) = prio {
-                        if let Err(e) = commands::set_file_priorities(&mut engine, &id, order) {
-                            w.set_status(e.message.into());
-                            return;
-                        }
-                    }
+                    finish_add(&w, &store, &dir);
                     true
                 }
                 Err(e) => {
@@ -628,17 +750,11 @@ fn commit_new_files(shared: &Arc<Shared>) {
                 }
             }
         }
-        FileDialogState {
-            kind:
-                FileDialogKind::NewMagnet {
-                    id,
-                    link,
-                    dir,
-                    paused,
-                    ..
-                },
-            files,
-            checked,
+        FileDialogKind::NewMagnet {
+            id,
+            link,
+            dir,
+            paused,
             ..
         } => {
             if engine.jobs().iter().any(|j| j.id == id) {
@@ -659,33 +775,13 @@ fn commit_new_files(shared: &Arc<Shared>) {
                 w.set_status(format!("cannot create folder: {e}").into());
                 return;
             }
+            let opts = commands::staged_add_options(&files, &checked, &priority, paused);
             engine
                 .backend()
                 .remember_source(&id, Source::Magnet { link: link.clone() });
-            match commands::add_magnet(&mut engine, &link, &dir) {
+            match commands::add_magnet_with(&mut engine, &link, &dir, opts) {
                 Ok(_) => {
-                    let only: HashSet<usize> = checked
-                        .iter()
-                        .enumerate()
-                        .filter(|(_, c)| **c)
-                        .map(|(i, _)| i)
-                        .collect();
-                    let select_all = only.len() == files.len();
-                    if !select_all {
-                        if let Err(e) =
-                            commands::set_only_files(&mut engine, &id, only.into_iter().collect())
-                        {
-                            w.set_status(e.message.into());
-                            return;
-                        }
-                    }
-                    if let Some(order) = prio {
-                        if let Err(e) = commands::set_file_priorities(&mut engine, &id, order) {
-                            w.set_status(e.message.into());
-                            return;
-                        }
-                    }
-                    finish_add(&w, &mut engine, &store, &dir, &id, paused);
+                    finish_add(&w, &store, &dir);
                     true
                 }
                 Err(e) => {
@@ -694,10 +790,7 @@ fn commit_new_files(shared: &Arc<Shared>) {
                 }
             }
         }
-        FileDialogState {
-            kind: FileDialogKind::Edit { .. },
-            ..
-        } => false,
+        FileDialogKind::Edit { .. } => false,
     };
     drop(engine);
     drop(store);
@@ -717,8 +810,10 @@ fn open_add_window(shared: &Arc<Shared>) {
     if stale {
         *lock_files(shared) = None;
     }
-    let (source, is_file) = match lock_add(shared).clone() {
-        Some(v) => v,
+    let summary = match lock_add(shared).clone() {
+        Some(PendingSource::Magnet(link)) => commands::add_summary(&link, false),
+        Some(PendingSource::File(path)) => commands::add_summary(&path, true),
+        Some(PendingSource::Torrent { name, .. }) => commands::add_summary(&name, true),
         None => return,
     };
     let store = lock_store(shared);
@@ -728,7 +823,7 @@ fn open_add_window(shared: &Arc<Shared>) {
         .unwrap_or_default();
     drop(store);
     let win = AddWindow::new().expect("add window failed");
-    win.set_source_summary(add_summary(&source, is_file).into());
+    win.set_source_summary(summary.into());
     win.set_save_dir(dir.into());
     win.set_paused(false);
     win.set_files_visible(false);
@@ -833,11 +928,11 @@ fn open_add_window(shared: &Arc<Shared>) {
             }
             let dir = w.get_save_dir().to_string();
             let paused = w.get_paused();
-            let (source, is_file) = match lock_add(&shared).clone() {
+            let pending = match lock_add(&shared).clone() {
                 Some(v) => v,
                 None => return,
             };
-            confirm_add(&shared, source, is_file, dir, paused);
+            confirm_add(&shared, pending, dir, paused);
         });
     }
     win.show().expect("add window show failed");
@@ -857,7 +952,7 @@ fn refresh_main(shared: &Arc<Shared>) {
     let Some(w) = main else { return };
     let engine = lock_engine(shared);
     let store = lock_store(shared);
-    refresh(&w, &engine, &store);
+    refresh(&w, shared, &engine, &store);
 }
 
 fn open_files_window(shared: &Arc<Shared>) {
@@ -946,7 +1041,7 @@ fn open_files_window(shared: &Arc<Shared>) {
             let main = lock_main(&shared).clone().and_then(|m| m.upgrade());
             // This window only edits existing jobs now; always reapply the
             // order to clear a stale one.
-            let order = priority_order(&state);
+            let order = commands::priority_order(&state.files, &state.checked, &state.priority);
             let FileDialogKind::Edit { id } = state.kind else {
                 let _ = w.hide();
                 *lock_files_window(&shared) = None;
@@ -984,20 +1079,7 @@ fn open_files_window(shared: &Arc<Shared>) {
     *lock_files_window(shared) = Some(win.as_weak());
 }
 
-fn finish_add(
-    w: &Main,
-    engine: &mut Engine<PeerSession>,
-    store: &Store,
-    dir: &str,
-    id: &str,
-    paused: bool,
-) {
-    if paused {
-        if let Err(e) = commands::pause_job(engine, id) {
-            w.set_status(e.message.into());
-            return;
-        }
-    }
+fn finish_add(w: &Main, store: &Store, dir: &str) {
     if let Ok(mut settings) = store.load_settings() {
         settings.last_used_dir = dir.to_owned();
         if let Err(e) = store.save_settings(&settings) {
@@ -1009,8 +1091,15 @@ fn finish_add(
     w.set_status("".into());
 }
 
-fn refresh(window: &Main, engine: &Engine<PeerSession>, store: &Store) {
-    window.set_jobs(jobs_model(&engine.jobs()));
+fn refresh(window: &Main, shared: &Arc<Shared>, engine: &Engine<PeerSession>, store: &Store) {
+    let jobs = engine.jobs();
+    let view = view_snapshot(shared);
+    apply_view(window, &jobs, &view);
+    let selected = window.get_selected_id();
+    if !selected.is_empty() && !jobs.iter().any(|j| j.id == selected.as_str()) {
+        clear_details(window);
+        *lock_selected(shared) = None;
+    }
     let mut problems = Vec::new();
     match store.load_feeds() {
         Ok(feeds) => {
@@ -1106,10 +1195,13 @@ fn main() {
         Ok(s) => s,
         Err(e) => fatal(format!("cannot open store: {e}")),
     };
-    let mut settings = match store.load_settings() {
+    let (mut settings, settings_notice) = match store.load_settings_recover() {
         Ok(s) => s,
         Err(e) => fatal(format!("cannot load settings: {e}")),
     };
+    if let Some(notice) = &settings_notice {
+        eprintln!("pixeltorrent: {notice}");
+    }
     if settings.save_path.trim().is_empty() {
         settings.save_path = dir.join("downloads").to_string_lossy().into_owned();
         if let Err(e) = store.save_settings(&settings) {
@@ -1130,27 +1222,40 @@ fn main() {
         backend.set_trackers(trackers::parse_tracker_list(&raw));
     }
     backend.apply_caps(settings.down_cap_kbps, settings.up_cap_kbps);
-    let mut engine = Engine::new(backend, store, EngineCaps::from(&settings));
+    let mut engine = Engine::new(backend.clone(), store, EngineCaps::from(&settings));
     engine.set_share_ratio(settings.share_ratio);
-    if let Err(e) = engine.load_resumes() {
-        eprintln!("pixeltorrent: skipping resume state: {e}");
+    let resume_warnings = match engine.load_resumes() {
+        Ok(warnings) => warnings,
+        Err(e) => {
+            eprintln!("pixeltorrent: skipping resume state: {e}");
+            Vec::new()
+        }
+    };
+    for warning in &resume_warnings {
+        eprintln!("pixeltorrent: resume: {warning}");
     }
-    let http = match RealHttp::new() {
+    let http = Arc::new(match RealHttp::new() {
         Ok(h) => h,
         Err(e) => fatal(format!("cannot start http client: {e}")),
-    };
+    });
+    let (request_tx, request_rx) = mpsc::channel::<WorkerRequest>();
     let shared = Arc::new(Shared {
         engine: Mutex::new(engine),
         store: Mutex::new(
             Store::open(&dir).unwrap_or_else(|e| fatal(format!("cannot open store: {e}"))),
         ),
+        backend,
         http,
+        requests: Mutex::new(Some(request_tx)),
         files: Mutex::new(None),
         files_window: Mutex::new(None),
         main_window: Mutex::new(None),
         add: Mutex::new(None),
         add_window: Mutex::new(None),
-        filter: Mutex::new(String::new()),
+        view: Mutex::new(ViewState {
+            prefs: settings.ui.clone(),
+            filter: String::new(),
+        }),
         selected: Mutex::new(None),
     });
 
@@ -1159,7 +1264,17 @@ fn main() {
     {
         let engine = lock_engine(&shared);
         let store = lock_store(&shared);
-        refresh(&window, &engine, &store);
+        refresh(&window, &shared, &engine, &store);
+    }
+    let mut startup_problems: Vec<String> = Vec::new();
+    if let Some(notice) = settings_notice {
+        startup_problems.push(notice);
+    }
+    for warning in &resume_warnings {
+        startup_problems.push(format!("resume: {warning}"));
+    }
+    if !startup_problems.is_empty() {
+        window.set_status(startup_problems.join(" | ").into());
     }
 
     macro_rules! action {
@@ -1174,7 +1289,7 @@ fn main() {
                 match $run(&mut engine, &store, &id) {
                     Ok(()) => {
                         w.set_status("".into());
-                        refresh(&w, &engine, &store);
+                        refresh(&w, &shared, &engine, &store);
                     }
                     Err(e) => w.set_status(e.message.into()),
                 }
@@ -1233,12 +1348,12 @@ fn main() {
                     }
                 }
             };
-            *lock_add(&shared) = Some((link.clone(), false));
+            *lock_add(&shared) = Some(PendingSource::Magnet(link.clone()));
             open_add_window(&shared);
             let engine = lock_engine(&shared);
             let store = lock_store(&shared);
             if stage_magnet(&shared, &w, &store, &id, &link) {
-                refresh(&w, &engine, &store);
+                refresh(&w, &shared, &engine, &store);
             }
         });
     }
@@ -1252,7 +1367,7 @@ fn main() {
                 .add_filter("Torrent", &["torrent"])
                 .pick_file();
             let Some(path) = picked else { return };
-            *lock_add(&shared) = Some((path.to_string_lossy().into_owned(), true));
+            *lock_add(&shared) = Some(PendingSource::File(path.to_string_lossy().into_owned()));
             open_add_window(&shared);
         });
     }
@@ -1326,7 +1441,7 @@ fn main() {
                     w.set_feed_must_not("".into());
                     w.set_feed_rule_dir("".into());
                     w.set_status("".into());
-                    refresh(&w, &engine, &store);
+                    refresh(&w, &shared, &engine, &store);
                 }
                 Err(e) => w.set_status(e.message.into()),
             }
@@ -1343,7 +1458,7 @@ fn main() {
             match commands::remove_feed(&store, id.as_ref()) {
                 Ok(_) => {
                     w.set_status("".into());
-                    refresh(&w, &engine, &store);
+                    refresh(&w, &shared, &engine, &store);
                 }
                 Err(e) => w.set_status(e.message.into()),
             }
@@ -1377,9 +1492,117 @@ fn main() {
     }
 
     {
+        let weak = window.as_weak();
+        let shared = shared.clone();
+        window.on_clear_selection(move || {
+            let Some(w) = weak.upgrade() else { return };
+            clear_details(&w);
+            *lock_selected(&shared) = None;
+        });
+    }
+
+    {
+        let weak = window.as_weak();
         let shared = shared.clone();
         window.on_filter_changed(move |text| {
-            *lock_filter(&shared) = text.to_string().to_lowercase();
+            let Some(w) = weak.upgrade() else { return };
+            {
+                let mut view = lock_view(&shared);
+                view.filter = text.to_string();
+            }
+            recompute_jobs(&w, &shared);
+        });
+    }
+
+    {
+        let weak = window.as_weak();
+        let shared = shared.clone();
+        window.on_status_filter_changed(move |key| {
+            let Some(w) = weak.upgrade() else { return };
+            let key = StatusFilter::from_key(key.as_ref()).as_key().to_owned();
+            let prefs = {
+                let mut view = lock_view(&shared);
+                view.prefs.status_filter = key;
+                view.prefs.clone()
+            };
+            persist_prefs(&shared, &w, &prefs);
+            recompute_jobs(&w, &shared);
+        });
+    }
+
+    {
+        let weak = window.as_weak();
+        let shared = shared.clone();
+        window.on_sort_field_selected(move |key| {
+            let Some(w) = weak.upgrade() else { return };
+            let field = SortField::from_key(key.as_ref());
+            let prefs = {
+                let mut view = lock_view(&shared);
+                if view.prefs.sort_by == field.as_key() {
+                    view.prefs.sort_desc = !view.prefs.sort_desc;
+                } else {
+                    view.prefs.sort_by = field.as_key().to_owned();
+                    view.prefs.sort_desc = field.default_desc();
+                }
+                view.prefs.clone()
+            };
+            persist_prefs(&shared, &w, &prefs);
+            recompute_jobs(&w, &shared);
+        });
+    }
+
+    {
+        let weak = window.as_weak();
+        let shared = shared.clone();
+        window.on_sort_direction_toggled(move || {
+            let Some(w) = weak.upgrade() else { return };
+            let prefs = {
+                let mut view = lock_view(&shared);
+                view.prefs.sort_desc = !view.prefs.sort_desc;
+                view.prefs.clone()
+            };
+            persist_prefs(&shared, &w, &prefs);
+            recompute_jobs(&w, &shared);
+        });
+    }
+
+    {
+        let weak = window.as_weak();
+        let shared = shared.clone();
+        window.on_toggle_compact_view(move || {
+            let Some(w) = weak.upgrade() else { return };
+            let prefs = {
+                let mut view = lock_view(&shared);
+                view.prefs.compact_view = !view.prefs.compact_view;
+                view.prefs.clone()
+            };
+            persist_prefs(&shared, &w, &prefs);
+            recompute_jobs(&w, &shared);
+        });
+    }
+
+    {
+        let weak = window.as_weak();
+        let shared = shared.clone();
+        window.on_column_toggled(move |key, visible| {
+            let Some(w) = weak.upgrade() else { return };
+            let prefs = {
+                let mut view = lock_view(&shared);
+                match key.as_ref() {
+                    "status" => view.prefs.show_status = visible,
+                    "size" => view.prefs.show_size = visible,
+                    "progress" => view.prefs.show_progress = visible,
+                    "down" => view.prefs.show_down = visible,
+                    "up" => view.prefs.show_up = visible,
+                    "peers" => view.prefs.show_peers = visible,
+                    "eta" => view.prefs.show_eta = visible,
+                    "ratio" => view.prefs.show_ratio = visible,
+                    _ => {}
+                }
+                view.prefs.clone()
+            };
+            persist_prefs(&shared, &w, &prefs);
+            recompute_jobs(&w, &shared);
         });
     }
 
@@ -1391,43 +1614,18 @@ fn main() {
                 let Some(w) = weak.upgrade() else { return };
                 let mut engine = lock_engine(&shared);
                 let store = lock_store(&shared);
-                let outcome = (|| -> Result<(), CmdError> {
-                    let parse_u64 = |field: &str, v: &str| -> Result<u64, CmdError> {
-                        v.to_string().trim().parse().map_err(|_| CmdError {
-                            code: "bad_settings".into(),
-                            message: format!("{field}: must be a number"),
-                        })
-                    };
-                    let parse_u32 = |field: &str, v: &str| -> Result<u32, CmdError> {
-                        v.to_string().trim().parse().map_err(|_| CmdError {
-                            code: "bad_settings".into(),
-                            message: format!("{field}: must be a number"),
-                        })
-                    };
-                    let parse_f32 = |field: &str, v: &str| -> Result<f32, CmdError> {
-                        v.to_string().trim().parse().map_err(|_| CmdError {
-                            code: "bad_settings".into(),
-                            message: format!("{field}: must be a number"),
-                        })
-                    };
-                    let mut settings: Settings = store.load_settings().map_err(CmdError::from)?;
-                    settings.poll_secs = parse_u64("poll-secs", poll_secs.as_ref())?;
-                    settings.save_path = save_path.to_string();
-                    settings.down_cap_kbps = parse_u32("down-cap", down_cap.as_ref())?;
-                    settings.up_cap_kbps = parse_u32("up-cap", up_cap.as_ref())?;
-                    settings.share_ratio = parse_f32("share-ratio", share_ratio.as_ref())?;
-                    settings.tracker_list_url = tracker_url.to_string();
-                    commands::save_settings(&store, &settings)?;
-                    engine
-                        .backend()
-                        .apply_caps(settings.down_cap_kbps, settings.up_cap_kbps);
-                    engine.set_share_ratio(settings.share_ratio);
-                    Ok(())
-                })();
-                match outcome {
+                let input = commands::SettingsInput {
+                    poll_secs: poll_secs.to_string(),
+                    save_path: save_path.to_string(),
+                    down_cap: down_cap.to_string(),
+                    up_cap: up_cap.to_string(),
+                    share_ratio: share_ratio.to_string(),
+                    tracker_url: tracker_url.to_string(),
+                };
+                match commands::apply_settings(&mut engine, &store, &input) {
                     Ok(_) => {
                         w.set_status("".into());
-                        refresh(&w, &engine, &store);
+                        refresh(&w, &shared, &engine, &store);
                     }
                     Err(e) => w.set_status(e.message.into()),
                 }
@@ -1466,7 +1664,7 @@ fn main() {
             let Some(w) = weak.upgrade() else { return };
             let link = link.to_string();
             if link.starts_with("magnet:") {
-                *lock_add(&shared) = Some((link, false));
+                *lock_add(&shared) = Some(PendingSource::Magnet(link));
                 open_add_window(&shared);
                 return;
             }
@@ -1474,27 +1672,15 @@ fn main() {
                 w.set_status("search hit is not a magnet or http(s) link".into());
                 return;
             }
-            let bytes = match shared.http.fetch_bytes(&link) {
-                Ok(b) => b,
-                Err(e) => {
-                    w.set_status(format!("hit download failed: {e}").into());
-                    return;
-                }
-            };
-            let path = std::env::temp_dir().join(format!(
-                "pt-hit-{}-{}.torrent",
-                std::process::id(),
-                std::time::SystemTime::now()
-                    .duration_since(std::time::UNIX_EPOCH)
-                    .map(|d| d.as_nanos())
-                    .unwrap_or(0)
-            ));
-            if let Err(e) = std::fs::write(&path, &bytes) {
-                w.set_status(format!("hit download failed: {e}").into());
-                return;
+            // Download off the UI thread: the worker fetches the bytes and
+            // opens the add window; nothing is written to a temp file.
+            w.set_status("fetching torrent…".into());
+            let sent = lock_requests(&shared)
+                .as_ref()
+                .is_some_and(|tx| tx.send(WorkerRequest::FetchHit { link }).is_ok());
+            if !sent {
+                w.set_status("hit download failed: worker unavailable".into());
             }
-            *lock_add(&shared) = Some((path.to_string_lossy().into_owned(), true));
-            open_add_window(&shared);
         });
     }
 
@@ -1502,20 +1688,122 @@ fn main() {
         let weak = window.as_weak();
         let shared = shared.clone();
         std::thread::spawn(move || {
+            let (event_tx, event_rx) = mpsc::channel::<WorkerEvent>();
             let mut tick: u64 = 0;
+            let mut dialog_seq: u64 = 0;
+            let mut dialog_inflight: Option<u64> = None;
+            let mut dialog_next_tick: u64 = 0;
+            let mut job_tries: HashMap<String, JobTry> = HashMap::new();
             loop {
                 std::thread::sleep(Duration::from_secs(1));
                 tick += 1;
-                let rows = {
+                let mut problems: Vec<String> = Vec::new();
+
+                // UI requests: download search-hit .torrent bytes off the UI thread.
+                while let Ok(request) = request_rx.try_recv() {
+                    let WorkerRequest::FetchHit { link } = request;
+                    let http = shared.http.clone();
+                    let tx = event_tx.clone();
+                    std::thread::spawn(move || {
+                        let result = http.fetch_bytes(&link);
+                        let _ = tx.send(WorkerEvent::HitFetched { link, result });
+                    });
+                }
+
+                // Background results. Locks are taken briefly, never across
+                // I/O, and in the documented order.
+                let mut files_ready = false;
+                while let Ok(event) = event_rx.try_recv() {
+                    match event {
+                        WorkerEvent::DialogResolved { seq, result } => {
+                            if dialog_inflight != Some(seq) {
+                                continue;
+                            }
+                            dialog_inflight = None;
+                            let mut dlg = lock_files(&shared);
+                            let Some(state) = dlg.as_mut() else { continue };
+                            if !state.fetching {
+                                continue;
+                            }
+                            let tries = match &state.kind {
+                                FileDialogKind::NewMagnet { tries, .. } => *tries,
+                                _ => 0,
+                            };
+                            match result {
+                                Ok(files) if !files.is_empty() => {
+                                    state.files = files;
+                                    state.checked = vec![true; state.files.len()];
+                                    state.priority = vec![1; state.files.len()];
+                                    state.fetching = false;
+                                    files_ready = true;
+                                }
+                                _ if tries >= 8 => {
+                                    state.fetching = false;
+                                    let link = match &state.kind {
+                                        FileDialogKind::NewMagnet { link, .. } => link.clone(),
+                                        _ => String::new(),
+                                    };
+                                    problems.push(format!(
+                                        "could not fetch file list for {link:.60}… — Add will download everything"
+                                    ));
+                                    files_ready = true;
+                                }
+                                _ => {}
+                            }
+                        }
+                        WorkerEvent::JobResolved { id, result } => {
+                            let mut give_up = None;
+                            if let Some(entry) = job_tries.get_mut(&id) {
+                                entry.inflight = false;
+                                entry.next_tick = tick + 15;
+                                match result {
+                                    Ok(()) => entry.fails = 0,
+                                    Err(e) => {
+                                        entry.fails += 1;
+                                        if entry.fails >= 8 {
+                                            give_up = Some(e);
+                                        }
+                                    }
+                                }
+                            }
+                            if let Some(e) = give_up {
+                                lock_engine(&shared)
+                                    .mark_error(&id, format!("metadata fetch failed: {e}"));
+                            }
+                        }
+                        WorkerEvent::HitFetched { link, result } => match result {
+                            Ok(bytes) => {
+                                let name = commands::torrent_name_from_url(&link);
+                                let weak = weak.clone();
+                                let shared2 = shared.clone();
+                                let _ = slint::invoke_from_event_loop(move || {
+                                    if weak.upgrade().is_some() {
+                                        *lock_add(&shared2) =
+                                            Some(PendingSource::Torrent { name, bytes });
+                                        open_add_window(&shared2);
+                                    }
+                                });
+                            }
+                            Err(e) => problems.push(format!("hit download failed: {e}")),
+                        },
+                    }
+                }
+                let (rows, summary, counts) = {
                     let mut engine = lock_engine(&shared);
                     engine.tick();
-                    let needle = lock_filter(&shared).clone();
-                    engine
-                        .jobs()
-                        .iter()
-                        .filter(|j| needle.is_empty() || j.name.to_lowercase().contains(&needle))
-                        .map(job_row)
-                        .collect::<Vec<_>>()
+                    let all_jobs = engine.jobs();
+                    let view = view_snapshot(&shared);
+                    let summary = summary_text(&all_jobs);
+                    let counts = commands::status_counts(&all_jobs);
+                    let filtered = commands::query_jobs(
+                        &all_jobs,
+                        &view.filter,
+                        StatusFilter::from_key(&view.prefs.status_filter),
+                        SortField::from_key(&view.prefs.sort_by),
+                        view.prefs.sort_desc,
+                    );
+                    let rows = filtered.iter().map(job_row).collect::<Vec<_>>();
+                    (rows, summary, counts)
                 };
                 // Details for the selected id only: peer snapshots stay bounded.
                 let detail = {
@@ -1534,107 +1822,132 @@ fn main() {
                     .map(|s| s.poll_secs)
                     .unwrap_or(300)
                     .max(1);
-                let mut problems = Vec::new();
                 if tick.is_multiple_of(60) {
-                    let mut engine = lock_engine(&shared);
-                    if let Err(e) = engine.save_all() {
-                        problems.push(format!("periodic save: {e}"));
+                    {
+                        let mut engine = lock_engine(&shared);
+                        if let Err(e) = engine.save_all() {
+                            problems.push(format!("periodic save: {e}"));
+                        }
                     }
-                    let store = lock_store(&shared);
-                    match trackers::refresh_if_needed(
-                        &store,
-                        &|url| shared.http.fetch_bytes(url),
-                        rss::now_unix(),
-                    ) {
-                        Ok(Some(n)) => {
-                            if let Ok(Some(raw)) = store.load_trackers() {
-                                engine
-                                    .backend()
-                                    .set_trackers(trackers::parse_tracker_list(&raw));
+                    // Tracker refresh: read the URL under the store lock,
+                    // fetch with no lock, then save under the store lock.
+                    let now = rss::now_unix();
+                    let stale = {
+                        let store = lock_store(&shared);
+                        trackers::stale_url(&store, now)
+                    };
+                    match stale {
+                        Ok(Some(url)) => {
+                            let fetched = shared.http.fetch_bytes(&url);
+                            let mut refreshed: Option<usize> = None;
+                            {
+                                let store = lock_store(&shared);
+                                match fetched {
+                                    Ok(raw) => match trackers::apply_fetch(&store, &raw, now) {
+                                        Ok(n) => {
+                                            shared
+                                                .backend
+                                                .set_trackers(trackers::parse_tracker_list(&raw));
+                                            refreshed = Some(n);
+                                        }
+                                        Err(e) => {
+                                            if let Err(se) = trackers::record_failure(&store, now) {
+                                                problems.push(format!("trackers: save: {se}"));
+                                            }
+                                            problems.push(format!("trackers: {e}"));
+                                        }
+                                    },
+                                    Err(e) => {
+                                        if let Err(se) = trackers::record_failure(&store, now) {
+                                            problems.push(format!("trackers: save: {se}"));
+                                        }
+                                        problems.push(format!("trackers: {e}"));
+                                    }
+                                }
                             }
-                            problems.push(format!("trackers: refreshed {n}"));
+                            if let Some(n) = refreshed {
+                                problems.push(format!("trackers: refreshed {n}"));
+                            }
                         }
                         Ok(None) => {}
                         Err(e) => problems.push(format!("trackers: {e}")),
                     }
                 }
-                // Magnet metadata resolves without a job. First try is immediate,
-                // then every 15s, up to 8 tries (~2min); then give up and let
-                // the commit download everything.
-                let files_ready = {
-                    let mut dlg = lock_files(&shared);
-                    let want = match dlg.as_mut() {
-                        Some(state) if state.fetching => match &mut state.kind {
-                            FileDialogKind::NewMagnet { link, tries, .. }
-                                if *tries == 0 || tick.is_multiple_of(15) =>
-                            {
-                                *tries += 1;
-                                Some((link.clone(), *tries))
-                            }
+                // Magnet metadata for the add dialog resolves with no lock
+                // held. First try is immediate, then every 15s, up to 8 tries
+                // (~2min); then give up and let the commit download everything.
+                let still_fetching = matches!(lock_files(&shared).as_ref(), Some(s) if s.fetching);
+                if !still_fetching {
+                    dialog_inflight = None;
+                } else if dialog_inflight.is_none() && tick >= dialog_next_tick {
+                    let want: Option<String> = {
+                        let mut dlg = lock_files(&shared);
+                        match dlg.as_mut() {
+                            Some(state) if state.fetching => match &mut state.kind {
+                                FileDialogKind::NewMagnet { link, tries, .. } => {
+                                    *tries += 1;
+                                    Some(link.clone())
+                                }
+                                _ => None,
+                            },
                             _ => None,
-                        },
-                        _ => None,
-                    };
-                    match want {
-                        Some((link, tries)) => {
-                            let engine = lock_engine(&shared);
-                            match engine.resolve_files(&link) {
-                                Ok(files) if !files.is_empty() => {
-                                    let state = dlg.as_mut().expect("checked above");
-                                    state.files = files;
-                                    state.checked = vec![true; state.files.len()];
-                                    state.priority = vec![1; state.files.len()];
-                                    state.fetching = false;
-                                    true
-                                }
-                                _ if tries >= 8 => {
-                                    let state = dlg.as_mut().expect("checked above");
-                                    state.fetching = false;
-                                    problems.push(format!(
-                                        "could not fetch file list for {link:.60}… — Add will download everything"
-                                    ));
-                                    true
-                                }
-                                _ => false,
-                            }
                         }
-                        None => false,
+                    };
+                    if let Some(link) = want {
+                        dialog_seq += 1;
+                        dialog_inflight = Some(dialog_seq);
+                        dialog_next_tick = tick + 15;
+                        let backend = shared.backend.clone();
+                        let tx = event_tx.clone();
+                        let seq = dialog_seq;
+                        std::thread::spawn(move || {
+                            let result = backend.resolve_files(&link).map_err(|e| e.to_string());
+                            let _ = tx.send(WorkerEvent::DialogResolved { seq, result });
+                        });
                     }
-                };
+                }
+                // Magnet metadata for queued jobs without a handle: resolve
+                // off the engine lock so admission can attach from the
+                // cached torrent bytes instead of waiting on the network.
+                {
+                    let queued = lock_engine(&shared).queued_sources();
+                    let queued_ids: HashSet<String> =
+                        queued.iter().map(|(id, _)| id.clone()).collect();
+                    job_tries.retain(|id, _| queued_ids.contains(id));
+                    for (id, bytes) in queued {
+                        let entry = job_tries.entry(id.clone()).or_default();
+                        if entry.inflight || tick < entry.next_tick {
+                            continue;
+                        }
+                        let Ok(Source::Magnet { link }) =
+                            pixeltorrent::peersession::decode_source(&bytes)
+                        else {
+                            // Torrent bytes need no prefetch; admission attaches directly.
+                            continue;
+                        };
+                        entry.inflight = true;
+                        let backend = shared.backend.clone();
+                        let tx = event_tx.clone();
+                        std::thread::spawn(move || {
+                            let result = backend
+                                .resolve_files(&link)
+                                .map(|_| ())
+                                .map_err(|e| e.to_string());
+                            let _ = tx.send(WorkerEvent::JobResolved { id, result });
+                        });
+                    }
+                }
                 if tick.is_multiple_of(poll_secs) {
                     let feeds: Vec<Feed> = lock_store(&shared).load_feeds().unwrap_or_default();
-                    let mut pending: Vec<NewLink> = Vec::new();
-                    for feed in &feeds {
-                        match rss::fetch_one(&shared.http, feed, rss::now_unix()) {
-                            Ok(fetched) => {
-                                let keys: Vec<String> =
-                                    fetched.fresh.iter().map(|item| item.key.clone()).collect();
-                                let store = lock_store(&shared);
-                                match rss::commit_feed(&store, &feed.id, fetched.seen, &keys) {
-                                    Ok(true) => {
-                                        let entries: Vec<CachedEntry> = fetched
-                                            .all
-                                            .iter()
-                                            .map(|item| CachedEntry {
-                                                title: item.title.clone(),
-                                                link: item.link.clone(),
-                                                time: item.time,
-                                                key: item.key.clone(),
-                                            })
-                                            .collect();
-                                        if let Err(e) = store.save_entry_cache(&feed.id, &entries) {
-                                            problems.push(format!("feed {}: cache: {e}", feed.id));
-                                        }
-                                        if !fetched.baselining {
-                                            pending.extend(fetched.fresh);
-                                        }
-                                    }
-                                    Ok(false) => {}
-                                    Err(e) => problems.push(format!("feed {}: save: {e}", feed.id)),
-                                }
-                            }
-                            Err(e) => problems.push(format!("feed {}: {e}", feed.id)),
-                        }
+                    // Network phase with no lock held.
+                    let results = rss::fetch_all(&*shared.http, &feeds, rss::now_unix());
+                    // Store phase: seen keys and search cache.
+                    let (pending, fetch_errors) = {
+                        let store = lock_store(&shared);
+                        rss::commit_results(&store, &feeds, results)
+                    };
+                    for (feed_id, e) in fetch_errors {
+                        problems.push(format!("feed {feed_id}: {e}"));
                     }
                     let mut ready: Vec<(&NewLink, Option<Vec<u8>>)> = Vec::new();
                     let mut failed: Vec<(String, String)> = Vec::new();
@@ -1651,7 +1964,7 @@ fn main() {
                             }
                         }
                     }
-                    {
+                    if !ready.is_empty() {
                         let mut engine = lock_engine(&shared);
                         let store = lock_store(&shared);
                         let settings = store.load_settings().unwrap_or_default();
@@ -1692,9 +2005,17 @@ fn main() {
                 let _ = slint::invoke_from_event_loop(move || {
                     if let Some(w) = weak.upgrade() {
                         w.set_jobs(ModelRc::new(Rc::new(VecModel::from(rows))));
+                        w.set_summary_text(summary.into());
+                        w.set_count_all(counts.all as i32);
+                        w.set_count_active(counts.active as i32);
+                        w.set_count_queued(counts.queued as i32);
+                        w.set_count_paused(counts.paused as i32);
+                        w.set_count_done(counts.done as i32);
+                        w.set_count_error(counts.error as i32);
                         match detail {
                             DetailUpdate::Show(id, v) => {
                                 w.set_selected_id(id.into());
+                                w.set_selected_paused(v.paused);
                                 w.set_detail_general(v.general.into());
                                 w.set_detail_peers(ModelRc::new(Rc::new(VecModel::from(v.peers))));
                                 w.set_detail_files(ModelRc::new(Rc::new(VecModel::from(v.files))));

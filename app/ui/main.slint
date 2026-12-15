@@ -1,10 +1,19 @@
-import { VerticalBox, HorizontalBox, Button, LineEdit, ListView, ProgressIndicator, TabWidget, CheckBox } from "std-widgets.slint";
+import { ListView, ScrollView } from "std-widgets.slint";
 
 struct JobRow {
     id: string,
     name: string,
+    state: string,
+    is-paused: bool,
     progress: float,
+    progress-text: string,
     info: string,
+    size-text: string,
+    down-text: string,
+    up-text: string,
+    peers-text: string,
+    eta-text: string,
+    ratio-text: string,
 }
 
 struct FeedRow {
@@ -39,10 +48,658 @@ struct FileRow {
     checked: bool,
 }
 
+global Theme {
+    out property <color> bg: #0f172a;
+    out property <color> surface: #1e293b;
+    out property <color> surface-alt: #162032;
+    out property <color> surface-hover: #263449;
+    out property <color> surface-selected: #1c2f4a;
+    out property <color> input-bg: #0b1424;
+    out property <color> border: #334155;
+    out property <color> border-subtle: #223047;
+    out property <color> text: #f8fafc;
+    out property <color> text-muted: #94a3b8;
+    out property <color> text-dim: #8a99ae;
+    out property <color> accent: #3b82f6;
+    out property <color> accent-hover: #2563eb;
+    out property <color> accent-pressed: #1d4ed8;
+    out property <color> success: #22c55e;
+    out property <color> success-bg: #143326;
+    out property <color> warning: #f59e0b;
+    out property <color> warning-bg: #3b2a14;
+    out property <color> danger: #f87171;
+    out property <color> danger-bg: #3b1c22;
+    out property <color> danger-hover: #5c222a;
+    out property <color> danger-border: #7f1d1d;
+    out property <length> radius: 6px;
+    out property <length> radius-lg: 8px;
+
+    // Shared torrent table column widths (header and rows must match)
+    out property <length> col-status: 64px;
+    out property <length> col-progress: 78px;
+    out property <length> col-size: 56px;
+    out property <length> col-down: 62px;
+    out property <length> col-up: 58px;
+    out property <length> col-peers: 42px;
+    out property <length> col-eta: 54px;
+    out property <length> col-ratio: 42px;
+}
+
+component PtButton inherits Rectangle {
+    in property <string> text;
+    in property <string> variant: "secondary"; // "primary" | "secondary" | "danger" | "ghost"
+    in property <bool> compact: false;
+    in property <bool> enabled: true;
+    in property <bool> selected: false;
+    callback clicked();
+
+    height: compact ? 28px : 32px;
+    min-width: compact ? 28px : 64px;
+    border-radius: Theme.radius;
+    border-width: variant == "ghost" && !selected ? 0px : 1px;
+    border-color:
+        !enabled ? Theme.border-subtle :
+        variant == "primary" ? (ta.has-hover ? Theme.accent-hover : Theme.accent) :
+        variant == "danger" ? Theme.danger-border :
+        selected ? Theme.accent :
+        Theme.border;
+    background:
+        !enabled ? Theme.surface-alt :
+        variant == "primary" ? (ta.pressed ? Theme.accent-pressed : ta.has-hover ? Theme.accent-hover : Theme.accent) :
+        variant == "danger" ? (ta.pressed ? Theme.danger-border : ta.has-hover ? Theme.danger-hover : Theme.danger-bg) :
+        selected ? (ta.has-hover ? Theme.surface-hover : Theme.surface-selected) :
+        variant == "ghost" ? (ta.has-hover ? Theme.surface-hover : transparent) :
+        (ta.pressed ? Theme.surface-alt : ta.has-hover ? Theme.surface-hover : Theme.surface);
+
+    HorizontalLayout {
+        padding-left: compact ? 9px : 12px;
+        padding-right: compact ? 9px : 12px;
+        alignment: center;
+        Text {
+            text: root.text;
+            font-size: compact ? 11px : 12px;
+            font-weight: variant == "primary" || selected ? 600 : 500;
+            color:
+                !enabled ? Theme.text-dim :
+                variant == "primary" ? #ffffff :
+                variant == "danger" ? Theme.danger :
+                selected ? #93c5fd :
+                Theme.text;
+            vertical-alignment: center;
+            horizontal-alignment: center;
+        }
+    }
+
+    ta := TouchArea {
+        enabled: root.enabled;
+        mouse-cursor: pointer;
+        clicked => { root.clicked(); }
+    }
+}
+
+// Dark, theme-matched text field. Replaces the light Fluent LineEdit.
+component PtInput inherits Rectangle {
+    in-out property <string> text <=> input.text;
+    in property <string> placeholder-text;
+    in property <bool> enabled: true;
+    callback edited(string);
+    callback accepted(string);
+
+    height: 28px;
+    min-width: 120px;
+    border-radius: Theme.radius;
+    border-width: 1px;
+    border-color: !enabled ? Theme.border-subtle : (input.has-focus ? Theme.accent : Theme.border);
+    background: !enabled ? Theme.surface-alt : (input.has-focus ? Theme.surface : Theme.input-bg);
+    clip: true;
+
+    if root.text == "": Text {
+        x: 10px;
+        width: parent.width - 20px;
+        height: parent.height;
+        text: root.placeholder-text;
+        font-size: 12px;
+        color: Theme.text-dim;
+        vertical-alignment: center;
+        overflow: elide;
+    }
+
+    input := TextInput {
+        x: 10px;
+        y: 0;
+        width: parent.width - 20px;
+        height: parent.height;
+        enabled: root.enabled;
+        color: Theme.text;
+        selection-background-color: Theme.accent;
+        selection-foreground-color: #ffffff;
+        font-size: 12px;
+        vertical-alignment: center;
+        edited => { root.edited(self.text); }
+        accepted => { root.accepted(self.text); }
+    }
+}
+
+// Compact dark checkbox square.
+component PtBox inherits Rectangle {
+    in-out property <bool> checked: false;
+    callback toggled(bool);
+
+    width: 16px;
+    height: 16px;
+    border-radius: 4px;
+    border-width: 1px;
+    border-color: root.checked ? Theme.accent : (ta.has-hover ? Theme.text-muted : Theme.border);
+    background: root.checked ? Theme.accent : Theme.input-bg;
+
+    if root.checked: Text {
+        width: 100%;
+        height: 100%;
+        text: "✓";
+        font-size: 11px;
+        font-weight: 700;
+        color: #ffffff;
+        horizontal-alignment: center;
+        vertical-alignment: center;
+    }
+
+    ta := TouchArea {
+        mouse-cursor: pointer;
+        clicked => { root.toggled(!root.checked); }
+    }
+}
+
+component PtCheck inherits Rectangle {
+    in property <string> text;
+    in-out property <bool> checked: false;
+    callback toggled(bool);
+
+    height: 24px;
+    background: transparent;
+
+    HorizontalLayout {
+        spacing: 8px;
+        alignment: start;
+        Rectangle {
+            width: 16px;
+            height: 16px;
+            y: (parent.height - self.height) / 2;
+            border-radius: 4px;
+            border-width: 1px;
+            border-color: root.checked ? Theme.accent : Theme.border;
+            background: root.checked ? Theme.accent : Theme.input-bg;
+            if root.checked: Text {
+                width: 100%;
+                height: 100%;
+                text: "✓";
+                font-size: 11px;
+                font-weight: 700;
+                color: #ffffff;
+                horizontal-alignment: center;
+                vertical-alignment: center;
+            }
+        }
+        Text {
+            text: root.text;
+            font-size: 12px;
+            color: Theme.text;
+            vertical-alignment: center;
+        }
+    }
+
+    ta := TouchArea {
+        mouse-cursor: pointer;
+        clicked => {
+            root.checked = !root.checked;
+            root.toggled(root.checked);
+        }
+    }
+}
+
+component NavTab inherits Rectangle {
+    in property <string> label;
+    in property <string> badge: "";
+    in property <bool> active: false;
+    callback clicked();
+
+    height: 32px;
+    border-radius: Theme.radius;
+    background: active ? Theme.accent : (ta.has-hover ? Theme.surface-hover : transparent);
+
+    HorizontalLayout {
+        padding-left: 12px;
+        padding-right: 12px;
+        spacing: 6px;
+        alignment: center;
+        Text {
+            text: root.label;
+            font-size: 13px;
+            font-weight: active ? 600 : 500;
+            color: active ? #ffffff : Theme.text-muted;
+            vertical-alignment: center;
+        }
+        if root.badge != "": Rectangle {
+            height: 18px;
+            min-width: 20px;
+            border-radius: 9px;
+            background: active ? #1d4ed8 : Theme.surface;
+            y: (parent.height - self.height) / 2;
+            HorizontalLayout {
+                padding-left: 6px;
+                padding-right: 6px;
+                Text {
+                    text: root.badge;
+                    font-size: 11px;
+                    font-weight: 600;
+                    color: active ? #ffffff : Theme.text-muted;
+                    vertical-alignment: center;
+                    horizontal-alignment: center;
+                }
+            }
+        }
+    }
+
+    ta := TouchArea {
+        mouse-cursor: pointer;
+        clicked => { root.clicked(); }
+    }
+}
+
+component StateBadge inherits Rectangle {
+    in property <string> state;
+
+    height: 18px;
+    border-radius: 9px;
+    background:
+        state == "active" ? #172e4f :
+        state == "done" ? Theme.success-bg :
+        state == "paused" ? Theme.warning-bg :
+        state == "error" ? Theme.danger-bg :
+        Theme.surface-alt;
+    border-width: 1px;
+    border-color:
+        state == "active" ? #2563eb :
+        state == "done" ? #166534 :
+        state == "paused" ? #854d0e :
+        state == "error" ? Theme.danger-border :
+        Theme.border;
+
+    HorizontalLayout {
+        padding-left: 6px;
+        padding-right: 6px;
+        alignment: center;
+        Text {
+            text: root.state;
+            font-size: 10px;
+            font-weight: 600;
+            color:
+                state == "active" ? #60a5fa :
+                state == "done" ? Theme.success :
+                state == "paused" ? Theme.warning :
+                state == "error" ? Theme.danger :
+                Theme.text-muted;
+            vertical-alignment: center;
+        }
+    }
+}
+
+component PtProgressBar inherits Rectangle {
+    in property <float> progress: 0.0;
+    in property <string> state: "active";
+
+    height: 6px;
+    border-radius: 3px;
+    background: Theme.bg;
+    clip: true;
+
+    Rectangle {
+        x: 0;
+        y: 0;
+        height: parent.height;
+        width: parent.width * clamp(root.progress, 0.0, 1.0);
+        border-radius: 3px;
+        background:
+            state == "done" ? Theme.success :
+            state == "paused" ? Theme.warning :
+            state == "error" ? Theme.danger :
+            Theme.accent;
+    }
+}
+
+component SidebarItem inherits Rectangle {
+    in property <string> label;
+    in property <string> count: "";
+    in property <bool> active: false;
+    callback clicked();
+
+    height: 23px;
+    border-radius: 5px;
+    background: active ? Theme.surface-selected : (ta.has-hover ? Theme.surface-hover : transparent);
+
+    if active: Rectangle {
+        x: 0;
+        y: 4px;
+        width: 3px;
+        height: parent.height - 8px;
+        border-radius: 2px;
+        background: Theme.accent;
+    }
+
+    HorizontalLayout {
+        padding-left: 8px;
+        padding-right: 7px;
+        spacing: 4px;
+        alignment: space-between;
+        Text {
+            text: root.label;
+            font-size: 11px;
+            font-weight: active ? 600 : 400;
+            color: active ? Theme.text : Theme.text-muted;
+            vertical-alignment: center;
+            horizontal-stretch: 1;
+            overflow: elide;
+        }
+        if root.count != "": Text {
+            text: root.count;
+            font-size: 10px;
+            font-weight: active ? 600 : 400;
+            color: active ? #93c5fd : Theme.text-dim;
+            vertical-alignment: center;
+        }
+    }
+
+    ta := TouchArea {
+        mouse-cursor: pointer;
+        clicked => { root.clicked(); }
+    }
+}
+
+component ToggleItem inherits Rectangle {
+    in property <string> label;
+    in property <bool> checked: false;
+    callback toggled(bool);
+
+    height: 23px;
+    border-radius: 5px;
+    background: ta.has-hover ? Theme.surface-hover : transparent;
+
+    HorizontalLayout {
+        padding-left: 4px;
+        padding-right: 2px;
+        spacing: 6px;
+        alignment: start;
+        Rectangle {
+            width: 14px;
+            height: 14px;
+            border-radius: 3px;
+            border-width: 1px;
+            border-color: root.checked ? Theme.accent : Theme.border;
+            background: root.checked ? Theme.accent : Theme.input-bg;
+            y: (parent.height - self.height) / 2;
+            if root.checked: Text {
+                width: 100%;
+                height: 100%;
+                text: "✓";
+                font-size: 10px;
+                font-weight: 700;
+                color: #ffffff;
+                horizontal-alignment: center;
+                vertical-alignment: center;
+            }
+        }
+        Text {
+            text: root.label;
+            font-size: 11px;
+            color: root.checked ? Theme.text : Theme.text-muted;
+            vertical-alignment: center;
+            horizontal-stretch: 1;
+            overflow: elide;
+        }
+    }
+
+    ta := TouchArea {
+        mouse-cursor: pointer;
+        clicked => { root.toggled(!root.checked); }
+    }
+}
+
+component ColumnHeader inherits Rectangle {
+    in property <string> label;
+    in property <string> field;
+    in property <string> active: "";
+    in property <bool> desc: false;
+    in property <bool> right: false;
+    callback sort(string);
+
+    height: 28px;
+    background: ta.has-hover ? Theme.surface-hover : transparent;
+
+    HorizontalLayout {
+        padding-left: 0px;
+        padding-right: 0px;
+        spacing: 4px;
+        alignment: right ? end : start;
+        Text {
+            text: root.label;
+            font-size: 10px;
+            font-weight: 700;
+            letter-spacing: 0.5px;
+            color: root.active == root.field ? #93c5fd : Theme.text-dim;
+            vertical-alignment: center;
+            overflow: elide;
+        }
+        if root.active == root.field: Text {
+            text: root.desc ? "▼" : "▲";
+            font-size: 8px;
+            color: #93c5fd;
+            vertical-alignment: center;
+        }
+    }
+
+    ta := TouchArea {
+        mouse-cursor: pointer;
+        clicked => { root.sort(root.field); }
+    }
+}
+
+component MenuEntry inherits Rectangle {
+    in property <string> label;
+    in property <bool> enabled: true;
+    in property <bool> danger: false;
+    callback clicked();
+
+    height: 30px;
+    border-radius: 4px;
+    background: !enabled ? transparent : (ta.has-hover ? Theme.surface-hover : transparent);
+
+    HorizontalLayout {
+        padding-left: 10px;
+        padding-right: 10px;
+        alignment: start;
+        Text {
+            text: root.label;
+            font-size: 12px;
+            color: !enabled ? Theme.text-dim : (danger ? Theme.danger : Theme.text);
+            vertical-alignment: center;
+        }
+    }
+
+    ta := TouchArea {
+        enabled: root.enabled;
+        mouse-cursor: pointer;
+        clicked => { root.clicked(); }
+    }
+}
+
+component EmptyState inherits Rectangle {
+    in property <string> title;
+    in property <string> subtitle;
+
+    background: transparent;
+
+    VerticalLayout {
+        alignment: center;
+        spacing: 4px;
+        padding-left: 28px;
+        padding-right: 28px;
+        padding-top: 16px;
+        padding-bottom: 16px;
+        Text {
+            text: root.title;
+            font-size: 13px;
+            font-weight: 600;
+            color: Theme.text-muted;
+            horizontal-alignment: center;
+        }
+        Text {
+            text: root.subtitle;
+            font-size: 12px;
+            color: Theme.text-dim;
+            horizontal-alignment: center;
+            wrap: word-wrap;
+        }
+    }
+}
+
+component SectionCard inherits Rectangle {
+    in property <string> title: "";
+
+    background: Theme.surface;
+    border-width: 1px;
+    border-color: Theme.border;
+    border-radius: Theme.radius-lg;
+
+    VerticalLayout {
+        padding: 14px;
+        spacing: 10px;
+        if root.title != "": Text {
+            text: root.title;
+            font-size: 12px;
+            font-weight: 600;
+            color: Theme.text-muted;
+        }
+        @children
+    }
+}
+
+component FilePickerList inherits VerticalLayout {
+    in property <[FileRow]> files;
+    in property <bool> fetching: false;
+    in property <string> selected-size: "";
+
+    callback toggle-file(int);
+    callback cycle-priority(int);
+    callback select-all();
+    callback select-none();
+
+    spacing: 8px;
+
+    if root.fetching: Rectangle {
+        height: 36px;
+        border-radius: Theme.radius;
+        background: Theme.surface;
+        border-width: 1px;
+        border-color: Theme.border;
+        HorizontalLayout {
+            padding-left: 12px;
+            padding-right: 12px;
+            Text {
+                text: "Fetching file list from peers…";
+                font-size: 12px;
+                color: Theme.text-muted;
+                vertical-alignment: center;
+            }
+        }
+    }
+
+    Rectangle {
+        vertical-stretch: 1;
+        background: Theme.surface-alt;
+        border-width: 1px;
+        border-color: Theme.border;
+        border-radius: Theme.radius;
+        clip: true;
+
+        if root.files.length == 0 && !root.fetching: EmptyState {
+            title: "No files listed";
+            subtitle: "Proceeding will download the full torrent.";
+        }
+
+        if root.files.length > 0: ListView {
+            for f in root.files: Rectangle {
+                height: 36px;
+                border-width: 0px;
+                background: transparent;
+                HorizontalLayout {
+                    padding-left: 10px;
+                    padding-right: 10px;
+                    spacing: 8px;
+                    alignment: stretch;
+                    PtBox {
+                        checked: f.checked;
+                        y: (parent.height - self.height) / 2;
+                        toggled(v) => { root.toggle-file(f.index); }
+                    }
+                    Text {
+                        text: f.path;
+                        font-size: 12px;
+                        color: f.checked ? Theme.text : Theme.text-dim;
+                        horizontal-stretch: 1;
+                        vertical-alignment: center;
+                        overflow: elide;
+                    }
+                    Text {
+                        text: f.size;
+                        font-size: 12px;
+                        color: Theme.text-muted;
+                        vertical-alignment: center;
+                    }
+                    PtButton {
+                        text: f.priority;
+                        compact: true;
+                        variant: f.priority == "H" ? "primary" : "secondary";
+                        y: (parent.height - self.height) / 2;
+                        clicked => { root.cycle-priority(f.index); }
+                    }
+                }
+                Rectangle {
+                    y: parent.height - 1px;
+                    height: 1px;
+                    width: parent.width;
+                    background: Theme.border-subtle;
+                }
+            }
+        }
+    }
+
+    HorizontalLayout {
+        spacing: 8px;
+        PtButton {
+            text: "Select all";
+            compact: true;
+            clicked => { root.select-all(); }
+        }
+        PtButton {
+            text: "Select none";
+            compact: true;
+            clicked => { root.select-none(); }
+        }
+        Text {
+            text: root.selected-size;
+            font-size: 12px;
+            color: Theme.text-muted;
+            horizontal-stretch: 1;
+            horizontal-alignment: right;
+            vertical-alignment: center;
+        }
+    }
+}
+
 export component AddWindow inherits Window {
-    title: "Add torrent";
-    preferred-width: 560px;
-    preferred-height: 480px;
+    title: "Add torrent — PixelTorrent";
+    preferred-width: 600px;
+    preferred-height: 520px;
+    background: Theme.bg;
 
     in-out property <string> source-summary;
     in-out property <string> save-dir;
@@ -60,87 +717,93 @@ export component AddWindow inherits Window {
     callback select-all-files();
     callback select-none-files();
 
-    VerticalBox {
-        padding: 16px;
-        spacing: 8px;
-        Text { text: "Add torrent"; }
-        Text {
-            text: root.source-summary;
-            overflow: elide;
-        }
-        HorizontalBox {
-            spacing: 8px;
-            Text { text: "Save to:"; }
-            LineEdit {
-                text <=> root.save-dir;
-                horizontal-stretch: 1;
-            }
-            Button {
-                text: "Browse…";
-                clicked => { root.browse(); }
-            }
-        }
-        HorizontalBox {
-            spacing: 8px;
-            Text { text: "Start paused"; }
-            CheckBox { checked <=> root.paused; }
-        }
-        if root.files-visible: Text { text: "Files:"; }
-        if root.files-visible && root.files-fetching: Text {
-            text: "Fetching file list…";
-        }
-        if root.files-visible: ListView {
-            vertical-stretch: 1;
-            for f in files: HorizontalBox {
-                CheckBox {
-                    checked: f.checked;
-                    toggled => { root.toggle-file(f.index); }
-                }
-                Text {
-                    text: f.path;
-                    horizontal-stretch: 1;
-                    overflow: elide;
-                }
-                Text { text: f.size; }
-                Button {
-                    text: f.priority;
-                    clicked => { root.cycle-priority(f.index); }
-                }
-            }
-        }
-        if root.files-visible: HorizontalBox {
-            spacing: 8px;
-            Button {
-                text: "All";
-                clicked => { root.select-all-files(); }
-            }
-            Button {
-                text: "None";
-                clicked => { root.select-none-files(); }
+    VerticalLayout {
+        padding: 18px;
+        spacing: 14px;
+
+        VerticalLayout {
+            spacing: 4px;
+            Text {
+                text: "Add torrent";
+                font-size: 18px;
+                font-weight: 700;
+                color: Theme.text;
             }
             Text {
-                text: root.files-selected-size;
-                horizontal-stretch: 1;
+                text: root.source-summary;
+                font-size: 12px;
+                color: Theme.text-muted;
+                overflow: elide;
             }
         }
-        HorizontalBox {
+
+        SectionCard {
+            title: "DESTINATION";
+            HorizontalLayout {
+                spacing: 8px;
+                PtInput {
+                    text <=> root.save-dir;
+                    placeholder-text: "Download folder…";
+                    horizontal-stretch: 1;
+                }
+                PtButton {
+                    text: "Browse…";
+                    compact: true;
+                    clicked => { root.browse(); }
+                }
+            }
+            PtCheck {
+                text: "Start paused";
+                checked <=> root.paused;
+            }
+        }
+
+        if root.files-visible: VerticalLayout {
+            vertical-stretch: 1;
+            spacing: 6px;
+            Text {
+                text: "FILES (H = high, N = normal, L = low priority)";
+                font-size: 11px;
+                font-weight: 600;
+                color: Theme.text-muted;
+            }
+            FilePickerList {
+                vertical-stretch: 1;
+                files: root.files;
+                fetching: root.files-fetching;
+                selected-size: root.files-selected-size;
+                toggle-file(i) => { root.toggle-file(i); }
+                cycle-priority(i) => { root.cycle-priority(i); }
+                select-all => { root.select-all-files(); }
+                select-none => { root.select-none-files(); }
+            }
+        }
+
+        if !root.files-visible: Rectangle {
+            vertical-stretch: 1;
+        }
+
+        HorizontalLayout {
             alignment: end;
             spacing: 8px;
-            Button {
+            PtButton {
                 text: "Cancel";
                 clicked => { root.cancel(); }
             }
-            Button {
-                text: "Add";
+            PtButton {
+                text: "Add torrent";
+                variant: "primary";
                 clicked => { root.confirm(); }
             }
         }
     }
 }
+
 export component FilesWindow inherits Window {
-    title: "Choose files";
-    preferred-width: 620px;
-    preferred-height: 480px;
+    title: "Choose files — PixelTorrent";
+    preferred-width: 640px;
+    preferred-height: 500px;
+    background: Theme.bg;
 
     in-out property <[FileRow]> files;
     in-out property <string> files-title;
@@ -154,52 +817,46 @@ export component FilesWindow inherits Window {
     callback files-confirm();
     callback files-cancel();
 
-    VerticalBox {
-        padding: 16px;
-        spacing: 8px;
-        Text { text: root.files-title; }
-        if root.files-fetching: Text { text: "Fetching file list…"; }
-        ListView {
-            vertical-stretch: 1;
-            for f in files: HorizontalBox {
-                CheckBox {
-                    checked: f.checked;
-                    toggled => { root.toggle-file(f.index); }
-                }
-                Text {
-                    text: f.path;
-                    horizontal-stretch: 1;
-                    overflow: elide;
-                }
-                Text { text: f.size; }
-                Button {
-                    text: f.priority;
-                    clicked => { root.cycle-priority(f.index); }
-                }
-            }
-        }
-        HorizontalBox {
-            Button {
-                text: "All";
-                clicked => { root.select-all-files(); }
-            }
-            Button {
-                text: "None";
-                clicked => { root.select-none-files(); }
+    VerticalLayout {
+        padding: 18px;
+        spacing: 14px;
+
+        VerticalLayout {
+            spacing: 2px;
+            Text {
+                text: root.files-title;
+                font-size: 18px;
+                font-weight: 700;
+                color: Theme.text;
             }
             Text {
-                text: root.files-selected-size;
-                horizontal-stretch: 1;
+                text: "Toggle files to include and click priority (H / N / L) to order downloads.";
+                font-size: 12px;
+                color: Theme.text-muted;
             }
         }
-        HorizontalBox {
+
+        FilePickerList {
+            vertical-stretch: 1;
+            files: root.files;
+            fetching: root.files-fetching;
+            selected-size: root.files-selected-size;
+            toggle-file(i) => { root.toggle-file(i); }
+            cycle-priority(i) => { root.cycle-priority(i); }
+            select-all => { root.select-all-files(); }
+            select-none => { root.select-none-files(); }
+        }
+
+        HorizontalLayout {
             alignment: end;
-            Button {
+            spacing: 8px;
+            PtButton {
                 text: "Cancel";
                 clicked => { root.files-cancel(); }
             }
-            Button {
-                text: "Download";
+            PtButton {
+                text: "Apply";
+                variant: "primary";
                 clicked => { root.files-confirm(); }
             }
         }
@@ -208,12 +865,16 @@ export component FilesWindow inherits Window {
 
 export component Main inherits Window {
     title: "PixelTorrent";
-    preferred-width: 920px;
-    preferred-height: 620px;
+    preferred-width: 1000px;
+    preferred-height: 680px;
+    min-width: 760px;
+    min-height: 520px;
+    background: Theme.bg;
 
     in-out property <[JobRow]> jobs;
     in-out property <string> magnet-link;
     in-out property <string> status;
+    in-out property <string> summary-text;
     in-out property <[FeedRow]> feeds;
     in-out property <string> feed-url;
     in-out property <string> feed-filter;
@@ -236,6 +897,36 @@ export component Main inherits Window {
     in-out property <[DetailPeerRow]> detail-peers;
     in-out property <[DetailFileRow]> detail-files;
 
+    // Torrent table view preferences (persisted on the Rust side)
+    in-out property <bool> compact-view: true;
+    in-out property <string> status-filter: "all";
+    in-out property <string> sort-by: "queue";
+    in-out property <bool> sort-desc: false;
+    in-out property <bool> show-status: true;
+    in-out property <bool> show-size: false;
+    in-out property <bool> show-progress: true;
+    in-out property <bool> show-down: true;
+    in-out property <bool> show-up: true;
+    in-out property <bool> show-peers: false;
+    in-out property <bool> show-eta: true;
+    in-out property <bool> show-ratio: true;
+    in-out property <int> count-all: 0;
+    in-out property <int> count-active: 0;
+    in-out property <int> count-queued: 0;
+    in-out property <int> count-paused: 0;
+    in-out property <int> count-done: 0;
+    in-out property <int> count-error: 0;
+    in-out property <bool> selected-paused: false;
+
+    property <int> active-tab: 0;
+    property <int> detail-tab: 0;
+
+    // Single root-level context menu state
+    property <string> menu-job-id: "";
+    property <bool> menu-job-paused: false;
+    property <length> menu-x: 0px;
+    property <length> menu-y: 0px;
+
     callback add-magnet(string);
     callback add-file();
     callback open-files(string);
@@ -252,314 +943,1523 @@ export component Main inherits Window {
     callback search(string);
     callback download-hit(string);
     callback select-job(string);
+    callback clear-selection();
     callback toggle-file(string, int, bool);
     callback filter-changed(string);
+    callback status-filter-changed(string);
+    callback sort-field-selected(string);
+    callback sort-direction-toggled();
+    callback toggle-compact-view();
+    callback column-toggled(string, bool);
 
-    VerticalBox {
-        TabWidget {
-            vertical-stretch: 1;
-        Tab {
-            title: "Torrents";
-            VerticalBox {
-                HorizontalBox {
-                    magnet := LineEdit {
-                        placeholder-text: "Paste magnet link…";
-                        text <=> root.magnet-link;
-                        horizontal-stretch: 1;
-                    }
-                    Button {
-                        text: "Add magnet";
-                        clicked => { root.add-magnet(root.magnet-link); }
-                    }
-                    Button {
-                        text: "Add .torrent…";
-                        clicked => { root.add-file(); }
-                    }
-                }
-                HorizontalBox {
-                    LineEdit {
-                        placeholder-text: "Filter by name…";
-                        text <=> root.filter-text;
-                        edited(text) => { root.filter-changed(text); }
-                        horizontal-stretch: 1;
-                    }
-                }
-                ListView {
-                    vertical-stretch: 1;
-                    for job in jobs: TouchArea {
-                        clicked => { root.select-job(job.id); }
+    VerticalLayout {
+        spacing: 0px;
+
+        // Top App Bar
+        Rectangle {
+            height: 54px;
+            background: Theme.surface-alt;
+
+            HorizontalLayout {
+                padding-left: 16px;
+                padding-right: 16px;
+                spacing: 16px;
+                alignment: space-between;
+
+                HorizontalLayout {
+                    spacing: 16px;
+                    alignment: start;
+
+                    // Brand mark
+                    HorizontalLayout {
+                        spacing: 8px;
+                        alignment: center;
                         Rectangle {
-                            background: root.selected-id == job.id ? #334155 : transparent;
-                            HorizontalBox {
-                                VerticalBox {
-                                    horizontal-stretch: 1;
-                                    Text {
-                                        text: job.name;
-                                        overflow: elide;
-                                    }
-                                    ProgressIndicator {
-                                        progress: job.progress;
-                                    }
-                                    Text {
-                                        text: job.info;
-                                        overflow: elide;
-                                    }
-                                }
-                                VerticalBox {
-                                    Button {
-                                        text: "Pause";
-                                        clicked => { root.pause-job(job.id); }
-                                    }
-                                    Button {
-                                        text: "Resume";
-                                        clicked => { root.resume-job(job.id); }
-                                    }
-                                }
-                                VerticalBox {
-                                    Button {
-                                        text: "Remove";
-                                        clicked => { root.remove-job(job.id); }
-                                    }
-                                    Button {
-                                        text: "Remove+data";
-                                        clicked => { root.remove-job-data(job.id); }
-                                    }
-                                    Button {
-                                        text: "Files…";
-                                        clicked => { root.open-files(job.id); }
-                                    }
-                                }
-                                VerticalBox {
-                                    Button {
-                                        text: "Up";
-                                        clicked => { root.move-job-up(job.id); }
-                                    }
-                                    Button {
-                                        text: "Down";
-                                        clicked => { root.move-job-down(job.id); }
-                                    }
-                                }
-                            }
-                        }
-                    }
-                }
-                Text {
-                    text: "Details";
-                    visible: root.selected-id != "";
-                }
-                TabWidget {
-                    visible: root.selected-id != "";
-                    vertical-stretch: 1;
-                    Tab {
-                        title: "General";
-                        VerticalBox {
+                            width: 24px;
+                            height: 24px;
+                            border-radius: 6px;
+                            background: Theme.accent;
+                            y: (parent.height - self.height) / 2;
                             Text {
-                                text: root.detail-general;
-                                wrap: word-wrap;
+                                text: "P";
+                                font-size: 14px;
+                                font-weight: 800;
+                                color: #ffffff;
+                                horizontal-alignment: center;
+                                vertical-alignment: center;
+                            }
+                        }
+                        Text {
+                            text: "PixelTorrent";
+                            font-size: 15px;
+                            font-weight: 700;
+                            color: Theme.text;
+                            vertical-alignment: center;
+                        }
+                    }
+
+                    // Primary navigation tabs
+                    HorizontalLayout {
+                        spacing: 4px;
+                        alignment: center;
+                        NavTab {
+                            label: "Torrents";
+                            badge: root.jobs.length > 0 ? "\{root.jobs.length}" : "";
+                            active: root.active-tab == 0;
+                            y: (parent.height - self.height) / 2;
+                            clicked => { root.active-tab = 0; }
+                        }
+                        NavTab {
+                            label: "Feeds";
+                            badge: root.feeds.length > 0 ? "\{root.feeds.length}" : "";
+                            active: root.active-tab == 1;
+                            y: (parent.height - self.height) / 2;
+                            clicked => { root.active-tab = 1; }
+                        }
+                        NavTab {
+                            label: "Search";
+                            active: root.active-tab == 2;
+                            y: (parent.height - self.height) / 2;
+                            clicked => { root.active-tab = 2; }
+                        }
+                        NavTab {
+                            label: "Settings";
+                            active: root.active-tab == 3;
+                            y: (parent.height - self.height) / 2;
+                            clicked => { root.active-tab = 3; }
+                        }
+                    }
+                }
+
+                // Live transfer summary
+                if root.summary-text != "": Rectangle {
+                    height: 28px;
+                    border-radius: 14px;
+                    background: Theme.surface;
+                    border-width: 1px;
+                    border-color: Theme.border;
+                    y: (parent.height - self.height) / 2;
+                    HorizontalLayout {
+                        padding-left: 12px;
+                        padding-right: 12px;
+                        Text {
+                            text: root.summary-text;
+                            font-size: 12px;
+                            color: Theme.text-muted;
+                            vertical-alignment: center;
+                        }
+                    }
+                }
+            }
+
+            Rectangle {
+                y: parent.height - 1px;
+                height: 1px;
+                width: parent.width;
+                background: Theme.border;
+            }
+        }
+
+        // Main Content Area
+        Rectangle {
+            vertical-stretch: 1;
+            background: Theme.bg;
+
+            // TAB 0: TORRENTS
+            if root.active-tab == 0: VerticalLayout {
+                spacing: 0px;
+
+                // Top control bar
+                Rectangle {
+                    background: Theme.surface;
+
+                    VerticalLayout {
+                        padding-left: 14px;
+                        padding-right: 14px;
+                        padding-top: 8px;
+                        padding-bottom: 8px;
+                        spacing: 8px;
+
+                        // Row 1: add torrent controls
+                        HorizontalLayout {
+                            spacing: 8px;
+                            PtInput {
+                                placeholder-text: "Paste magnet link and press Enter…";
+                                text <=> root.magnet-link;
+                                horizontal-stretch: 1;
+                                accepted => { root.add-magnet(root.magnet-link); }
+                            }
+                            PtButton {
+                                text: "Add magnet";
+                                variant: "primary";
+                                compact: true;
+                                clicked => { root.add-magnet(root.magnet-link); }
+                            }
+                            PtButton {
+                                text: "Add .torrent…";
+                                compact: true;
+                                clicked => { root.add-file(); }
+                            }
+                        }
+
+                        // Row 2: filter, selection actions, view controls
+                        HorizontalLayout {
+                            spacing: 6px;
+                            PtInput {
+                                placeholder-text: "Filter by name…";
+                                text <=> root.filter-text;
+                                edited(text) => { root.filter-changed(text); }
+                                width: 170px;
+                            }
+                            Rectangle {
+                                width: 1px;
+                                background: transparent;
+                                Rectangle {
+                                    y: 6px;
+                                    width: 1px;
+                                    height: 16px;
+                                    background: Theme.border-subtle;
+                                }
+                            }
+                            PtButton {
+                                text: root.selected-paused ? "Resume" : "Pause";
+                                compact: true;
+                                variant: root.selected-paused ? "primary" : "secondary";
+                                enabled: root.selected-id != "";
+                                clicked => {
+                                    if root.selected-paused {
+                                        root.resume-job(root.selected-id);
+                                    } else {
+                                        root.pause-job(root.selected-id);
+                                    }
+                                }
+                            }
+                            PtButton {
+                                text: "Files";
+                                compact: true;
+                                enabled: root.selected-id != "";
+                                clicked => { root.open-files(root.selected-id); }
+                            }
+                            PtButton {
+                                text: "▲";
+                                compact: true;
+                                enabled: root.selected-id != "" && root.sort-by == "queue";
+                                clicked => { root.move-job-up(root.selected-id); }
+                            }
+                            PtButton {
+                                text: "▼";
+                                compact: true;
+                                enabled: root.selected-id != "" && root.sort-by == "queue";
+                                clicked => { root.move-job-down(root.selected-id); }
+                            }
+                            Rectangle {
+                                width: 1px;
+                                background: transparent;
+                                Rectangle {
+                                    y: 6px;
+                                    width: 1px;
+                                    height: 16px;
+                                    background: Theme.border-subtle;
+                                }
+                            }
+                            PtButton {
+                                text: "Remove";
+                                compact: true;
+                                enabled: root.selected-id != "";
+                                clicked => { root.remove-job(root.selected-id); }
+                            }
+                            PtButton {
+                                text: "Delete data";
+                                compact: true;
+                                variant: "danger";
+                                enabled: root.selected-id != "";
+                                clicked => { root.remove-job-data(root.selected-id); }
+                            }
+                            Rectangle { horizontal-stretch: 1; background: transparent; }
+                            PtButton {
+                                text: "Compact view";
+                                compact: true;
+                                selected: root.compact-view;
+                                clicked => { root.toggle-compact-view(); }
                             }
                         }
                     }
-                    Tab {
-                        title: "Peers";
-                        ListView {
-                            for p in detail-peers: HorizontalBox {
-                                VerticalBox {
-                                    horizontal-stretch: 1;
+
+                    Rectangle {
+                        y: parent.height - 1px;
+                        height: 1px;
+                        width: parent.width;
+                        background: Theme.border;
+                    }
+                }
+
+                // Sidebar + torrent table + details
+                HorizontalLayout {
+                    padding: 12px;
+                    spacing: 12px;
+                    vertical-stretch: 1;
+
+                    // Left sidebar: status library, sort presets, visible columns
+                    Rectangle {
+                        width: 180px;
+                        background: Theme.surface;
+                        border-width: 1px;
+                        border-color: Theme.border;
+                        border-radius: Theme.radius-lg;
+                        clip: true;
+
+                        ScrollView {
+                            VerticalLayout {
+                                padding-left: 6px;
+                                padding-right: 6px;
+                                padding-top: 6px;
+                                padding-bottom: 6px;
+                                spacing: 0px;
+                                alignment: start;
+
+                                HorizontalLayout {
+                                    padding-left: 8px;
+                                    padding-right: 6px;
+                                    padding-bottom: 3px;
                                     Text {
-                                        text: p.addr;
-                                        overflow: elide;
-                                    }
-                                    Text {
-                                        text: p.info;
-                                        overflow: elide;
+                                        text: "LIBRARY";
+                                        font-size: 9px;
+                                        font-weight: 700;
+                                        letter-spacing: 0.8px;
+                                        color: Theme.text-dim;
                                     }
                                 }
+                                SidebarItem {
+                                    label: "All";
+                                    count: "\{root.count-all}";
+                                    active: root.status-filter == "all";
+                                    clicked => { root.status-filter-changed("all"); }
+                                }
+                                SidebarItem {
+                                    label: "Active";
+                                    count: "\{root.count-active}";
+                                    active: root.status-filter == "active";
+                                    clicked => { root.status-filter-changed("active"); }
+                                }
+                                SidebarItem {
+                                    label: "Queued";
+                                    count: "\{root.count-queued}";
+                                    active: root.status-filter == "queued";
+                                    clicked => { root.status-filter-changed("queued"); }
+                                }
+                                SidebarItem {
+                                    label: "Paused";
+                                    count: "\{root.count-paused}";
+                                    active: root.status-filter == "paused";
+                                    clicked => { root.status-filter-changed("paused"); }
+                                }
+                                SidebarItem {
+                                    label: "Completed";
+                                    count: "\{root.count-done}";
+                                    active: root.status-filter == "done";
+                                    clicked => { root.status-filter-changed("done"); }
+                                }
+                                SidebarItem {
+                                    label: "Errored";
+                                    count: "\{root.count-error}";
+                                    active: root.status-filter == "error";
+                                    clicked => { root.status-filter-changed("error"); }
+                                }
+
+                                Rectangle {
+                                    height: 7px;
+                                    background: transparent;
+                                    Rectangle {
+                                        y: 3px;
+                                        height: 1px;
+                                        width: 100%;
+                                        background: Theme.border-subtle;
+                                    }
+                                }
+                                HorizontalLayout {
+                                    padding-left: 8px;
+                                    padding-right: 2px;
+                                    padding-bottom: 3px;
+                                    spacing: 4px;
+                                    alignment: space-between;
+                                    Text {
+                                        text: "SORT BY";
+                                        font-size: 9px;
+                                        font-weight: 700;
+                                        letter-spacing: 0.8px;
+                                        color: Theme.text-dim;
+                                        vertical-alignment: center;
+                                        horizontal-stretch: 1;
+                                    }
+                                    Rectangle {
+                                        height: 18px;
+                                        y: (parent.height - self.height) / 2;
+                                        border-radius: 4px;
+                                        background: dir-ta.has-hover ? Theme.surface-hover : transparent;
+                                        HorizontalLayout {
+                                            padding-left: 5px;
+                                            padding-right: 5px;
+                                            alignment: center;
+                                            Text {
+                                                text: root.sort-desc ? "DESC ▼" : "ASC ▲";
+                                                font-size: 9px;
+                                                font-weight: 700;
+                                                letter-spacing: 0.4px;
+                                                color: #93c5fd;
+                                                vertical-alignment: center;
+                                            }
+                                        }
+                                        dir-ta := TouchArea {
+                                            mouse-cursor: pointer;
+                                            clicked => { root.sort-direction-toggled(); }
+                                        }
+                                    }
+                                }
+                                GridLayout {
+                                    spacing: 2px;
+                                    horizontal-stretch: 1;
+                                    Row {
+                                        SidebarItem {
+                                            label: "Queue";
+                                            horizontal-stretch: 1;
+                                            active: root.sort-by == "queue";
+                                            clicked => { root.sort-field-selected("queue"); }
+                                        }
+                                        SidebarItem {
+                                            label: "Name";
+                                            horizontal-stretch: 1;
+                                            active: root.sort-by == "name";
+                                            clicked => { root.sort-field-selected("name"); }
+                                        }
+                                    }
+                                    Row {
+                                        SidebarItem {
+                                            label: "Status";
+                                            horizontal-stretch: 1;
+                                            active: root.sort-by == "status";
+                                            clicked => { root.sort-field-selected("status"); }
+                                        }
+                                        SidebarItem {
+                                            label: "Size";
+                                            horizontal-stretch: 1;
+                                            active: root.sort-by == "size";
+                                            clicked => { root.sort-field-selected("size"); }
+                                        }
+                                    }
+                                    Row {
+                                        SidebarItem {
+                                            label: "Progress";
+                                            horizontal-stretch: 1;
+                                            active: root.sort-by == "progress";
+                                            clicked => { root.sort-field-selected("progress"); }
+                                        }
+                                        SidebarItem {
+                                            label: "Down";
+                                            horizontal-stretch: 1;
+                                            active: root.sort-by == "down";
+                                            clicked => { root.sort-field-selected("down"); }
+                                        }
+                                    }
+                                    Row {
+                                        SidebarItem {
+                                            label: "Up";
+                                            horizontal-stretch: 1;
+                                            active: root.sort-by == "up";
+                                            clicked => { root.sort-field-selected("up"); }
+                                        }
+                                        SidebarItem {
+                                            label: "Peers";
+                                            horizontal-stretch: 1;
+                                            active: root.sort-by == "peers";
+                                            clicked => { root.sort-field-selected("peers"); }
+                                        }
+                                    }
+                                    Row {
+                                        SidebarItem {
+                                            label: "ETA";
+                                            horizontal-stretch: 1;
+                                            active: root.sort-by == "eta";
+                                            clicked => { root.sort-field-selected("eta"); }
+                                        }
+                                        SidebarItem {
+                                            label: "Ratio";
+                                            horizontal-stretch: 1;
+                                            active: root.sort-by == "ratio";
+                                            clicked => { root.sort-field-selected("ratio"); }
+                                        }
+                                    }
+                                    Row {
+                                        SidebarItem {
+                                            label: "Added";
+                                            horizontal-stretch: 1;
+                                            active: root.sort-by == "added";
+                                            clicked => { root.sort-field-selected("added"); }
+                                        }
+                                        Rectangle { background: transparent; }
+                                    }
+                                }
+
+                                Rectangle {
+                                    height: 7px;
+                                    background: transparent;
+                                    Rectangle {
+                                        y: 3px;
+                                        height: 1px;
+                                        width: 100%;
+                                        background: Theme.border-subtle;
+                                    }
+                                }
+                                HorizontalLayout {
+                                    padding-left: 8px;
+                                    padding-right: 6px;
+                                    padding-bottom: 3px;
+                                    Text {
+                                        text: "COLUMNS";
+                                        font-size: 9px;
+                                        font-weight: 700;
+                                        letter-spacing: 0.8px;
+                                        color: Theme.text-dim;
+                                    }
+                                }
+                                GridLayout {
+                                    spacing: 2px;
+                                    horizontal-stretch: 1;
+                                    Row {
+                                        ToggleItem {
+                                            label: "Status";
+                                            horizontal-stretch: 1;
+                                            checked: root.show-status;
+                                            toggled(v) => { root.column-toggled("status", v); }
+                                        }
+                                        ToggleItem {
+                                            label: "Progress";
+                                            horizontal-stretch: 1;
+                                            checked: root.show-progress;
+                                            toggled(v) => { root.column-toggled("progress", v); }
+                                        }
+                                    }
+                                    Row {
+                                        ToggleItem {
+                                            label: "Size";
+                                            horizontal-stretch: 1;
+                                            checked: root.show-size;
+                                            toggled(v) => { root.column-toggled("size", v); }
+                                        }
+                                        ToggleItem {
+                                            label: "Down";
+                                            horizontal-stretch: 1;
+                                            checked: root.show-down;
+                                            toggled(v) => { root.column-toggled("down", v); }
+                                        }
+                                    }
+                                    Row {
+                                        ToggleItem {
+                                            label: "Up";
+                                            horizontal-stretch: 1;
+                                            checked: root.show-up;
+                                            toggled(v) => { root.column-toggled("up", v); }
+                                        }
+                                        ToggleItem {
+                                            label: "Peers";
+                                            horizontal-stretch: 1;
+                                            checked: root.show-peers;
+                                            toggled(v) => { root.column-toggled("peers", v); }
+                                        }
+                                    }
+                                    Row {
+                                        ToggleItem {
+                                            label: "ETA";
+                                            horizontal-stretch: 1;
+                                            checked: root.show-eta;
+                                            toggled(v) => { root.column-toggled("eta", v); }
+                                        }
+                                        ToggleItem {
+                                            label: "Ratio";
+                                            horizontal-stretch: 1;
+                                            checked: root.show-ratio;
+                                            toggled(v) => { root.column-toggled("ratio", v); }
+                                        }
+                                    }
+                                }
+                            }
+                        }
+                    }
+
+                    // Right column: table + details
+                    VerticalLayout {
+                        horizontal-stretch: 1;
+                        spacing: 10px;
+
+                        // Torrent List
+                        Rectangle {
+                            vertical-stretch: 1;
+                            background: Theme.surface-alt;
+                            border-width: 1px;
+                            border-color: Theme.border;
+                            border-radius: Theme.radius-lg;
+                            clip: true;
+
+                            VerticalLayout {
+                                spacing: 0px;
+
+                                // Column header row (shown in compact mode)
+                                if root.compact-view: Rectangle {
+                                    height: 28px;
+                                    background: Theme.surface;
+
+                                    HorizontalLayout {
+                                        spacing: 6px;
+                                        padding-left: 10px;
+                                        padding-right: 10px;
+
+                                        ColumnHeader {
+                                            label: "NAME";
+                                            field: "name";
+                                            active: root.sort-by;
+                                            desc: root.sort-desc;
+                                            horizontal-stretch: 1;
+                                            sort(field) => { root.sort-field-selected(field); }
+                                        }
+                                        if root.show-status: ColumnHeader {
+                                            label: "STATUS";
+                                            field: "status";
+                                            active: root.sort-by;
+                                            desc: root.sort-desc;
+                                            width: Theme.col-status;
+                                            sort(field) => { root.sort-field-selected(field); }
+                                        }
+                                        if root.show-progress: ColumnHeader {
+                                            label: "PROGRESS";
+                                            field: "progress";
+                                            active: root.sort-by;
+                                            desc: root.sort-desc;
+                                            width: Theme.col-progress;
+                                            right: true;
+                                            sort(field) => { root.sort-field-selected(field); }
+                                        }
+                                        if root.show-size: ColumnHeader {
+                                            label: "SIZE";
+                                            field: "size";
+                                            active: root.sort-by;
+                                            desc: root.sort-desc;
+                                            width: Theme.col-size;
+                                            right: true;
+                                            sort(field) => { root.sort-field-selected(field); }
+                                        }
+                                        if root.show-down: ColumnHeader {
+                                            label: "DOWN";
+                                            field: "down";
+                                            active: root.sort-by;
+                                            desc: root.sort-desc;
+                                            width: Theme.col-down;
+                                            right: true;
+                                            sort(field) => { root.sort-field-selected(field); }
+                                        }
+                                        if root.show-up: ColumnHeader {
+                                            label: "UP";
+                                            field: "up";
+                                            active: root.sort-by;
+                                            desc: root.sort-desc;
+                                            width: Theme.col-up;
+                                            right: true;
+                                            sort(field) => { root.sort-field-selected(field); }
+                                        }
+                                        if root.show-peers: ColumnHeader {
+                                            label: "PEERS";
+                                            field: "peers";
+                                            active: root.sort-by;
+                                            desc: root.sort-desc;
+                                            width: Theme.col-peers;
+                                            right: true;
+                                            sort(field) => { root.sort-field-selected(field); }
+                                        }
+                                        if root.show-eta: ColumnHeader {
+                                            label: "ETA";
+                                            field: "eta";
+                                            active: root.sort-by;
+                                            desc: root.sort-desc;
+                                            width: Theme.col-eta;
+                                            right: true;
+                                            sort(field) => { root.sort-field-selected(field); }
+                                        }
+                                        if root.show-ratio: ColumnHeader {
+                                            label: "RATIO";
+                                            field: "ratio";
+                                            active: root.sort-by;
+                                            desc: root.sort-desc;
+                                            width: Theme.col-ratio;
+                                            right: true;
+                                            sort(field) => { root.sort-field-selected(field); }
+                                        }
+                                    }
+
+                                    Rectangle {
+                                        y: parent.height - 1px;
+                                        height: 1px;
+                                        width: parent.width;
+                                        background: Theme.border;
+                                    }
+                                }
+
+                                if root.jobs.length == 0: EmptyState {
+                                    vertical-stretch: 1;
+                                    title: root.filter-text == "" && root.status-filter == "all" ? "No torrents yet" : "No matching torrents";
+                                    subtitle: root.filter-text == "" && root.status-filter == "all"
+                                        ? "Paste a magnet link above or click Add .torrent… to start downloading."
+                                        : "Try a different filter, status, or clear the search box.";
+                                }
+
+                                if root.jobs.length > 0: ListView {
+                                    vertical-stretch: 1;
+                                    for job in root.jobs: Rectangle {
+                                        height: root.compact-view ? 30px : 68px;
+                                        background: root.selected-id == job.id
+                                            ? Theme.surface-selected
+                                            : (row-ta.has-hover ? Theme.surface-hover : transparent);
+
+                                        if root.selected-id == job.id: Rectangle {
+                                            x: 0;
+                                            y: 0;
+                                            width: 3px;
+                                            height: parent.height;
+                                            background: Theme.accent;
+                                        }
+
+                                        row-ta := TouchArea {
+                                            mouse-cursor: pointer;
+                                            clicked => { root.select-job(job.id); }
+                                            pointer-event(event) => {
+                                                if event.button == PointerEventButton.right && event.kind == PointerEventKind.down {
+                                                    root.select-job(job.id);
+                                                    root.menu-job-id = job.id;
+                                                    root.menu-job-paused = job.is-paused;
+                                                    root.menu-x = min(max(0px, self.absolute-position.x + self.mouse-x - root.absolute-position.x), root.width - 216px);
+                                                    root.menu-y = min(max(0px, self.absolute-position.y + self.mouse-y - root.absolute-position.y), root.height - 212px);
+                                                    context-menu.show();
+                                                }
+                                            }
+                                        }
+
+                                        if root.compact-view: HorizontalLayout {
+                                            padding-left: 10px;
+                                            padding-right: 10px;
+                                            spacing: 6px;
+
+                                            Text {
+                                                text: job.name;
+                                                font-size: 12px;
+                                                font-weight: 600;
+                                                color: Theme.text;
+                                                horizontal-stretch: 1;
+                                                vertical-alignment: center;
+                                                overflow: elide;
+                                            }
+                                            if root.show-status: Rectangle {
+                                                width: Theme.col-status;
+                                                background: transparent;
+                                                StateBadge {
+                                                    state: job.state;
+                                                    y: (parent.height - self.height) / 2;
+                                                }
+                                            }
+                                            if root.show-progress: Rectangle {
+                                                width: Theme.col-progress;
+                                                background: transparent;
+                                                PtProgressBar {
+                                                    x: 0;
+                                                    y: (parent.height - self.height) / 2;
+                                                    width: 34px;
+                                                    height: 4px;
+                                                    progress: job.progress;
+                                                    state: job.state;
+                                                }
+                                                Text {
+                                                    x: 38px;
+                                                    width: parent.width - 38px;
+                                                    height: parent.height;
+                                                    text: job.progress-text;
+                                                    font-size: 11px;
+                                                    color: Theme.text;
+                                                    horizontal-alignment: right;
+                                                    vertical-alignment: center;
+                                                }
+                                            }
+                                            if root.show-size: Text {
+                                                width: Theme.col-size;
+                                                text: job.size-text;
+                                                font-size: 11px;
+                                                color: Theme.text-muted;
+                                                horizontal-alignment: right;
+                                                vertical-alignment: center;
+                                            }
+                                            if root.show-down: Text {
+                                                width: Theme.col-down;
+                                                text: job.down-text;
+                                                font-size: 11px;
+                                                color: job.state == "active" ? #60a5fa : Theme.text-dim;
+                                                horizontal-alignment: right;
+                                                vertical-alignment: center;
+                                            }
+                                            if root.show-up: Text {
+                                                width: Theme.col-up;
+                                                text: job.up-text;
+                                                font-size: 11px;
+                                                color: job.state == "active" ? Theme.success : Theme.text-dim;
+                                                horizontal-alignment: right;
+                                                vertical-alignment: center;
+                                            }
+                                            if root.show-peers: Text {
+                                                width: Theme.col-peers;
+                                                text: job.peers-text;
+                                                font-size: 11px;
+                                                color: Theme.text-muted;
+                                                horizontal-alignment: right;
+                                                vertical-alignment: center;
+                                            }
+                                            if root.show-eta: Text {
+                                                width: Theme.col-eta;
+                                                text: job.eta-text;
+                                                font-size: 11px;
+                                                color: Theme.text-muted;
+                                                horizontal-alignment: right;
+                                                vertical-alignment: center;
+                                            }
+                                            if root.show-ratio: Text {
+                                                width: Theme.col-ratio;
+                                                text: job.ratio-text;
+                                                font-size: 11px;
+                                                color: Theme.text-muted;
+                                                horizontal-alignment: right;
+                                                vertical-alignment: center;
+                                            }
+                                        }
+
+                                        if !root.compact-view: VerticalLayout {
+                                            padding-left: 14px;
+                                            padding-right: 12px;
+                                            padding-top: 8px;
+                                            padding-bottom: 8px;
+                                            spacing: 5px;
+
+                                            HorizontalLayout {
+                                                spacing: 8px;
+                                                Text {
+                                                    text: job.name;
+                                                    font-size: 13px;
+                                                    font-weight: 600;
+                                                    color: Theme.text;
+                                                    horizontal-stretch: 1;
+                                                    vertical-alignment: center;
+                                                    overflow: elide;
+                                                }
+                                                StateBadge { state: job.state; }
+                                                Text {
+                                                    text: job.progress-text;
+                                                    font-size: 12px;
+                                                    font-weight: 600;
+                                                    color: Theme.text;
+                                                    min-width: 44px;
+                                                    horizontal-alignment: right;
+                                                    vertical-alignment: center;
+                                                }
+                                            }
+
+                                            PtProgressBar {
+                                                progress: job.progress;
+                                                state: job.state;
+                                            }
+
+                                            Text {
+                                                text: job.info;
+                                                font-size: 11px;
+                                                color: Theme.text-muted;
+                                                vertical-alignment: center;
+                                                overflow: elide;
+                                            }
+                                        }
+
+                                        Rectangle {
+                                            y: parent.height - 1px;
+                                            height: 1px;
+                                            width: parent.width;
+                                            background: Theme.border-subtle;
+                                        }
+                                    }
+                                }
+                            }
+                        }
+
+                        // Details Drawer
+                        if root.selected-id != "": Rectangle {
+                            height: 200px;
+                            background: Theme.surface;
+                            border-width: 1px;
+                            border-color: Theme.border;
+                            border-radius: Theme.radius-lg;
+                            clip: true;
+
+                            VerticalLayout {
+                                spacing: 0px;
+
+                                // Drawer Header
+                                Rectangle {
+                                    height: 36px;
+                                    background: Theme.surface-alt;
+
+                                    HorizontalLayout {
+                                        padding-left: 12px;
+                                        padding-right: 8px;
+                                        spacing: 8px;
+                                        alignment: space-between;
+
+                                        HorizontalLayout {
+                                            spacing: 4px;
+                                            alignment: start;
+                                            Text {
+                                                text: "DETAILS";
+                                                font-size: 9px;
+                                                font-weight: 700;
+                                                letter-spacing: 0.8px;
+                                                color: Theme.text-dim;
+                                                vertical-alignment: center;
+                                            }
+                                            Rectangle { width: 8px; }
+                                            PtButton {
+                                                text: "General";
+                                                compact: true;
+                                                variant: "ghost";
+                                                selected: root.detail-tab == 0;
+                                                y: (parent.height - self.height) / 2;
+                                                clicked => { root.detail-tab = 0; }
+                                            }
+                                            PtButton {
+                                                text: "Peers (\{root.detail-peers.length})";
+                                                compact: true;
+                                                variant: "ghost";
+                                                selected: root.detail-tab == 1;
+                                                y: (parent.height - self.height) / 2;
+                                                clicked => { root.detail-tab = 1; }
+                                            }
+                                            PtButton {
+                                                text: "Files (\{root.detail-files.length})";
+                                                compact: true;
+                                                variant: "ghost";
+                                                selected: root.detail-tab == 2;
+                                                y: (parent.height - self.height) / 2;
+                                                clicked => { root.detail-tab = 2; }
+                                            }
+                                        }
+
+                                        PtButton {
+                                            text: "✕";
+                                            compact: true;
+                                            variant: "ghost";
+                                            y: (parent.height - self.height) / 2;
+                                            clicked => { root.clear-selection(); }
+                                        }
+                                    }
+
+                                    Rectangle {
+                                        y: parent.height - 1px;
+                                        height: 1px;
+                                        width: parent.width;
+                                        background: Theme.border;
+                                    }
+                                }
+
+                                // Drawer Body
+                                Rectangle {
+                                    vertical-stretch: 1;
+
+                                    if root.detail-tab == 0: ScrollView {
+                                        VerticalLayout {
+                                            padding: 12px;
+                                            Text {
+                                                text: root.detail-general;
+                                                font-size: 12px;
+                                                color: Theme.text;
+                                                wrap: word-wrap;
+                                            }
+                                        }
+                                    }
+
+                                    if root.detail-tab == 1 && root.detail-peers.length == 0: EmptyState {
+                                        title: "No connected peers";
+                                        subtitle: "Peer transfer stats appear here while the torrent is active.";
+                                    }
+
+                                    if root.detail-tab == 1 && root.detail-peers.length > 0: ListView {
+                                        for p in root.detail-peers: Rectangle {
+                                            height: 34px;
+                                            HorizontalLayout {
+                                                padding-left: 12px;
+                                                padding-right: 12px;
+                                                spacing: 12px;
+                                                Text {
+                                                    text: p.addr;
+                                                    font-size: 12px;
+                                                    font-weight: 500;
+                                                    color: Theme.text;
+                                                    min-width: 160px;
+                                                    vertical-alignment: center;
+                                                    overflow: elide;
+                                                }
+                                                Text {
+                                                    text: p.info;
+                                                    font-size: 12px;
+                                                    color: Theme.text-muted;
+                                                    horizontal-stretch: 1;
+                                                    vertical-alignment: center;
+                                                    overflow: elide;
+                                                }
+                                                Text {
+                                                    text: p.client;
+                                                    font-size: 11px;
+                                                    color: Theme.text-dim;
+                                                    vertical-alignment: center;
+                                                    overflow: elide;
+                                                }
+                                            }
+                                            Rectangle {
+                                                y: parent.height - 1px;
+                                                height: 1px;
+                                                width: parent.width;
+                                                background: Theme.border-subtle;
+                                            }
+                                        }
+                                    }
+
+                                    if root.detail-tab == 2 && root.detail-files.length == 0: EmptyState {
+                                        title: "File list unavailable";
+                                        subtitle: "Waiting for torrent metadata.";
+                                    }
+
+                                    if root.detail-tab == 2 && root.detail-files.length > 0: ListView {
+                                        for f in root.detail-files: Rectangle {
+                                            height: 34px;
+                                            HorizontalLayout {
+                                                padding-left: 12px;
+                                                padding-right: 12px;
+                                                spacing: 10px;
+                                                PtBox {
+                                                    checked: f.included;
+                                                    y: (parent.height - self.height) / 2;
+                                                    toggled(v) => { root.toggle-file(root.selected-id, f.index, v); }
+                                                }
+                                                Text {
+                                                    text: f.name;
+                                                    font-size: 12px;
+                                                    color: f.included ? Theme.text : Theme.text-dim;
+                                                    horizontal-stretch: 1;
+                                                    vertical-alignment: center;
+                                                    overflow: elide;
+                                                }
+                                                Text {
+                                                    text: f.info;
+                                                    font-size: 11px;
+                                                    color: Theme.text-muted;
+                                                    vertical-alignment: center;
+                                                    overflow: elide;
+                                                }
+                                            }
+                                            Rectangle {
+                                                y: parent.height - 1px;
+                                                height: 1px;
+                                                width: parent.width;
+                                                background: Theme.border-subtle;
+                                            }
+                                        }
+                                    }
+                                }
+                            }
+                        }
+                    }
+                }
+            }
+
+            // TAB 1: FEEDS
+            if root.active-tab == 1: VerticalLayout {
+                padding: 16px;
+                spacing: 12px;
+
+                SectionCard {
+                    title: "ADD RSS FEED RULE";
+
+                    HorizontalLayout {
+                        spacing: 10px;
+                        VerticalLayout {
+                            horizontal-stretch: 2;
+                            spacing: 4px;
+                            Text { text: "Feed URL"; font-size: 11px; color: Theme.text-muted; }
+                            PtInput {
+                                placeholder-text: "https://example.com/rss.xml";
+                                text <=> root.feed-url;
+                                horizontal-stretch: 1;
+                            }
+                        }
+                        VerticalLayout {
+                            horizontal-stretch: 1;
+                            spacing: 4px;
+                            Text { text: "Name filter"; font-size: 11px; color: Theme.text-muted; }
+                            PtInput {
+                                placeholder-text: "Title keywords…";
+                                text <=> root.feed-filter;
+                                horizontal-stretch: 1;
+                            }
+                        }
+                    }
+
+                    HorizontalLayout {
+                        spacing: 10px;
+                        VerticalLayout {
+                            horizontal-stretch: 1;
+                            spacing: 4px;
+                            Text { text: "Episodes"; font-size: 11px; color: Theme.text-muted; }
+                            PtInput {
+                                placeholder-text: "S01E02, E02-E08, S01";
+                                text <=> root.feed-episodes;
+                                horizontal-stretch: 1;
+                            }
+                        }
+                        VerticalLayout {
+                            horizontal-stretch: 1;
+                            spacing: 4px;
+                            Text { text: "Must contain"; font-size: 11px; color: Theme.text-muted; }
+                            PtInput {
+                                placeholder-text: "1080p, WEB-DL";
+                                text <=> root.feed-must;
+                                horizontal-stretch: 1;
+                            }
+                        }
+                        VerticalLayout {
+                            horizontal-stretch: 1;
+                            spacing: 4px;
+                            Text { text: "Must not contain"; font-size: 11px; color: Theme.text-muted; }
+                            PtInput {
+                                placeholder-text: "CAM, TS";
+                                text <=> root.feed-must-not;
+                                horizontal-stretch: 1;
+                            }
+                        }
+                    }
+
+                    HorizontalLayout {
+                        spacing: 10px;
+                        alignment: end;
+                        VerticalLayout {
+                            horizontal-stretch: 1;
+                            spacing: 4px;
+                            Text { text: "Rule save directory (optional)"; font-size: 11px; color: Theme.text-muted; }
+                            PtInput {
+                                placeholder-text: "Override default download folder…";
+                                text <=> root.feed-rule-dir;
+                                horizontal-stretch: 1;
+                            }
+                        }
+                        VerticalLayout {
+                            alignment: end;
+                            PtButton {
+                                text: "Add feed";
+                                variant: "primary";
+                                compact: true;
+                                clicked => {
+                                    root.add-feed(
+                                        root.feed-url,
+                                        root.feed-filter,
+                                        root.feed-episodes,
+                                        root.feed-must,
+                                        root.feed-must-not,
+                                        root.feed-rule-dir
+                                    );
+                                }
+                            }
+                        }
+                    }
+                }
+
+                Rectangle {
+                    vertical-stretch: 1;
+                    background: Theme.surface-alt;
+                    border-width: 1px;
+                    border-color: Theme.border;
+                    border-radius: Theme.radius-lg;
+                    clip: true;
+
+                    if root.feeds.length == 0: EmptyState {
+                        title: "No RSS feeds configured";
+                        subtitle: "Add a feed URL and matching rule above to auto-download matching torrents.";
+                    }
+
+                    if root.feeds.length > 0: ListView {
+                        for feed in root.feeds: Rectangle {
+                            height: 44px;
+                            HorizontalLayout {
+                                padding-left: 14px;
+                                padding-right: 12px;
+                                spacing: 10px;
                                 Text {
-                                    text: p.client;
+                                    text: feed.text;
+                                    font-size: 12px;
+                                    color: Theme.text;
+                                    horizontal-stretch: 1;
+                                    vertical-alignment: center;
                                     overflow: elide;
                                 }
+                                PtButton {
+                                    text: "Remove";
+                                    compact: true;
+                                    variant: "danger";
+                                    y: (parent.height - self.height) / 2;
+                                    clicked => { root.remove-feed(feed.id); }
+                                }
                             }
-                        }
-                    }
-                    Tab {
-                        title: "Files";
-                        ListView {
-                            for f in detail-files: HorizontalBox {
-                                CheckBox {
-                                    checked: f.included;
-                                    toggled => { root.toggle-file(root.selected-id, f.index, self.checked); }
-                                }
-                                VerticalBox {
-                                    horizontal-stretch: 1;
-                                    Text {
-                                        text: f.name;
-                                        overflow: elide;
-                                    }
-                                    Text {
-                                        text: f.info;
-                                        overflow: elide;
-                                    }
-                                }
+                            Rectangle {
+                                y: parent.height - 1px;
+                                height: 1px;
+                                width: parent.width;
+                                background: Theme.border-subtle;
                             }
                         }
                     }
                 }
             }
-        }
-        Tab {
-            title: "Feeds";
-            VerticalBox {
-                HorizontalBox {
-                    LineEdit {
-                        placeholder-text: "Feed URL";
-                        text <=> root.feed-url;
-                        horizontal-stretch: 1;
-                    }
-                    LineEdit {
-                        placeholder-text: "Filter";
-                        text <=> root.feed-filter;
-                        horizontal-stretch: 1;
-                    }
-                }
-                HorizontalBox {
-                    LineEdit {
-                        placeholder-text: "Episodes (S01E02, E02-E08, S01)";
-                        text <=> root.feed-episodes;
-                        horizontal-stretch: 1;
-                    }
-                    LineEdit {
-                        placeholder-text: "Must (a, b)";
-                        text <=> root.feed-must;
-                        horizontal-stretch: 1;
-                    }
-                    LineEdit {
-                        placeholder-text: "Must-not (c, d)";
-                        text <=> root.feed-must-not;
-                        horizontal-stretch: 1;
-                    }
-                }
-                HorizontalBox {
-                    LineEdit {
-                        placeholder-text: "Rule dir (optional)";
-                        text <=> root.feed-rule-dir;
-                        horizontal-stretch: 1;
-                    }
-                    Button {
-                        text: "Add feed";
-                        clicked => { root.add-feed(root.feed-url, root.feed-filter, root.feed-episodes, root.feed-must, root.feed-must-not, root.feed-rule-dir); }
-                    }
-                }
-                ListView {
-                    for feed in feeds: HorizontalBox {
-                        Text {
-                            text: feed.text;
+
+            // TAB 2: SEARCH
+            if root.active-tab == 2: VerticalLayout {
+                padding: 16px;
+                spacing: 12px;
+
+                Rectangle {
+                    background: Theme.surface;
+                    border-width: 1px;
+                    border-color: Theme.border;
+                    border-radius: Theme.radius-lg;
+
+                    HorizontalLayout {
+                        padding: 12px;
+                        spacing: 8px;
+                        PtInput {
+                            placeholder-text: "Search cached feed entries and press Enter…";
+                            text <=> root.search-query;
                             horizontal-stretch: 1;
-                            overflow: elide;
+                            accepted => { root.search(root.search-query); }
                         }
-                        Button {
-                            text: "Remove";
-                            clicked => { root.remove-feed(feed.id); }
+                        PtButton {
+                            text: "Search";
+                            variant: "primary";
+                            compact: true;
+                            clicked => { root.search(root.search-query); }
+                        }
+                    }
+                }
+
+                Rectangle {
+                    vertical-stretch: 1;
+                    background: Theme.surface-alt;
+                    border-width: 1px;
+                    border-color: Theme.border;
+                    border-radius: Theme.radius-lg;
+                    clip: true;
+
+                    if root.search-hits.length == 0: EmptyState {
+                        title: "No search results";
+                        subtitle: "Enter keywords above to search across cached RSS feed items.";
+                    }
+
+                    if root.search-hits.length > 0: ListView {
+                        for hit in root.search-hits: Rectangle {
+                            height: 54px;
+                            HorizontalLayout {
+                                padding-left: 14px;
+                                padding-right: 12px;
+                                spacing: 12px;
+                                VerticalLayout {
+                                    horizontal-stretch: 1;
+                                    alignment: center;
+                                    spacing: 2px;
+                                    Text {
+                                        text: hit.title;
+                                        font-size: 13px;
+                                        font-weight: 500;
+                                        color: Theme.text;
+                                        overflow: elide;
+                                    }
+                                    Text {
+                                        text: hit.info;
+                                        font-size: 11px;
+                                        color: Theme.text-dim;
+                                        overflow: elide;
+                                    }
+                                }
+                                PtButton {
+                                    text: "Download";
+                                    variant: "primary";
+                                    compact: true;
+                                    y: (parent.height - self.height) / 2;
+                                    clicked => { root.download-hit(hit.link); }
+                                }
+                            }
+                            Rectangle {
+                                y: parent.height - 1px;
+                                height: 1px;
+                                width: parent.width;
+                                background: Theme.border-subtle;
+                            }
+                        }
+                    }
+                }
+            }
+
+            // TAB 3: SETTINGS
+            if root.active-tab == 3: ScrollView {
+                VerticalLayout {
+                    padding: 16px;
+                    spacing: 12px;
+                    alignment: start;
+
+                    SectionCard {
+                        title: "STORAGE";
+                        HorizontalLayout {
+                            spacing: 10px;
+                            Text {
+                                text: "Default save path";
+                                width: 190px;
+                                font-size: 12px;
+                                color: Theme.text-muted;
+                                vertical-alignment: center;
+                            }
+                            PtInput {
+                                text <=> root.save-path;
+                                horizontal-stretch: 1;
+                            }
+                            PtButton {
+                                text: "Browse…";
+                                compact: true;
+                                clicked => { root.browse-save-dir(); }
+                            }
+                        }
+                    }
+
+                    SectionCard {
+                        title: "BANDWIDTH & SEEDING";
+                        HorizontalLayout {
+                            spacing: 10px;
+                            Text {
+                                text: "Download cap (KiB/s, 0 = ∞)";
+                                width: 190px;
+                                font-size: 12px;
+                                color: Theme.text-muted;
+                                vertical-alignment: center;
+                            }
+                            PtInput {
+                                text <=> root.down-cap;
+                                horizontal-stretch: 1;
+                            }
+                        }
+                        HorizontalLayout {
+                            spacing: 10px;
+                            Text {
+                                text: "Upload cap (KiB/s, 0 = ∞)";
+                                width: 190px;
+                                font-size: 12px;
+                                color: Theme.text-muted;
+                                vertical-alignment: center;
+                            }
+                            PtInput {
+                                text <=> root.up-cap;
+                                horizontal-stretch: 1;
+                            }
+                        }
+                        HorizontalLayout {
+                            spacing: 10px;
+                            Text {
+                                text: "Seed ratio goal (0 = off)";
+                                width: 190px;
+                                font-size: 12px;
+                                color: Theme.text-muted;
+                                vertical-alignment: center;
+                            }
+                            PtInput {
+                                text <=> root.share-ratio;
+                                horizontal-stretch: 1;
+                            }
+                        }
+                    }
+
+                    SectionCard {
+                        title: "RSS & TRACKERS";
+                        HorizontalLayout {
+                            spacing: 10px;
+                            Text {
+                                text: "Feed poll interval (seconds)";
+                                width: 190px;
+                                font-size: 12px;
+                                color: Theme.text-muted;
+                                vertical-alignment: center;
+                            }
+                            PtInput {
+                                text <=> root.poll-secs;
+                                horizontal-stretch: 1;
+                            }
+                        }
+                        HorizontalLayout {
+                            spacing: 10px;
+                            Text {
+                                text: "Tracker list URL";
+                                width: 190px;
+                                font-size: 12px;
+                                color: Theme.text-muted;
+                                vertical-alignment: center;
+                            }
+                            PtInput {
+                                text <=> root.tracker-url;
+                                horizontal-stretch: 1;
+                            }
+                        }
+                    }
+
+                    HorizontalLayout {
+                        alignment: space-between;
+                        Text {
+                            text: "Engine limits: " + root.caps-text;
+                            font-size: 12px;
+                            color: Theme.text-dim;
+                            vertical-alignment: center;
+                        }
+                        PtButton {
+                            text: "Save settings";
+                            variant: "primary";
+                            clicked => {
+                                root.save-settings(
+                                    root.poll-secs,
+                                    root.save-path,
+                                    root.down-cap,
+                                    root.up-cap,
+                                    root.share-ratio,
+                                    root.tracker-url
+                                );
+                            }
                         }
                     }
                 }
             }
         }
-        Tab {
-            title: "Settings";
-            VerticalBox {
-                HorizontalBox {
-                    Text { text: "Save path:"; }
-                    LineEdit {
-                        text <=> root.save-path;
-                        horizontal-stretch: 1;
-                    }
-                    Button {
-                        text: "Browse…";
-                        clicked => { root.browse-save-dir(); }
-                    }
+
+        // Bottom Status Bar
+        Rectangle {
+            height: 28px;
+            background: Theme.surface-alt;
+
+            Rectangle {
+                y: 0;
+                height: 1px;
+                width: parent.width;
+                background: Theme.border;
+            }
+
+            HorizontalLayout {
+                padding-left: 14px;
+                padding-right: 14px;
+                spacing: 12px;
+                alignment: space-between;
+
+                Text {
+                    text: root.status == "" ? "Ready" : root.status;
+                    font-size: 11px;
+                    color: root.status == "" ? Theme.text-dim : Theme.warning;
+                    horizontal-stretch: 1;
+                    vertical-alignment: center;
+                    overflow: elide;
                 }
-                HorizontalBox {
-                    Text { text: "Poll seconds:"; }
-                    LineEdit {
-                        text <=> root.poll-secs;
-                        horizontal-stretch: 1;
-                    }
-                }
-                HorizontalBox {
-                    Text { text: "Down cap KiB/s (0 = unlimited):"; }
-                    LineEdit {
-                        text <=> root.down-cap;
-                        horizontal-stretch: 1;
-                    }
-                }
-                HorizontalBox {
-                    Text { text: "Up cap KiB/s (0 = unlimited):"; }
-                    LineEdit {
-                        text <=> root.up-cap;
-                        horizontal-stretch: 1;
-                    }
-                }
-                HorizontalBox {
-                    Text { text: "Seed ratio (0 = off):"; }
-                    LineEdit {
-                        text <=> root.share-ratio;
-                        horizontal-stretch: 1;
-                    }
-                }
-                HorizontalBox {
-                    Text { text: "Tracker list URL:"; }
-                    LineEdit {
-                        text <=> root.tracker-url;
-                        horizontal-stretch: 1;
-                    }
-                }
+
                 Text {
                     text: root.caps-text;
-                }
-                Button {
-                    text: "Save settings";
-                    clicked => { root.save-settings(root.poll-secs, root.save-path, root.down-cap, root.up-cap, root.share-ratio, root.tracker-url); }
-                }
-            }
-        }
-        Tab {
-            title: "Search";
-            VerticalBox {
-                HorizontalBox {
-                    LineEdit {
-                        placeholder-text: "Search cached feed entries…";
-                        text <=> root.search-query;
-                        horizontal-stretch: 1;
-                    }
-                    Button {
-                        text: "Search";
-                        clicked => { root.search(root.search-query); }
-                    }
-                }
-                ListView {
-                    for hit in search-hits: HorizontalBox {
-                        VerticalBox {
-                            horizontal-stretch: 1;
-                            Text {
-                                text: hit.title;
-                                overflow: elide;
-                            }
-                            Text {
-                                text: hit.info;
-                                overflow: elide;
-                            }
-                        }
-                        Button {
-                            text: "Download";
-                            clicked => { root.download-hit(hit.link); }
-                        }
-                    }
+                    font-size: 11px;
+                    color: Theme.text-dim;
+                    vertical-alignment: center;
                 }
             }
         }
     }
-    Text {
-        text: root.status;
-    }
+
+    // Shared right-click menu for torrent rows, positioned at the pointer
+    context-menu := PopupWindow {
+        x: root.menu-x;
+        y: root.menu-y;
+        width: 216px;
+        height: 212px;
+        close-policy: PopupClosePolicy.close-on-click-outside;
+
+        Rectangle {
+            background: Theme.surface;
+            border-width: 1px;
+            border-color: Theme.border;
+            border-radius: Theme.radius-lg;
+
+            VerticalLayout {
+                padding: 6px;
+                spacing: 1px;
+
+                MenuEntry {
+                    label: root.menu-job-paused ? "Resume" : "Pause";
+                    clicked => {
+                        if root.menu-job-paused {
+                            root.resume-job(root.menu-job-id);
+                        } else {
+                            root.pause-job(root.menu-job-id);
+                        }
+                        context-menu.close();
+                    }
+                }
+                MenuEntry {
+                    label: "Choose files…";
+                    clicked => {
+                        root.open-files(root.menu-job-id);
+                        context-menu.close();
+                    }
+                }
+                MenuEntry {
+                    label: "Move up";
+                    enabled: root.sort-by == "queue";
+                    clicked => {
+                        root.move-job-up(root.menu-job-id);
+                        context-menu.close();
+                    }
+                }
+                MenuEntry {
+                    label: "Move down";
+                    enabled: root.sort-by == "queue";
+                    clicked => {
+                        root.move-job-down(root.menu-job-id);
+                        context-menu.close();
+                    }
+                }
+                Rectangle {
+                    height: 7px;
+                    background: transparent;
+                    Rectangle {
+                        y: 3px;
+                        height: 1px;
+                        width: parent.width;
+                        background: Theme.border-subtle;
+                    }
+                }
+                MenuEntry {
+                    label: "Remove from list";
+                    clicked => {
+                        root.remove-job(root.menu-job-id);
+                        context-menu.close();
+                    }
+                }
+                MenuEntry {
+                    label: "Delete data";
+                    danger: true;
+                    clicked => {
+                        root.remove-job-data(root.menu-job-id);
+                        context-menu.close();
+                    }
+                }
+            }
+        }
     }
 }

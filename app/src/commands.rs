@@ -1,6 +1,7 @@
-use crate::engine::{Engine, EngineError, Job, JobDetails};
-use crate::store::{CachedEntry, Feed, Settings, Store, StoreError};
+use crate::engine::{AddOptions, Engine, EngineError, Job, JobDetails, JobState};
+use crate::store::{CachedEntry, Feed, Settings, Store, StoreError, UiPrefs};
 use serde::Serialize;
+use std::collections::HashSet;
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize)]
 pub struct CmdError {
@@ -22,6 +23,7 @@ impl From<EngineError> for CmdError {
         match e {
             EngineError::UnknownId(_) => CmdError::new("not_found", e.to_string()),
             EngineError::Duplicate(_) => CmdError::new("duplicate", e.to_string()),
+            EngineError::NotReady(_) => CmdError::new("not_ready", e.to_string()),
             EngineError::Backend(_) => CmdError::new("backend_fail", e.to_string()),
             EngineError::BadResume(_) | EngineError::Store(_) => {
                 CmdError::new("store_fail", e.to_string())
@@ -95,6 +97,164 @@ pub fn resolve_save_dir(settings: &Settings, override_dir: Option<&str>) -> Stri
     settings.save_path.clone()
 }
 
+fn hex_val(b: u8) -> Option<u8> {
+    match b {
+        b'0'..=b'9' => Some(b - b'0'),
+        b'a'..=b'f' => Some(b - b'a' + 10),
+        b'A'..=b'F' => Some(b - b'A' + 10),
+        _ => None,
+    }
+}
+
+/// Percent-decode a magnet `dn=` value or URL segment. Trailing or malformed
+/// escapes (`%`, `%4`) are kept literally and never index past the end.
+pub fn percent_decode(s: &str) -> String {
+    let bytes = s.as_bytes();
+    let mut out: Vec<u8> = Vec::with_capacity(bytes.len());
+    let mut i = 0;
+    while i < bytes.len() {
+        if bytes[i] == b'%' && i + 2 < bytes.len() {
+            if let (Some(h), Some(l)) = (hex_val(bytes[i + 1]), hex_val(bytes[i + 2])) {
+                out.push(h * 16 + l);
+                i += 3;
+                continue;
+            }
+        }
+        out.push(bytes[i]);
+        i += 1;
+    }
+    String::from_utf8_lossy(&out).into_owned()
+}
+
+/// One-line display name for the add window: file name, magnet dn=, or truncated hash.
+pub fn add_summary(source: &str, is_file: bool) -> String {
+    let text = if is_file {
+        std::path::Path::new(source)
+            .file_name()
+            .map(|n| n.to_string_lossy().into_owned())
+            .unwrap_or_else(|| source.to_owned())
+    } else {
+        let dn = source.split('&').find_map(|p| p.strip_prefix("dn="));
+        let base = dn.unwrap_or(source);
+        let decoded = percent_decode(&base.replace('+', " "));
+        if decoded.chars().count() > 80 {
+            format!("{}…", decoded.chars().take(80).collect::<String>())
+        } else {
+            decoded
+        }
+    };
+    text.chars().take(120).collect()
+}
+
+/// File-name part of a .torrent URL, used as the add-window label for search hits.
+pub fn torrent_name_from_url(link: &str) -> String {
+    let no_query = link.split(['?', '#']).next().unwrap_or(link);
+    let segment = no_query.rsplit('/').next().unwrap_or("");
+    let decoded = percent_decode(segment);
+    let trimmed = decoded.trim();
+    if trimmed.is_empty() {
+        "download.torrent".to_owned()
+    } else {
+        trimmed.chars().take(120).collect()
+    }
+}
+
+/// Checked file indices, high priority first, filename order inside each class.
+/// Priority values: 2 = high, 1 = normal, 0 = low.
+pub fn priority_order(
+    files: &[crate::peersession::ListedFile],
+    checked: &[bool],
+    priority: &[u8],
+) -> Vec<usize> {
+    let mut ids: Vec<usize> = checked
+        .iter()
+        .enumerate()
+        .filter(|(_, c)| **c)
+        .map(|(i, _)| i)
+        .collect();
+    ids.sort_by(|a, b| {
+        let pa = priority.get(*a).copied().unwrap_or(1);
+        let pb = priority.get(*b).copied().unwrap_or(1);
+        pb.cmp(&pa)
+            .then_with(|| files[*a].path.cmp(&files[*b].path))
+    });
+    ids
+}
+
+/// Options for a new add chosen in the file-selection page. Everything
+/// checked means all files; priorities only when one differs from normal.
+pub fn staged_add_options(
+    files: &[crate::peersession::ListedFile],
+    checked: &[bool],
+    priority: &[u8],
+    paused: bool,
+) -> AddOptions {
+    let only: HashSet<usize> = checked
+        .iter()
+        .enumerate()
+        .filter(|(_, c)| **c)
+        .map(|(i, _)| i)
+        .collect();
+    let select_all = only.len() == files.len();
+    AddOptions {
+        paused,
+        only_files: (!select_all).then_some(only),
+        priorities: priority
+            .iter()
+            .any(|p| *p != 1)
+            .then(|| priority_order(files, checked, priority)),
+    }
+}
+
+/// Raw text fields from the settings page.
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
+pub struct SettingsInput {
+    pub poll_secs: String,
+    pub save_path: String,
+    pub down_cap: String,
+    pub up_cap: String,
+    pub share_ratio: String,
+    pub tracker_url: String,
+}
+
+/// Parse the settings form over the stored settings, validate, persist, and
+/// apply the live effects (speed caps, share ratio). Errors leave the stored
+/// settings untouched.
+pub fn apply_settings<B: crate::engine::Backend>(
+    engine: &mut Engine<B>,
+    store: &Store,
+    input: &SettingsInput,
+) -> Result<Settings, CmdError> {
+    let parse_u64 = |field: &str, v: &str| -> Result<u64, CmdError> {
+        v.trim()
+            .parse()
+            .map_err(|_| bad_settings(field, "must be a number"))
+    };
+    let parse_u32 = |field: &str, v: &str| -> Result<u32, CmdError> {
+        v.trim()
+            .parse()
+            .map_err(|_| bad_settings(field, "must be a number"))
+    };
+    let parse_f32 = |field: &str, v: &str| -> Result<f32, CmdError> {
+        v.trim()
+            .parse()
+            .map_err(|_| bad_settings(field, "must be a number"))
+    };
+    let mut settings = store.load_settings().map_err(CmdError::from)?;
+    settings.poll_secs = parse_u64("poll-secs", &input.poll_secs)?;
+    settings.save_path = input.save_path.clone();
+    settings.down_cap_kbps = parse_u32("down-cap", &input.down_cap)?;
+    settings.up_cap_kbps = parse_u32("up-cap", &input.up_cap)?;
+    settings.share_ratio = parse_f32("share-ratio", &input.share_ratio)?;
+    settings.tracker_list_url = input.tracker_url.clone();
+    save_settings(store, &settings)?;
+    engine
+        .backend()
+        .apply_caps(settings.down_cap_kbps, settings.up_cap_kbps);
+    engine.set_share_ratio(settings.share_ratio);
+    Ok(settings)
+}
+
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum StagedAdd {
     Single {
@@ -132,19 +292,28 @@ pub fn stage_torrent_bytes<B: crate::engine::Backend>(
     }
 }
 
+/// Commit .torrent bytes with start options (paused, file selection,
+/// priorities) that take effect at add time.
+pub fn commit_torrent_bytes_with<B: crate::engine::Backend>(
+    engine: &mut Engine<B>,
+    bytes: &[u8],
+    save_dir: &str,
+    opts: AddOptions,
+) -> Result<String, CmdError> {
+    add_torrent_bytes_with(engine, bytes, save_dir, opts)
+}
+
 pub fn commit_torrent_bytes<B: crate::engine::Backend>(
     engine: &mut Engine<B>,
     bytes: &[u8],
     save_dir: &str,
-    only: Option<std::collections::HashSet<usize>>,
+    only: Option<HashSet<usize>>,
 ) -> Result<String, CmdError> {
-    let id = add_torrent_bytes(engine, bytes, save_dir)?;
-    if let Some(only) = only {
-        if !only.is_empty() {
-            engine.set_only_files(&id, only).map_err(CmdError::from)?;
-        }
-    }
-    Ok(id)
+    let opts = AddOptions {
+        only_files: only.filter(|set| !set.is_empty()),
+        ..Default::default()
+    };
+    commit_torrent_bytes_with(engine, bytes, save_dir, opts)
 }
 
 pub fn check_magnet_new<B: crate::engine::Backend>(
@@ -156,18 +325,27 @@ pub fn check_magnet_new<B: crate::engine::Backend>(
     Ok(id)
 }
 
+pub fn add_magnet_with<B: crate::engine::Backend>(
+    engine: &mut Engine<B>,
+    link: &str,
+    save_dir: &str,
+    opts: AddOptions,
+) -> Result<String, CmdError> {
+    let (id, name) = decode_magnet(link)?;
+    let name = intake_name(name, &id).map_err(bad_magnet)?;
+    match engine.add_with_options(id.clone(), name, save_dir.to_owned(), opts) {
+        Ok(()) => Ok(id),
+        Err(EngineError::Duplicate(_)) => Ok(id),
+        Err(e) => Err(e.into()),
+    }
+}
+
 pub fn add_magnet<B: crate::engine::Backend>(
     engine: &mut Engine<B>,
     link: &str,
     save_dir: &str,
 ) -> Result<String, CmdError> {
-    let (id, name) = decode_magnet(link)?;
-    let name = intake_name(name, &id).map_err(bad_magnet)?;
-    match engine.add(id.clone(), name, save_dir.to_owned()) {
-        Ok(()) => Ok(id),
-        Err(EngineError::Duplicate(_)) => Ok(id),
-        Err(e) => Err(e.into()),
-    }
+    add_magnet_with(engine, link, save_dir, AddOptions::default())
 }
 
 pub fn add_file<B: crate::engine::Backend>(
@@ -187,6 +365,15 @@ pub fn add_torrent_bytes<B: crate::engine::Backend>(
     bytes: &[u8],
     save_dir: &str,
 ) -> Result<String, CmdError> {
+    add_torrent_bytes_with(engine, bytes, save_dir, AddOptions::default())
+}
+
+fn add_torrent_bytes_with<B: crate::engine::Backend>(
+    engine: &mut Engine<B>,
+    bytes: &[u8],
+    save_dir: &str,
+    opts: AddOptions,
+) -> Result<String, CmdError> {
     let meta =
         librqbit::torrent_from_bytes(bytes).map_err(|_| bad_file("invalid .torrent data"))?;
     let id = meta.info_hash.as_string();
@@ -198,7 +385,7 @@ pub fn add_torrent_bytes<B: crate::engine::Backend>(
         .and_then(|b| std::str::from_utf8(b.as_ref()).ok())
         .map(str::to_owned);
     let name = intake_name(raw_name, &id).map_err(bad_file)?;
-    match engine.add(id.clone(), name, save_dir.to_owned()) {
+    match engine.add_with_options(id.clone(), name, save_dir.to_owned(), opts) {
         Ok(()) => Ok(id),
         Err(EngineError::Duplicate(_)) => Ok(id),
         Err(e) => Err(e.into()),
@@ -229,6 +416,228 @@ pub fn remove_job<B: crate::engine::Backend>(
 
 pub fn list_jobs<B: crate::engine::Backend>(engine: &Engine<B>) -> Result<Vec<Job>, CmdError> {
     Ok(engine.jobs())
+}
+
+/// Library filter chosen in the sidebar.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum StatusFilter {
+    All,
+    Active,
+    Queued,
+    Paused,
+    Done,
+    Error,
+}
+
+impl StatusFilter {
+    pub fn from_key(key: &str) -> Self {
+        match key {
+            "active" => Self::Active,
+            "queued" => Self::Queued,
+            "paused" => Self::Paused,
+            "done" => Self::Done,
+            "error" => Self::Error,
+            _ => Self::All,
+        }
+    }
+
+    pub fn as_key(self) -> &'static str {
+        match self {
+            Self::All => "all",
+            Self::Active => "active",
+            Self::Queued => "queued",
+            Self::Paused => "paused",
+            Self::Done => "done",
+            Self::Error => "error",
+        }
+    }
+}
+
+/// Column or preset used to order the torrent table.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum SortField {
+    Queue,
+    Name,
+    Status,
+    Size,
+    Progress,
+    DownSpeed,
+    UpSpeed,
+    Peers,
+    Eta,
+    Ratio,
+    Added,
+}
+
+impl SortField {
+    pub fn from_key(key: &str) -> Self {
+        match key {
+            "name" => Self::Name,
+            "status" => Self::Status,
+            "size" => Self::Size,
+            "progress" => Self::Progress,
+            "down" => Self::DownSpeed,
+            "up" => Self::UpSpeed,
+            "peers" => Self::Peers,
+            "eta" => Self::Eta,
+            "ratio" => Self::Ratio,
+            "added" => Self::Added,
+            _ => Self::Queue,
+        }
+    }
+
+    pub fn as_key(self) -> &'static str {
+        match self {
+            Self::Queue => "queue",
+            Self::Name => "name",
+            Self::Status => "status",
+            Self::Size => "size",
+            Self::Progress => "progress",
+            Self::DownSpeed => "down",
+            Self::UpSpeed => "up",
+            Self::Peers => "peers",
+            Self::Eta => "eta",
+            Self::Ratio => "ratio",
+            Self::Added => "added",
+        }
+    }
+
+    /// Direction picked when switching to this field: biggest/fastest first,
+    /// alphabetical or queue order first for text-like fields.
+    pub fn default_desc(self) -> bool {
+        matches!(
+            self,
+            Self::Size
+                | Self::Progress
+                | Self::DownSpeed
+                | Self::UpSpeed
+                | Self::Peers
+                | Self::Ratio
+                | Self::Added
+        )
+    }
+}
+
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
+pub struct StatusCounts {
+    pub all: usize,
+    pub active: usize,
+    pub queued: usize,
+    pub paused: usize,
+    pub done: usize,
+    pub error: usize,
+}
+
+fn state_rank(state: JobState) -> u8 {
+    match state {
+        JobState::Active => 0,
+        JobState::Queued => 1,
+        JobState::Paused => 2,
+        JobState::Error => 3,
+        JobState::Done => 4,
+    }
+}
+
+pub fn status_counts(jobs: &[Job]) -> StatusCounts {
+    let mut counts = StatusCounts {
+        all: jobs.len(),
+        ..Default::default()
+    };
+    for job in jobs {
+        match job.state {
+            JobState::Active => counts.active += 1,
+            JobState::Queued => counts.queued += 1,
+            JobState::Paused => counts.paused += 1,
+            JobState::Done => counts.done += 1,
+            JobState::Error => counts.error += 1,
+        }
+    }
+    counts
+}
+
+fn matches_status(job: &Job, status: StatusFilter) -> bool {
+    match status {
+        StatusFilter::All => true,
+        StatusFilter::Active => job.state == JobState::Active,
+        StatusFilter::Queued => job.state == JobState::Queued,
+        StatusFilter::Paused => job.state == JobState::Paused,
+        StatusFilter::Done => job.state == JobState::Done,
+        StatusFilter::Error => job.state == JobState::Error,
+    }
+}
+
+fn compare_eta(a: Option<u64>, b: Option<u64>, desc: bool) -> std::cmp::Ordering {
+    use std::cmp::Ordering;
+    match (a, b) {
+        (Some(x), Some(y)) => {
+            let ord = x.cmp(&y);
+            if desc {
+                ord.reverse()
+            } else {
+                ord
+            }
+        }
+        // Jobs without an ETA always sink to the bottom.
+        (Some(_), None) => Ordering::Less,
+        (None, Some(_)) => Ordering::Greater,
+        (None, None) => Ordering::Equal,
+    }
+}
+
+/// Filter and order a job snapshot for the torrent table.
+pub fn query_jobs(
+    jobs: &[Job],
+    text_filter: &str,
+    status: StatusFilter,
+    sort_by: SortField,
+    desc: bool,
+) -> Vec<Job> {
+    use std::cmp::Ordering;
+    let needle = text_filter.to_lowercase();
+    let mut out: Vec<Job> = jobs
+        .iter()
+        .filter(|j| matches_status(j, status))
+        .filter(|j| needle.is_empty() || j.name.to_lowercase().contains(&needle))
+        .cloned()
+        .collect();
+    if sort_by == SortField::Queue {
+        if desc {
+            out.reverse();
+        }
+        return out;
+    }
+    out.sort_by(|a, b| {
+        let primary = match sort_by {
+            SortField::Queue => Ordering::Equal,
+            SortField::Name => a.name.to_lowercase().cmp(&b.name.to_lowercase()),
+            SortField::Status => state_rank(a.state).cmp(&state_rank(b.state)),
+            SortField::Size => a.size_bytes.cmp(&b.size_bytes),
+            SortField::Progress => a.progress.total_cmp(&b.progress),
+            SortField::DownSpeed => a.down_speed.cmp(&b.down_speed),
+            SortField::UpSpeed => a.up_speed.cmp(&b.up_speed),
+            SortField::Peers => a.peers.cmp(&b.peers),
+            SortField::Eta => compare_eta(a.eta_secs, b.eta_secs, desc),
+            SortField::Ratio => a.ratio.total_cmp(&b.ratio),
+            SortField::Added => a.added_at.cmp(&b.added_at),
+        };
+        let oriented = if sort_by == SortField::Eta || !desc {
+            primary
+        } else {
+            primary.reverse()
+        };
+        oriented
+            .then_with(|| a.name.to_lowercase().cmp(&b.name.to_lowercase()))
+            .then_with(|| a.id.cmp(&b.id))
+    });
+    out
+}
+
+/// Persist UI preferences without touching the rest of the settings.
+pub fn save_ui_prefs(store: &Store, prefs: UiPrefs) -> Result<UiPrefs, CmdError> {
+    let mut settings = store.load_settings().map_err(CmdError::from)?;
+    settings.ui = prefs.clone();
+    store.save_settings(&settings).map_err(CmdError::from)?;
+    Ok(prefs)
 }
 
 pub fn details_job<B: crate::engine::Backend>(
