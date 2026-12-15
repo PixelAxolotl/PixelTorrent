@@ -141,6 +141,35 @@ pub struct Settings {
     pub trackers_failures: u32,
     #[serde(default)]
     pub trackers_retry_at: u64,
+    // Networking & safety. Defaults keep older settings files valid and leave
+    // every feature off until the user opts in.
+    /// Listen port for incoming peers; 0 picks a random port.
+    #[serde(default)]
+    pub listen_port: u16,
+    #[serde(default)]
+    pub upnp_enabled: bool,
+    #[serde(default)]
+    pub natpmp_enabled: bool,
+    /// SOCKS5 or HTTP proxy URL; empty disables proxying.
+    #[serde(default)]
+    pub proxy_url: String,
+    /// Route all traffic through the proxy (fail-closed isolation). Requires
+    /// a socks5:// or socks5h:// proxy; ignored when `proxy_url` is empty.
+    #[serde(default = "default_true")]
+    pub proxy_all: bool,
+    #[serde(default)]
+    pub blocklist_enabled: bool,
+    /// Local blocklist file (PeerGuardian, eMule DAT, plain IP/CIDR).
+    #[serde(default)]
+    pub blocklist_path: String,
+    /// Remote blocklist URL; takes precedence over `blocklist_path`.
+    #[serde(default)]
+    pub blocklist_url: String,
+    #[serde(default)]
+    pub geoip_enabled: bool,
+    /// Path to a MaxMind DB (.mmdb) country database.
+    #[serde(default)]
+    pub geoip_db_path: String,
 }
 
 fn default_tracker_list_url() -> String {
@@ -164,6 +193,16 @@ impl Default for Settings {
             share_ratio: 0.0,
             trackers_failures: 0,
             trackers_retry_at: 0,
+            listen_port: 0,
+            upnp_enabled: false,
+            natpmp_enabled: false,
+            proxy_url: String::new(),
+            proxy_all: true,
+            blocklist_enabled: false,
+            blocklist_path: String::new(),
+            blocklist_url: String::new(),
+            geoip_enabled: false,
+            geoip_db_path: String::new(),
         }
     }
 }

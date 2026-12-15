@@ -1,6 +1,9 @@
+pub mod blocklist;
 pub mod commands;
 pub mod engine;
+pub mod geoip;
 pub mod library;
+pub mod net;
 pub mod organize;
 pub mod peersession;
 pub mod qbimport;

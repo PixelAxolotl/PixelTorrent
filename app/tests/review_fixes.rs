@@ -1,5 +1,5 @@
 use pixeltorrent::commands::{
-    add_summary, apply_settings, percent_decode, priority_order, staged_add_options,
+    add_summary, apply_settings, percent_decode, priority_order, save_settings, staged_add_options,
     torrent_name_from_url, SettingsInput,
 };
 use pixeltorrent::engine::{
@@ -214,6 +214,16 @@ fn valid_input() -> SettingsInput {
         share_ratio: "1.5".to_owned(),
         tracker_url: trackers::DEFAULT_TRACKER_LIST_URL.to_owned(),
         save_in_folder: true,
+        listen_port: "0".to_owned(),
+        upnp_enabled: false,
+        natpmp_enabled: false,
+        proxy_url: String::new(),
+        proxy_all: true,
+        blocklist_enabled: false,
+        blocklist_path: String::new(),
+        blocklist_url: String::new(),
+        geoip_enabled: false,
+        geoip_db_path: String::new(),
     }
 }
 
@@ -335,4 +345,164 @@ fn tracker_stale_gate_backoff_and_reset() {
         trackers::stale_url(&store, fetched_at + 1 + 299).unwrap(),
         None
     );
+}
+
+#[test]
+fn settings_reject_bad_proxy_blocklist_and_geoip() {
+    let dir = fresh_dir();
+    let store = Store::open(&dir).unwrap();
+    let base = Settings {
+        save_path: dir.to_string_lossy().into_owned(),
+        ..Default::default()
+    };
+    let err = save_settings(
+        &store,
+        &Settings {
+            proxy_url: "ftp://proxy:21".into(),
+            ..base.clone()
+        },
+    )
+    .unwrap_err();
+    assert_eq!(err.code, "bad_settings");
+    assert!(err.message.contains("proxy_url"), "{}", err.message);
+
+    // An HTTP proxy cannot carry peer traffic, so route-all is rejected.
+    let err = save_settings(
+        &store,
+        &Settings {
+            proxy_url: "http://proxy:8080".into(),
+            proxy_all: true,
+            ..base.clone()
+        },
+    )
+    .unwrap_err();
+    assert_eq!(err.code, "bad_settings");
+    assert!(err.message.contains("proxy_url"), "{}", err.message);
+    // ...but HTTP-only proxying of trackers/feeds is allowed without route-all.
+    save_settings(
+        &store,
+        &Settings {
+            proxy_url: "http://proxy:8080".into(),
+            proxy_all: false,
+            ..base.clone()
+        },
+    )
+    .unwrap();
+
+    let err = save_settings(
+        &store,
+        &Settings {
+            blocklist_enabled: true,
+            ..base.clone()
+        },
+    )
+    .unwrap_err();
+    assert_eq!(err.code, "bad_settings");
+    assert!(err.message.contains("blocklist"), "{}", err.message);
+
+    let err = save_settings(
+        &store,
+        &Settings {
+            blocklist_enabled: true,
+            blocklist_url: "file:///x".into(),
+            ..base.clone()
+        },
+    )
+    .unwrap_err();
+    assert_eq!(err.code, "bad_settings");
+    assert!(err.message.contains("blocklist_url"), "{}", err.message);
+
+    let err = save_settings(
+        &store,
+        &Settings {
+            blocklist_enabled: true,
+            blocklist_path: dir.join("missing.txt").to_string_lossy().into_owned(),
+            ..base.clone()
+        },
+    )
+    .unwrap_err();
+    assert_eq!(err.code, "bad_settings");
+    assert!(err.message.contains("blocklist_path"), "{}", err.message);
+
+    let err = save_settings(
+        &store,
+        &Settings {
+            geoip_enabled: true,
+            ..base.clone()
+        },
+    )
+    .unwrap_err();
+    assert_eq!(err.code, "bad_settings");
+    assert!(err.message.contains("geoip_db_path"), "{}", err.message);
+
+    let err = save_settings(
+        &store,
+        &Settings {
+            geoip_enabled: true,
+            geoip_db_path: dir.join("missing.mmdb").to_string_lossy().into_owned(),
+            ..base.clone()
+        },
+    )
+    .unwrap_err();
+    assert_eq!(err.code, "bad_settings");
+    assert!(err.message.contains("geoip_db_path"), "{}", err.message);
+
+    // Local blocklist and GeoIP files that exist pass validation.
+    let bl = dir.join("block.txt");
+    std::fs::write(&bl, "10.0.0.0/8\n").unwrap();
+    let db = dir.join("country.mmdb");
+    std::fs::write(&db, b"x").unwrap();
+    save_settings(
+        &store,
+        &Settings {
+            blocklist_enabled: true,
+            blocklist_path: bl.to_string_lossy().into_owned(),
+            geoip_enabled: true,
+            geoip_db_path: db.to_string_lossy().into_owned(),
+            ..base
+        },
+    )
+    .unwrap();
+}
+
+#[test]
+fn apply_settings_roundtrips_networking_fields() {
+    let dir = fresh_dir();
+    let store = Store::open(&dir).unwrap();
+    let mut engine = Engine::new(
+        CapsBackend::default(),
+        Store::open(&dir).unwrap(),
+        EngineCaps {
+            per_torrent: 10,
+            total: 10,
+            max_active: 1,
+        },
+    );
+    let mut input = valid_input();
+    input.listen_port = "51413".into();
+    input.upnp_enabled = true;
+    input.natpmp_enabled = true;
+    input.proxy_url = "socks5h://user:pass@127.0.0.1:1080".into();
+    input.proxy_all = true;
+    input.blocklist_enabled = true;
+    input.blocklist_url = "https://example.test/blocklist.gz".into();
+    input.geoip_enabled = false;
+    let saved = apply_settings(&mut engine, &store, &input).unwrap();
+    assert_eq!(saved.listen_port, 51413);
+    assert!(saved.upnp_enabled && saved.natpmp_enabled);
+    assert_eq!(saved.proxy_url, "socks5h://user:pass@127.0.0.1:1080");
+    assert_eq!(saved.blocklist_url, "https://example.test/blocklist.gz");
+    let loaded = store.load_settings().unwrap();
+    assert_eq!(loaded.listen_port, 51413);
+    assert_eq!(loaded.blocklist_url, "https://example.test/blocklist.gz");
+
+    let mut bad = valid_input();
+    bad.listen_port = "70000".into();
+    let err = apply_settings(&mut engine, &store, &bad).unwrap_err();
+    assert_eq!(err.code, "bad_settings");
+    assert!(err.message.contains("listen_port"));
+    // Failed apply leaves the previously saved proxy/port intact.
+    let after = store.load_settings().unwrap();
+    assert_eq!(after.listen_port, 51413);
+    assert_eq!(after.proxy_url, "socks5h://user:pass@127.0.0.1:1080");
 }

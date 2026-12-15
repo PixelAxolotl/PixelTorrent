@@ -251,10 +251,51 @@ fn resume_saves_and_reloads_across_instances() {
     let jobs = engine2.jobs();
     assert_eq!(jobs.len(), 1);
     assert_eq!(jobs[0].name, "show");
+    // A paused job comes back paused and does not touch the backend until
+    // resumed.
     engine2.tick();
+    assert_eq!(state_of(&engine2, "aa"), JobState::Paused);
+    assert!(engine2.backend().restored.is_empty());
+    engine2.resume("aa").unwrap();
     assert_eq!(state_of(&engine2, "aa"), JobState::Active);
     assert_eq!(engine2.backend().restored.len(), 1);
     assert_eq!(engine2.backend().restored[0].0, "aa");
+}
+
+#[test]
+fn resume_restores_selected_files_and_priorities() {
+    let dir = fresh_dir();
+    let mut engine = engine_in(&dir, caps(50, 200, 5), FakeBackend::with_peers(5));
+    engine
+        .add_with_options(
+            "aa".into(),
+            "show".to_owned(),
+            String::new(),
+            AddOptions {
+                only_files: Some([0usize, 2].into_iter().collect()),
+                priorities: Some(vec![2, 0]),
+                ..Default::default()
+            },
+        )
+        .unwrap();
+    engine.tick();
+    // Change the selection after admission: the live selection is saved too.
+    engine
+        .set_only_files("aa", [1usize].into_iter().collect())
+        .unwrap();
+    // The live backend reports the applied order, which is what gets saved.
+    engine.backend_mut().prio = Some(vec![2, 0]);
+    engine.save_all().unwrap();
+    drop(engine);
+    let mut engine2 = engine_in(&dir, caps(50, 200, 5), FakeBackend::with_peers(5));
+    engine2.load_resumes().unwrap();
+    engine2.tick();
+    assert_eq!(state_of(&engine2, "aa"), JobState::Active);
+    assert_eq!(
+        engine2.backend().only_calls.last().unwrap().1,
+        [1usize].into_iter().collect()
+    );
+    assert_eq!(engine2.backend().prio_calls.last().unwrap().1, vec![2, 0]);
 }
 
 #[test]

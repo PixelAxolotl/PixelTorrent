@@ -406,3 +406,115 @@ fn tags_remove_job_is_idempotent() {
     assert!(!tags.remove_job("job-a"));
     assert_eq!(tags.names, vec!["anime"]);
 }
+
+#[cfg(windows)]
+#[test]
+fn flat_remove_refuses_junction_escaping_save_root() {
+    let dir = temp_dir("flat_junction");
+    let save = dir.join("save");
+    let outside = dir.join("outside");
+    std::fs::create_dir_all(&save).unwrap();
+    std::fs::create_dir_all(&outside).unwrap();
+    std::fs::write(outside.join("secret.txt"), b"keep").unwrap();
+    let status = std::process::Command::new("cmd")
+        .args([
+            "/C",
+            "mklink",
+            "/J",
+            &save.join("junc").to_string_lossy(),
+            &outside.to_string_lossy(),
+        ])
+        .status()
+        .unwrap();
+    assert!(status.success(), "junction setup failed");
+
+    const ID: &str = "6666666666666666666666666666666666666666";
+    let mut backend = FileBackend::default();
+    backend.files.insert(
+        ID.to_owned(),
+        vec![ListedFile {
+            index: 0,
+            path: "junc/secret.txt".into(),
+            len: 4,
+        }],
+    );
+    let store = Store::open(dir.join("appdata")).unwrap();
+    let mut engine = Engine::new(
+        backend,
+        store,
+        EngineCaps {
+            per_torrent: 50,
+            total: 200,
+            max_active: 1,
+        },
+    );
+    engine
+        .add_with_options(
+            ID.to_owned(),
+            "job".into(),
+            save.to_string_lossy().into_owned(),
+            AddOptions {
+                flat: true,
+                ..Default::default()
+            },
+        )
+        .unwrap();
+    // The file resolves outside the save root, so the delete reports an
+    // error and must not remove the target.
+    assert!(engine.remove(ID, true).is_err());
+    assert!(
+        outside.join("secret.txt").exists(),
+        "file outside the save root must survive"
+    );
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
+#[cfg(windows)]
+#[test]
+fn folder_remove_refuses_junction_escape() {
+    let dir = temp_dir("dir_junction");
+    let save = dir.join("save");
+    let outside = dir.join("outside");
+    std::fs::create_dir_all(&save).unwrap();
+    std::fs::create_dir_all(&outside).unwrap();
+    std::fs::write(outside.join("secret.txt"), b"keep").unwrap();
+    let status = std::process::Command::new("cmd")
+        .args([
+            "/C",
+            "mklink",
+            "/J",
+            &save.join("Pack").to_string_lossy(),
+            &outside.to_string_lossy(),
+        ])
+        .status()
+        .unwrap();
+    assert!(status.success(), "junction setup failed");
+
+    const ID: &str = "7777777777777777777777777777777777777777";
+    let store = Store::open(dir.join("appdata")).unwrap();
+    let mut engine = Engine::new(
+        FileBackend::default(),
+        store,
+        EngineCaps {
+            per_torrent: 50,
+            total: 200,
+            max_active: 1,
+        },
+    );
+    engine
+        .add_import(
+            ID.to_owned(),
+            "Pack".into(),
+            save.to_string_lossy().into_owned(),
+            Some("Pack".into()),
+            true,
+            false,
+        )
+        .unwrap();
+    engine.remove(ID, true).unwrap();
+    assert!(
+        outside.join("secret.txt").exists(),
+        "junction target must not be deleted"
+    );
+    let _ = std::fs::remove_dir_all(&dir);
+}

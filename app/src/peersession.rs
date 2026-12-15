@@ -1,8 +1,26 @@
 use crate::engine::{AddSpec, Backend, EngineError, TorrentStats as EngineStats};
+use crate::geoip::GeoIp;
+use crate::net::{NatPmpHandle, ProxyPlan};
 use std::collections::{HashMap, HashSet};
 use std::path::PathBuf;
 use std::sync::{Arc, Mutex, MutexGuard};
 use std::time::Duration;
+
+/// Settings that shape the librqbit session. `Default` matches the original
+/// behaviour: random listen port, DHT/trackers on, no proxy, no blocklist.
+#[derive(Clone, Default)]
+pub struct SessionConfig {
+    /// TCP listen port; 0 asks the OS for a free one.
+    pub listen_port: u16,
+    /// Ask librqbit to forward the listen port over UPnP.
+    pub upnp: bool,
+    /// Run the app's own NAT-PMP refresh task.
+    pub natpmp: bool,
+    /// Normalized `label:start-end` blocklist file.
+    pub blocklist_path: Option<PathBuf>,
+    pub proxy: ProxyPlan,
+    pub geoip: Option<Arc<GeoIp>>,
+}
 
 #[derive(Debug, Clone, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
 pub enum Source {
@@ -144,18 +162,96 @@ pub struct PeerSession {
     resolved: Arc<Mutex<HashMap<String, Vec<u8>>>>,
     trackers: Arc<Mutex<Vec<String>>>,
     default_output: Arc<PathBuf>,
+    geoip: Option<Arc<GeoIp>>,
+    natpmp: Arc<Mutex<Option<NatPmpHandle>>>,
 }
 
 impl PeerSession {
     pub fn new(default_output_folder: PathBuf) -> Result<Self, String> {
+        Self::new_with_config(default_output_folder, SessionConfig::default())
+    }
+
+    /// Session configured from `Settings`: listen port, UPnP/NAT-PMP port
+    /// mapping, proxy isolation, and blocklist. Under a fail-closed proxy
+    /// (`proxy.strict`), DHT, trackers, LSD, and incoming listening are all
+    /// disabled so nothing can reach the network outside the proxy.
+    pub fn new_with_config(
+        default_output_folder: PathBuf,
+        config: SessionConfig,
+    ) -> Result<Self, String> {
         let rt = tokio::runtime::Builder::new_multi_thread()
             .enable_all()
             .build()
             .map_err(|e| e.to_string())?;
+        let strict = config.proxy.strict;
+        let mut opts = librqbit::SessionOptions::default();
+        if strict {
+            opts.dht = None;
+            opts.disable_trackers = true;
+            opts.disable_local_service_discovery = true;
+            opts.listen = None;
+        } else {
+            let mut listener = librqbit::ListenerOptions {
+                listen_addr: std::net::SocketAddr::from((
+                    std::net::Ipv6Addr::UNSPECIFIED,
+                    config.listen_port,
+                )),
+                enable_upnp_port_forwarding: config.upnp,
+                ..Default::default()
+            };
+            listener.announce_port = None;
+            opts.listen = Some(listener);
+        }
+        if config.proxy.is_active() {
+            opts.connect = Some(librqbit::ConnectionOptions {
+                proxy_url: config.proxy.peer_proxy_url().map(str::to_owned),
+                ..Default::default()
+            });
+        }
+        if let Some(path) = &config.blocklist_path {
+            let url = url::Url::from_file_path(path)
+                .map_err(|_| format!("invalid blocklist path {}", path.display()))?;
+            opts.blocklist_url = Some(url.to_string());
+        }
         let session = rt
-            .block_on(librqbit::Session::new(default_output_folder.clone()))
+            .block_on(librqbit::Session::new_with_opts(
+                default_output_folder.clone(),
+                opts,
+            ))
             .map_err(|e| e.to_string())?;
-        Ok(Self::wrap(rt, session, default_output_folder))
+        let mut backend = Self::wrap(rt, session, default_output_folder);
+        backend.geoip = config.geoip;
+        if config.natpmp && !strict {
+            let port = backend.session.announce_port();
+            match port {
+                Some(port) if port != 0 => {
+                    *guard(&backend.natpmp) = Some(NatPmpHandle::start(port));
+                }
+                Some(_) => {
+                    let handle = NatPmpHandle::start(0);
+                    *guard(&backend.natpmp) = Some(handle);
+                }
+                None => {
+                    let handle = NatPmpHandle::start(0);
+                    *guard(&backend.natpmp) = Some(handle);
+                }
+            }
+        }
+        Ok(backend)
+    }
+
+    /// Port the session listens on (`None` when the listener is disabled,
+    /// e.g. under a strict proxy).
+    pub fn listen_port(&self) -> Option<u16> {
+        self.session.announce_port()
+    }
+
+    /// Current NAT-PMP state (gateway, external address, mapped port, error).
+    pub fn natpmp_status(&self) -> crate::net::NatPmpStatus {
+        guard(&self.natpmp)
+            .as_ref()
+            .map(|h| h.status())
+            .unwrap_or_default()
     }
 
     /// Session without DHT, listeners, or trackers: never fights a running
@@ -196,6 +292,8 @@ impl PeerSession {
             resolved: Arc::new(Mutex::new(HashMap::new())),
             trackers: Arc::new(Mutex::new(Vec::new())),
             default_output: Arc::new(default_output),
+            geoip: None,
+            natpmp: Arc::new(Mutex::new(None)),
         }
     }
 
@@ -549,6 +647,9 @@ impl Backend for PeerSession {
                     _ => "—",
                 }
                 .to_owned();
+                let country = crate::geoip::parse_peer_ip(&addr)
+                    .and_then(|ip| crate::geoip::country_for(self.geoip.as_deref(), ip))
+                    .unwrap_or_else(|| "-".to_owned());
                 crate::engine::PeerRow {
                     port: peer_port(&addr),
                     flags: peer_flags(
@@ -557,6 +658,7 @@ impl Backend for PeerSession {
                         stats.counters.incoming_connections,
                     ),
                     connection,
+                    country,
                     addr,
                     client: stats.client_name.unwrap_or_else(|| "unknown".to_owned()),
                     downloaded_bytes: stats.counters.fetched_bytes,

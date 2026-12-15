@@ -4,9 +4,12 @@
 
 slint::include_modules!();
 
+use pixeltorrent::blocklist;
 use pixeltorrent::commands::{self, CmdError, SmartRule, SortField, StatusCounts, StatusFilter};
 use pixeltorrent::engine::{AddOptions, Backend, Engine, EngineCaps, Job, JobState};
-use pixeltorrent::peersession::{ListedFile, PeerSession, Source};
+use pixeltorrent::geoip;
+use pixeltorrent::net;
+use pixeltorrent::peersession::{ListedFile, PeerSession, SessionConfig, Source};
 use pixeltorrent::release;
 use pixeltorrent::rss::{self, NewLink, RealHttp};
 use pixeltorrent::series::{record_episode, JobAction};
@@ -527,7 +530,12 @@ fn detail_view(engine: &Engine<PeerSession>, tags: &Tags, id: &str) -> Option<De
         .peers
         .iter()
         .map(|p| DetailPeerRow {
-            country: "—".into(),
+            country: if p.country.trim().is_empty() {
+                "-".to_owned()
+            } else {
+                p.country.clone()
+            }
+            .into(),
             addr: p.addr.clone().into(),
             port: if p.port == 0 {
                 "—".to_owned()
@@ -1648,6 +1656,16 @@ fn refresh(window: &Main, shared: &Arc<Shared>, engine: &Engine<PeerSession>, st
             window.set_share_ratio(settings.share_ratio.to_string().into());
             window.set_tracker_url(settings.tracker_list_url.clone().into());
             window.set_save_in_folder_default(settings.ui.save_in_folder);
+            window.set_listen_port(settings.listen_port.to_string().into());
+            window.set_upnp_enabled(settings.upnp_enabled);
+            window.set_natpmp_enabled(settings.natpmp_enabled);
+            window.set_proxy_url(settings.proxy_url.clone().into());
+            window.set_proxy_all(settings.proxy_all);
+            window.set_blocklist_enabled(settings.blocklist_enabled);
+            window.set_blocklist_path(settings.blocklist_path.clone().into());
+            window.set_blocklist_url(settings.blocklist_url.clone().into());
+            window.set_geoip_enabled(settings.geoip_enabled);
+            window.set_geoip_db_path(settings.geoip_db_path.clone().into());
             window.set_caps_text(
                 format!(
                     "per-torrent {} · total {} · max active {}",
@@ -1737,10 +1755,65 @@ fn main() {
             settings.save_path
         ));
     }
-    let backend = match PeerSession::new(settings.save_path.clone().into()) {
-        Ok(b) => b,
-        Err(e) => fatal(format!("cannot start torrent session: {e}")),
+    let proxy_plan = match net::proxy_plan(&settings.proxy_url, settings.proxy_all) {
+        Ok(plan) => plan,
+        Err(e) => fatal(format!("invalid proxy settings: {e}")),
     };
+    let http = Arc::new(match RealHttp::with_proxy(proxy_plan.http_proxy_url()) {
+        Ok(h) => h,
+        Err(e) => fatal(format!("cannot start http client: {e}")),
+    });
+    let mut startup_network_problems: Vec<String> = Vec::new();
+    let blocklist_path = if settings.blocklist_enabled {
+        let out = dir.join("blocklist.normalized.txt");
+        let fetch = |url: &str| http.fetch_bytes_limit(url, 64 * 1024 * 1024);
+        match blocklist::prepare(
+            true,
+            &settings.blocklist_path,
+            &settings.blocklist_url,
+            &out,
+            &fetch,
+        ) {
+            Ok(path) => path,
+            Err(e) => {
+                // Fail closed: an enabled blocklist that cannot load blocks
+                // every peer instead of letting traffic through.
+                eprintln!("pixeltorrent: blocklist failed, denying all peers: {e}");
+                startup_network_problems.push(format!("blocklist failed ({e}); all peers blocked"));
+                if let Err(we) = blocklist::write_normalized(&out, &blocklist::deny_all()) {
+                    fatal(format!("cannot write fail-closed blocklist: {we}"));
+                }
+                Some(out)
+            }
+        }
+    } else {
+        None
+    };
+    let geoip = if settings.geoip_enabled {
+        match geoip::GeoIp::open(std::path::Path::new(settings.geoip_db_path.trim())) {
+            Ok(db) => Some(Arc::new(db)),
+            Err(e) => {
+                eprintln!("pixeltorrent: geoip database unavailable: {e}");
+                startup_network_problems.push(format!("geoip unavailable: {e}"));
+                None
+            }
+        }
+    } else {
+        None
+    };
+    let session_config = SessionConfig {
+        listen_port: settings.listen_port,
+        upnp: settings.upnp_enabled,
+        natpmp: settings.natpmp_enabled,
+        blocklist_path,
+        proxy: proxy_plan,
+        geoip,
+    };
+    let backend =
+        match PeerSession::new_with_config(settings.save_path.clone().into(), session_config) {
+            Ok(b) => b,
+            Err(e) => fatal(format!("cannot start torrent session: {e}")),
+        };
     if let Ok(Some(raw)) = store.load_trackers() {
         backend.set_trackers(trackers::parse_tracker_list(&raw));
     }
@@ -1757,10 +1830,6 @@ fn main() {
     for warning in &resume_warnings {
         eprintln!("pixeltorrent: resume: {warning}");
     }
-    let http = Arc::new(match RealHttp::new() {
-        Ok(h) => h,
-        Err(e) => fatal(format!("cannot start http client: {e}")),
-    });
     let (request_tx, request_rx) = mpsc::channel::<WorkerRequest>();
     let (initial_tags, tags_notice) = match store.load_tags() {
         Ok(tags) => (tags, None),
@@ -1793,6 +1862,7 @@ fn main() {
         refresh(&window, &shared, &engine, &store);
     }
     let mut startup_problems: Vec<String> = Vec::new();
+    startup_problems.extend(startup_network_problems);
     if let Some(notice) = settings_notice {
         startup_problems.push(notice);
     }
@@ -2386,6 +2456,16 @@ fn main() {
                     share_ratio: share_ratio.to_string(),
                     tracker_url: tracker_url.to_string(),
                     save_in_folder,
+                    listen_port: w.get_listen_port().to_string(),
+                    upnp_enabled: w.get_upnp_enabled(),
+                    natpmp_enabled: w.get_natpmp_enabled(),
+                    proxy_url: w.get_proxy_url().to_string(),
+                    proxy_all: w.get_proxy_all(),
+                    blocklist_enabled: w.get_blocklist_enabled(),
+                    blocklist_path: w.get_blocklist_path().to_string(),
+                    blocklist_url: w.get_blocklist_url().to_string(),
+                    geoip_enabled: w.get_geoip_enabled(),
+                    geoip_db_path: w.get_geoip_db_path().to_string(),
                 };
                 match commands::apply_settings(&mut engine, &store, &input) {
                     Ok(_) => {

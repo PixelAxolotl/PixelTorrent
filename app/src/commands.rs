@@ -220,6 +220,16 @@ pub struct SettingsInput {
     pub share_ratio: String,
     pub tracker_url: String,
     pub save_in_folder: bool,
+    pub listen_port: String,
+    pub upnp_enabled: bool,
+    pub natpmp_enabled: bool,
+    pub proxy_url: String,
+    pub proxy_all: bool,
+    pub blocklist_enabled: bool,
+    pub blocklist_path: String,
+    pub blocklist_url: String,
+    pub geoip_enabled: bool,
+    pub geoip_db_path: String,
 }
 
 /// Parse the settings form over the stored settings, validate, persist, and
@@ -253,6 +263,20 @@ pub fn apply_settings<B: crate::engine::Backend>(
     settings.share_ratio = parse_f32("share-ratio", &input.share_ratio)?;
     settings.tracker_list_url = input.tracker_url.clone();
     settings.ui.save_in_folder = input.save_in_folder;
+    settings.listen_port = input
+        .listen_port
+        .trim()
+        .parse::<u16>()
+        .map_err(|_| bad_settings("listen_port", "must be a port number (0 = auto)"))?;
+    settings.upnp_enabled = input.upnp_enabled;
+    settings.natpmp_enabled = input.natpmp_enabled;
+    settings.proxy_url = input.proxy_url.trim().to_owned();
+    settings.proxy_all = input.proxy_all;
+    settings.blocklist_enabled = input.blocklist_enabled;
+    settings.blocklist_path = input.blocklist_path.trim().to_owned();
+    settings.blocklist_url = input.blocklist_url.trim().to_owned();
+    settings.geoip_enabled = input.geoip_enabled;
+    settings.geoip_db_path = input.geoip_db_path.trim().to_owned();
     save_settings(store, &settings)?;
     engine
         .backend()
@@ -951,6 +975,40 @@ pub fn save_settings(store: &Store, settings: &Settings) -> Result<(), CmdError>
     }
     if !(0.0..=100.0).contains(&settings.share_ratio) {
         return Err(bad_settings("share_ratio", "must be 0-100"));
+    }
+    crate::net::proxy_plan(&settings.proxy_url, settings.proxy_all)
+        .map_err(|e| bad_settings("proxy_url", &e))?;
+    if settings.blocklist_enabled {
+        let path = settings.blocklist_path.trim();
+        let url = settings.blocklist_url.trim();
+        if path.is_empty() && url.is_empty() {
+            return Err(bad_settings(
+                "blocklist",
+                "set a blocklist file or URL, or turn blocklists off",
+            ));
+        }
+        if !url.is_empty() {
+            if !(url.starts_with("http://") || url.starts_with("https://")) {
+                return Err(bad_settings("blocklist_url", "must be http:// or https://"));
+            }
+        } else {
+            let meta = std::fs::metadata(path)
+                .map_err(|_| bad_settings("blocklist_path", "file not found"))?;
+            if !meta.is_file() {
+                return Err(bad_settings("blocklist_path", "not a file"));
+            }
+        }
+    }
+    if settings.geoip_enabled {
+        let path = settings.geoip_db_path.trim();
+        if path.is_empty() {
+            return Err(bad_settings("geoip_db_path", "must be non-empty"));
+        }
+        let meta =
+            std::fs::metadata(path).map_err(|_| bad_settings("geoip_db_path", "file not found"))?;
+        if !meta.is_file() {
+            return Err(bad_settings("geoip_db_path", "not a file"));
+        }
     }
     store.save_settings(settings).map_err(CmdError::from)
 }

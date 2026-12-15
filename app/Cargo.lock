@@ -4744,6 +4744,7 @@ version = "0.1.0"
 dependencies = [
  "bytes",
  "feed-rs",
+ "flate2",
  "librqbit",
  "reqwest",
  "rfd",
@@ -4753,6 +4754,7 @@ dependencies = [
  "slint-build",
  "tokio",
  "url",
+ "windows-sys 0.59.0",
 ]
 
 [[package]]

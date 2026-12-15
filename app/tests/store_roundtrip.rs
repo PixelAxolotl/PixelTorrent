@@ -56,6 +56,16 @@ fn settings_save_and_load_round_trip() {
         share_ratio: 0.0,
         trackers_failures: 0,
         trackers_retry_at: 0,
+        listen_port: 0,
+        upnp_enabled: false,
+        natpmp_enabled: false,
+        proxy_url: String::new(),
+        proxy_all: true,
+        blocklist_enabled: false,
+        blocklist_path: String::new(),
+        blocklist_url: String::new(),
+        geoip_enabled: false,
+        geoip_db_path: String::new(),
     };
     store.save_settings(&settings).unwrap();
     assert_eq!(store.load_settings().unwrap(), settings);
