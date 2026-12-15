@@ -1,0 +1,484 @@
+use serde::{Deserialize, Serialize};
+use std::collections::BTreeMap;
+
+/// What to do with season/batch packs.
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "lowercase")]
+pub enum BatchPolicy {
+    Skip,
+    /// Accept packs and single episodes. Default: avoids starving season
+    /// packs when `last_episode` is still unknown.
+    #[default]
+    Prefer,
+    Only,
+}
+
+impl BatchPolicy {
+    pub fn from_label(s: &str) -> Option<Self> {
+        match s.trim().to_lowercase().as_str() {
+            "skip" => Some(BatchPolicy::Skip),
+            "prefer" => Some(BatchPolicy::Prefer),
+            "only" => Some(BatchPolicy::Only),
+            _ => None,
+        }
+    }
+}
+
+fn default_monitored() -> bool {
+    true
+}
+
+/// Structured acceptance rule for one series. All fields `serde(default)` so
+/// old files without them still load.
+#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
+pub struct QualityProfile {
+    #[serde(default)]
+    pub min_quality: String,
+    #[serde(default)]
+    pub source: String,
+    #[serde(default)]
+    pub video_codec: String,
+    #[serde(default)]
+    pub audio_codec: String,
+    #[serde(default)]
+    pub version: String,
+    /// Exact group required (case-insensitive, preserves Feed.group semantics).
+    #[serde(default)]
+    pub required_group: String,
+    #[serde(default)]
+    pub preferred_groups: Vec<String>,
+    #[serde(default)]
+    pub avoided_groups: Vec<String>,
+    #[serde(default)]
+    pub wait_hours: u64,
+    #[serde(default)]
+    pub batch: BatchPolicy,
+}
+
+/// One tracked episode (or provisional hold waiting for a better group).
+#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
+pub struct EpisodeState {
+    #[serde(default)]
+    pub job_id: String,
+    #[serde(default)]
+    pub title: String,
+    #[serde(default)]
+    pub link: String,
+    #[serde(default)]
+    pub quality_rank: u8,
+    #[serde(default)]
+    pub resolution: String,
+    #[serde(default)]
+    pub group: String,
+    #[serde(default)]
+    pub added_at: u64,
+    #[serde(default)]
+    pub upgraded: bool,
+    #[serde(default)]
+    pub pending_upgrade_until: Option<u64>,
+    #[serde(default)]
+    pub held_title: Option<String>,
+    #[serde(default)]
+    pub held_link: Option<String>,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct Series {
+    pub id: String,
+    pub title: String,
+    #[serde(default)]
+    pub aliases: Vec<String>,
+    #[serde(default)]
+    pub feed_urls: Vec<String>,
+    #[serde(default)]
+    pub profile: QualityProfile,
+    #[serde(default)]
+    pub folder: String,
+    #[serde(default = "default_monitored")]
+    pub monitored: bool,
+    #[serde(default)]
+    pub last_episode: Option<(Option<u32>, u32)>,
+    #[serde(default)]
+    pub episodes: BTreeMap<String, EpisodeState>,
+}
+
+impl Series {
+    pub fn new(id: &str, title: &str) -> Self {
+        Self {
+            id: id.to_owned(),
+            title: title.to_owned(),
+            aliases: Vec::new(),
+            feed_urls: Vec::new(),
+            profile: QualityProfile::default(),
+            folder: String::new(),
+            monitored: true,
+            last_episode: None,
+            episodes: BTreeMap::new(),
+        }
+    }
+}
+
+/// Stable key for (season, episode). `None` season = absolute numbering.
+pub fn episode_key(season: Option<u32>, ep: u32) -> String {
+    match season {
+        Some(s) => format!("S{s:02}E{ep:02}"),
+        None => format!("E{ep:02}"),
+    }
+}
+
+fn normalize(s: &str) -> String {
+    s.to_lowercase()
+}
+
+/// Case-insensitive title/alias substring match on the release title.
+/// Empty aliases never match (avoids false positives on short aliases).
+pub fn title_matches_series(series: &Series, title: &str) -> bool {
+    let lower = normalize(title);
+    let t = series.title.trim();
+    if !t.is_empty() && lower.contains(&normalize(t)) {
+        return true;
+    }
+    series.aliases.iter().any(|a| {
+        let a = a.trim();
+        !a.is_empty() && lower.contains(&normalize(a))
+    })
+}
+
+/// What the matcher decided for one release title.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum JobAction {
+    Add,
+    Hold,
+    Upgrade,
+    Ignore,
+}
+
+/// One evaluated candidate: every episode key the title covers plus why.
+#[derive(Debug, Clone)]
+pub struct CandidateMatch {
+    pub keys: Vec<String>,
+    pub episodes: Vec<(Option<u32>, u32)>,
+    pub parsed: crate::release::ParsedRelease,
+    pub action: JobAction,
+    pub reason: String,
+}
+
+pub fn resolution_rank(res: &str) -> u8 {
+    match res {
+        "2160p" => 4,
+        "1440p" => 3,
+        "1080p" => 2,
+        "720p" => 1,
+        _ => 0,
+    }
+}
+
+fn quality_rank_of(parsed: &crate::release::ParsedRelease) -> u8 {
+    parsed.quality.map(|q| q.rank()).unwrap_or(0)
+}
+
+fn group_in(list: &[String], group: Option<&str>) -> bool {
+    let Some(g) = group else { return false };
+    list.iter().any(|p| p.eq_ignore_ascii_case(g))
+}
+
+/// Ordering bonus for later ranking: quality wins, then resolution, then a
+/// preferred-group edge (+1). Used with `BatchPolicy::Prefer`.
+pub fn candidate_score(parsed: &crate::release::ParsedRelease, profile: &QualityProfile) -> u32 {
+    let q = u32::from(quality_rank_of(parsed));
+    let r = u32::from(resolution_rank(parsed.resolution.as_deref().unwrap_or("")));
+    let pref = u32::from(group_in(&profile.preferred_groups, parsed.group.as_deref()));
+    q * 10 + r * 2 + pref
+}
+
+fn same_opt(got: Option<&str>, want: &str) -> bool {
+    let want = want.trim();
+    want.is_empty() || got.is_some_and(|g| g.eq_ignore_ascii_case(want))
+}
+
+fn profile_allows(
+    profile: &QualityProfile,
+    parsed: &crate::release::ParsedRelease,
+) -> Option<String> {
+    if let Some(min) = crate::release::Quality::from_label(&profile.min_quality) {
+        match parsed.quality {
+            Some(q) if q.rank() >= min.rank() => {}
+            _ => return Some("below-min-quality".to_owned()),
+        }
+    }
+    if !same_opt(parsed.source.as_deref(), &profile.source) {
+        return Some("source-mismatch".to_owned());
+    }
+    if !same_opt(parsed.video_codec.as_deref(), &profile.video_codec) {
+        return Some("video-codec-mismatch".to_owned());
+    }
+    if !same_opt(parsed.audio_codec.as_deref(), &profile.audio_codec) {
+        return Some("audio-codec-mismatch".to_owned());
+    }
+    if !same_opt(parsed.version.as_deref(), &profile.version) {
+        return Some("version-mismatch".to_owned());
+    }
+    let req = profile.required_group.trim();
+    if !req.is_empty()
+        && !parsed
+            .group
+            .as_deref()
+            .is_some_and(|g| g.eq_ignore_ascii_case(req))
+    {
+        return Some("required-group-mismatch".to_owned());
+    }
+    if group_in(&profile.avoided_groups, parsed.group.as_deref()) {
+        return Some("avoided-group".to_owned());
+    }
+    match profile.batch {
+        BatchPolicy::Skip if parsed.batch => return Some("batch-skipped".to_owned()),
+        BatchPolicy::Only if !parsed.batch => return Some("single-skipped".to_owned()),
+        _ => {}
+    }
+    None
+}
+
+/// Evaluate one release title against a series without touching state.
+/// Absolute numbers (no season) inherit the season hint from
+/// `series.last_episode` only for the direct next episode; otherwise they
+/// stay season-less.
+/// Batches split into unseen vs already-seen keys: unseen keys get Add/Hold
+/// on their own, while seen keys are judged for upgrade against every stored
+/// entry. Replacing a hold (`job_id` empty) is an Add and never consumes the
+/// single upgrade. An expired hold (past `pending_upgrade_until`) promotes to
+/// Add; the worker re-evaluates the stored `held_title` after the deadline so
+/// the held link still downloads.
+pub fn evaluate_candidate(series: &Series, title: &str, now: u64) -> CandidateMatch {
+    let parsed = crate::release::parse(title);
+    let mk = |action: JobAction,
+              reason: &str,
+              keys: Vec<String>,
+              episodes: Vec<(Option<u32>, u32)>| CandidateMatch {
+        keys,
+        episodes,
+        parsed: parsed.clone(),
+        action,
+        reason: reason.to_owned(),
+    };
+    if !title_matches_series(series, title) {
+        return mk(JobAction::Ignore, "title-mismatch", Vec::new(), Vec::new());
+    }
+    if parsed.episodes.is_empty() {
+        return mk(JobAction::Ignore, "no-episode", Vec::new(), Vec::new());
+    }
+    if let Some(reason) = profile_allows(&series.profile, &parsed) {
+        return mk(JobAction::Ignore, &reason, Vec::new(), Vec::new());
+    }
+    // Assign seasons: explicit season wins; absolute numbers inherit the
+    // last-known season only for the direct next episode ("Show - 13" after
+    // S02E12). Anything else stays season-less (E<n>) instead of guessing.
+    let last = series.last_episode;
+    let mut episodes: Vec<(Option<u32>, u32)> = parsed
+        .episodes
+        .iter()
+        .map(|&e| {
+            if parsed.season.is_some() {
+                (parsed.season, e)
+            } else {
+                let hint = match last {
+                    Some((s, last_ep)) if e == last_ep + 1 => s,
+                    _ => None,
+                };
+                (hint, e)
+            }
+        })
+        .collect();
+    episodes.sort();
+    episodes.dedup();
+    let keys: Vec<String> = episodes.iter().map(|&(s, e)| episode_key(s, e)).collect();
+
+    if keys.iter().any(|k| series.episodes.contains_key(k)) {
+        // Batch split: unseen keys are decided on their own so one seen
+        // episode can't swallow new ones (or wrongly mark them upgraded).
+        let pick = |want_unseen: bool| {
+            keys.iter()
+                .zip(episodes.iter())
+                .filter(|(k, _)| series.episodes.contains_key(*k) != want_unseen)
+                .map(|(k, e)| (k.clone(), *e))
+                .collect::<Vec<_>>()
+        };
+        let unseen = pick(true);
+        if !unseen.is_empty() {
+            let (ukeys, ueps): (Vec<String>, Vec<(Option<u32>, u32)>) = unseen.into_iter().unzip();
+            // First pass: hold non-preferred groups when a preferred group
+            // could still arrive inside the wait window.
+            let p = &series.profile;
+            if p.wait_hours > 0
+                && !p.preferred_groups.is_empty()
+                && !group_in(&p.preferred_groups, parsed.group.as_deref())
+            {
+                return mk(JobAction::Hold, "wait-preferred", ukeys, ueps);
+            }
+            let reason = if ukeys.len() == keys.len() {
+                "new-episode"
+            } else {
+                "partial-batch"
+            };
+            return mk(JobAction::Add, reason, ukeys, ueps);
+        }
+    } else {
+        // First pass: hold non-preferred groups when a preferred group could
+        // still arrive inside the wait window.
+        let p = &series.profile;
+        if p.wait_hours > 0
+            && !p.preferred_groups.is_empty()
+            && !group_in(&p.preferred_groups, parsed.group.as_deref())
+        {
+            return mk(JobAction::Hold, "wait-preferred", keys, episodes);
+        }
+        return mk(JobAction::Add, "new-episode", keys, episodes);
+    }
+    // Every key seen: judge the upgrade against every stored entry.
+    let seen: Vec<&EpisodeState> = keys.iter().filter_map(|k| series.episodes.get(k)).collect();
+    if seen.iter().any(|st| st.upgraded) {
+        return mk(JobAction::Ignore, "already-upgraded", keys, episodes);
+    }
+    let cand_q = quality_rank_of(&parsed);
+    let cand_r = resolution_rank(parsed.resolution.as_deref().unwrap_or(""));
+    let improves_vs = |st: &EpisodeState| {
+        cand_q > st.quality_rank
+            || (cand_q == st.quality_rank && cand_r > resolution_rank(&st.resolution))
+    };
+    let preferred = group_in(&series.profile.preferred_groups, parsed.group.as_deref());
+    // Holds were never downloaded: replacing them is an Add and never
+    // consumes the single upgrade. While the wait runs, only a preferred or
+    // better release replaces the hold; after the deadline any re-evaluated
+    // release (including the stored held title) promotes it so the episode
+    // still downloads.
+    if seen.iter().all(|st| st.job_id.is_empty()) {
+        let expired = seen
+            .iter()
+            .all(|st| st.pending_upgrade_until.is_none_or(|u| now >= u));
+        let preferred_beats = preferred
+            && seen
+                .iter()
+                .any(|st| !group_in(&series.profile.preferred_groups, Some(&st.group)));
+        if expired || preferred_beats || seen.iter().all(|st| improves_vs(st)) {
+            let reason = if expired {
+                "hold-expired"
+            } else {
+                "replace-hold"
+            };
+            return mk(JobAction::Add, reason, keys, episodes);
+        }
+        return mk(JobAction::Ignore, "duplicate", keys, episodes);
+    }
+    // Mixed held + downloaded keys are judged by the downloaded entries; an
+    // Upgrade also replaces the remaining holds.
+    let mut any_improves = false;
+    let mut any_in_window = false;
+    let mut all_upgrade = true;
+    let window = series.profile.wait_hours.saturating_mul(3600);
+    for st in seen.iter().filter(|st| !st.job_id.is_empty()) {
+        let improves = improves_vs(st);
+        any_improves |= improves;
+        let in_window = series.profile.wait_hours > 0 && now < st.added_at.saturating_add(window);
+        any_in_window |= in_window;
+        let preferred_beats =
+            preferred && !group_in(&series.profile.preferred_groups, Some(&st.group));
+        if !(improves || (in_window && preferred_beats)) {
+            all_upgrade = false;
+        }
+    }
+    if all_upgrade {
+        return mk(JobAction::Upgrade, "better-release", keys, episodes);
+    }
+    if series.profile.wait_hours > 0 && !any_in_window && !any_improves {
+        return mk(JobAction::Ignore, "wait-expired", keys, episodes);
+    }
+    mk(JobAction::Ignore, "duplicate", keys, episodes)
+}
+
+/// Persist a decision into `series.episodes`. `Add` inserts one state per key,
+/// `Hold` inserts a provisional entry carrying the held title/link, `Upgrade`
+/// replaces and caps at one upgrade (`upgraded = true`).
+pub fn record_episode(
+    series: &mut Series,
+    decision: &CandidateMatch,
+    job_id: &str,
+    title: &str,
+    link: &str,
+    now: u64,
+) {
+    let parsed = &decision.parsed;
+    match decision.action {
+        JobAction::Ignore => {}
+        JobAction::Add => {
+            for ((season, ep), key) in decision.episodes.iter().zip(decision.keys.iter()) {
+                series.episodes.insert(
+                    key.clone(),
+                    EpisodeState {
+                        job_id: job_id.to_owned(),
+                        title: title.to_owned(),
+                        link: link.to_owned(),
+                        quality_rank: quality_rank_of(parsed),
+                        resolution: parsed.resolution.clone().unwrap_or_default(),
+                        group: parsed.group.clone().unwrap_or_default(),
+                        added_at: now,
+                        upgraded: false,
+                        pending_upgrade_until: None,
+                        held_title: None,
+                        held_link: None,
+                    },
+                );
+                bump_last(series, *season, *ep);
+            }
+        }
+        JobAction::Hold => {
+            let until = now.saturating_add(series.profile.wait_hours.saturating_mul(3600));
+            for ((season, ep), key) in decision.episodes.iter().zip(decision.keys.iter()) {
+                series.episodes.insert(
+                    key.clone(),
+                    EpisodeState {
+                        job_id: String::new(),
+                        title: title.to_owned(),
+                        link: link.to_owned(),
+                        quality_rank: quality_rank_of(parsed),
+                        resolution: parsed.resolution.clone().unwrap_or_default(),
+                        group: parsed.group.clone().unwrap_or_default(),
+                        added_at: now,
+                        upgraded: false,
+                        pending_upgrade_until: Some(until),
+                        held_title: Some(title.to_owned()),
+                        held_link: Some(link.to_owned()),
+                    },
+                );
+                bump_last(series, *season, *ep);
+            }
+        }
+        JobAction::Upgrade => {
+            for ((season, ep), key) in decision.episodes.iter().zip(decision.keys.iter()) {
+                series.episodes.insert(
+                    key.clone(),
+                    EpisodeState {
+                        job_id: job_id.to_owned(),
+                        title: title.to_owned(),
+                        link: link.to_owned(),
+                        quality_rank: quality_rank_of(parsed),
+                        resolution: parsed.resolution.clone().unwrap_or_default(),
+                        group: parsed.group.clone().unwrap_or_default(),
+                        added_at: now,
+                        upgraded: true,
+                        pending_upgrade_until: None,
+                        held_title: None,
+                        held_link: None,
+                    },
+                );
+                bump_last(series, *season, *ep);
+            }
+        }
+    }
+}
+
+fn bump_last(series: &mut Series, season: Option<u32>, ep: u32) {
+    let rank = (season.unwrap_or(0), ep);
+    let cur = series.last_episode.map(|(s, e)| (s.unwrap_or(0), e));
+    if cur.is_none_or(|c| rank > c) {
+        series.last_episode = Some((season, ep));
+    }
+}

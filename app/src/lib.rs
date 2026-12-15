@@ -1,7 +1,11 @@
 pub mod commands;
 pub mod engine;
+pub mod library;
+pub mod organize;
 pub mod peersession;
+pub mod qbimport;
 pub mod release;
 pub mod rss;
+pub mod series;
 pub mod store;
 pub mod trackers;

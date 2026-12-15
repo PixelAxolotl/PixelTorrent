@@ -1,3 +1,4 @@
+use crate::series::{QualityProfile, Series};
 use serde::{Deserialize, Serialize};
 use std::collections::BTreeMap;
 use std::fmt;
@@ -539,6 +540,57 @@ impl Store {
         Ok(ids)
     }
 
+    fn series_path(&self) -> PathBuf {
+        self.dir.join("series.json")
+    }
+
+    fn load_series_map(&self) -> Result<BTreeMap<String, Series>, StoreError> {
+        let path = self.series_path();
+        let Some(bytes) = Self::read_optional(&path)? else {
+            return Ok(BTreeMap::new());
+        };
+        if let Ok(map) = serde_json::from_slice(&bytes) {
+            return Ok(map);
+        }
+        let bak = Self::backup_path(&path);
+        if let Some(bak_bytes) = Self::read_optional(&bak)? {
+            if let Ok(map) = serde_json::from_slice::<BTreeMap<String, Series>>(&bak_bytes) {
+                let _ = Self::write_synced(&path, &bak_bytes);
+                return Ok(map);
+            }
+        }
+        Err(StoreError::Corrupt { path })
+    }
+
+    /// All series, sorted by id. Missing file means none yet.
+    pub fn load_series(&self) -> Result<Vec<Series>, StoreError> {
+        Ok(self.load_series_map()?.into_values().collect())
+    }
+
+    /// Replace the whole series list atomically (backs up the old file).
+    pub fn save_series(&self, series: &[Series]) -> Result<(), StoreError> {
+        let map: BTreeMap<&str, &Series> = series.iter().map(|s| (s.id.as_str(), s)).collect();
+        let bytes = serde_json::to_vec_pretty(&map)?;
+        Self::write_atomic(&self.series_path(), &bytes)
+    }
+
+    pub fn upsert_series(&self, series: &Series) -> Result<(), StoreError> {
+        let mut map = self.load_series_map()?;
+        map.insert(series.id.clone(), series.clone());
+        let bytes = serde_json::to_vec_pretty(&map)?;
+        Self::write_atomic(&self.series_path(), &bytes)
+    }
+
+    pub fn remove_series(&self, id: &str) -> Result<bool, StoreError> {
+        let mut map = self.load_series_map()?;
+        if map.remove(id).is_none() {
+            return Ok(false);
+        }
+        let bytes = serde_json::to_vec_pretty(&map)?;
+        Self::write_atomic(&self.series_path(), &bytes)?;
+        Ok(true)
+    }
+
     fn trackers_path(&self) -> PathBuf {
         self.dir.join("trackers.txt")
     }
@@ -550,4 +602,52 @@ impl Store {
     pub fn load_trackers(&self) -> Result<Option<Vec<u8>>, StoreError> {
         Self::read_optional(&self.trackers_path())
     }
+}
+
+pub(crate) fn series_id_for(title: &str) -> String {
+    let mut hash: u64 = 0xcbf29ce484222325;
+    for b in title.trim().to_lowercase().bytes() {
+        hash ^= u64::from(b);
+        hash = hash.wrapping_mul(0x100000001b3);
+    }
+    format!("{hash:016x}")
+}
+
+/// One [`Series`] per distinct feed title (case-insensitive). Feeds sharing
+/// a title merge into one series with combined `feed_urls` instead of
+/// suffixed duplicates that would each match the same releases. Skips legacy
+/// feeds with an empty filter. Ids stay deterministic from the title.
+pub fn migrate_feeds_to_series(feeds: &[Feed]) -> Vec<Series> {
+    let mut index: BTreeMap<String, usize> = BTreeMap::new();
+    let mut out: Vec<Series> = Vec::new();
+    for feed in feeds {
+        let title = feed.filter.trim();
+        if title.is_empty() {
+            continue;
+        }
+        if let Some(&at) = index.get(&title.to_lowercase()) {
+            let url = feed.url.trim();
+            if !url.is_empty() && !out[at].feed_urls.iter().any(|u| u == url) {
+                out[at].feed_urls.push(url.to_owned());
+            }
+            continue;
+        }
+        index.insert(title.to_lowercase(), out.len());
+        let mut series = Series::new(&series_id_for(title), title);
+        if !feed.url.trim().is_empty() {
+            series.feed_urls = vec![feed.url.clone()];
+        }
+        series.folder = feed.rule_dir.clone();
+        series.profile = QualityProfile {
+            min_quality: feed.min_quality.clone(),
+            source: feed.source.clone(),
+            video_codec: feed.video_codec.clone(),
+            audio_codec: feed.audio_codec.clone(),
+            version: feed.version.clone(),
+            required_group: feed.group.clone(),
+            ..Default::default()
+        };
+        out.push(series);
+    }
+    out
 }

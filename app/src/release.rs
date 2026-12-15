@@ -53,6 +53,16 @@ pub struct ParsedRelease {
     pub episodes: Vec<u32>,
     pub batch: bool,
     pub year: Option<u32>,
+    /// Show name with group, tags, episode markers and suffixes stripped.
+    pub title: Option<String>,
+    /// Bare absolute number without season or dash context ("Naruto 107").
+    /// A "- 07"/E07 marker may be per-season numbering, so it stays only
+    /// in `episodes`.
+    pub absolute_ep: Option<u32>,
+    /// Subtitle tracks, e.g. "Subs", "Multi-subs".
+    pub subs: Option<String>,
+    /// Dynamic range, e.g. "HDR", "Dolby Vision".
+    pub hdr: Option<String>,
 }
 
 fn split_tokens(title: &str) -> Vec<String> {
@@ -100,6 +110,7 @@ fn is_known_tag(token: &str) -> bool {
         t,
         "SD" | "HD"
             | "FHD"
+            | "QHD"
             | "UHD"
             | "4K"
             | "2160P"
@@ -114,6 +125,8 @@ fn is_known_tag(token: &str) -> bool {
             | "WEB-DL"
             | "WEBRIP"
             | "WEB-RIP"
+            | "BD"
+            | "BDMV"
             | "BLURAY"
             | "BLU-RAY"
             | "BDRIP"
@@ -137,6 +150,13 @@ fn is_known_tag(token: &str) -> bool {
             | "AV1"
             | "VP9"
             | "XVID"
+            | "DIVX"
+            | "DOLBY"
+            | "VISION"
+            | "10BIT"
+            | "10-BIT"
+            | "8BIT"
+            | "8-BIT"
             | "AAC"
             | "AAC-LC"
             | "HE-AAC"
@@ -156,10 +176,44 @@ fn is_known_tag(token: &str) -> bool {
             | "MP3"
             | "PCM"
             | "LPCM"
+            | "AUDIO"
+            | "EP"
             | "OV"
             | "DUB"
             | "DUAL"
             | "MULTI"
+            | "DUAL-AUDIO"
+            | "MULTI-AUDIO"
+            | "SUB"
+            | "SUBS"
+            | "SUBBED"
+            | "SUBTITLES"
+            | "MULTISUB"
+            | "MULTISUBS"
+            | "MULTI-SUB"
+            | "MULTI-SUBS"
+            | "DUALSUBS"
+            | "DUAL-SUBS"
+            | "ENGSUB"
+            | "SRT"
+            | "ASS"
+            | "HDR"
+            | "HDR10"
+            | "HDR10+"
+            | "HDR10PLUS"
+            | "HDR10-PLUS"
+            | "DOLBYVISION"
+            | "DOLBY-VISION"
+            | "DV"
+            | "HLG"
+            | "SDR"
+            | "SEASON"
+            | "PACK"
+            | "BATCH"
+            | "COMPLETE"
+            | "SEASONPACK"
+            | "SEASON-PACK"
+            | "COLLECTION"
             | "CR"
             | "NF"
             | "AMZN"
@@ -176,13 +230,44 @@ fn is_known_tag(token: &str) -> bool {
             | "MP4"
             | "AVI"
             | "M2TS"
+            | "WEBM"
+            | "MKA"
     )
+}
+
+fn is_metadata_only_tag(t: &str) -> bool {
+    matches!(
+        t,
+        "8BIT"
+            | "8-BIT"
+            | "AUDIO"
+            | "EP"
+            | "SUB"
+            | "ASS"
+            | "DV"
+            | "SDR"
+            | "SEASON"
+            | "PACK"
+            | "COMPLETE"
+            | "COLLECTION"
+    )
+}
+
+/// Group detection predates the metadata-only tags above: a trailing
+/// "-DV"/"-EP" still reads as a scene suffix, and "SUB"/"ASS" never
+/// named a group. Title stripping and field parsing use [`is_known_tag`].
+fn is_group_tag(token: &str) -> bool {
+    let t = token.trim_matches(|c: char| matches!(c, '.' | ':' | ',' | '-'));
+    if t.is_empty() || is_metadata_only_tag(t) {
+        return false;
+    }
+    is_known_tag(token)
 }
 
 fn looks_like_tag_sequence(content: &str) -> bool {
     split_tokens(content)
         .iter()
-        .any(|t| is_known_tag(t) || parse_episode_token(t).is_some())
+        .any(|t| is_group_tag(t) || parse_episode_token(t).is_some())
 }
 
 fn parse_episode_token(token: &str) -> Option<(Option<u32>, u32)> {
@@ -205,6 +290,72 @@ fn parse_episode_token(token: &str) -> Option<(Option<u32>, u32)> {
     None
 }
 
+/// Bare season marker: S02.
+fn is_season_token(token: &str) -> bool {
+    token.len() >= 2
+        && token.len() <= 5
+        && token.starts_with('S')
+        && token[1..].bytes().all(|b| b.is_ascii_digit())
+}
+
+/// CRC/hash-style hex strings like ABCD1234.
+fn is_hex_hash(token: &str) -> bool {
+    (6..=10).contains(&token.len())
+        && token
+            .bytes()
+            .all(|b| b.is_ascii_digit() || (b'A'..=b'F').contains(&b))
+        && token.bytes().any(|b| (b'A'..=b'F').contains(&b))
+}
+
+/// Scene suffix: 2-24 chars, starts alpha, the rest alnum or underscore.
+fn is_group_suffix(suffix: &str) -> bool {
+    (2..=24).contains(&suffix.len())
+        && suffix.starts_with(|c: char| c.is_ascii_alphabetic())
+        && suffix
+            .bytes()
+            .all(|b| b.is_ascii_alphanumeric() || b == b'_')
+}
+
+fn subs_token(token: &str) -> Option<&'static str> {
+    match token {
+        "SUB" | "SUBS" | "SUBBED" | "SUBTITLES" | "SRT" | "ASS" => Some("Subs"),
+        "MULTISUB" | "MULTISUBS" | "MULTI-SUB" | "MULTI-SUBS" => Some("Multi-subs"),
+        "DUALSUBS" | "DUAL-SUBS" => Some("Dual-subs"),
+        "ENGSUB" => Some("Eng-subs"),
+        _ => None,
+    }
+}
+
+fn hdr_token(token: &str) -> Option<&'static str> {
+    match token {
+        "HDR" => Some("HDR"),
+        "HDR10" | "HDR10+" | "HDR10PLUS" | "HDR10-PLUS" => Some("HDR10"),
+        "DOLBYVISION" | "DOLBY-VISION" | "DV" => Some("Dolby Vision"),
+        "HLG" => Some("HLG"),
+        "SDR" => Some("SDR"),
+        _ => None,
+    }
+}
+
+fn hdr_rank(h: &str) -> u8 {
+    match h {
+        "Dolby Vision" => 4,
+        "HDR10" => 3,
+        "HDR" => 2,
+        "HLG" => 1,
+        _ => 0,
+    }
+}
+
+/// Pack/collection markers only count as metadata next to episode or season
+/// evidence, so a title ending in "Pack" keeps its name.
+fn is_batch_word(token: &str) -> bool {
+    matches!(
+        token,
+        "BATCH" | "COMPLETE" | "SEASONPACK" | "SEASON-PACK" | "PACK" | "SEASON" | "COLLECTION"
+    )
+}
+
 fn bracket_group(title: &str) -> Option<String> {
     let trimmed = title.trim_start();
     if !trimmed.starts_with('[') {
@@ -225,7 +376,7 @@ fn bracket_group(title: &str) -> Option<String> {
     // leading fansub group name.
     if let Some((prefix, _)) = content.split_once('-') {
         let prefix = prefix.trim().to_uppercase();
-        if is_known_tag(&prefix) || parse_episode_token(&prefix).is_some() {
+        if is_group_tag(&prefix) || parse_episode_token(&prefix).is_some() {
             return None;
         }
     }
@@ -234,7 +385,7 @@ fn bracket_group(title: &str) -> Option<String> {
 
 fn trailing_group(title: &str, tokens: &[String]) -> Option<String> {
     let last = tokens.last()?;
-    if is_known_tag(last) || parse_episode_token(last).is_some() || !last.contains('-') {
+    if is_group_tag(last) || parse_episode_token(last).is_some() || !last.contains('-') {
         return None;
     }
     let (prefix, suffix) = last.rsplit_once('-')?;
@@ -245,7 +396,7 @@ fn trailing_group(title: &str, tokens: &[String]) -> Option<String> {
         || !suffix
             .bytes()
             .all(|b| b.is_ascii_alphanumeric() || b == b'_')
-        || is_known_tag(suffix)
+        || is_group_tag(suffix)
         || parse_episode_token(suffix).is_some()
         || parse_episode_token(prefix).is_some()
     {
@@ -256,7 +407,7 @@ fn trailing_group(title: &str, tokens: &[String]) -> Option<String> {
     }
     // Release tags are suffixes at the end of the title. Only accept when the
     // rest of the title carries at least one recognizable media token.
-    let has_media = tokens[..tokens.len() - 1].iter().any(|t| is_known_tag(t));
+    let has_media = tokens[..tokens.len() - 1].iter().any(|t| is_group_tag(t));
     if has_media {
         Some(suffix.to_owned())
     } else {
@@ -294,7 +445,8 @@ fn source_token(token: &str) -> Option<&'static str> {
     match token {
         "WEB-DL" | "WEBDL" => Some("WEB-DL"),
         "WEBRIP" | "WEB-RIP" => Some("WEBRip"),
-        "BLURAY" | "BLU-RAY" | "BDRIP" | "BRRIP" => Some("BluRay"),
+        "WEB" => Some("Web"),
+        "BLURAY" | "BLU-RAY" | "BDRIP" | "BRRIP" | "BD" | "BDMV" => Some("BluRay"),
         "HDTV" => Some("HDTV"),
         "DVDRIP" => Some("DVDRip"),
         "REMUX" | "BDREMUX" => Some("REMUX"),
@@ -423,6 +575,20 @@ pub fn parse(title: &str) -> ParsedRelease {
         }
     }
     let mut best_version_rank = 0u8;
+    // "Dolby Vision" arrives as two tokens; glue it for the HDR matcher.
+    // (Both words are known tags, so title stripping works either way.)
+    let mut glued: Vec<String> = Vec::with_capacity(tokens.len());
+    let mut i = 0;
+    while i < tokens.len() {
+        if tokens[i] == "DOLBY" && tokens.get(i + 1).is_some_and(|n| n == "VISION") {
+            glued.push("DOLBYVISION".to_owned());
+            i += 2;
+        } else {
+            glued.push(std::mem::take(&mut tokens[i]));
+            i += 1;
+        }
+    }
+    let tokens = glued;
     for token in &tokens {
         if let Some((res, qual)) = resolution_token(token) {
             if let Some(res) = res {
@@ -466,12 +632,29 @@ pub fn parse(title: &str) -> ParsedRelease {
             out.audio_channels.get_or_insert_with(|| token.clone());
             continue;
         }
-        if matches!(token.as_str(), "MKV" | "MP4" | "AVI" | "M2TS") {
+        if matches!(
+            token.as_str(),
+            "MKV" | "MP4" | "AVI" | "M2TS" | "WEBM" | "MKA"
+        ) {
             out.container.get_or_insert_with(|| token.clone());
             continue;
         }
         if let Some(service) = service_token(token) {
             out.service.get_or_insert_with(|| service.to_owned());
+            continue;
+        }
+        if let Some(subs) = subs_token(token) {
+            out.subs.get_or_insert_with(|| subs.to_owned());
+            continue;
+        }
+        if let Some(hdr) = hdr_token(token) {
+            if out
+                .hdr
+                .as_deref()
+                .is_none_or(|old| hdr_rank(hdr) > hdr_rank(old))
+            {
+                out.hdr = Some(hdr.to_owned());
+            }
             continue;
         }
         let version = match token.as_str() {
@@ -488,7 +671,10 @@ pub fn parse(title: &str) -> ParsedRelease {
             }
             continue;
         }
-        if matches!(token.as_str(), "BATCH" | "COMPLETE") {
+        if matches!(
+            token.as_str(),
+            "BATCH" | "COMPLETE" | "SEASONPACK" | "SEASON-PACK"
+        ) {
             out.batch = true;
             continue;
         }
@@ -500,7 +686,19 @@ pub fn parse(title: &str) -> ParsedRelease {
             }
         }
     }
-    let eps = crate::rss::extract_episodes(title);
+    let mut eps = crate::rss::extract_episodes(title);
+    let mut bare_absolute: Option<u32> = None;
+    if eps.is_empty() {
+        // Bare trailing number ("Naruto 107"): absolute episode without a
+        // dash or SnnEnn marker. Years never qualify, and neither do bare
+        // sequel/place numbers: without fansub framing (a [Group] prefix
+        // or " - " separator) only 3+ digit numbers count, so "Movie 3"
+        // and "Area 51" keep their names.
+        if let Some(n) = trailing_absolute(title) {
+            bare_absolute = Some(n);
+            eps.push((None, n));
+        }
+    }
     if let Some((season, _)) = eps.iter().find(|(s, _)| s.is_some()) {
         out.season = *season;
     }
@@ -512,7 +710,320 @@ pub fn parse(title: &str) -> ParsedRelease {
     if out.episodes.len() > 1 || (out.season.is_some() && out.episodes.is_empty()) {
         out.batch = true;
     }
+    if out.season.is_none() && out.episodes.len() == 1 {
+        // A "- 07"/E07 marker without season context may be per-season
+        // numbering, so only a bare absolute number ("Naruto 107") earns
+        // the absolute label. The episode itself stays in `episodes`.
+        if bare_absolute == out.episodes.first().copied() {
+            out.absolute_ep = bare_absolute;
+        }
+    }
+    let has_ep = out.season.is_some() || !out.episodes.is_empty() || out.batch;
+    out.title = extract_title(title, out.group.as_deref(), has_ep);
     out
+}
+
+/// Metadata from the end of a title: tags, episode markers, numbers,
+/// hashes, scene suffixes. Pack words only count next to episode, season
+/// or batch evidence. `next_number` is true when the already-dropped
+/// token toward the end was number-like (for the "H 264" split).
+fn metadata_token(token: &str, next_number: bool, has_ep: bool) -> bool {
+    let up = token.to_ascii_uppercase();
+    if up == "-" || up == "–" || up == "—" {
+        return true;
+    }
+    if is_batch_word(&up) {
+        return has_ep;
+    }
+    if is_known_tag(&up)
+        || parse_episode_token(&up).is_some()
+        || is_season_token(&up)
+        || is_hex_hash(&up)
+    {
+        return true;
+    }
+    // Bare numbers only strip next to episode evidence ("Naruto 107"):
+    // sequel and place numbers ("Toy Story 4", "Area 51") are show name.
+    if !up.is_empty() && up.bytes().all(|b| b.is_ascii_digit()) {
+        return has_ep;
+    }
+    if matches!(
+        up.as_str(),
+        "2.0" | "5.1" | "6.1" | "7.1" | "2CH" | "6CH" | "8CH"
+    ) {
+        return true;
+    }
+    if up == "H" || up == "X" {
+        return next_number;
+    }
+    // DDP5, AAC2: trailing digits on a known codec.
+    let stripped = up.trim_end_matches(|c: char| c.is_ascii_digit());
+    if !stripped.is_empty() && *stripped != up && is_known_tag(stripped) {
+        return true;
+    }
+    if up.contains('-') {
+        let pieces: Vec<&str> = up.split('-').collect();
+        if pieces.iter().all(|p| {
+            !p.is_empty()
+                && (is_known_tag(p)
+                    || parse_episode_token(p).is_some()
+                    || is_season_token(p)
+                    || p.bytes().all(|b| b.is_ascii_digit()))
+        }) {
+            return true;
+        }
+        // Scene suffix on a tag: H.265-GROUP, OV-GROUP. The prefix uses
+        // the group-detection list so a show name like "Sub-Zero" (SUB
+        // is metadata-only) is never treated as tag plus suffix; a real
+        // "DV-GROUP" still strips via the detected-group check below.
+        if let Some((pre, suf)) = up.rsplit_once('-') {
+            if is_group_suffix(suf)
+                && (is_group_tag(pre)
+                    || parse_episode_token(pre).is_some()
+                    || is_season_token(pre)
+                    || pre.bytes().all(|b| b.is_ascii_digit())
+                    || is_hex_hash(pre))
+            {
+                return true;
+            }
+        }
+    }
+    false
+}
+
+/// One bracket/paren block is metadata when every comma/space part is a
+/// metadata token (dots kept: DDP5.1, H.264), or when it is a lone short
+/// token in trailing position (a group, status or hash word).
+fn block_is_metadata(content: &str, has_ep: bool, lone_ok: bool) -> bool {
+    let parts: Vec<&str> = content
+        .split(|c: char| c.is_whitespace() || c == ',')
+        .filter(|p| !p.is_empty())
+        .collect();
+    if parts.is_empty() {
+        return false;
+    }
+    if parts.iter().all(|p| {
+        let up = p
+            .trim_matches(|c: char| matches!(c, '.' | ':' | ',' | '-'))
+            .to_ascii_uppercase();
+        if up.is_empty() {
+            return false;
+        }
+        if metadata_token(&up, false, has_ep) {
+            return true;
+        }
+        // Dotted leftovers the tokenizer would split: DDP5.1, H.264.
+        if up.contains('.') {
+            let flat: String = up.chars().filter(|c| *c != '.').collect();
+            if metadata_token(&flat, false, has_ep) {
+                return true;
+            }
+        }
+        // Channels with dots.
+        matches!(up.as_str(), "2.0" | "5.1" | "6.1" | "7.1")
+    }) {
+        return true;
+    }
+    lone_ok
+        && parts.len() == 1
+        && parts[0].len() <= 24
+        && parts[0].starts_with(|c: char| c.is_ascii_alphanumeric())
+}
+
+fn strip_extension(s: &str) -> &str {
+    if let Some(dot) = s.rfind('.') {
+        let ext = s[dot + 1..].to_ascii_uppercase();
+        if matches!(
+            ext.as_str(),
+            "MKV" | "MP4" | "AVI" | "M2TS" | "TS" | "WEBM" | "MKA"
+        ) && !s[dot + 1..].contains(char::is_whitespace)
+        {
+            return s[..dot].trim_end();
+        }
+    }
+    s
+}
+
+/// Best-effort show name: group prefix, tag blocks, episode markers and
+/// scene suffixes stripped; the rest joined with single spaces.
+fn extract_title(raw: &str, group: Option<&str>, has_ep: bool) -> Option<String> {
+    let mut s = strip_extension(raw).trim().to_owned();
+    // Leading [Group] or [TAG] block.
+    if s.starts_with('[') {
+        if let Some(end) = s.find(']') {
+            let content = s[1..end].trim().to_owned();
+            let is_group = group.is_some_and(|g| g.eq_ignore_ascii_case(&content));
+            if is_group || (!content.is_empty() && block_is_metadata(&content, true, false)) {
+                s = s[end + 1..].trim_start().to_owned();
+            }
+        }
+    }
+    // Trailing tag blocks: strip repeatedly from the end.
+    loop {
+        let t = s.trim_end().to_owned();
+        let open = if t.ends_with(']') {
+            '['
+        } else if t.ends_with(')') {
+            '('
+        } else {
+            break;
+        };
+        let Some(start) = t.rfind(open) else {
+            break;
+        };
+        let content = t[start + 1..t.len() - 1].trim().to_owned();
+        if content.is_empty() || !block_is_metadata(&content, has_ep, true) {
+            break;
+        }
+        s = t[..start].trim_end().to_owned();
+    }
+    // Leftover brackets become separators; dots/underscores join scene words.
+    s = s
+        .chars()
+        .map(|c| match c {
+            '[' | ']' | '(' | ')' => ' ',
+            '.' | '_' => ' ',
+            c => c,
+        })
+        .collect();
+    let mut toks: Vec<&str> = s.split_whitespace().collect();
+    let group_suffix = group.map(|g| format!("-{}", g.to_ascii_uppercase()));
+    let mut next_number = false;
+    while let Some(last) = toks.last() {
+        let up = last.to_ascii_uppercase();
+        let bare = !up.is_empty() && up.bytes().all(|b| b.is_ascii_digit());
+        if metadata_token(last, next_number, has_ep) {
+            // Number-like when bare digits, or digit prefix on a group suffix.
+            next_number = bare
+                || up.rsplit_once('-').is_some_and(|(pre, suf)| {
+                    pre.bytes().all(|b| b.is_ascii_digit()) && is_group_suffix(suf)
+                });
+            toks.pop();
+            continue;
+        }
+        // Suffix the group detector already claimed ("DV-GROUP"): never
+        // show name, even on a metadata-only prefix like DV.
+        if let Some(suf) = &group_suffix {
+            if up.len() > suf.len() && up.ends_with(suf.as_str()) {
+                next_number = false;
+                toks.pop();
+                continue;
+            }
+        }
+        break;
+    }
+    let title = toks
+        .join(" ")
+        .trim()
+        .trim_matches(|c: char| matches!(c, '-' | '_' | '.'))
+        .trim()
+        .to_owned();
+    if title.is_empty() {
+        None
+    } else {
+        Some(title)
+    }
+}
+
+/// Bare trailing number ("Naruto 107") after tag blocks and the extension
+/// are removed. Years never qualify, and neither do unframed 1-2 digit
+/// numbers ("Movie 3", "Area 51"): those need fansub framing, a leading
+/// [Group] or a " - " separator, to count as an episode.
+fn trailing_absolute(title: &str) -> Option<u32> {
+    let mut s = strip_extension(title).trim().to_owned();
+    loop {
+        let t = s.trim_end().to_owned();
+        let open = if t.ends_with(']') {
+            '['
+        } else if t.ends_with(')') {
+            '('
+        } else {
+            break;
+        };
+        let Some(start) = t.rfind(open) else {
+            break;
+        };
+        s = t[..start].trim_end().to_owned();
+    }
+    let last = s.split_whitespace().last()?;
+    let t = last.trim_matches(|c: char| !c.is_ascii_alphanumeric());
+    if t.is_empty() || !t.bytes().all(|b| b.is_ascii_digit()) || t.len() > 4 {
+        return None;
+    }
+    let n: u32 = t.parse().ok()?;
+    if n == 0 || n > 1500 || (1950..=2100).contains(&n) {
+        return None;
+    }
+    let framed = bracket_group(title).is_some() || title.contains(" - ");
+    if !framed && t.len() < 3 {
+        return None;
+    }
+    Some(n)
+}
+
+/// Compact episode text for badges and the detail view.
+pub fn episode_label(parsed: &ParsedRelease) -> Option<String> {
+    if parsed.episodes.is_empty() {
+        if let Some(season) = parsed.season {
+            return Some(if parsed.batch {
+                format!("S{season:02} batch")
+            } else {
+                format!("S{season:02}")
+            });
+        }
+        return None;
+    }
+    let mut eps = parsed.episodes.clone();
+    eps.sort_unstable();
+    let list = eps
+        .iter()
+        .map(|e| format!("E{e:02}"))
+        .collect::<Vec<_>>()
+        .join(", ");
+    match parsed.season {
+        Some(s) => Some(format!("S{s:02} {list}")),
+        None => Some(list),
+    }
+}
+
+fn source_label(src: &str) -> String {
+    match src {
+        "WEB-DL" | "WEBRip" | "Web" => "Web".to_owned(),
+        "BluRay" => "Blu-ray".to_owned(),
+        "DVDRip" => "DVD".to_owned(),
+        "REMUX" => "Remux".to_owned(),
+        _ => src.to_owned(),
+    }
+}
+
+fn version_label(v: &str) -> String {
+    match v {
+        "OV" => "Original".to_owned(),
+        "DUB" => "Dub".to_owned(),
+        "DUAL" => "Dual audio".to_owned(),
+        "MULTI" => "Multi audio".to_owned(),
+        _ => v.to_owned(),
+    }
+}
+
+/// Plain-language explanation of a badge kind, for tooltips and readers.
+pub fn badge_tip(kind: &str) -> &'static str {
+    match kind {
+        "quality" => "Quality bucket from the release tags",
+        "resolution" => "Video resolution",
+        "source" => "Release source: where the video came from",
+        "video" => "Video codec",
+        "audio" => "Audio codec and channels",
+        "hdr" => "High dynamic range format",
+        "subs" => "Subtitle tracks included",
+        "version" => "Audio version: original, dub, or both",
+        "service" => "Streaming service the release came from",
+        "container" => "File container format",
+        "episode" => "Episode or season covered by this release",
+        "batch" => "Multi-episode pack, not a single episode",
+        "group" => "Release group that encoded or uploaded this",
+        _ => "Release tag",
+    }
 }
 
 /// True when any structured smart-filter field is set.
@@ -561,13 +1072,18 @@ pub fn matches_rule(feed: &Feed, parsed: &ParsedRelease) -> bool {
 }
 
 /// Badge pairs (label, kind) for UI rendering, in a stable display order.
+/// Labels are plain language; kinds stay machine-readable for styling and
+/// tooltips via [`badge_tip`].
 pub fn badges(parsed: &ParsedRelease) -> Vec<(String, &'static str)> {
     let mut out = Vec::new();
-    if let Some(q) = parsed.quality {
-        out.push((q.as_str().to_owned(), "quality"));
-    }
+    // Resolution implies the bucket, so the coarse label only shows alone.
     if let Some(res) = &parsed.resolution {
         out.push((res.clone(), "resolution"));
+    } else if let Some(q) = parsed.quality {
+        out.push((q.as_str().to_owned(), "quality"));
+    }
+    if let Some(s) = &parsed.source {
+        out.push((source_label(s), "source"));
     }
     if let Some(v) = &parsed.video_codec {
         out.push((v.clone(), "video"));
@@ -581,14 +1097,29 @@ pub fn badges(parsed: &ParsedRelease) -> Vec<(String, &'static str)> {
     } else if let Some(ch) = &parsed.audio_channels {
         out.push((ch.clone(), "audio"));
     }
-    if let Some(s) = &parsed.source {
-        out.push((s.clone(), "source"));
+    if let Some(h) = &parsed.hdr {
+        out.push((h.clone(), "hdr"));
+    }
+    if let Some(s) = &parsed.subs {
+        out.push((s.clone(), "subs"));
     }
     if let Some(v) = &parsed.version {
-        out.push((v.clone(), "version"));
+        out.push((version_label(v), "version"));
     }
     if let Some(s) = &parsed.service {
         out.push((s.clone(), "service"));
+    }
+    if let Some(c) = &parsed.container {
+        out.push((c.clone(), "container"));
+    }
+    if let Some(e) = episode_label(parsed) {
+        out.push((e, "episode"));
+    }
+    if parsed.batch {
+        out.push(("Batch".to_owned(), "batch"));
+    }
+    if let Some(g) = &parsed.group {
+        out.push((format!("by {g}"), "group"));
     }
     out
 }
@@ -701,5 +1232,70 @@ mod tests {
         assert!(!matches_rule(&feed, &bad_source));
         let bad_group = parse("[Other] Show - 01 [1080p WEBRip HEVC AAC OV]");
         assert!(!matches_rule(&feed, &bad_group));
+    }
+
+    #[test]
+    fn bare_numbers_are_not_episodes() {
+        let p = parse("Movie 3 (2006)");
+        assert_eq!(p.episodes, Vec::<u32>::new());
+        assert_eq!(p.absolute_ep, None);
+        assert_eq!(p.title.as_deref(), Some("Movie 3"));
+        assert_eq!(p.year, Some(2006));
+
+        let p = parse("Area 51 [1080p]");
+        assert_eq!(p.episodes, Vec::<u32>::new());
+        assert_eq!(p.absolute_ep, None);
+        assert_eq!(p.title.as_deref(), Some("Area 51"));
+        assert_eq!(p.resolution.as_deref(), Some("1080p"));
+
+        let p = parse("Toy Story 4 1080p");
+        assert_eq!(p.episodes, Vec::<u32>::new());
+        assert_eq!(p.absolute_ep, None);
+        assert_eq!(p.title.as_deref(), Some("Toy Story 4"));
+    }
+
+    #[test]
+    fn framed_absolute_numbers_are_episodes() {
+        let p = parse("[Group] Title - 07 [1080p]");
+        assert_eq!(p.episodes, vec![7]);
+        assert_eq!(p.absolute_ep, None);
+        assert_eq!(p.title.as_deref(), Some("Title"));
+
+        let p = parse("Naruto 107 [1080p]");
+        assert_eq!(p.episodes, vec![107]);
+        assert_eq!(p.absolute_ep, Some(107));
+        assert_eq!(p.title.as_deref(), Some("Naruto"));
+    }
+
+    #[test]
+    fn seasonless_dash_is_not_absolute() {
+        let p = parse("[SubsPlease] Frieren - 07 (1080p) [ABCD1234].mkv");
+        assert_eq!(p.episodes, vec![7]);
+        assert_eq!(p.absolute_ep, None);
+        assert_eq!(p.title.as_deref(), Some("Frieren"));
+    }
+
+    #[test]
+    fn group_suffix_dv_ep_retained() {
+        let p = parse("Show.1080p.H.264-DV");
+        assert_eq!(p.group.as_deref(), Some("DV"));
+        let p = parse("Show.1080p.H.264-EP");
+        assert_eq!(p.group.as_deref(), Some("EP"));
+
+        let mut feed = Feed::new("https://example.com/rss", "");
+        feed.group = "DV".into();
+        assert!(matches_rule(&feed, &parse("Show.1080p.H.264-DV")));
+        assert!(!matches_rule(&feed, &parse("Show.1080p.H.264-EP")));
+    }
+
+    #[test]
+    fn sub_zero_is_show_name() {
+        let p = parse("Sub-Zero [1080p]");
+        assert_eq!(p.subs, None);
+        assert_eq!(p.title.as_deref(), Some("Sub-Zero"));
+        assert_eq!(p.resolution.as_deref(), Some("1080p"));
+
+        let p = parse("[Group] Title - 07 [1080p][HEVC][Dual Audio][Multi-Subs]");
+        assert_eq!(p.subs.as_deref(), Some("Multi-subs"));
     }
 }

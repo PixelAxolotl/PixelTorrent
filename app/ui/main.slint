@@ -33,6 +33,7 @@ struct FeedItemRow {
 struct FeedBadgeRow {
     text: string,
     kind: string,
+    tip: string,
 }
 
 struct FeedDetailRow {
@@ -42,6 +43,7 @@ struct FeedDetailRow {
 
 struct SearchRow {
     title: string,
+    badges: string,
     info: string,
     link: string,
 }
@@ -604,23 +606,28 @@ component SectionCard inherits Rectangle {
 component FeedBadge inherits Rectangle {
     in property <string> text;
     in property <string> kind: "other";
+    // Plain-language tag explanation: screen-reader description, since
+    // Slint has no hover tooltip widget.
+    in property <string> tip: "";
+    accessible-role: AccessibleRole.text;
+    accessible-description: root.tip;
 
     width: label.preferred-width + 16px;
     height: 22px;
     border-radius: 11px;
     border-width: 1px;
     border-color:
-        kind == "quality" || kind == "resolution" ? #1f6f4a :
-        kind == "video" || kind == "audio" ? #2b4a7a :
-        kind == "source" ? #6b4e1f :
-        kind == "version" ? #4c3a78 :
+        kind == "quality" || kind == "resolution" || kind == "episode" ? #1f6f4a :
+        kind == "video" || kind == "audio" || kind == "subs" ? #2b4a7a :
+        kind == "source" || kind == "hdr" ? #6b4e1f :
+        kind == "version" || kind == "batch" ? #4c3a78 :
         Theme.border;
 
     background:
-        kind == "quality" || kind == "resolution" ? Theme.success-bg :
-        kind == "video" || kind == "audio" ? #172b4d :
-        kind == "source" ? Theme.warning-bg :
-        kind == "version" ? #2b1f4a :
+        kind == "quality" || kind == "resolution" || kind == "episode" ? Theme.success-bg :
+        kind == "video" || kind == "audio" || kind == "subs" ? #172b4d :
+        kind == "source" || kind == "hdr" ? Theme.warning-bg :
+        kind == "version" || kind == "batch" ? #2b1f4a :
         Theme.surface;
 
     label := Text {
@@ -632,10 +639,10 @@ component FeedBadge inherits Rectangle {
         font-size: 10px;
         font-weight: 600;
         color:
-            kind == "quality" || kind == "resolution" ? #86efac :
-            kind == "video" || kind == "audio" ? #93c5fd :
-            kind == "source" ? #fcd34d :
-            kind == "version" ? #d8b4fe :
+            kind == "quality" || kind == "resolution" || kind == "episode" ? #86efac :
+            kind == "video" || kind == "audio" || kind == "subs" ? #93c5fd :
+            kind == "source" || kind == "hdr" ? #fcd34d :
+            kind == "version" || kind == "batch" ? #d8b4fe :
             Theme.text-muted;
         horizontal-alignment: center;
         vertical-alignment: center;
@@ -2448,6 +2455,7 @@ export component Main inherits Window {
                                             for badge in root.feed-detail-badges: FeedBadge {
                                                 text: badge.text;
                                                 kind: badge.kind;
+                                                tip: badge.tip;
                                             }
                                         }
                                         if root.feed-detail-badges-extra.length > 0: HorizontalLayout {
@@ -2455,6 +2463,7 @@ export component Main inherits Window {
                                             for badge in root.feed-detail-badges-extra: FeedBadge {
                                                 text: badge.text;
                                                 kind: badge.kind;
+                                                tip: badge.tip;
                                             }
                                         }
 
@@ -2860,7 +2869,7 @@ export component Main inherits Window {
 
                     if root.search-hits.length > 0: ListView {
                         for hit in root.search-hits: Rectangle {
-                            height: 54px;
+                            height: 72px;
                             HorizontalLayout {
                                 padding-left: 14px;
                                 padding-right: 12px;
@@ -2874,6 +2883,13 @@ export component Main inherits Window {
                                         font-size: 13px;
                                         font-weight: 500;
                                         color: Theme.text;
+                                        overflow: elide;
+                                    }
+                                    Text {
+                                        text: hit.badges;
+                                        font-size: 11px;
+                                        font-weight: 600;
+                                        color: #93c5fd;
                                         overflow: elide;
                                     }
                                     Text {

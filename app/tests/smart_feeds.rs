@@ -207,3 +207,208 @@ fn old_feed_json_loads_with_empty_smart_fields() {
     assert_eq!(feeds[0].min_quality, "");
     assert_eq!(feeds[0].group, "");
 }
+
+struct ReleaseCase {
+    title: &'static str,
+    group: Option<&'static str>,
+    show: Option<&'static str>,
+    season: Option<u32>,
+    episodes: &'static [u32],
+    absolute: Option<u32>,
+    batch: bool,
+    resolution: Option<&'static str>,
+    source: Option<&'static str>,
+    video: Option<&'static str>,
+    audio: Option<&'static str>,
+    channels: Option<&'static str>,
+    version: Option<&'static str>,
+    subs: Option<&'static str>,
+    hdr: Option<&'static str>,
+    container: Option<&'static str>,
+}
+
+#[test]
+fn parses_fansub_scene_and_pack_styles() {
+    let cases = [
+        ReleaseCase {
+            title: "[SubsPlease] Frieren - 07 (1080p) [ABCD1234].mkv",
+            group: Some("SubsPlease"),
+            show: Some("Frieren"),
+            season: None,
+            episodes: &[7],
+            absolute: None,
+            batch: false,
+            resolution: Some("1080p"),
+            source: None,
+            video: None,
+            audio: None,
+            channels: None,
+            version: None,
+            subs: None,
+            hdr: None,
+            container: Some("MKV"),
+        },
+        ReleaseCase {
+            title: "[Group] Title - 07 [1080p][HEVC][Dual Audio][Multi-Subs]",
+            group: Some("Group"),
+            show: Some("Title"),
+            season: None,
+            episodes: &[7],
+            absolute: None,
+            batch: false,
+            resolution: Some("1080p"),
+            source: None,
+            video: Some("HEVC"),
+            audio: None,
+            channels: None,
+            version: Some("DUAL"),
+            subs: Some("Multi-subs"),
+            hdr: None,
+            container: None,
+        },
+        ReleaseCase {
+            title: "Show.S01E07.1080p.WEB-DL.DDP5.1.H.264-GROUP",
+            group: Some("GROUP"),
+            show: Some("Show"),
+            season: Some(1),
+            episodes: &[7],
+            absolute: None,
+            batch: false,
+            resolution: Some("1080p"),
+            source: Some("WEB-DL"),
+            video: Some("H.264"),
+            audio: Some("EAC3"),
+            channels: Some("5.1"),
+            version: None,
+            subs: None,
+            hdr: None,
+            container: None,
+        },
+        ReleaseCase {
+            title: "Show S02 [BD 1080p FLAC Batch]",
+            group: None,
+            show: Some("Show"),
+            season: Some(2),
+            episodes: &[],
+            absolute: None,
+            batch: true,
+            resolution: Some("1080p"),
+            source: Some("BluRay"),
+            video: None,
+            audio: Some("FLAC"),
+            channels: None,
+            version: None,
+            subs: None,
+            hdr: None,
+            container: None,
+        },
+        ReleaseCase {
+            title: "Naruto 107 [1080p]",
+            group: None,
+            show: Some("Naruto"),
+            season: None,
+            episodes: &[107],
+            absolute: Some(107),
+            batch: false,
+            resolution: Some("1080p"),
+            source: None,
+            video: None,
+            audio: None,
+            channels: None,
+            version: None,
+            subs: None,
+            hdr: None,
+            container: None,
+        },
+        ReleaseCase {
+            title: "[SomeGroup] Other Show - 12 [2160p WEB-DL HDR DDP5.1 Dolby Vision][Multi-Subs]",
+            group: Some("SomeGroup"),
+            show: Some("Other Show"),
+            season: None,
+            episodes: &[12],
+            absolute: None,
+            batch: false,
+            resolution: Some("2160p"),
+            source: Some("WEB-DL"),
+            video: None,
+            audio: Some("EAC3"),
+            channels: Some("5.1"),
+            version: None,
+            subs: Some("Multi-subs"),
+            hdr: Some("Dolby Vision"),
+            container: None,
+        },
+        // A show name ending in a pack word keeps it without episode evidence.
+        ReleaseCase {
+            title: "Rat Pack 1080p",
+            group: None,
+            show: Some("Rat Pack"),
+            season: None,
+            episodes: &[],
+            absolute: None,
+            batch: false,
+            resolution: Some("1080p"),
+            source: None,
+            video: None,
+            audio: None,
+            channels: None,
+            version: None,
+            subs: None,
+            hdr: None,
+            container: None,
+        },
+    ];
+    for c in cases {
+        let p = release::parse(c.title);
+        assert_eq!(p.group.as_deref(), c.group, "group: {}", c.title);
+        assert_eq!(p.title.as_deref(), c.show, "show title: {}", c.title);
+        assert_eq!(p.season, c.season, "season: {}", c.title);
+        assert_eq!(p.episodes, c.episodes, "episodes: {}", c.title);
+        assert_eq!(p.absolute_ep, c.absolute, "absolute: {}", c.title);
+        assert_eq!(p.batch, c.batch, "batch: {}", c.title);
+        assert_eq!(
+            p.resolution.as_deref(),
+            c.resolution,
+            "resolution: {}",
+            c.title
+        );
+        assert_eq!(p.source.as_deref(), c.source, "source: {}", c.title);
+        assert_eq!(p.video_codec.as_deref(), c.video, "video: {}", c.title);
+        assert_eq!(p.audio_codec.as_deref(), c.audio, "audio: {}", c.title);
+        assert_eq!(
+            p.audio_channels.as_deref(),
+            c.channels,
+            "channels: {}",
+            c.title
+        );
+        assert_eq!(p.version.as_deref(), c.version, "version: {}", c.title);
+        assert_eq!(p.subs.as_deref(), c.subs, "subs: {}", c.title);
+        assert_eq!(p.hdr.as_deref(), c.hdr, "hdr: {}", c.title);
+        assert_eq!(
+            p.container.as_deref(),
+            c.container,
+            "container: {}",
+            c.title
+        );
+    }
+}
+
+#[test]
+fn badges_are_plain_language_with_tips() {
+    let p = release::parse("[SubsPlease] Frieren - 07 (1080p) [ABCD1234].mkv");
+    let badges = release::badges(&p);
+    let texts: Vec<&str> = badges.iter().map(|(t, _)| t.as_str()).collect();
+    assert!(texts.contains(&"1080p"), "{texts:?}");
+    assert!(texts.contains(&"E07"), "{texts:?}");
+    assert!(texts.contains(&"MKV"), "{texts:?}");
+    assert!(texts.contains(&"by SubsPlease"), "{texts:?}");
+    // Coarse bucket hides behind the resolution.
+    assert!(!texts.contains(&"HD"), "{texts:?}");
+    for (_, kind) in &badges {
+        assert!(!release::badge_tip(kind).is_empty(), "{kind}");
+    }
+    let p = release::parse("[Group] Title - 07 [1080p][HEVC][Dual Audio][Multi-Subs]");
+    let texts: Vec<String> = release::badges(&p).into_iter().map(|(t, _)| t).collect();
+    assert!(texts.contains(&"Dual audio".to_owned()), "{texts:?}");
+    assert!(texts.contains(&"Multi-subs".to_owned()), "{texts:?}");
+}
