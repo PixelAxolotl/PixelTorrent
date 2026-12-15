@@ -56,6 +56,7 @@ fn settings_save_and_load_round_trip() {
         share_ratio: 0.0,
         trackers_failures: 0,
         trackers_retry_at: 0,
+        ..Default::default()
     };
     store.save_settings(&settings).unwrap();
     assert_eq!(store.load_settings().unwrap(), settings);

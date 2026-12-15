@@ -217,14 +217,52 @@ pub struct SettingsInput {
     pub save_path: String,
     pub down_cap: String,
     pub up_cap: String,
+    pub alt_down_cap: String,
+    pub alt_up_cap: String,
+    pub speed_reduced: bool,
+    pub per_torrent_cap: String,
+    pub total_cap: String,
+    pub max_active: String,
     pub share_ratio: String,
+    pub seed_time_mins: String,
+    pub seed_remove: bool,
+    pub listen_enabled: bool,
+    pub listen_port: String,
+    pub upnp: bool,
+    pub ipv4_only: bool,
+    pub utp_enabled: bool,
+    pub dht_enabled: bool,
+    pub lsd_enabled: bool,
+    pub disable_trackers: bool,
+    pub tracker_interval_secs: String,
+    pub blocklist_url: String,
+    pub start_paused: bool,
     pub tracker_url: String,
     pub save_in_folder: bool,
 }
 
+/// Live caps for the current speed mode: reduced preset when active.
+pub fn effective_caps(settings: &Settings) -> (u32, u32) {
+    if settings.speed_reduced {
+        (settings.alt_down_cap_kbps, settings.alt_up_cap_kbps)
+    } else {
+        (settings.down_cap_kbps, settings.up_cap_kbps)
+    }
+}
+
+/// Flip the Normal/Reduced speed mode and persist it. Callers apply the
+/// returned caps to the backend.
+pub fn toggle_speed_mode(store: &Store) -> Result<Settings, CmdError> {
+    let mut settings = store.load_settings().map_err(CmdError::from)?;
+    settings.speed_reduced = !settings.speed_reduced;
+    save_settings(store, &settings)?;
+    Ok(settings)
+}
+
 /// Parse the settings form over the stored settings, validate, persist, and
-/// apply the live effects (speed caps, share ratio). Errors leave the stored
-/// settings untouched.
+/// apply the live effects (speed caps, peer caps, seeding goals, per-add
+/// tracker options). Session-level fields (listener, DHT, blocklist) apply
+/// after restart. Errors leave the stored settings untouched.
 pub fn apply_settings<B: crate::engine::Backend>(
     engine: &mut Engine<B>,
     store: &Store,
@@ -240,6 +278,11 @@ pub fn apply_settings<B: crate::engine::Backend>(
             .parse()
             .map_err(|_| bad_settings(field, "must be a number"))
     };
+    let parse_u16 = |field: &str, v: &str| -> Result<u16, CmdError> {
+        v.trim()
+            .parse()
+            .map_err(|_| bad_settings(field, "must be a number"))
+    };
     let parse_f32 = |field: &str, v: &str| -> Result<f32, CmdError> {
         v.trim()
             .parse()
@@ -250,14 +293,67 @@ pub fn apply_settings<B: crate::engine::Backend>(
     settings.save_path = input.save_path.clone();
     settings.down_cap_kbps = parse_u32("down-cap", &input.down_cap)?;
     settings.up_cap_kbps = parse_u32("up-cap", &input.up_cap)?;
+    settings.alt_down_cap_kbps = parse_u32("alt-down-cap", &input.alt_down_cap)?;
+    settings.alt_up_cap_kbps = parse_u32("alt-up-cap", &input.alt_up_cap)?;
+    settings.speed_reduced = input.speed_reduced;
+    settings.per_torrent_cap = parse_u32("per-torrent-cap", &input.per_torrent_cap)?;
+    settings.total_cap = parse_u32("total-cap", &input.total_cap)?;
+    settings.max_active = parse_u32("max-active", &input.max_active)?;
     settings.share_ratio = parse_f32("share-ratio", &input.share_ratio)?;
+    settings.seed_time_mins = parse_u64("seed-time", &input.seed_time_mins)?;
+    settings.seed_remove = input.seed_remove;
+    settings.enable_incoming = input.listen_enabled;
+    settings.listen_port = parse_u16("listen-port", &input.listen_port)?;
+    settings.upnp = input.upnp;
+    settings.ipv4_only = input.ipv4_only;
+    settings.utp_enabled = input.utp_enabled;
+    settings.dht_enabled = input.dht_enabled;
+    settings.lsd_enabled = input.lsd_enabled;
+    settings.disable_trackers = input.disable_trackers;
+    settings.tracker_interval_secs = parse_u64("tracker-interval", &input.tracker_interval_secs)?;
+    settings.blocklist_url = input.blocklist_url.trim().to_owned();
+    settings.start_paused = input.start_paused;
     settings.tracker_list_url = input.tracker_url.clone();
     settings.ui.save_in_folder = input.save_in_folder;
     save_settings(store, &settings)?;
+    let (down, up) = effective_caps(&settings);
+    engine.backend().apply_caps(down, up);
     engine
         .backend()
-        .apply_caps(settings.down_cap_kbps, settings.up_cap_kbps);
-    engine.set_share_ratio(settings.share_ratio);
+        .set_tracker_add_options(settings.disable_trackers, settings.tracker_interval_secs);
+    engine.set_caps(crate::engine::EngineCaps {
+        per_torrent: settings.per_torrent_cap,
+        total: settings.total_cap,
+        max_active: settings.max_active,
+    });
+    engine.set_seeding(
+        settings.share_ratio,
+        settings.seed_time_mins.saturating_mul(60),
+        settings.seed_remove,
+    );
+    Ok(settings)
+}
+
+/// Save the Normal/Reduced presets edited in the speed popup. The current
+/// mode is untouched; callers apply `effective_caps` of the result.
+pub fn save_speed_presets(
+    store: &Store,
+    normal_down: &str,
+    normal_up: &str,
+    alt_down: &str,
+    alt_up: &str,
+) -> Result<Settings, CmdError> {
+    let parse = |field: &str, v: &str| -> Result<u32, CmdError> {
+        v.trim()
+            .parse()
+            .map_err(|_| bad_settings(field, "must be a number"))
+    };
+    let mut settings = store.load_settings().map_err(CmdError::from)?;
+    settings.down_cap_kbps = parse("down-cap", normal_down)?;
+    settings.up_cap_kbps = parse("up-cap", normal_up)?;
+    settings.alt_down_cap_kbps = parse("alt-down-cap", alt_down)?;
+    settings.alt_up_cap_kbps = parse("alt-up-cap", alt_up)?;
+    save_settings(store, &settings)?;
     Ok(settings)
 }
 
@@ -956,8 +1052,40 @@ pub fn save_settings(store: &Store, settings: &Settings) -> Result<(), CmdError>
     if settings.up_cap_kbps > 1_000_000 {
         return Err(bad_settings("up_cap_kbps", "must be 0-1000000"));
     }
+    if settings.alt_down_cap_kbps > 1_000_000 {
+        return Err(bad_settings("alt_down_cap_kbps", "must be 0-1000000"));
+    }
+    if settings.alt_up_cap_kbps > 1_000_000 {
+        return Err(bad_settings("alt_up_cap_kbps", "must be 0-1000000"));
+    }
     if !(0.0..=100.0).contains(&settings.share_ratio) {
         return Err(bad_settings("share_ratio", "must be 0-100"));
+    }
+    if settings.seed_time_mins > 525_600 {
+        return Err(bad_settings("seed_time_mins", "must be 0-525600"));
+    }
+    if settings.tracker_interval_secs != 0
+        && !(60..=86400).contains(&settings.tracker_interval_secs)
+    {
+        return Err(bad_settings(
+            "tracker_interval_secs",
+            "must be 0 or 60-86400",
+        ));
+    }
+    if !settings.blocklist_url.trim().is_empty() {
+        let rest = settings
+            .blocklist_url
+            .trim()
+            .strip_prefix("http://")
+            .or_else(|| settings.blocklist_url.trim().strip_prefix("https://"));
+        let host_ok =
+            rest.is_some_and(|r| !r.split(['/', '?', '#']).next().unwrap_or("").is_empty());
+        if !host_ok {
+            return Err(bad_settings(
+                "blocklist_url",
+                "must be an http(s) url with a host",
+            ));
+        }
     }
     store.save_settings(settings).map_err(CmdError::from)
 }
