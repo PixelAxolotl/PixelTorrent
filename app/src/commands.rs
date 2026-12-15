@@ -429,6 +429,7 @@ pub fn list_jobs<B: crate::engine::Backend>(engine: &Engine<B>) -> Result<Vec<Jo
 pub enum StatusFilter {
     All,
     Active,
+    Checking,
     Queued,
     Paused,
     Done,
@@ -439,6 +440,7 @@ impl StatusFilter {
     pub fn from_key(key: &str) -> Self {
         match key {
             "active" => Self::Active,
+            "checking" => Self::Checking,
             "queued" => Self::Queued,
             "paused" => Self::Paused,
             "done" => Self::Done,
@@ -451,6 +453,7 @@ impl StatusFilter {
         match self {
             Self::All => "all",
             Self::Active => "active",
+            Self::Checking => "checking",
             Self::Queued => "queued",
             Self::Paused => "paused",
             Self::Done => "done",
@@ -528,6 +531,7 @@ impl SortField {
 pub struct StatusCounts {
     pub all: usize,
     pub active: usize,
+    pub checking: usize,
     pub queued: usize,
     pub paused: usize,
     pub done: usize,
@@ -537,10 +541,11 @@ pub struct StatusCounts {
 fn state_rank(state: JobState) -> u8 {
     match state {
         JobState::Active => 0,
-        JobState::Queued => 1,
-        JobState::Paused => 2,
-        JobState::Error => 3,
-        JobState::Done => 4,
+        JobState::Checking => 1,
+        JobState::Queued => 2,
+        JobState::Paused => 3,
+        JobState::Error => 4,
+        JobState::Done => 5,
     }
 }
 
@@ -552,6 +557,7 @@ pub fn status_counts(jobs: &[Job]) -> StatusCounts {
     for job in jobs {
         match job.state {
             JobState::Active => counts.active += 1,
+            JobState::Checking => counts.checking += 1,
             JobState::Queued => counts.queued += 1,
             JobState::Paused => counts.paused += 1,
             JobState::Done => counts.done += 1,
@@ -565,6 +571,7 @@ fn matches_status(job: &Job, status: StatusFilter) -> bool {
     match status {
         StatusFilter::All => true,
         StatusFilter::Active => job.state == JobState::Active,
+        StatusFilter::Checking => job.state == JobState::Checking,
         StatusFilter::Queued => job.state == JobState::Queued,
         StatusFilter::Paused => job.state == JobState::Paused,
         StatusFilter::Done => job.state == JobState::Done,

@@ -12,14 +12,34 @@ pub struct RealHttp {
 
 const MAX_BODY: usize = 1_048_576;
 
+/// Message for a failed feed fetch. A 403 means the host refused the
+/// request (bot protection): say so with the URL instead of a bare status.
+pub fn fetch_error_message(url: &str, status: Option<u16>, fallback: &str) -> String {
+    if status == Some(403) {
+        format!("feed refused the request (HTTP 403) for {url}")
+    } else {
+        fallback.to_owned()
+    }
+}
+
 impl RealHttp {
     pub fn new() -> Result<Self, String> {
         let rt = tokio::runtime::Builder::new_current_thread()
             .enable_all()
             .build()
             .map_err(|e| e.to_string())?;
+        // Bot protection (nyaa.si sits behind ddos-guard) refuses bare
+        // `*/*` clients: ask for feeds like a browser would.
+        let mut headers = reqwest::header::HeaderMap::new();
+        headers.insert(
+            reqwest::header::ACCEPT,
+            reqwest::header::HeaderValue::from_static(
+                "application/rss+xml, application/atom+xml, application/xml;q=0.9, */*;q=0.8",
+            ),
+        );
         let client = reqwest::Client::builder()
             .user_agent("Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/131.0.0.0 Safari/537.36")
+            .default_headers(headers)
             .timeout(std::time::Duration::from_secs(15))
             .build()
             .map_err(|e| e.to_string())?;
@@ -36,9 +56,12 @@ impl RealHttp {
                 .get(url)
                 .send()
                 .await
-                .map_err(|e| e.to_string())?
-                .error_for_status()
                 .map_err(|e| e.to_string())?;
+            if let Err(e) = resp.error_for_status_ref() {
+                let status = e.status().map(|s| s.as_u16());
+                let message = fetch_error_message(url, status, &e.to_string());
+                return Err(message);
+            }
             if let Some(len) = resp.content_length() {
                 if len > MAX_BODY as u64 {
                     return Err("download exceeds 1 MB".to_owned());

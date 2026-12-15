@@ -364,14 +364,14 @@ component StateBadge inherits Rectangle {
     height: 18px;
     border-radius: 9px;
     background:
-        state == "active" ? #172e4f :
+        state == "active" || state == "checking" ? #172e4f :
         state == "done" ? Theme.success-bg :
         state == "paused" ? Theme.warning-bg :
         state == "error" ? Theme.danger-bg :
         Theme.surface-alt;
     border-width: 1px;
     border-color:
-        state == "active" ? #2563eb :
+        state == "active" || state == "checking" ? #2563eb :
         state == "done" ? #166534 :
         state == "paused" ? #854d0e :
         state == "error" ? Theme.danger-border :
@@ -386,7 +386,7 @@ component StateBadge inherits Rectangle {
             font-size: 10px;
             font-weight: 600;
             color:
-                state == "active" ? #60a5fa :
+                state == "active" || state == "checking" ? #60a5fa :
                 state == "done" ? Theme.success :
                 state == "paused" ? Theme.warning :
                 state == "error" ? Theme.danger :
@@ -1080,6 +1080,7 @@ export component Main inherits Window {
     in-out property <bool> show-ratio: true;
     in-out property <int> count-all: 0;
     in-out property <int> count-active: 0;
+    in-out property <int> count-checking: 0;
     in-out property <int> count-queued: 0;
     in-out property <int> count-paused: 0;
     in-out property <int> count-done: 0;
@@ -1430,6 +1431,12 @@ export component Main inherits Window {
                                     count: "\{root.count-active}";
                                     active: root.status-filter == "active";
                                     clicked => { root.status-filter-changed("active"); }
+                                }
+                                SidebarItem {
+                                    label: "Checking";
+                                    count: "\{root.count-checking}";
+                                    active: root.status-filter == "checking";
+                                    clicked => { root.status-filter-changed("checking"); }
                                 }
                                 SidebarItem {
                                     label: "Queued";

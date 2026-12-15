@@ -582,6 +582,15 @@ impl Backend for PeerSession {
             .unwrap_or(0)
     }
 
+    fn is_checking(&self, handle: &Self::Handle) -> bool {
+        handle.as_ref().is_some_and(|h| {
+            matches!(
+                h.stats().state,
+                librqbit::TorrentStatsState::Initializing { .. }
+            )
+        })
+    }
+
     fn current_priorities(&self, handle: &Self::Handle) -> Option<Vec<usize>> {
         handle.as_ref().and_then(|h| h.file_priorities())
     }
