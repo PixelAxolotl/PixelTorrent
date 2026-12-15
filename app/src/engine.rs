@@ -927,10 +927,14 @@ impl<B: Backend> Engine<B> {
         } else {
             None
         };
-        // Flat jobs share the save root, so only their own file entries can be
-        // removed; capture that list before the backend handle goes away.
-        let flat_files: Option<Vec<String>> = if delete_data && flat && data_base.is_some() {
-            Some(self.file_details(id)?.into_iter().map(|f| f.name).collect())
+        // Flat jobs share the save root, so only their own included entries
+        // that no other job also claims can be removed; capture that list
+        // before the backend handle goes away.
+        let flat_files: Option<Vec<String>> = if delete_data && flat {
+            match data_base.as_deref() {
+                Some(base) => Some(self.flat_delete_candidates(id, base)?),
+                None => Some(Vec::new()),
+            }
         } else {
             None
         };
@@ -969,6 +973,108 @@ impl<B: Backend> Engine<B> {
             return Err(e);
         }
         Ok(())
+    }
+
+    /// File names a flat job owns for deletion. Works without an active
+    /// handle by reading the remembered `.torrent` bytes. A job whose file
+    /// list cannot be determined returns an error instead of claiming success.
+    fn flat_entries(&self, id: &str) -> Result<Vec<(String, bool)>, EngineError> {
+        let job = self
+            .jobs
+            .get(id)
+            .ok_or_else(|| EngineError::UnknownId(id.to_owned()))?;
+        if let Some(handle) = job.handle.as_ref() {
+            let files = self.backend.file_list(handle).ok_or_else(|| {
+                EngineError::Backend(format!("cannot determine files for flat job: {id}"))
+            })?;
+            let included: Option<HashSet<usize>> =
+                self.pending_only.get(id).cloned().or_else(|| {
+                    self.backend
+                        .current_only(handle)
+                        .map(|v| v.into_iter().collect())
+                });
+            return Ok(files
+                .into_iter()
+                .map(|f| {
+                    let inc = included
+                        .as_ref()
+                        .map(|s| s.contains(&f.index))
+                        .unwrap_or(true);
+                    (f.path, inc)
+                })
+                .collect());
+        }
+        let raw = self.backend.source_data(id).ok_or_else(|| {
+            EngineError::Backend(format!("cannot determine files for flat job: {id}"))
+        })?;
+        let source = crate::peersession::decode_source(&raw).map_err(EngineError::Backend)?;
+        match source {
+            crate::peersession::Source::TorrentBytes { bytes } => {
+                let listed = crate::peersession::list_files_from_bytes(&bytes)
+                    .map_err(EngineError::Backend)?;
+                let only = self.pending_only.get(id);
+                Ok(listed
+                    .into_iter()
+                    .map(|f| {
+                        let inc = only.map(|s| s.contains(&f.index)).unwrap_or(true);
+                        (f.path, inc)
+                    })
+                    .collect())
+            }
+            crate::peersession::Source::Magnet { .. } => Err(EngineError::Backend(format!(
+                "cannot determine files for flat job without metadata: {id}"
+            ))),
+        }
+    }
+
+    fn flat_delete_candidates(&self, id: &str, base: &str) -> Result<Vec<String>, EngineError> {
+        let entries = self.flat_entries(id)?;
+        let mut claims: HashSet<std::path::PathBuf> = HashSet::new();
+        let save_path = if base.is_empty() {
+            String::new()
+        } else {
+            base.to_owned()
+        };
+        for (other_id, job) in &self.jobs {
+            if other_id == id {
+                continue;
+            }
+            let dir = if job.output_dir.is_empty() {
+                std::path::PathBuf::from(&save_path)
+            } else {
+                std::path::PathBuf::from(content_dir(&job.output_dir, &job.folder))
+            };
+            let files: Option<Vec<ListedFile>> = if let Some(handle) = job.handle.as_ref() {
+                self.backend.file_list(handle)
+            } else {
+                self.backend.source_data(other_id).and_then(|raw| {
+                    let source = crate::peersession::decode_source(&raw).ok()?;
+                    match source {
+                        crate::peersession::Source::TorrentBytes { bytes } => {
+                            crate::peersession::list_files_from_bytes(&bytes).ok()
+                        }
+                        crate::peersession::Source::Magnet { .. } => None,
+                    }
+                })
+            };
+            for file in files.unwrap_or_default() {
+                if let Ok(canon) = std::fs::canonicalize(dir.join(&file.path)) {
+                    claims.insert(canon);
+                }
+            }
+        }
+        let root = std::path::Path::new(base);
+        Ok(entries
+            .into_iter()
+            .filter(|(_, included)| *included)
+            .filter_map(|(name, _)| {
+                let path = root.join(&name);
+                match std::fs::canonicalize(&path) {
+                    Ok(canon) if claims.contains(&canon) => None,
+                    _ => Some(name),
+                }
+            })
+            .collect())
     }
 
     /// Delete only the listed files of a flat-layout job, never siblings in
@@ -1050,16 +1156,20 @@ impl<B: Backend> Engine<B> {
     }
 
     fn safe_remove_dir(save_path: &str, folder: &str) -> Result<(), EngineError> {
-        // Only a single normal path component can be removed: never the save
-        // folder itself, never a parent or a nested path.
-        let mut comps = std::path::Path::new(folder).components();
-        if !matches!(
-            (comps.next(), comps.next()),
-            (Some(std::path::Component::Normal(_)), None)
-        ) {
+        // Only normal relative components are allowed: never the save folder
+        // itself, a parent, an absolute path or a prefix. Nested import roots
+        // are fine; the canonical containment check below guards the target.
+        let mut rel = std::path::PathBuf::new();
+        for comp in std::path::Path::new(folder).components() {
+            match comp {
+                std::path::Component::Normal(part) => rel.push(part),
+                _ => return Ok(()),
+            }
+        }
+        if rel.as_os_str().is_empty() {
             return Ok(());
         }
-        let target = std::path::Path::new(save_path).join(folder);
+        let target = std::path::Path::new(save_path).join(&rel);
         if !target.exists() {
             return Ok(());
         }

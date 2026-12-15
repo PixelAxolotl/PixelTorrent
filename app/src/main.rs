@@ -901,7 +901,12 @@ fn commit_new_files(shared: &Arc<Shared>) {
         .clone()
         .and_then(|a| a.upgrade())
         .map(|a| a.get_save_in_folder())
-        .unwrap_or(true);
+        .unwrap_or_else(|| {
+            lock_store(shared)
+                .load_settings()
+                .map(|s| s.ui.save_in_folder)
+                .unwrap_or(true)
+        });
     let mut engine = lock_engine(shared);
     let store = lock_store(shared);
     let FileDialogState {
@@ -2743,7 +2748,8 @@ fn main() {
                     // fetch only; revalidated against the working copy below).
                     let mut hold_bytes: HashMap<String, Vec<u8>> = HashMap::new();
                     let mut hold_links: Vec<String> = Vec::new();
-                    for hp in series_poll::expired_hold_plans(&series_list, now) {
+                    let expired_holds = series_poll::expired_hold_plans(&series_list, now);
+                    for hp in &expired_holds {
                         if !hp.link.starts_with("magnet:") && !hold_bytes.contains_key(&hp.link) {
                             hold_links.push(hp.link.clone());
                         }
@@ -2756,7 +2762,7 @@ fn main() {
                             Err(e) => problems.push(format!("series hold: {e}")),
                         }
                     }
-                    if !ready.is_empty() || !hold_links.is_empty() {
+                    if !ready.is_empty() || !expired_holds.is_empty() {
                         let mut engine = lock_engine(&shared);
                         let store = lock_store(&shared);
                         let settings = store.load_settings().unwrap_or_default();

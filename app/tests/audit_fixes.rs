@@ -95,6 +95,7 @@ fn forget_job_tags_removes_assignments_and_keeps_names() {
 #[derive(Default)]
 struct FileBackend {
     files: HashMap<String, Vec<ListedFile>>,
+    sources: HashMap<String, Vec<u8>>,
 }
 
 impl Backend for FileBackend {
@@ -143,8 +144,8 @@ impl Backend for FileBackend {
     fn session_uploaded(&self, _handle: &String) -> u64 {
         0
     }
-    fn source_data(&self, _infohash: &str) -> Option<Vec<u8>> {
-        None
+    fn source_data(&self, infohash: &str) -> Option<Vec<u8>> {
+        self.sources.get(infohash).cloned()
     }
     fn resolve_files(&self, _link: &str) -> Result<Vec<ListedFile>, EngineError> {
         Err(EngineError::Backend("unimplemented".to_owned()))
@@ -207,6 +208,193 @@ fn remove_flat_job_with_delete_data_deletes_only_its_files() {
     assert!(!own_nested.exists());
     assert!(other.exists(), "another torrent's file must survive");
     assert!(!save.join("sub").exists(), "empty own subfolder pruned");
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
+fn torrent_bytes_named(name: &str) -> Vec<u8> {
+    let mut v = format!(
+        "d8:announce8:http://x4:infod6:lengthi1e4:name{}:{}12:piece lengthi16384e6:pieces20:",
+        name.len(),
+        name
+    )
+    .into_bytes();
+    v.extend_from_slice(&[0u8; 20]);
+    v.extend_from_slice(b"ee");
+    v
+}
+
+#[test]
+fn flat_remove_without_handle_uses_remembered_torrent_bytes() {
+    let dir = temp_dir("flat_no_handle");
+    let save = dir.join("save");
+    std::fs::create_dir_all(&save).unwrap();
+    std::fs::write(save.join("x.txt"), b"hello").unwrap();
+    std::fs::write(save.join("keep.txt"), b"keep").unwrap();
+
+    const ID: &str = "1111111111111111111111111111111111111111";
+    let mut backend = FileBackend::default();
+    backend.sources.insert(
+        ID.to_owned(),
+        pixeltorrent::peersession::encode_source(
+            &pixeltorrent::peersession::Source::TorrentBytes {
+                bytes: torrent_bytes_named("x.txt"),
+            },
+        ),
+    );
+    let store = Store::open(dir.join("appdata")).unwrap();
+    let caps = EngineCaps {
+        per_torrent: 50,
+        total: 200,
+        max_active: 0,
+    };
+    let mut engine = Engine::new(backend, store, caps);
+    engine
+        .add_with_options(
+            ID.to_owned(),
+            "job".into(),
+            save.to_string_lossy().into_owned(),
+            AddOptions {
+                flat: true,
+                paused: true,
+                ..Default::default()
+            },
+        )
+        .unwrap();
+    engine.remove(ID, true).expect("delete via source bytes");
+    assert!(!save.join("x.txt").exists());
+    assert!(save.join("keep.txt").exists());
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
+#[test]
+fn flat_remove_skips_paths_claimed_by_another_job() {
+    let dir = temp_dir("flat_shared");
+    let save = dir.join("save");
+    std::fs::create_dir_all(&save).unwrap();
+    std::fs::write(save.join("shared.mkv"), b"shared").unwrap();
+    std::fs::write(save.join("own.mkv"), b"own").unwrap();
+
+    const A: &str = "2222222222222222222222222222222222222222";
+    const B: &str = "3333333333333333333333333333333333333333";
+    let mut backend = FileBackend::default();
+    backend.files.insert(
+        A.to_owned(),
+        vec![
+            ListedFile {
+                index: 0,
+                path: "shared.mkv".into(),
+                len: 6,
+            },
+            ListedFile {
+                index: 1,
+                path: "own.mkv".into(),
+                len: 3,
+            },
+        ],
+    );
+    backend.files.insert(
+        B.to_owned(),
+        vec![ListedFile {
+            index: 0,
+            path: "shared.mkv".into(),
+            len: 6,
+        }],
+    );
+    let store = Store::open(dir.join("appdata")).unwrap();
+    let caps = EngineCaps {
+        per_torrent: 50,
+        total: 200,
+        max_active: 2,
+    };
+    let mut engine = Engine::new(backend, store, caps);
+    for id in [A, B] {
+        engine
+            .add_with_options(
+                id.to_owned(),
+                id.to_owned(),
+                save.to_string_lossy().into_owned(),
+                AddOptions {
+                    flat: true,
+                    ..Default::default()
+                },
+            )
+            .unwrap();
+    }
+    engine.remove(A, true).unwrap();
+    assert!(
+        save.join("shared.mkv").exists(),
+        "other job still claims it"
+    );
+    assert!(!save.join("own.mkv").exists());
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
+#[test]
+fn flat_remove_without_handle_or_source_reports_error() {
+    let dir = temp_dir("flat_unknown");
+    let save = dir.join("save");
+    std::fs::create_dir_all(&save).unwrap();
+    const ID: &str = "4444444444444444444444444444444444444444";
+    let store = Store::open(dir.join("appdata")).unwrap();
+    let caps = EngineCaps {
+        per_torrent: 50,
+        total: 200,
+        max_active: 0,
+    };
+    let mut engine = Engine::new(FileBackend::default(), store, caps);
+    engine
+        .add_with_options(
+            ID.to_owned(),
+            "job".into(),
+            save.to_string_lossy().into_owned(),
+            AddOptions {
+                flat: true,
+                paused: true,
+                ..Default::default()
+            },
+        )
+        .unwrap();
+    assert!(engine.remove(ID, true).is_err());
+    assert!(engine.jobs().iter().any(|j| j.id == ID));
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
+#[test]
+fn remove_nested_import_folder_deletes_its_tree() {
+    let dir = temp_dir("nested_import");
+    let save = dir.join("save");
+    let nested = save.join("Pack").join("Season 1");
+    std::fs::create_dir_all(&nested).unwrap();
+    std::fs::write(nested.join("a.bin"), b"x").unwrap();
+    const ID: &str = "5555555555555555555555555555555555555555";
+    let mut backend = FileBackend::default();
+    backend.files.insert(
+        ID.to_owned(),
+        vec![ListedFile {
+            index: 0,
+            path: "a.bin".into(),
+            len: 1,
+        }],
+    );
+    let store = Store::open(dir.join("appdata")).unwrap();
+    let caps = EngineCaps {
+        per_torrent: 50,
+        total: 200,
+        max_active: 1,
+    };
+    let mut engine = Engine::new(backend, store, caps);
+    engine
+        .add_import(
+            ID.to_owned(),
+            "Pack".into(),
+            save.to_string_lossy().into_owned(),
+            Some("Pack/Season 1".into()),
+            true,
+            false,
+        )
+        .unwrap();
+    engine.remove(ID, true).unwrap();
+    assert!(!nested.exists());
     let _ = std::fs::remove_dir_all(&dir);
 }
 
