@@ -50,6 +50,10 @@ fn settings_save_and_load_round_trip() {
         last_used_dir: String::new(),
         tracker_list_url: pixeltorrent::trackers::DEFAULT_TRACKER_LIST_URL.to_owned(),
         trackers_updated_at: 0,
+        down_cap_kbps: 0,
+        up_cap_kbps: 0,
+        share_ratio: 0.0,
+        queue_order: Vec::new(),
     };
     store.save_settings(&settings).unwrap();
     assert_eq!(store.load_settings().unwrap(), settings);
@@ -99,6 +103,10 @@ fn add_feed_rejects_id_collision_with_different_url() {
         id: "deadbeef".into(),
         url: "https://a.example/rss".into(),
         filter: "x".into(),
+        episodes: String::new(),
+        must: String::new(),
+        must_not: String::new(),
+        rule_dir: String::new(),
         last_seen: None,
         seen: Vec::new(),
     };
@@ -106,6 +114,10 @@ fn add_feed_rejects_id_collision_with_different_url() {
         id: "deadbeef".into(),
         url: "https://b.example/rss".into(),
         filter: "x".into(),
+        episodes: String::new(),
+        must: String::new(),
+        must_not: String::new(),
+        rule_dir: String::new(),
         last_seen: None,
         seen: Vec::new(),
     };

@@ -62,6 +62,33 @@ impl Backend for DirBackend {
     }
 
     fn set_only_files(&mut self, _handle: &(), _only: &std::collections::HashSet<usize>) {}
+
+    fn current_priorities(&self, _handle: &()) -> Option<Vec<usize>> {
+        None
+    }
+
+    fn set_file_priorities(&mut self, _handle: &(), _order: &[usize]) {}
+
+    fn peer_rows(&self, _handle: &()) -> Vec<pixeltorrent::engine::PeerRow> {
+        Vec::new()
+    }
+
+    fn file_progress(&self, _handle: &()) -> Vec<u64> {
+        Vec::new()
+    }
+
+    fn session_uploaded(&self, _handle: &()) -> u64 {
+        0
+    }
+
+    fn resolve_files(
+        &self,
+        _link: &str,
+    ) -> Result<Vec<pixeltorrent::peersession::ListedFile>, pixeltorrent::engine::EngineError> {
+        Err(pixeltorrent::engine::EngineError::Backend(
+            "unimplemented".to_owned(),
+        ))
+    }
 }
 
 fn caps() -> EngineCaps {

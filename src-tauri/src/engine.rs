@@ -71,6 +71,33 @@ pub struct Job {
     pub error: Option<String>,
 }
 
+/// One connected peer: the snapshot exposes byte totals, not speeds.
+#[derive(Debug, Clone)]
+pub struct PeerRow {
+    pub addr: String,
+    pub client: String,
+    pub downloaded_bytes: u64,
+    pub uploaded_bytes: u64,
+}
+
+#[derive(Debug, Clone)]
+pub struct FileInfo {
+    pub index: usize,
+    pub name: String,
+    pub size: u64,
+    pub progress: f32,
+    pub included: bool,
+}
+
+#[derive(Debug, Clone)]
+pub struct JobDetails {
+    pub job: Job,
+    pub peers: Vec<PeerRow>,
+    pub files: Vec<FileInfo>,
+    pub save_dir: String,
+    pub uploaded_total: u64,
+}
+
 #[derive(Debug, Clone, Copy)]
 pub struct EngineCaps {
     pub per_torrent: u32,
@@ -114,6 +141,13 @@ pub trait Backend {
     fn file_list(&self, handle: &Self::Handle) -> Option<Vec<ListedFile>>;
     fn current_only(&self, handle: &Self::Handle) -> Option<Vec<usize>>;
     fn set_only_files(&mut self, handle: &Self::Handle, only: &HashSet<usize>);
+    fn current_priorities(&self, handle: &Self::Handle) -> Option<Vec<usize>>;
+    fn set_file_priorities(&mut self, handle: &Self::Handle, order: &[usize]);
+    // File list for a magnet link WITHOUT adding a job (metadata fetch only).
+    fn resolve_files(&self, link: &str) -> Result<Vec<ListedFile>, EngineError>;
+    fn peer_rows(&self, handle: &Self::Handle) -> Vec<PeerRow>;
+    fn file_progress(&self, handle: &Self::Handle) -> Vec<u64>;
+    fn session_uploaded(&self, handle: &Self::Handle) -> u64;
     fn stats(&self, handle: &Self::Handle) -> TorrentStats;
     fn resume_data(&self, handle: &Self::Handle) -> Vec<u8>;
 }
@@ -124,6 +158,8 @@ struct ResumeFile {
     backend: Option<serde_json::Value>,
     #[serde(default)]
     output_dir: Option<String>,
+    #[serde(default)]
+    uploaded_total: u64,
 }
 
 struct JobEntry<H> {
@@ -133,6 +169,8 @@ struct JobEntry<H> {
     error: Option<String>,
     handle: Option<H>,
     stats: TorrentStats,
+    uploaded_total: u64,
+    last_uploaded: u64,
 }
 
 pub struct Engine<B: Backend> {
@@ -141,7 +179,9 @@ pub struct Engine<B: Backend> {
     caps: EngineCaps,
     jobs: HashMap<String, JobEntry<B::Handle>>,
     pending_only: HashMap<String, HashSet<usize>>,
+    pending_priorities: HashMap<String, Vec<usize>>,
     order: Vec<String>,
+    share_ratio: f32,
 }
 
 impl<B: Backend> Engine<B> {
@@ -152,12 +192,27 @@ impl<B: Backend> Engine<B> {
             caps,
             jobs: HashMap::new(),
             pending_only: HashMap::new(),
+            pending_priorities: HashMap::new(),
             order: Vec::new(),
+            share_ratio: 0.0,
         }
+    }
+
+    /// Seed-to-ratio goal; 0 disables. Read by `tick` (slice 3 Task 2).
+    pub fn set_share_ratio(&mut self, ratio: f32) {
+        self.share_ratio = ratio;
+    }
+
+    pub fn share_ratio(&self) -> f32 {
+        self.share_ratio
     }
 
     pub fn backend(&self) -> &B {
         &self.backend
+    }
+
+    pub fn backend_mut(&mut self) -> &mut B {
+        &mut self.backend
     }
 
     fn active_count(&self) -> usize {
@@ -212,6 +267,11 @@ impl<B: Backend> Engine<B> {
         if let Some(only) = self.pending_only.remove(id) {
             if let Some(handle) = self.jobs.get(id).and_then(|j| j.handle.clone()) {
                 self.backend.set_only_files(&handle, &only);
+            }
+        }
+        if let Some(order) = self.pending_priorities.remove(id) {
+            if let Some(handle) = self.jobs.get(id).and_then(|j| j.handle.clone()) {
+                self.backend.set_file_priorities(&handle, &order);
             }
         }
         Ok(())
@@ -285,6 +345,8 @@ impl<B: Backend> Engine<B> {
                 error: None,
                 handle: None,
                 stats: TorrentStats::default(),
+                uploaded_total: 0,
+                last_uploaded: 0,
             },
         );
         self.admit();
@@ -307,6 +369,7 @@ impl<B: Backend> Engine<B> {
             } else {
                 Some(job.output_dir.clone())
             },
+            uploaded_total: job.uploaded_total,
             backend,
         };
         let bytes = serde_json::to_vec_pretty(&file)?;
@@ -347,15 +410,38 @@ impl<B: Backend> Engine<B> {
             .get(id)
             .is_some_and(|j| j.state == JobState::Paused)
         {
-            self.order.retain(|other| other != id);
-            self.order.push(id.to_owned());
+            // Keep queue position: state flips in place, no push-to-end.
             self.jobs.get_mut(id).expect("checked above").state = JobState::Queued;
             self.admit();
         }
         Ok(())
     }
 
-    pub fn file_list(&self, id: &str) -> Result<Option<Vec<ListedFile>>, EngineError {
+    fn move_job(&mut self, id: &str, delta: i32) -> Result<(), EngineError> {
+        let pos = self
+            .order
+            .iter()
+            .position(|other| other == id)
+            .ok_or_else(|| EngineError::UnknownId(id.to_owned()))?;
+        let len = self.order.len();
+        let target = pos
+            .saturating_add_signed(delta as isize)
+            .min(len.saturating_sub(1));
+        if target != pos {
+            self.order.swap(pos, target);
+        }
+        Ok(())
+    }
+
+    pub fn move_up(&mut self, id: &str) -> Result<(), EngineError> {
+        self.move_job(id, -1)
+    }
+
+    pub fn move_down(&mut self, id: &str) -> Result<(), EngineError> {
+        self.move_job(id, 1)
+    }
+
+    pub fn file_list(&self, id: &str) -> Result<Option<Vec<ListedFile>>, EngineError> {
         let job = self
             .jobs
             .get(id)
@@ -364,6 +450,10 @@ impl<B: Backend> Engine<B> {
             .handle
             .as_ref()
             .and_then(|handle| self.backend.file_list(handle)))
+    }
+
+    pub fn resolve_files(&self, link: &str) -> Result<Vec<ListedFile>, EngineError> {
+        self.backend.resolve_files(link)
     }
 
     pub fn selected_files(&self, id: &str) -> Result<Option<Vec<usize>>, EngineError> {
@@ -391,17 +481,143 @@ impl<B: Backend> Engine<B> {
         Ok(())
     }
 
-    pub fn remove(&mut self, id: &str, delete_data: bool) -> Result<(), EngineError> {
+    pub fn peer_rows(&self, id: &str) -> Result<Vec<PeerRow>, EngineError> {
         let job = self
             .jobs
             .get(id)
             .ok_or_else(|| EngineError::UnknownId(id.to_owned()))?;
-        if let Some(handle) = &job.handle {
-            self.backend.remove_torrent(handle)?;
+        Ok(job
+            .handle
+            .as_ref()
+            .map(|handle| self.backend.peer_rows(handle))
+            .unwrap_or_default())
+    }
+
+    pub fn file_details(&self, id: &str) -> Result<Vec<FileInfo>, EngineError> {
+        let job = self
+            .jobs
+            .get(id)
+            .ok_or_else(|| EngineError::UnknownId(id.to_owned()))?;
+        let Some(handle) = job.handle.as_ref() else {
+            return Ok(Vec::new());
+        };
+        let Some(files) = self.backend.file_list(handle) else {
+            return Ok(Vec::new());
+        };
+        let progress = self.backend.file_progress(handle);
+        let included: Option<HashSet<usize>> = self.pending_only.get(id).cloned().or_else(|| {
+            self.backend
+                .current_only(handle)
+                .map(|v| v.into_iter().collect())
+        });
+        Ok(files
+            .into_iter()
+            .map(|f| {
+                let have = progress.get(f.index).copied().unwrap_or(0);
+                let p = if f.len == 0 {
+                    0.0
+                } else {
+                    (have as f32 / f.len as f32).min(1.0)
+                };
+                FileInfo {
+                    index: f.index,
+                    name: f.path,
+                    size: f.len,
+                    progress: p,
+                    included: included
+                        .as_ref()
+                        .map(|s| s.contains(&f.index))
+                        .unwrap_or(true),
+                }
+            })
+            .collect())
+    }
+
+    pub fn details(&self, id: &str) -> Result<JobDetails, EngineError> {
+        let save_dir = self
+            .jobs
+            .get(id)
+            .ok_or_else(|| EngineError::UnknownId(id.to_owned()))?
+            .output_dir
+            .clone();
+        let job = self
+            .jobs()
+            .into_iter()
+            .find(|j| j.id == id)
+            .expect("checked above");
+        // uploaded_total is live now: slice 3 Task 2 accumulates it in tick.
+        Ok(JobDetails {
+            job,
+            peers: self.peer_rows(id)?,
+            files: self.file_details(id)?,
+            save_dir,
+            uploaded_total: self.jobs.get(id).map(|j| j.uploaded_total).unwrap_or(0),
+        })
+    }
+
+    pub fn set_file_enabled(
+        &mut self,
+        id: &str,
+        index: usize,
+        enabled: bool,
+    ) -> Result<(), EngineError> {
+        let count = self.file_list(id)?.map(|v| v.len()).unwrap_or(0);
+        if index >= count {
+            return Err(EngineError::Backend(format!("no file at index {index}")));
         }
-        self.store.remove_resume(id)?;
-        if delete_data {
-            let target = if job.output_dir.is_empty() {
+        let mut set: HashSet<usize> = if let Some(pending) = self.pending_only.get(id) {
+            pending.clone()
+        } else if let Some(only) = self.selected_files(id)? {
+            only.into_iter().collect()
+        } else {
+            (0..count).collect()
+        };
+        if enabled {
+            set.insert(index);
+        } else {
+            set.remove(&index);
+            if set.is_empty() {
+                return Err(EngineError::Backend("cannot exclude every file".to_owned()));
+            }
+        }
+        self.set_only_files(id, set)
+    }
+
+    pub fn file_priorities(&self, id: &str) -> Result<Option<Vec<usize>>, EngineError> {
+        let job = self
+            .jobs
+            .get(id)
+            .ok_or_else(|| EngineError::UnknownId(id.to_owned()))?;
+        Ok(job
+            .handle
+            .as_ref()
+            .and_then(|handle| self.backend.current_priorities(handle)))
+    }
+
+    pub fn set_file_priorities(&mut self, id: &str, order: Vec<usize>) -> Result<(), EngineError> {
+        let handle = self
+            .jobs
+            .get(id)
+            .ok_or_else(|| EngineError::UnknownId(id.to_owned()))?
+            .handle
+            .clone();
+        if let Some(handle) = handle {
+            self.backend.set_file_priorities(&handle, &order);
+        }
+        self.pending_priorities.insert(id.to_owned(), order);
+        Ok(())
+    }
+
+    pub fn remove(&mut self, id: &str, delete_data: bool) -> Result<(), EngineError> {
+        // Resolve the data dir BEFORE touching the backend: a settings error
+        // here keeps backend and job untouched, so the remove can be retried.
+        let job = self
+            .jobs
+            .get(id)
+            .ok_or_else(|| EngineError::UnknownId(id.to_owned()))?;
+        let name = job.name.clone();
+        let data_base: Option<String> = if delete_data {
+            let base = if job.output_dir.is_empty() {
                 let settings = self.store.load_settings()?;
                 if settings.save_path.is_empty() {
                     String::new()
@@ -411,13 +627,36 @@ impl<B: Backend> Engine<B> {
             } else {
                 job.output_dir.clone()
             };
-            if !target.is_empty() {
-                Self::safe_remove_dir(&target, &job.name)?;
+            (!base.is_empty()).then_some(base)
+        } else {
+            None
+        };
+        if let Some(handle) = &job.handle {
+            // Hard fail: the torrent may still be live in the backend, and
+            // dropping our record would orphan it beyond our control.
+            self.backend.remove_torrent(handle)?;
+        }
+        // From here the backend copy is gone, so cleanup failures must never
+        // strand the job: drop our record and report the problem instead.
+        // Otherwise re-adding the same torrent fails as "already in list"
+        // while deleting it again fails as "not in db".
+        let mut problem: Option<EngineError> = None;
+        if let Err(e) = self.store.remove_resume(id) {
+            problem = Some(e.into());
+        }
+        if let Some(base) = data_base.as_deref() {
+            if let Err(e) = Self::safe_remove_dir(base, &name) {
+                if problem.is_none() {
+                    problem = Some(e);
+                }
             }
         }
         self.jobs.remove(id);
         self.order.retain(|other| other != id);
         self.rebalance();
+        if let Some(e) = problem {
+            return Err(e);
+        }
         Ok(())
     }
 
@@ -440,6 +679,7 @@ impl<B: Backend> Engine<B> {
             let job = self.jobs.get(&id).expect("collected above");
             self.save_job_resume(&id, job)?;
         }
+        self.store.save_queue(&self.order)?;
         Ok(())
     }
 
@@ -454,6 +694,14 @@ impl<B: Backend> Engine<B> {
                 serde_json::from_slice(&bytes).map_err(|_| EngineError::BadResume(id.clone()))?;
             pending.push((id, file));
         }
+        // Saved queue order first; resumes the queue doesn't know append.
+        let saved = self.store.load_queue().unwrap_or_default();
+        pending.sort_by_key(|(id, _)| {
+            saved
+                .iter()
+                .position(|known| known == id)
+                .unwrap_or(usize::MAX)
+        });
         for (id, file) in pending {
             self.order.push(id.clone());
             self.jobs.insert(
@@ -465,6 +713,8 @@ impl<B: Backend> Engine<B> {
                     error: None,
                     handle: None,
                     stats: TorrentStats::default(),
+                    uploaded_total: file.uploaded_total,
+                    last_uploaded: 0,
                 },
             );
             if self.active_count() < self.caps.max_active as usize {
@@ -481,18 +731,35 @@ impl<B: Backend> Engine<B> {
     }
 
     pub fn tick(&mut self) {
+        let ratio = self.share_ratio;
         for id in self.order.clone() {
             let handle = self.jobs.get(&id).and_then(|j| j.handle.clone());
             if let Some(handle) = handle {
                 let stats = self.backend.stats(&handle);
+                let session_up = self.backend.session_uploaded(&handle);
+                let mut pause = false;
                 if let Some(job) = self.jobs.get_mut(&id) {
+                    job.uploaded_total += session_up.saturating_sub(job.last_uploaded);
+                    job.last_uploaded = session_up;
                     if job.state == JobState::Active
                         && stats.size_bytes > 0
                         && stats.downloaded_bytes >= stats.size_bytes
                     {
                         job.state = JobState::Done;
                     }
+                    // Share goal: Done, non-empty, ratio met → pause once.
+                    // One-way: disabling the goal never auto-resumes.
+                    pause = ratio > 0.0
+                        && job.state == JobState::Done
+                        && stats.size_bytes > 0
+                        && job.uploaded_total as f32 >= ratio * stats.size_bytes as f32;
                     job.stats = stats;
+                }
+                if pause {
+                    let _ = self.backend.pause_torrent(&handle);
+                    if let Some(job) = self.jobs.get_mut(&id) {
+                        job.state = JobState::Paused;
+                    }
                 }
             }
         }

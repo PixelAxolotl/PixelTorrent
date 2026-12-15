@@ -59,6 +59,42 @@ impl Backend for TinyBackend {
         None
     }
     fn set_only_files(&mut self, _handle: &usize, _only: &std::collections::HashSet<usize>) {}
+
+    fn current_priorities(&self, _handle: &usize) -> Option<Vec<usize>> {
+        None
+    }
+
+    fn set_file_priorities(&mut self, _handle: &usize, _order: &[usize]) {}
+
+    fn peer_rows(&self, _handle: &usize) -> Vec<pixeltorrent::engine::PeerRow> {
+        Vec::new()
+    }
+
+    fn file_progress(&self, _handle: &usize) -> Vec<u64> {
+        Vec::new()
+    }
+
+    fn session_uploaded(&self, _handle: &usize) -> u64 {
+        0
+    }
+
+    fn resolve_files(
+        &self,
+        _link: &str,
+    ) -> Result<Vec<pixeltorrent::peersession::ListedFile>, EngineError> {
+        Ok(vec![
+            pixeltorrent::peersession::ListedFile {
+                index: 0,
+                path: "a.mkv".to_owned(),
+                len: 10,
+            },
+            pixeltorrent::peersession::ListedFile {
+                index: 1,
+                path: "b.srt".to_owned(),
+                len: 20,
+            },
+        ])
+    }
     fn stats(&self, _handle: &usize) -> TorrentStats {
         TorrentStats::default()
     }
@@ -152,12 +188,42 @@ fn rejects_bad_file_suffix_or_unreadable_file() {
 fn rejects_bad_feed_url() {
     let (_, store) = setup();
     for url in ["ftp://example.com/rss", "notaurl", "", "https://"] {
-        assert_eq!(code_of(add_feed(&store, url, "show")), "bad_url", "{url}");
+        assert_eq!(
+            code_of(add_feed(&store, url, "show", "", "", "", "")),
+            "bad_url",
+            "{url}"
+        );
     }
-    let id = add_feed(&store, "https://example.com/rss", "show").unwrap();
+    let id = add_feed(&store, "https://example.com/rss", "show", "", "", "", "").unwrap();
     assert!(!id.is_empty());
-    add_feed(&store, "http://nas/rss", "lan").unwrap();
+    add_feed(&store, "http://nas/rss", "lan", "", "", "", "").unwrap();
     assert!(remove_feed(&store, &id).unwrap());
+}
+
+#[test]
+fn add_feed_stores_filter_fields() {
+    let (_, store) = setup();
+    let id = add_feed(
+        &store,
+        "https://example.com/rss",
+        "show",
+        "S01E01-E02",
+        "1080p",
+        "cam, ts",
+        "D:/Shows",
+    )
+    .unwrap();
+    let feed = store
+        .load_feeds()
+        .unwrap()
+        .into_iter()
+        .find(|f| f.id == id)
+        .unwrap();
+    assert_eq!(feed.filter, "show");
+    assert_eq!(feed.episodes, "S01E01-E02");
+    assert_eq!(feed.must, "1080p");
+    assert_eq!(feed.must_not, "cam, ts");
+    assert_eq!(feed.rule_dir, "D:/Shows");
 }
 
 #[test]
@@ -255,4 +321,79 @@ fn list_files_empty_without_metadata_and_set_only_ok() {
     pixeltorrent::commands::set_only_files(&mut engine, "ab", vec![0]).unwrap();
     let err = pixeltorrent::commands::set_only_files(&mut engine, "nope", vec![0]).unwrap_err();
     assert_eq!(err.code, "not_found");
+    pixeltorrent::commands::set_file_priorities(&mut engine, "ab", vec![1, 0]).unwrap();
+    let err =
+        pixeltorrent::commands::set_file_priorities(&mut engine, "nope", vec![0]).unwrap_err();
+    assert_eq!(err.code, "not_found");
+    let files = pixeltorrent::commands::resolve_magnet_files(&engine, "magnet:?xt=x").unwrap();
+    assert_eq!(files.len(), 2);
+    assert_eq!(files[0].path, "a.mkv");
+}
+
+fn multi_file_bytes() -> Vec<u8> {
+    let mut bytes = b"d8:announce0:4:infod5:filesld6:lengthi10e4:pathl5:a.txteed6:lengthi20e4:pathl5:b.txteee4:name4:mult12:piece lengthi16384e6:pieces20:".to_vec();
+    bytes.extend_from_slice(&[0u8; 20]);
+    bytes.extend_from_slice(b"ee");
+    bytes
+}
+
+#[test]
+fn stage_single_file_torrent_returns_id() {
+    let (engine, _store) = setup();
+    let mut bytes =
+        b"d8:announce0:4:infod6:lengthi1e4:name5:x.txt12:piece lengthi16384e6:pieces20:".to_vec();
+    bytes.extend_from_slice(&[0u8; 20]);
+    bytes.extend_from_slice(b"ee");
+    match pixeltorrent::commands::stage_torrent_bytes(&engine, &bytes).unwrap() {
+        pixeltorrent::commands::StagedAdd::Single { id } => {
+            assert!(!id.is_empty());
+        }
+        pixeltorrent::commands::StagedAdd::PickFiles { .. } => panic!("expected single"),
+    }
+}
+
+#[test]
+fn stage_multi_file_torrent_lists_files_and_rejects_duplicates() {
+    let (engine, _store) = setup();
+    let bytes = multi_file_bytes();
+    let files = match pixeltorrent::commands::stage_torrent_bytes(&engine, &bytes).unwrap() {
+        pixeltorrent::commands::StagedAdd::PickFiles { id: _, files } => files,
+        pixeltorrent::commands::StagedAdd::Single { .. } => panic!("expected pick"),
+    };
+    assert_eq!(files.len(), 2);
+    assert!(
+        pixeltorrent::commands::stage_torrent_bytes(&engine, &bytes[..bytes.len() - 1]).is_err()
+    );
+}
+
+#[test]
+fn check_magnet_new_passes_once_then_reports_duplicate() {
+    let (mut engine, _store) = setup();
+    let link = "magnet:?xt=urn:btih:0123456789abcdef0123456789abcdef01234567";
+    let id = pixeltorrent::commands::check_magnet_new(&engine, link).unwrap();
+    engine
+        .add(id.clone(), "job".to_owned(), String::new())
+        .unwrap();
+    let err = pixeltorrent::commands::check_magnet_new(&engine, link).unwrap_err();
+    assert_eq!(err.code, "duplicate");
+}
+
+#[test]
+fn commit_adds_job_and_applies_selection() {
+    let (mut engine, _store) = setup();
+    let bytes = multi_file_bytes();
+    let id = match pixeltorrent::commands::stage_torrent_bytes(&engine, &bytes).unwrap() {
+        pixeltorrent::commands::StagedAdd::PickFiles { id, files: _ } => id,
+        pixeltorrent::commands::StagedAdd::Single { .. } => panic!("expected pick"),
+    };
+    pixeltorrent::commands::commit_torrent_bytes(
+        &mut engine,
+        &bytes,
+        "",
+        Some(std::collections::HashSet::from([0])),
+    )
+    .unwrap();
+    assert!(engine.jobs().iter().any(|j| j.id == id));
+    let err = pixeltorrent::commands::stage_torrent_bytes(&engine, &bytes).unwrap_err();
+    assert_eq!(err.code, "duplicate");
 }

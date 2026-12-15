@@ -1,5 +1,5 @@
-use crate::engine::{Engine, EngineError, Job};
-use crate::store::{Feed, Settings, Store, StoreError};
+use crate::engine::{Engine, EngineError, Job, JobDetails};
+use crate::store::{CachedEntry, Feed, Settings, Store, StoreError};
 use serde::Serialize;
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize)]
@@ -95,6 +95,67 @@ pub fn resolve_save_dir(settings: &Settings, override_dir: Option<&str>) -> Stri
     settings.save_path.clone()
 }
 
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum StagedAdd {
+    Single {
+        id: String,
+    },
+    PickFiles {
+        id: String,
+        files: Vec<crate::peersession::ListedFile>,
+    },
+}
+
+fn check_duplicate<B: crate::engine::Backend>(
+    engine: &Engine<B>,
+    id: &str,
+) -> Result<(), CmdError> {
+    if engine.jobs().iter().any(|j| j.id == id) {
+        return Err(CmdError::new("duplicate", "already in list"));
+    }
+    Ok(())
+}
+
+pub fn stage_torrent_bytes<B: crate::engine::Backend>(
+    engine: &Engine<B>,
+    bytes: &[u8],
+) -> Result<StagedAdd, CmdError> {
+    let meta =
+        librqbit::torrent_from_bytes(bytes).map_err(|_| bad_file("invalid .torrent data"))?;
+    let id = meta.info_hash.as_string();
+    check_duplicate(engine, &id)?;
+    let files = crate::peersession::list_files_from_bytes(bytes).map_err(bad_file)?;
+    if files.len() > 1 {
+        Ok(StagedAdd::PickFiles { id, files })
+    } else {
+        Ok(StagedAdd::Single { id })
+    }
+}
+
+pub fn commit_torrent_bytes<B: crate::engine::Backend>(
+    engine: &mut Engine<B>,
+    bytes: &[u8],
+    save_dir: &str,
+    only: Option<std::collections::HashSet<usize>>,
+) -> Result<String, CmdError> {
+    let id = add_torrent_bytes(engine, bytes, save_dir)?;
+    if let Some(only) = only {
+        if !only.is_empty() {
+            engine.set_only_files(&id, only).map_err(CmdError::from)?;
+        }
+    }
+    Ok(id)
+}
+
+pub fn check_magnet_new<B: crate::engine::Backend>(
+    engine: &Engine<B>,
+    link: &str,
+) -> Result<String, CmdError> {
+    let (id, _) = decode_magnet(link)?;
+    check_duplicate(engine, &id)?;
+    Ok(id)
+}
+
 pub fn add_magnet<B: crate::engine::Backend>(
     engine: &mut Engine<B>,
     link: &str,
@@ -170,11 +231,46 @@ pub fn list_jobs<B: crate::engine::Backend>(engine: &Engine<B>) -> Result<Vec<Jo
     Ok(engine.jobs())
 }
 
+pub fn details_job<B: crate::engine::Backend>(
+    engine: &Engine<B>,
+    id: &str,
+) -> Result<JobDetails, CmdError> {
+    engine.details(id).map_err(CmdError::from)
+}
+
+pub fn move_job_up<B: crate::engine::Backend>(
+    engine: &mut Engine<B>,
+    id: &str,
+) -> Result<(), CmdError> {
+    engine.move_up(id).map_err(CmdError::from)
+}
+
+pub fn move_job_down<B: crate::engine::Backend>(
+    engine: &mut Engine<B>,
+    id: &str,
+) -> Result<(), CmdError> {
+    engine.move_down(id).map_err(CmdError::from)
+}
+
+pub fn set_file_enabled<B: crate::engine::Backend>(
+    engine: &mut Engine<B>,
+    id: &str,
+    index: usize,
+    enabled: bool,
+) -> Result<(), CmdError> {
+    engine
+        .set_file_enabled(id, index, enabled)
+        .map_err(CmdError::from)
+}
+
 pub fn list_files<B: crate::engine::Backend>(
     engine: &Engine<B>,
     id: &str,
 ) -> Result<Vec<crate::peersession::ListedFile>, CmdError> {
-    Ok(engine.file_list(id).map_err(CmdError::from)?.unwrap_or_default())
+    Ok(engine
+        .file_list(id)
+        .map_err(CmdError::from)?
+        .unwrap_or_default())
 }
 
 pub fn set_only_files<B: crate::engine::Backend>(
@@ -187,7 +283,32 @@ pub fn set_only_files<B: crate::engine::Backend>(
         .map_err(CmdError::from)
 }
 
-pub fn add_feed(store: &Store, url: &str, filter: &str) -> Result<String, CmdError> {
+pub fn set_file_priorities<B: crate::engine::Backend>(
+    engine: &mut Engine<B>,
+    id: &str,
+    order: Vec<usize>,
+) -> Result<(), CmdError> {
+    engine
+        .set_file_priorities(id, order)
+        .map_err(CmdError::from)
+}
+
+pub fn resolve_magnet_files<B: crate::engine::Backend>(
+    engine: &Engine<B>,
+    link: &str,
+) -> Result<Vec<crate::peersession::ListedFile>, CmdError> {
+    engine.resolve_files(link).map_err(CmdError::from)
+}
+
+pub fn add_feed(
+    store: &Store,
+    url: &str,
+    filter: &str,
+    episodes: &str,
+    must: &str,
+    must_not: &str,
+    rule_dir: &str,
+) -> Result<String, CmdError> {
     let rest = url
         .strip_prefix("http://")
         .or_else(|| url.strip_prefix("https://"));
@@ -195,7 +316,13 @@ pub fn add_feed(store: &Store, url: &str, filter: &str) -> Result<String, CmdErr
     if !host_ok {
         return Err(bad_url("feed url must be an http(s) url with a host"));
     }
-    let feed = Feed::new(url, filter);
+    let mut feed = Feed::new(url, filter);
+    feed.episodes = episodes.to_owned();
+    feed.must = must.to_owned();
+    feed.must_not = must_not.to_owned();
+    feed.rule_dir = rule_dir.to_owned();
+    // New filter fields are validated by use, not by add: a bad episode
+    // spec fails closed at poll time with a visible feed error.
     let id = feed.id.clone();
     store.add_feed(&feed).map_err(CmdError::from)?;
     Ok(id)
@@ -203,6 +330,23 @@ pub fn add_feed(store: &Store, url: &str, filter: &str) -> Result<String, CmdErr
 
 pub fn remove_feed(store: &Store, id: &str) -> Result<bool, CmdError> {
     store.remove_feed(id).map_err(CmdError::from)
+}
+
+pub fn search_entries(store: &Store, query: &str) -> Result<Vec<CachedEntry>, CmdError> {
+    let needle = query.trim().to_lowercase();
+    if needle.is_empty() {
+        return Ok(Vec::new());
+    }
+    let mut hits = Vec::new();
+    for (_, entries) in store.load_all_entry_caches().map_err(CmdError::from)? {
+        for e in entries {
+            if e.title.to_lowercase().contains(&needle) {
+                hits.push(e);
+            }
+        }
+    }
+    hits.sort_by(|a, b| b.time.cmp(&a.time).then_with(|| a.title.cmp(&b.title)));
+    Ok(hits)
 }
 
 pub fn get_settings(store: &Store) -> Result<Settings, CmdError> {
@@ -230,6 +374,15 @@ pub fn save_settings(store: &Store, settings: &Settings) -> Result<(), CmdError>
     }
     if !(60..=86400).contains(&settings.poll_secs) {
         return Err(bad_settings("poll_secs", "must be 60-86400"));
+    }
+    if settings.down_cap_kbps > 1_000_000 {
+        return Err(bad_settings("down_cap_kbps", "must be 0-1000000"));
+    }
+    if settings.up_cap_kbps > 1_000_000 {
+        return Err(bad_settings("up_cap_kbps", "must be 0-1000000"));
+    }
+    if !(0.0..=100.0).contains(&settings.share_ratio) {
+        return Err(bad_settings("share_ratio", "must be 0-100"));
     }
     store.save_settings(settings).map_err(CmdError::from)
 }
