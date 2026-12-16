@@ -46,6 +46,9 @@ impl RealHttp {
         let mut builder = reqwest::Client::builder()
             .user_agent("Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/131.0.0.0 Safari/537.36")
             .default_headers(headers)
+            // DDoS-Guard (nyaa.si) sets __ddg* challenge cookies on its 403 and
+            // expects them back: keep one jar for the app session.
+            .cookie_store(true)
             .timeout(std::time::Duration::from_secs(15));
         if let Some(url) = proxy_url.map(str::trim).filter(|u| !u.is_empty()) {
             let proxy = reqwest::Proxy::all(url).map_err(|e| format!("invalid proxy URL: {e}"))?;
@@ -67,30 +70,39 @@ impl RealHttp {
             "RealHttp::fetch_bytes must not run inside a Tokio runtime"
         );
         self.rt.block_on(async {
-            let mut resp = self
-                .client
-                .get(url)
-                .send()
-                .await
-                .map_err(|e| e.to_string())?;
-            if let Err(e) = resp.error_for_status_ref() {
-                let status = e.status().map(|s| s.as_u16());
-                let message = fetch_error_message(url, status, &e.to_string());
-                return Err(message);
-            }
-            if let Some(len) = resp.content_length() {
-                if len > max as u64 {
-                    return Err(format!("download exceeds {max} bytes"));
+            // The first response may carry the challenge cookie, so a 403 is
+            // retried once with the jar before reporting the refusal.
+            let mut first_403 = true;
+            loop {
+                let mut resp = self
+                    .client
+                    .get(url)
+                    .send()
+                    .await
+                    .map_err(|e| e.to_string())?;
+                if resp.status().as_u16() == 403 && first_403 {
+                    first_403 = false;
+                    continue;
                 }
-            }
-            let mut out = Vec::new();
-            while let Some(chunk) = resp.chunk().await.map_err(|e| e.to_string())? {
-                if out.len() + chunk.len() > max {
-                    return Err(format!("download exceeds {max} bytes"));
+                if let Err(e) = resp.error_for_status_ref() {
+                    let status = e.status().map(|s| s.as_u16());
+                    let message = fetch_error_message(url, status, &e.to_string());
+                    return Err(message);
                 }
-                out.extend_from_slice(&chunk);
+                if let Some(len) = resp.content_length() {
+                    if len > max as u64 {
+                        return Err(format!("download exceeds {max} bytes"));
+                    }
+                }
+                let mut out = Vec::new();
+                while let Some(chunk) = resp.chunk().await.map_err(|e| e.to_string())? {
+                    if out.len() + chunk.len() > max {
+                        return Err(format!("download exceeds {max} bytes"));
+                    }
+                    out.extend_from_slice(&chunk);
+                }
+                return Ok(out);
             }
-            Ok(out)
         })
     }
 }
