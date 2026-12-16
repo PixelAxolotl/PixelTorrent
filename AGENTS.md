@@ -1,6 +1,6 @@
 # AGENTS.md
 
-Repo guide for agents working on PixelTorrent. Local git only: no remote is set and nothing is pushed to GitHub.
+Repo guide for agents working on PixelTorrent. Remote `origin` is https://github.com/PixelAxolotl/PixelTorrent.git.
 
 ## What this is
 
@@ -21,6 +21,7 @@ Windows desktop torrent/magnet downloader in Rust + Slint. Watches RSS feeds, ma
 - `docs/designs/` — product design (`pixeltorrent.md`)
 - `docs/superpowers/` — plans, one file per slice
 - `app/gen/` — generated Slint/Tauri schemas, do not hand-edit
+- `tools/build-and-copy.ps1` — release build, stops a running copy, copies `PixelTorrent.exe`/`.pdb` to the repo root
 
 ## Build, run, test
 
@@ -34,6 +35,8 @@ cargo fmt --check
 cargo clippy --all-targets
 ```
 
+Release build + root copy: `powershell -ExecutionPolicy Bypass -File .\tools\build-and-copy.ps1` (builds release to `PixelTorrent.exe` in repo root).
+
 Cargo lives at `%USERPROFILE%\.cargo\bin\cargo.exe` and may not be on `PATH`; call it by full path if `cargo` is not found. Rust 1.100.1 is the current toolchain here. `app/target/` is build output and is gitignored.
 
 ## Standards
@@ -46,7 +49,7 @@ Cargo lives at `%USERPROFILE%\.cargo\bin\cargo.exe` and may not be on `PATH`; ca
 - Dependencies: Rust edition 2021; `slint` for UI, `librqbit` for torrents. Do not add a crate for something the std or an existing dependency covers.
 - Persistence is plain JSON files under `%APPDATA%\pixeltorrent`; keep `Store::open` paths and the `StoreError::Corrupt` handling intact.
 - Docs: product changes update `docs/designs/pixeltorrent.md`; multi-step work gets a plan in `docs/superpowers/`.
-- Git: local repo only. Do not add remotes or push. Commit messages: plain imperative summary, no AI attribution trailers.
+- Git: push to `origin` only when the user asks. `third-party/rqbit` is a submodule of the fork https://github.com/PixelAxolotl/rqbit; when the gitlink moves to a new fork commit, push that commit to the fork first (on a named branch), then push PixelTorrent, so a fresh clone can fetch it. Commit messages: plain imperative summary, no AI attribution trailers.
 
 ## Git ignored
 
