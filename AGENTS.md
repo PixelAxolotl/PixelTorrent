@@ -1,6 +1,6 @@
 # AGENTS.md
 
-Repo guide for agents working on PixelTorrent. Local git only: no remote is set and nothing is pushed to GitHub.
+Repo guide for agents working on PixelTorrent. Remote `origin` is https://github.com/PixelAxolotl/PixelTorrent.git.
 
 ## What this is
 
@@ -21,6 +21,7 @@ Windows desktop torrent/magnet downloader in Rust + Slint. Watches RSS feeds, ma
 - `docs/designs/` — product design (`pixeltorrent.md`)
 - `docs/superpowers/` — plans, one file per slice
 - `app/gen/` — generated Slint/Tauri schemas, do not hand-edit
+- `tools/build-and-copy.ps1` — release build, stops a running copy, copies `PixelTorrent.exe`/`.pdb` to the repo root
 
 ## Build, run, test
 
@@ -34,6 +35,10 @@ cargo fmt --check
 cargo clippy --all-targets
 ```
 
+Release build + root copy: `powershell -ExecutionPolicy Bypass -File .\tools\build-and-copy.ps1` (builds release to `PixelTorrent.exe` in repo root).
+
+Build profiles (`app/Cargo.toml`): `release` is the everyday build, tuned for compile speed (opt-level s, no LTO, 16 codegen units, incremental, panic=abort, strip). `dist` adds fat LTO and 1 codegen unit for the smallest exe but compiles much slower; build it with `build-and-copy.ps1 -Dist` (output `app\target\dist\`) only when shipping. `dev` uses line-tables-only debug info and opt-level 1 for dependencies. The script runs `-j 1` by default (paging-file limit on small machines); pass `-Jobs N` for faster builds when RAM allows. Do not turn on LTO or raise opt-level in `release`, and don't rely on `catch_unwind` (panic=abort). Size reference from a Linux cross-build: old release 65 MB, new release 30 MB, dist 18 MB.
+
 Cargo lives at `%USERPROFILE%\.cargo\bin\cargo.exe` and may not be on `PATH`; call it by full path if `cargo` is not found. Rust 1.100.1 is the current toolchain here. `app/target/` is build output and is gitignored.
 
 ## Standards
@@ -46,7 +51,7 @@ Cargo lives at `%USERPROFILE%\.cargo\bin\cargo.exe` and may not be on `PATH`; ca
 - Dependencies: Rust edition 2021; `slint` for UI, `librqbit` for torrents. Do not add a crate for something the std or an existing dependency covers.
 - Persistence is plain JSON files under `%APPDATA%\pixeltorrent`; keep `Store::open` paths and the `StoreError::Corrupt` handling intact.
 - Docs: product changes update `docs/designs/pixeltorrent.md`; multi-step work gets a plan in `docs/superpowers/`.
-- Git: local repo only. Do not add remotes or push. Commit messages: plain imperative summary, no AI attribution trailers.
+- Git: push to `origin` only when the user asks. `third-party/rqbit` is a submodule of the fork https://github.com/PixelAxolotl/rqbit; when the gitlink moves to a new fork commit, push that commit to the fork first (on a named branch), then push PixelTorrent, so a fresh clone can fetch it. Commit messages: plain imperative summary, no AI attribution trailers.
 
 ## Git ignored
 

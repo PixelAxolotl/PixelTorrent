@@ -28,3 +28,30 @@ librqbit = { path = "../third-party/rqbit/crates/librqbit" }
 
 [target.'cfg(windows)'.dependencies]
 windows-sys = { version = "0.59", features = ["Win32_Foundation", "Win32_NetworkManagement_IpHelper", "Win32_NetworkManagement_Ndis", "Win32_Networking_WinSock"] }
+
+# Everyday release build: tuned for compile speed with a reasonably small exe.
+# No LTO, many codegen units, incremental. Debug info goes to the .pdb on MSVC.
+# panic = "abort" drops unwind tables (nothing relies on catch_unwind).
+[profile.release]
+opt-level = "s"
+lto = false
+codegen-units = 16
+incremental = true
+panic = "abort"
+strip = true
+debug = false
+
+# Shipping build (`tools/build-and-copy.ps1 -Dist`): smallest exe, slowest compile.
+[profile.dist]
+inherits = "release"
+lto = "fat"
+codegen-units = 1
+incremental = false
+
+# Day-to-day dev builds: skip debuginfo so linking and incremental rebuilds are quicker.
+[profile.dev]
+debug = "line-tables-only"
+
+[profile.dev.package."*"]
+opt-level = 1
+debug = false

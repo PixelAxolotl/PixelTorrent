@@ -4,3 +4,7 @@ dist/
 .superpowers/
 .codegraph/
 third-party/**/target/
+PixelTorrent.exe
+PixelTorrent.pdb
+PixelTorrent.prev.exe
+PixelTorrent.prev.pdb
