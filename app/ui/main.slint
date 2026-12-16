@@ -260,6 +260,23 @@ component PtInput inherits Rectangle {
     }
 }
 
+// Drawn check mark (Path, not a font glyph): Segoe UI has no check mark and
+// Slint does no per-glyph fallback, so a check Text renders as a tofu box.
+component PtTick inherits Path {
+    in property <color> tick-color: #ffffff;
+
+    viewbox-width: 12;
+    viewbox-height: 12;
+    fill: transparent;
+    stroke: root.tick-color;
+    stroke-width: 1.8px;
+    stroke-line-cap: round;
+
+    MoveTo { x: 2.2; y: 6.3; }
+    LineTo { x: 5.1; y: 9.3; }
+    LineTo { x: 9.8; y: 2.9; }
+}
+
 // Compact dark checkbox square.
 component PtBox inherits Rectangle {
     in-out property <bool> checked: false;
@@ -272,15 +289,11 @@ component PtBox inherits Rectangle {
     border-color: root.checked ? Theme.accent : (ta.has-hover ? Theme.text-muted : Theme.border);
     background: root.checked ? Theme.accent : Theme.input-bg;
 
-    if root.checked: Text {
-        width: 100%;
-        height: 100%;
-        text: "✓";
-        font-size: 11px;
-        font-weight: 700;
-        color: #ffffff;
-        horizontal-alignment: center;
-        vertical-alignment: center;
+    if root.checked: PtTick {
+        x: 2px;
+        y: 2px;
+        width: 12px;
+        height: 12px;
     }
 
     ta := TouchArea {
@@ -308,15 +321,11 @@ component PtCheck inherits Rectangle {
             border-width: 1px;
             border-color: root.checked ? Theme.accent : Theme.border;
             background: root.checked ? Theme.accent : Theme.input-bg;
-            if root.checked: Text {
-                width: 100%;
-                height: 100%;
-                text: "✓";
-                font-size: 11px;
-                font-weight: 700;
-                color: #ffffff;
-                horizontal-alignment: center;
-                vertical-alignment: center;
+            if root.checked: PtTick {
+                x: 2px;
+                y: 2px;
+                width: 12px;
+                height: 12px;
             }
         }
         Text {
@@ -450,6 +459,8 @@ component SidebarItem inherits Rectangle {
     in property <string> label;
     in property <string> count: "";
     in property <bool> active: false;
+    in property <bool> checked: false;
+    in property <bool> show-check: false;
     callback clicked();
 
     height: 23px;
@@ -470,6 +481,17 @@ component SidebarItem inherits Rectangle {
         padding-right: 7px;
         spacing: 4px;
         alignment: space-between;
+        if root.show-check: Rectangle {
+            width: 12px;
+            height: 12px;
+            y: (parent.height - self.height) / 2;
+            background: transparent;
+            if root.checked: PtTick {
+                width: 12px;
+                height: 12px;
+                tick-color: root.active ? Theme.text : Theme.text-muted;
+            }
+        }
         Text {
             text: root.label;
             font-size: 11px;
@@ -516,15 +538,11 @@ component ToggleItem inherits Rectangle {
             border-color: root.checked ? Theme.accent : Theme.border;
             background: root.checked ? Theme.accent : Theme.input-bg;
             y: (parent.height - self.height) / 2;
-            if root.checked: Text {
-                width: 100%;
-                height: 100%;
-                text: "✓";
-                font-size: 10px;
-                font-weight: 700;
-                color: #ffffff;
-                horizontal-alignment: center;
-                vertical-alignment: center;
+            if root.checked: PtTick {
+                x: 2px;
+                y: 2px;
+                width: 10px;
+                height: 10px;
             }
         }
         Text {
@@ -592,6 +610,8 @@ component MenuEntry inherits Rectangle {
     in property <string> label;
     in property <bool> enabled: true;
     in property <bool> danger: false;
+    in property <bool> checked: false;
+    in property <bool> show-check: false;
     callback clicked();
 
     height: 30px;
@@ -601,7 +621,19 @@ component MenuEntry inherits Rectangle {
     HorizontalLayout {
         padding-left: 10px;
         padding-right: 10px;
+        spacing: 8px;
         alignment: start;
+        if root.show-check: Rectangle {
+            width: 12px;
+            height: 12px;
+            y: (parent.height - self.height) / 2;
+            background: transparent;
+            if root.checked: PtTick {
+                width: 12px;
+                height: 12px;
+                tick-color: Theme.text;
+            }
+        }
         Text {
             text: root.label;
             font-size: 12px;
@@ -1362,7 +1394,7 @@ export component Main inherits Window {
                         padding-left: 12px;
                         padding-right: 12px;
                         Text {
-                            text: (root.speed-reduced ? "🐢 " : "") + root.summary-text;
+                            text: root.summary-text;
                             font-size: 12px;
                             color: Theme.text-muted;
                             vertical-alignment: center;
@@ -3030,17 +3062,10 @@ export component Main inherits Window {
                                                     padding-right: 8px;
                                                     spacing: 8px;
 
-                                                    TouchArea {
-                                                        width: 24px;
-                                                        mouse-cursor: pointer;
-                                                        clicked => { root.dl-toggle-rule(rule.id); }
-                                                        Text {
-                                                            text: rule.enabled ? "☑" : "☐";
-                                                            font-size: 14px;
-                                                            color: Theme.text-dim;
-                                                            vertical-alignment: center;
-                                                            horizontal-alignment: center;
-                                                        }
+                                                    PtBox {
+                                                        checked: rule.enabled;
+                                                        y: (parent.height - self.height) / 2;
+                                                        toggled(v) => { root.dl-toggle-rule(rule.id); }
                                                     }
                                                     TouchArea {
                                                         horizontal-stretch: 1;
@@ -3141,17 +3166,10 @@ export component Main inherits Window {
                                                         }
                                                         for facet in root.dl-facets: HorizontalLayout {
                                                             spacing: 8px;
-                                                            TouchArea {
-                                                                width: 24px;
-                                                                mouse-cursor: pointer;
-                                                                clicked => { root.dl-toggle-facet(facet.index); }
-                                                                Text {
-                                                                    text: facet.checked ? "☑" : "☐";
-                                                                    font-size: 14px;
-                                                                    color: Theme.text-dim;
-                                                                    vertical-alignment: center;
-                                                                    horizontal-alignment: center;
-                                                                }
+                                                            PtBox {
+                                                                checked: facet.checked;
+                                                                y: (parent.height - self.height) / 2;
+                                                                toggled(v) => { root.dl-toggle-facet(facet.index); }
                                                             }
                                                             Text {
                                                                 text: facet.category + ": " + facet.value;
@@ -3297,15 +3315,10 @@ export component Main inherits Window {
                                                             horizontal-stretch: 1;
                                                             spacing: 4px;
                                                             Text { text: "Use regex"; font-size: 11px; color: Theme.text-muted; }
-                                                            TouchArea {
-                                                                mouse-cursor: pointer;
-                                                                clicked => { root.dl-use-regex = !root.dl-use-regex; }
-                                                                Text {
-                                                                    text: root.dl-use-regex ? "☑ enabled" : "☐ disabled";
-                                                                    font-size: 11px;
-                                                                    color: Theme.text;
-                                                                    vertical-alignment: center;
-                                                                }
+                                                            PtCheck {
+                                                                text: root.dl-use-regex ? "enabled" : "disabled";
+                                                                checked: root.dl-use-regex;
+                                                                toggled(v) => { root.dl-use-regex = v; }
                                                             }
                                                         }
                                                         VerticalLayout {
@@ -3330,17 +3343,10 @@ export component Main inherits Window {
                                                     }
                                                     for feed in root.dl-feeds: HorizontalLayout {
                                                         spacing: 8px;
-                                                        TouchArea {
-                                                            width: 24px;
-                                                            mouse-cursor: pointer;
-                                                            clicked => { root.dl-toggle-dl-feed(feed.id); }
-                                                            Text {
-                                                                text: feed.checked ? "☑" : "☐";
-                                                                font-size: 14px;
-                                                                color: Theme.text-dim;
-                                                                vertical-alignment: center;
-                                                                horizontal-alignment: center;
-                                                            }
+                                                        PtBox {
+                                                            checked: feed.checked;
+                                                            y: (parent.height - self.height) / 2;
+                                                            toggled(v) => { root.dl-toggle-dl-feed(feed.id); }
                                                         }
                                                         Text {
                                                             text: feed.name;
@@ -3501,17 +3507,10 @@ export component Main inherits Window {
                             spacing: 2px;
                             for facet in root.search-facets: HorizontalLayout {
                                 spacing: 8px;
-                                TouchArea {
-                                    width: 24px;
-                                    mouse-cursor: pointer;
-                                    clicked => { root.search-toggle-facet(facet.index); }
-                                    Text {
-                                        text: facet.checked ? "☑" : "☐";
-                                        font-size: 13px;
-                                        color: Theme.text-dim;
-                                        vertical-alignment: center;
-                                        horizontal-alignment: center;
-                                    }
+                                PtBox {
+                                    checked: facet.checked;
+                                    y: (parent.height - self.height) / 2;
+                                    toggled(v) => { root.search-toggle-facet(facet.index); }
                                 }
                                 Text {
                                     text: facet.category + ": " + facet.value;
@@ -3774,7 +3773,7 @@ export component Main inherits Window {
                         if root.settings-section == 2: SectionCard {
                             title: "SPEED";
                             Text {
-                                text: root.speed-reduced ? "Live mode: Reduced 🐢 (left-click the top-right pill to switch)" : "Live mode: Normal (left-click the top-right pill to switch)";
+                                text: root.speed-reduced ? "Live mode: Reduced (left-click the top-right pill to switch)" : "Live mode: Normal (left-click the top-right pill to switch)";
                                 font-size: 11px;
                                 color: Theme.text-dim;
                                 wrap: word-wrap;
@@ -4167,7 +4166,9 @@ export component Main inherits Window {
                     width: parent.width;
                     VerticalLayout {
                         for t in root.tag-menu: MenuEntry {
-                            label: (t.checked ? "✓ " : "    ") + t.name;
+                            label: t.name;
+                            show-check: true;
+                            checked: t.checked;
                             clicked => {
                                 root.toggle-tag(root.menu-job-id, t.name);
                                 context-menu.close();
@@ -4176,7 +4177,7 @@ export component Main inherits Window {
                     }
                 }
                 MenuEntry {
-                    label: "＋ New tag…";
+                    label: "+ New tag…";
                     clicked => {
                         context-menu.close();
                         root.tag-input = "";
@@ -4245,13 +4246,13 @@ export component Main inherits Window {
                     horizontal-stretch: 1;
                     Row {
                         SidebarItem {
-                            label: (root.sort-by == "queue" ? "✓ " : "    ") + "Queue";
+                            label: "Queue"; show-check: true; checked: root.sort-by == "queue";
                             horizontal-stretch: 1;
                             active: root.sort-by == "queue";
                             clicked => { if (root.sort-by != "queue") { root.sort-field-selected("queue"); } }
                         }
                         SidebarItem {
-                            label: (root.sort-by == "name" ? "✓ " : "    ") + "Name";
+                            label: "Name"; show-check: true; checked: root.sort-by == "name";
                             horizontal-stretch: 1;
                             active: root.sort-by == "name";
                             clicked => { if (root.sort-by != "name") { root.sort-field-selected("name"); } }
@@ -4259,13 +4260,13 @@ export component Main inherits Window {
                     }
                     Row {
                         SidebarItem {
-                            label: (root.sort-by == "status" ? "✓ " : "    ") + "Status";
+                            label: "Status"; show-check: true; checked: root.sort-by == "status";
                             horizontal-stretch: 1;
                             active: root.sort-by == "status";
                             clicked => { if (root.sort-by != "status") { root.sort-field-selected("status"); } }
                         }
                         SidebarItem {
-                            label: (root.sort-by == "size" ? "✓ " : "    ") + "Size";
+                            label: "Size"; show-check: true; checked: root.sort-by == "size";
                             horizontal-stretch: 1;
                             active: root.sort-by == "size";
                             clicked => { if (root.sort-by != "size") { root.sort-field-selected("size"); } }
@@ -4273,13 +4274,13 @@ export component Main inherits Window {
                     }
                     Row {
                         SidebarItem {
-                            label: (root.sort-by == "progress" ? "✓ " : "    ") + "Progress";
+                            label: "Progress"; show-check: true; checked: root.sort-by == "progress";
                             horizontal-stretch: 1;
                             active: root.sort-by == "progress";
                             clicked => { if (root.sort-by != "progress") { root.sort-field-selected("progress"); } }
                         }
                         SidebarItem {
-                            label: (root.sort-by == "down" ? "✓ " : "    ") + "Down";
+                            label: "Down"; show-check: true; checked: root.sort-by == "down";
                             horizontal-stretch: 1;
                             active: root.sort-by == "down";
                             clicked => { if (root.sort-by != "down") { root.sort-field-selected("down"); } }
@@ -4287,13 +4288,13 @@ export component Main inherits Window {
                     }
                     Row {
                         SidebarItem {
-                            label: (root.sort-by == "up" ? "✓ " : "    ") + "Up";
+                            label: "Up"; show-check: true; checked: root.sort-by == "up";
                             horizontal-stretch: 1;
                             active: root.sort-by == "up";
                             clicked => { if (root.sort-by != "up") { root.sort-field-selected("up"); } }
                         }
                         SidebarItem {
-                            label: (root.sort-by == "peers" ? "✓ " : "    ") + "Peers";
+                            label: "Peers"; show-check: true; checked: root.sort-by == "peers";
                             horizontal-stretch: 1;
                             active: root.sort-by == "peers";
                             clicked => { if (root.sort-by != "peers") { root.sort-field-selected("peers"); } }
@@ -4301,13 +4302,13 @@ export component Main inherits Window {
                     }
                     Row {
                         SidebarItem {
-                            label: (root.sort-by == "eta" ? "✓ " : "    ") + "ETA";
+                            label: "ETA"; show-check: true; checked: root.sort-by == "eta";
                             horizontal-stretch: 1;
                             active: root.sort-by == "eta";
                             clicked => { if (root.sort-by != "eta") { root.sort-field-selected("eta"); } }
                         }
                         SidebarItem {
-                            label: (root.sort-by == "ratio" ? "✓ " : "    ") + "Ratio";
+                            label: "Ratio"; show-check: true; checked: root.sort-by == "ratio";
                             horizontal-stretch: 1;
                             active: root.sort-by == "ratio";
                             clicked => { if (root.sort-by != "ratio") { root.sort-field-selected("ratio"); } }
@@ -4315,7 +4316,7 @@ export component Main inherits Window {
                     }
                     Row {
                         SidebarItem {
-                            label: (root.sort-by == "added" ? "✓ " : "    ") + "Added";
+                            label: "Added"; show-check: true; checked: root.sort-by == "added";
                             horizontal-stretch: 1;
                             active: root.sort-by == "added";
                             clicked => { if (root.sort-by != "added") { root.sort-field-selected("added"); } }
@@ -4324,13 +4325,13 @@ export component Main inherits Window {
                     }
                     Row {
                         SidebarItem {
-                            label: (!root.sort-desc ? "✓ " : "    ") + "Ascending";
+                            label: "Ascending"; show-check: true; checked: !root.sort-desc;
                             horizontal-stretch: 1;
                             active: !root.sort-desc;
                             clicked => { if (root.sort-desc) { root.sort-direction-toggled(); } }
                         }
                         SidebarItem {
-                            label: (root.sort-desc ? "✓ " : "    ") + "Descending";
+                            label: "Descending"; show-check: true; checked: root.sort-desc;
                             horizontal-stretch: 1;
                             active: root.sort-desc;
                             clicked => { if (!root.sort-desc) { root.sort-direction-toggled(); } }
@@ -4449,14 +4450,18 @@ export component Main inherits Window {
                     color: Theme.text-dim;
                 }
                 MenuEntry {
-                    label: (root.speed-reduced ? "    Normal" : "✓ Normal");
+                    label: "Normal";
+                    show-check: true;
+                    checked: !root.speed-reduced;
                     clicked => {
                         root.set-speed-mode(false);
                         speed-menu.close();
                     }
                 }
                 MenuEntry {
-                    label: (root.speed-reduced ? "✓ Reduced 🐢" : "    Reduced 🐢");
+                    label: "Reduced";
+                    show-check: true;
+                    checked: root.speed-reduced;
                     clicked => {
                         root.set-speed-mode(true);
                         speed-menu.close();

@@ -301,7 +301,7 @@ fn summary_text(jobs: &[Job], reduced: bool) -> String {
         active
     );
     if reduced {
-        format!("🐢 Reduced · {base}")
+        format!("Reduced · {base}")
     } else {
         base
     }
