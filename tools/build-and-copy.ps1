@@ -99,7 +99,7 @@ function Copy-WithRetry {
 
 # Single job avoids exhausting the Windows paging file on smaller machines.
 # Use the lld linker shipped with Rust; it links this binary faster than MSVC link.exe.
-& $cargo build --profile $profileName --manifest-path $manifest -j $Jobs --config 'target.x86_64-pc-windows-msvc.linker="rust-lld"'
+& $cargo build --profile $profileName --manifest-path $manifest -j $Jobs --config "target.x86_64-pc-windows-msvc.linker='rust-lld'"
 if ($LASTEXITCODE -ne 0) {
     throw "Build failed with exit code $LASTEXITCODE"
 }
