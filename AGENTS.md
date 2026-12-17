@@ -37,6 +37,8 @@ cargo clippy --all-targets
 
 Release build + root copy: `powershell -ExecutionPolicy Bypass -File .\tools\build-and-copy.ps1` (builds release to `PixelTorrent.exe` in repo root).
 
+Build profiles (`app/Cargo.toml`): `release` is the everyday build, tuned for compile speed (opt-level s, no LTO, 16 codegen units, incremental, panic=abort, strip). `dist` adds fat LTO and 1 codegen unit for the smallest exe but compiles much slower; build it with `build-and-copy.ps1 -Dist` (output `app\target\dist\`) only when shipping. `dev` uses line-tables-only debug info and opt-level 1 for dependencies. The script runs `-j 1` by default (paging-file limit on small machines); pass `-Jobs N` for faster builds when RAM allows. Do not turn on LTO or raise opt-level in `release`, and don't rely on `catch_unwind` (panic=abort). Size reference from a Linux cross-build: old release 65 MB, new release 30 MB, dist 18 MB.
+
 Cargo lives at `%USERPROFILE%\.cargo\bin\cargo.exe` and may not be on `PATH`; call it by full path if `cargo` is not found. Rust 1.100.1 is the current toolchain here. `app/target/` is build output and is gitignored.
 
 ## Standards

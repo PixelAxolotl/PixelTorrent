@@ -1,8 +1,17 @@
+param(
+    # Smallest exe (fat LTO, one codegen unit). Much slower to compile; use for shipping.
+    [switch]$Dist,
+    # Parallel rustc jobs. 1 avoids exhausting the paging file on small machines;
+    # raise it (e.g. -Jobs 4) if you have RAM to spare for a much faster build.
+    [int]$Jobs = 1
+)
 $ErrorActionPreference = "Stop"
 
 $repoRoot = Split-Path -Parent $PSScriptRoot
 $manifest = Join-Path $repoRoot "app\Cargo.toml"
-$builtExe = Join-Path $repoRoot "app\target\release\pixeltorrent.exe"
+$profileDir = if ($Dist) { "dist" } else { "release" }
+$profileName = $profileDir
+$builtExe = Join-Path $repoRoot "app\target\$profileDir\pixeltorrent.exe"
 $rootExe = Join-Path $repoRoot "PixelTorrent.exe"
 
 $cargo = Join-Path $env:USERPROFILE ".cargo\bin\cargo.exe"
@@ -90,7 +99,7 @@ function Copy-WithRetry {
 
 # Single job avoids exhausting the Windows paging file on smaller machines.
 # Use the lld linker shipped with Rust; it links this binary faster than MSVC link.exe.
-& $cargo build --release --manifest-path $manifest -j 1 --config 'target.x86_64-pc-windows-msvc.linker="rust-lld"'
+& $cargo build --profile $profileName --manifest-path $manifest -j $Jobs --config 'target.x86_64-pc-windows-msvc.linker="rust-lld"'
 if ($LASTEXITCODE -ne 0) {
     throw "Build failed with exit code $LASTEXITCODE"
 }
