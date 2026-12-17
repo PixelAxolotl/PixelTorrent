@@ -578,23 +578,20 @@ pub fn list_jobs<B: crate::engine::Backend>(engine: &Engine<B>) -> Result<Vec<Jo
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum StatusFilter {
     All,
-    Active,
-    Checking,
-    Queued,
-    Paused,
-    Done,
-    Error,
+    Downloading,
+    Seeding,
+    Finished,
+    Attention,
 }
 
 impl StatusFilter {
+    /// Accepts the current keys and the ones older settings files saved.
     pub fn from_key(key: &str) -> Self {
         match key {
-            "active" => Self::Active,
-            "checking" => Self::Checking,
-            "queued" => Self::Queued,
-            "paused" => Self::Paused,
-            "done" => Self::Done,
-            "error" => Self::Error,
+            "downloading" | "active" | "checking" | "queued" | "paused" => Self::Downloading,
+            "seeding" | "done" => Self::Seeding,
+            "finished" => Self::Finished,
+            "attention" | "error" => Self::Attention,
             _ => Self::All,
         }
     }
@@ -602,16 +599,23 @@ impl StatusFilter {
     pub fn as_key(self) -> &'static str {
         match self {
             Self::All => "all",
-            Self::Active => "active",
-            Self::Checking => "checking",
-            Self::Queued => "queued",
-            Self::Paused => "paused",
-            Self::Done => "done",
-            Self::Error => "error",
+            Self::Downloading => "downloading",
+            Self::Seeding => "seeding",
+            Self::Finished => "finished",
+            Self::Attention => "attention",
+        }
+    }
+
+    /// The sidebar group a job belongs to. Every job is in exactly one.
+    pub fn of(job: &Job) -> Self {
+        match job.state {
+            JobState::Error => Self::Attention,
+            JobState::Done => Self::Seeding,
+            _ if job.progress >= 100.0 => Self::Finished,
+            _ => Self::Downloading,
         }
     }
 }
-
 /// Column or preset used to order the torrent table.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum SortField {
@@ -680,14 +684,11 @@ impl SortField {
 #[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
 pub struct StatusCounts {
     pub all: usize,
-    pub active: usize,
-    pub checking: usize,
-    pub queued: usize,
-    pub paused: usize,
-    pub done: usize,
-    pub error: usize,
+    pub downloading: usize,
+    pub seeding: usize,
+    pub finished: usize,
+    pub attention: usize,
 }
-
 fn state_rank(state: JobState) -> u8 {
     match state {
         JobState::Active => 0,
@@ -705,30 +706,20 @@ pub fn status_counts(jobs: &[Job]) -> StatusCounts {
         ..Default::default()
     };
     for job in jobs {
-        match job.state {
-            JobState::Active => counts.active += 1,
-            JobState::Checking => counts.checking += 1,
-            JobState::Queued => counts.queued += 1,
-            JobState::Paused => counts.paused += 1,
-            JobState::Done => counts.done += 1,
-            JobState::Error => counts.error += 1,
+        match StatusFilter::of(job) {
+            StatusFilter::All => {}
+            StatusFilter::Downloading => counts.downloading += 1,
+            StatusFilter::Seeding => counts.seeding += 1,
+            StatusFilter::Finished => counts.finished += 1,
+            StatusFilter::Attention => counts.attention += 1,
         }
     }
     counts
 }
 
 fn matches_status(job: &Job, status: StatusFilter) -> bool {
-    match status {
-        StatusFilter::All => true,
-        StatusFilter::Active => job.state == JobState::Active,
-        StatusFilter::Checking => job.state == JobState::Checking,
-        StatusFilter::Queued => job.state == JobState::Queued,
-        StatusFilter::Paused => job.state == JobState::Paused,
-        StatusFilter::Done => job.state == JobState::Done,
-        StatusFilter::Error => job.state == JobState::Error,
-    }
+    status == StatusFilter::All || StatusFilter::of(job) == status
 }
-
 fn compare_eta(a: Option<u64>, b: Option<u64>, desc: bool) -> std::cmp::Ordering {
     use std::cmp::Ordering;
     match (a, b) {

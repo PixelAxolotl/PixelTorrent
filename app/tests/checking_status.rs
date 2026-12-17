@@ -174,20 +174,25 @@ fn checking_counts_filters_and_sorts_with_other_states() {
     assert_eq!(
         (
             counts.all,
-            counts.active,
-            counts.checking,
-            counts.queued,
-            counts.done,
-            counts.error
+            counts.downloading,
+            counts.seeding,
+            counts.attention
         ),
-        (5, 1, 1, 1, 1, 1)
+        (5, 3, 1, 1)
     );
-    let only: Vec<String> = query_jobs(&jobs, "", StatusFilter::Checking, SortField::Queue, false)
-        .into_iter()
-        .map(|j| j.id)
-        .collect();
-    assert_eq!(only, ["b"]);
-    assert_eq!(StatusFilter::from_key("checking").as_key(), "checking");
+    let only: Vec<String> = query_jobs(
+        &jobs,
+        "",
+        StatusFilter::Downloading,
+        SortField::Queue,
+        false,
+    )
+    .into_iter()
+    .map(|j| j.id)
+    .collect();
+    assert_eq!(only, ["a", "b", "c"]);
+    // Older settings saved one key per state.
+    assert_eq!(StatusFilter::from_key("checking").as_key(), "downloading");
     let ordered: Vec<String> = query_jobs(&jobs, "", StatusFilter::All, SortField::Status, false)
         .into_iter()
         .map(|j| j.id)

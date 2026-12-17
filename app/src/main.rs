@@ -336,15 +336,13 @@ fn apply_view(window: &Main, jobs: &[Job], view: &ViewState, tags: &Tags, reduce
     window.set_summary_text(summary_text(jobs, reduced).into());
 
     window.set_count_all(counts.all as i32);
-    window.set_count_active(counts.active as i32);
-    window.set_count_checking(counts.checking as i32);
-    window.set_count_queued(counts.queued as i32);
-    window.set_count_paused(counts.paused as i32);
-    window.set_count_done(counts.done as i32);
-    window.set_count_error(counts.error as i32);
+    window.set_count_downloading(counts.downloading as i32);
+    window.set_count_seeding(counts.seeding as i32);
+    window.set_count_finished(counts.finished as i32);
+    window.set_count_attention(counts.attention as i32);
 
     window.set_compact_view(view.prefs.compact_view);
-    window.set_status_filter(view.prefs.status_filter.clone().into());
+    window.set_status_filter(status.as_key().into());
     window.set_sort_by(view.prefs.sort_by.clone().into());
     window.set_sort_desc(view.prefs.sort_desc);
     window.set_show_status(view.prefs.show_status);
@@ -4577,11 +4575,10 @@ fn main() {
                         w.set_jobs(ModelRc::new(Rc::new(VecModel::from(rows))));
                         w.set_summary_text(summary.into());
                         w.set_count_all(counts.all as i32);
-                        w.set_count_active(counts.active as i32);
-                        w.set_count_queued(counts.queued as i32);
-                        w.set_count_paused(counts.paused as i32);
-                        w.set_count_done(counts.done as i32);
-                        w.set_count_error(counts.error as i32);
+                        w.set_count_downloading(counts.downloading as i32);
+                        w.set_count_seeding(counts.seeding as i32);
+                        w.set_count_finished(counts.finished as i32);
+                        w.set_count_attention(counts.attention as i32);
                         match detail {
                             DetailUpdate::Show(id, v) => {
                                 w.set_selected_id(id.into());
