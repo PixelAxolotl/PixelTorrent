@@ -5,6 +5,7 @@
 slint::include_modules!();
 
 use pixeltorrent::blocklist;
+use pixeltorrent::commands::QbPreviewRow;
 use pixeltorrent::commands::{self, CmdError, SortField, StatusCounts, StatusFilter};
 use pixeltorrent::engine::{AddOptions, Backend, Engine, EngineCaps, Job, JobState};
 use pixeltorrent::geoip;
@@ -19,6 +20,7 @@ use pixeltorrent::store::{CachedEntry, ContentLayout, Feed, Store, UiPrefs};
 use pixeltorrent::tags::Tags;
 use pixeltorrent::trackers;
 use slint::{ComponentHandle, Model, ModelRc, VecModel};
+use std::cell::RefCell;
 use std::collections::{HashMap, HashSet};
 use std::os::windows::process::CommandExt;
 use std::path::{Path, PathBuf};
@@ -1164,6 +1166,7 @@ fn open_add_window_with(shared: &Arc<Shared>, layout: Option<ContentLayout>) {
         .unwrap_or_default();
     drop(store);
     let win = AddWindow::new().expect("add window failed");
+    win.set_dark_theme(view_snapshot(shared).prefs.dark_theme);
     win.set_source_summary(summary.into());
     win.set_save_dir(dir.into());
     win.set_content_layout(layout.as_key().into());
@@ -1303,6 +1306,7 @@ fn refresh_main(shared: &Arc<Shared>) {
 fn open_files_window(shared: &Arc<Shared>) {
     hide_files_window(shared);
     let win = FilesWindow::new().expect("files window failed");
+    win.set_dark_theme(view_snapshot(shared).prefs.dark_theme);
     {
         let itself = win.as_weak();
         let shared = shared.clone();
@@ -2330,6 +2334,131 @@ fn apply_torrent_bytes(
     .map_err(|e| e.message)
 }
 
+/// The scanned qBittorrent folder and its preview rows, waiting for "Import".
+type QbScan = Rc<RefCell<Option<(String, Vec<QbPreviewRow>)>>>;
+
+fn clear_qb_scan(window: &Main, scan: &QbScan) {
+    *scan.borrow_mut() = None;
+    window.set_qb_counts(ModelRc::default());
+    window.set_qb_ready(0);
+    window.set_qb_incomplete(0);
+    window.set_qb_include_incomplete(false);
+}
+
+fn scan_qb_dir(window: &Main, shared: &Arc<Shared>, scan: &QbScan, dir: String) {
+    clear_qb_scan(window, scan);
+    let rows = {
+        let engine = lock_engine(shared);
+        let store = lock_store(shared);
+        commands::qb_import_preview(&engine, &store, &dir)
+    };
+    let rows = match rows {
+        Ok(rows) => rows,
+        Err(e) => {
+            window.set_qb_message(e.message.into());
+            return;
+        }
+    };
+    if rows.is_empty() {
+        window.set_qb_message(format!("No torrents found in {dir}").into());
+        return;
+    }
+    let counts = commands::qb_counts(&rows);
+    let lines = [
+        ("Torrents found", counts.found),
+        ("Ready to import", counts.ready),
+        ("Missing some files", counts.incomplete),
+        ("Already in PixelTorrent", counts.already),
+        ("Could not be read", counts.unreadable),
+    ]
+    .into_iter()
+    .map(|(label, value)| FeedDetailRow {
+        label: label.into(),
+        value: value.to_string().into(),
+    })
+    .collect::<Vec<_>>();
+    window.set_qb_message(format!("Found in {dir}").into());
+    window.set_qb_counts(ModelRc::new(Rc::new(VecModel::from(lines))));
+    window.set_qb_ready(counts.ready as i32);
+    window.set_qb_incomplete(counts.incomplete as i32);
+    *scan.borrow_mut() = Some((dir, rows));
+}
+
+fn wire_qb_import(window: &Main, shared: &Arc<Shared>) {
+    let scan = QbScan::default();
+    {
+        let weak = window.as_weak();
+        let shared = shared.clone();
+        let scan = scan.clone();
+        window.on_qb_find(move || {
+            let Some(w) = weak.upgrade() else { return };
+            let local = std::env::var("LOCALAPPDATA").ok();
+            match commands::default_qb_dir(local.as_deref()) {
+                Some(dir) => scan_qb_dir(&w, &shared, &scan, dir),
+                None => {
+                    clear_qb_scan(&w, &scan);
+                    w.set_qb_message(
+                        "No qBittorrent torrents found on this computer. Use Choose a folder…"
+                            .into(),
+                    );
+                }
+            }
+        });
+    }
+    {
+        let weak = window.as_weak();
+        let shared = shared.clone();
+        let scan = scan.clone();
+        window.on_qb_browse(move || {
+            let Some(w) = weak.upgrade() else { return };
+            let Some(dir) = rfd::FileDialog::new().pick_folder() else {
+                return;
+            };
+            scan_qb_dir(&w, &shared, &scan, dir.to_string_lossy().into_owned());
+        });
+    }
+    {
+        let weak = window.as_weak();
+        let scan = scan.clone();
+        window.on_qb_cancel(move || {
+            let Some(w) = weak.upgrade() else { return };
+            clear_qb_scan(&w, &scan);
+            w.set_qb_message("".into());
+        });
+    }
+    {
+        let weak = window.as_weak();
+        let shared = shared.clone();
+        window.on_qb_run(move || {
+            let Some(w) = weak.upgrade() else { return };
+            let Some((dir, rows)) = scan.borrow().clone() else {
+                return;
+            };
+            let selected = commands::qb_selection(&rows, w.get_qb_include_incomplete());
+            let result = {
+                let mut engine = lock_engine(&shared);
+                let store = lock_store(&shared);
+                let result =
+                    commands::qb_import_execute(&mut engine, &store, &dir, Some(&selected));
+                refresh(&w, &shared, &engine, &store);
+                result
+            };
+            clear_qb_scan(&w, &scan);
+            let message = match result {
+                Ok(done) => {
+                    let mut text = format!("Imported {} torrents.", done.added);
+                    if !done.problems.is_empty() {
+                        text.push_str(&format!(" Problems: {}", done.problems.join("; ")));
+                    }
+                    text
+                }
+                Err(e) => e.message,
+            };
+            w.set_qb_message(message.into());
+        });
+    }
+}
+
 fn main() {
     let dir = data_dir();
     if let Err(e) = std::fs::create_dir_all(&dir) {
@@ -2466,6 +2595,7 @@ fn main() {
     });
 
     let window = Main::new().expect("slint window failed");
+    window.set_dark_theme(settings.ui.dark_theme);
     *lock_main(&shared) = Some(window.as_weak());
     {
         let engine = lock_engine(&shared);
@@ -3324,7 +3454,8 @@ fn main() {
                 content_layout: w.get_content_layout_default().to_string(),
             };
             match commands::apply_settings(&mut engine, &store, &input) {
-                Ok(_) => {
+                Ok(saved) => {
+                    lock_view(&shared).prefs = saved.ui;
                     w.set_status("".into());
                     refresh(&w, &shared, &engine, &store);
                 }
@@ -3332,6 +3463,29 @@ fn main() {
             }
         });
     }
+
+    {
+        let weak = window.as_weak();
+        let shared = shared.clone();
+        window.on_set_theme(move |dark| {
+            let Some(w) = weak.upgrade() else { return };
+            let prefs = {
+                let mut view = lock_view(&shared);
+                view.prefs.dark_theme = dark;
+                view.prefs.clone()
+            };
+            w.set_dark_theme(dark);
+            if let Some(a) = lock_add_window(&shared).clone().and_then(|a| a.upgrade()) {
+                a.set_dark_theme(dark);
+            }
+            if let Some(f) = lock_files_window(&shared).clone().and_then(|f| f.upgrade()) {
+                f.set_dark_theme(dark);
+            }
+            persist_prefs(&shared, &w, &prefs);
+        });
+    }
+
+    wire_qb_import(&window, &shared);
 
     {
         let weak = window.as_weak();

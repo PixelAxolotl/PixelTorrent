@@ -80,6 +80,10 @@ Networking and safety: Settings gains a NETWORKING & SAFETY card (`listen_port`,
 
 Limits: per-torrent cap 50 and total cap 200 guard CPU and home routers. Queue caps active downloads at 5; the rest wait in FIFO order. Speed is capped by seed supply and bandwidth, not peer count. Starting defaults; confirm with a load test before release.
 
+### Look and layout (redesign slice 1)
+
+This replaces the matching parts of the UI description above. Light (default) and dark themes are chosen in Settings, Appearance, and stored as `ui.dark_theme`; the brand accent is pink `#F0829C` with dark text on it. The logo is a pixel P drawn from squares with one pink cell. The add box shows an "Open torrent file…" menu, and an "Open torrent…" button sits beside Add. The details pane spans the window below the list and sidebar, with tabs Overview, Chunks (placeholder), Files, Peers and Trackers. qBittorrent import lives in Settings, Import: find or choose the folder, review the counts, then import; torrents with missing files are only included when ticked.
+
 ## Alternatives Considered
 
 Kept: managed Rust torrent core for direct peer-cap and queue control with no C++ toolchain.

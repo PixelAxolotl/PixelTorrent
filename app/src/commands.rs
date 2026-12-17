@@ -1691,6 +1691,56 @@ pub struct QbImportSummary {
     pub problems: Vec<String>,
 }
 
+/// Where qBittorrent keeps its data on Windows, if it has any there.
+pub fn default_qb_dir(local_app_data: Option<&str>) -> Option<String> {
+    let dir = Path::new(local_app_data?).join("qBittorrent");
+    dir.join("BT_backup")
+        .is_dir()
+        .then(|| dir.to_string_lossy().into_owned())
+}
+
+/// Preview rows grouped the way the import screen reports them.
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
+pub struct QbCounts {
+    pub found: usize,
+    pub ready: usize,
+    pub incomplete: usize,
+    pub already: usize,
+    pub unreadable: usize,
+}
+
+fn qb_incomplete(row: &QbPreviewRow) -> bool {
+    row.missing_files > 0 || row.short_files > 0
+}
+
+pub fn qb_counts(rows: &[QbPreviewRow]) -> QbCounts {
+    let mut counts = QbCounts {
+        found: rows.len(),
+        ..Default::default()
+    };
+    for row in rows {
+        if row.error.is_some() {
+            counts.unreadable += 1;
+        } else if row.already_added {
+            counts.already += 1;
+        } else if qb_incomplete(row) {
+            counts.incomplete += 1;
+        } else {
+            counts.ready += 1;
+        }
+    }
+    counts
+}
+
+/// Info hashes to hand to `qb_import_execute`.
+pub fn qb_selection(rows: &[QbPreviewRow], include_incomplete: bool) -> Vec<String> {
+    rows.iter()
+        .filter(|r| r.error.is_none() && !r.already_added)
+        .filter(|r| include_incomplete || !qb_incomplete(r))
+        .map(|r| r.info_hash.clone())
+        .collect()
+}
+
 fn preview_row(plan: &ImportPlan, already_added: bool) -> QbPreviewRow {
     let resume = plan.fast_resume.as_ref();
     QbPreviewRow {
