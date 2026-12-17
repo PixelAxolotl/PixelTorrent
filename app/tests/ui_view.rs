@@ -98,8 +98,8 @@ fn status_counts_cover_every_state() {
     ];
     let c = status_counts(&jobs);
     assert_eq!(
-        (c.all, c.active, c.queued, c.paused, c.done, c.error),
-        (6, 2, 1, 1, 1, 1)
+        (c.all, c.downloading, c.seeding, c.finished, c.attention),
+        (6, 4, 1, 0, 1)
     );
 }
 
@@ -167,14 +167,15 @@ fn text_filter_combines_with_status_and_numeric_sorts() {
     let active: Vec<String> = query_jobs(
         &jobs,
         "ubuntu",
-        StatusFilter::Active,
+        StatusFilter::Downloading,
         SortField::DownSpeed,
         true,
     )
     .into_iter()
     .map(|j| j.id)
     .collect();
-    assert_eq!(active, ["a"]);
+    // A paused, unfinished job still counts as downloading.
+    assert_eq!(active, ["b", "a"]);
 
     let all_ubuntu: Vec<String> = query_jobs(
         &jobs,
@@ -194,4 +195,25 @@ fn text_filter_combines_with_status_and_numeric_sorts() {
         .collect();
     assert_eq!(ratios.first().map(String::as_str), Some("a"));
     assert_eq!(ratios.last().map(String::as_str), Some("b"));
+}
+
+#[test]
+fn every_job_lands_in_one_sidebar_group() {
+    let mut complete = job("a", "Alpha", JobState::Paused);
+    complete.progress = 100.0;
+    let mut partial = job("b", "Beta", JobState::Paused);
+    partial.progress = 40.0;
+    assert_eq!(StatusFilter::of(&complete), StatusFilter::Finished);
+    assert_eq!(StatusFilter::of(&partial), StatusFilter::Downloading);
+    assert_eq!(
+        StatusFilter::of(&job("c", "Gamma", JobState::Done)),
+        StatusFilter::Seeding
+    );
+    assert_eq!(
+        StatusFilter::of(&job("d", "Delta", JobState::Error)),
+        StatusFilter::Attention
+    );
+    for key in ["all", "downloading", "seeding", "finished", "attention"] {
+        assert_eq!(StatusFilter::from_key(key).as_key(), key);
+    }
 }
