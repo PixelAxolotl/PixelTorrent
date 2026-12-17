@@ -1,6 +1,7 @@
 pub mod blocklist;
 pub mod commands;
 pub mod engine;
+pub mod following;
 pub mod geoip;
 pub mod library;
 pub mod net;

@@ -53,6 +53,9 @@ pub struct QualityProfile {
     pub wait_hours: u64,
     #[serde(default)]
     pub batch: BatchPolicy,
+    /// Highest resolution accepted, e.g. "1080p". Empty means no ceiling.
+    #[serde(default)]
+    pub max_resolution: String,
 }
 
 /// One tracked episode (or provisional hold waiting for a better group).
@@ -100,6 +103,9 @@ pub struct Series {
     pub last_episode: Option<(Option<u32>, u32)>,
     #[serde(default)]
     pub episodes: BTreeMap<String, EpisodeState>,
+    /// Match the parsed show name exactly instead of as a substring.
+    #[serde(default)]
+    pub exact: bool,
 }
 
 impl Series {
@@ -114,6 +120,7 @@ impl Series {
             monitored: true,
             last_episode: None,
             episodes: BTreeMap::new(),
+            exact: false,
         }
     }
 }
@@ -133,6 +140,15 @@ fn normalize(s: &str) -> String {
 /// Case-insensitive title/alias substring match on the release title.
 /// Empty aliases never match (avoids false positives on short aliases).
 pub fn title_matches_series(series: &Series, title: &str) -> bool {
+    if series.exact {
+        let stem = crate::following::stem(title);
+        let parsed = crate::release::parse(title).title.map(|t| normalize(&t));
+        return std::iter::once(&series.title)
+            .chain(series.aliases.iter())
+            .map(|a| normalize(a.trim()))
+            .filter(|a| !a.is_empty())
+            .any(|a| parsed.as_deref() == Some(a.as_str()) || a == stem);
+    }
     let lower = normalize(title);
     let t = series.title.trim();
     if !t.is_empty() && lower.contains(&normalize(t)) {
@@ -226,6 +242,10 @@ fn profile_allows(
             .is_some_and(|g| g.eq_ignore_ascii_case(req))
     {
         return Some("required-group-mismatch".to_owned());
+    }
+    let ceiling = resolution_rank(&profile.max_resolution);
+    if ceiling > 0 && resolution_rank(parsed.resolution.as_deref().unwrap_or("")) > ceiling {
+        return Some("above-max-resolution".to_owned());
     }
     if group_in(&profile.avoided_groups, parsed.group.as_deref()) {
         return Some("avoided-group".to_owned());

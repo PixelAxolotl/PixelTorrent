@@ -358,7 +358,7 @@ pub struct FetchedFeed {
 }
 
 fn poll_one<H: Http>(feed: &Feed, http: &H, now: u64) -> Result<FetchedFeed, String> {
-    poll_one_with_rules(feed, &[], http, now)
+    poll_one_with_rules(feed, &[], &[], http, now)
 }
 
 /// Rule-aware poll of one feed: when at least one enabled rule applies to
@@ -367,6 +367,7 @@ fn poll_one<H: Http>(feed: &Feed, http: &H, now: u64) -> Result<FetchedFeed, Str
 fn poll_one_with_rules<H: Http>(
     feed: &Feed,
     rules: &[crate::rules::DownloadRule],
+    series: &[crate::series::Series],
     http: &H,
     now: u64,
 ) -> Result<FetchedFeed, String> {
@@ -385,20 +386,13 @@ fn poll_one_with_rules<H: Http>(
     let mut fresh = Vec::new();
     let mut all = Vec::new();
     let use_rules = rules.iter().any(|r| r.enabled && r.applies_to(&feed.id));
-    if !use_rules
-        && needle.is_empty()
-        && feed.episodes.trim().is_empty()
-        && feed.must.trim().is_empty()
-        && feed.must_not.trim().is_empty()
-        && !crate::release::has_smart_rule(feed)
-    {
-        return Ok(FetchedFeed {
-            seen,
-            fresh,
-            all,
-            baselining,
-        });
-    }
+    // A feed with no filter of its own downloads nothing by itself, but every
+    // item is still listed so shows can be picked out of it.
+    let has_own_filter = !needle.is_empty()
+        || !feed.episodes.trim().is_empty()
+        || !feed.must.trim().is_empty()
+        || !feed.must_not.trim().is_empty()
+        || crate::release::has_smart_rule(feed);
     for entry in &parsed.entries {
         let title = entry.title.clone().map(|t| t.content).unwrap_or_default();
         let Some(link) = entry.links.first().map(|l| l.href.clone()) else {
@@ -420,12 +414,14 @@ fn poll_one_with_rules<H: Http>(
             key: key.clone(),
             time,
         });
-        if use_rules {
-            // Applicable rules exist, so the legacy fallback never fires.
-            if !crate::rules::any_rule_matches_due(rules, &feed.id, &title, now, || false) {
-                continue;
-            }
-        } else if !title_matches(feed, &title) {
+        // Applicable rules exist, so the legacy fallback never fires.
+        let filtered = if use_rules {
+            crate::rules::any_rule_matches_due(rules, &feed.id, &title, now, || false)
+        } else {
+            has_own_filter && title_matches(feed, &title)
+        };
+        if !filtered && crate::series_poll::owning_series(series, Some(&feed.url), &title).is_none()
+        {
             continue;
         }
         if feed.seen.iter().any(|s| s == &key) {
@@ -441,6 +437,11 @@ fn poll_one_with_rules<H: Http>(
             key,
             time,
         });
+    }
+    // The first successful poll ends the baseline even when nothing matched,
+    // or a show followed later would never download.
+    if baselining && seen.is_none() {
+        seen = Some(now);
     }
     Ok(FetchedFeed {
         seen,
@@ -502,9 +503,20 @@ pub fn fetch_all_with_rules<H: Http>(
     rules: &[crate::rules::DownloadRule],
     now: u64,
 ) -> Vec<Result<FetchedFeed, String>> {
+    fetch_all_following(http, feeds, rules, &[], now)
+}
+
+/// Like [etch_all_with_rules], also staging items owned by followed shows.
+pub fn fetch_all_following<H: Http>(
+    http: &H,
+    feeds: &[Feed],
+    rules: &[crate::rules::DownloadRule],
+    series: &[crate::series::Series],
+    now: u64,
+) -> Vec<Result<FetchedFeed, String>> {
     feeds
         .iter()
-        .map(|feed| poll_one_with_rules(feed, rules, http, now))
+        .map(|feed| poll_one_with_rules(feed, rules, series, http, now))
         .collect()
 }
 
@@ -561,7 +573,8 @@ pub fn fetch_candidates<H: Http>(
     // A corrupt rules file never fails a poll: matching falls back to each
     // feed's own fields until rules load again.
     let rules = store.load_rules().unwrap_or_default();
-    let results = fetch_all_with_rules(http, &feeds, &rules, now);
+    let series = store.load_series().unwrap_or_default();
+    let results = fetch_all_following(http, &feeds, &rules, &series, now);
     Ok(commit_results(store, &feeds, results))
 }
 

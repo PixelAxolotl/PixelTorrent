@@ -84,6 +84,13 @@ Limits: per-torrent cap 50 and total cap 200 guard CPU and home routers. Queue c
 
 This replaces the matching parts of the UI description above. Light (default) and dark themes are chosen in Settings, Appearance, and stored as `ui.dark_theme`; the brand accent is pink `#F0829C` with dark text on it. The logo is a pixel P drawn from squares with one pink cell. The add box shows an "Open torrent file…" menu, and an "Open torrent…" button sits beside Add. The details pane spans the window below the list and sidebar, with tabs Overview, Chunks (placeholder), Files, Peers and Trackers. qBittorrent import lives in Settings, Import: find or choose the folder, review the counts, then import; torrents with missing files are only included when ticked.
 
+### Following, tags and chunks (redesign slice 2)
+
+- **Following** (was Feeds): a feed needs no filter. Every item is listed and sorted into shows by parsing the release name. Following a show creates a series that matches that name exactly; episodes already listed are marked as out, so only newer ones download. Items that cannot be placed sit under "Not recognised", where a show can be picked once and is remembered (`picks.json`). The add-a-feed dialog sets the quality ceiling (best, 1080p, 720p) and the save folder for followed shows. "All items" keeps the previous item list and the RSS Downloader rules.
+- When several releases of an episode arrive together, the highest quality one is tried first.
+- **Tags**: the Torrents sidebar filters by tag. Shows can be tagged too; their downloads get the same tags, and Search can narrow to a tag.
+- **Search**: results are grouped by show and episode with a recommended release; filters are chips.
+- **Chunks**: a square per piece (or group of pieces) showing downloaded, partly downloaded and still needed.
 ## Alternatives Considered
 
 Kept: managed Rust torrent core for direct peer-cap and queue control with no C++ toolchain.
