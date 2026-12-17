@@ -82,7 +82,7 @@ Limits: per-torrent cap 50 and total cap 200 guard CPU and home routers. Queue c
 
 ### Look and layout (redesign slice 1)
 
-This replaces the matching parts of the UI description above. Light (default) and dark themes are chosen in Settings, Appearance, and stored as `ui.dark_theme`; the brand accent is pink `#F0829C` with dark text on it. The logo is a pixel P drawn from squares with one pink cell. The add box shows an "Open torrent file…" menu, and an "Open torrent…" button sits beside Add. The details pane spans the window below the list and sidebar, with tabs Overview, Chunks (placeholder), Files, Peers and Trackers. qBittorrent import lives in Settings, Import: find or choose the folder, review the counts, then import; torrents with missing files are only included when ticked.
+This replaces the matching parts of the UI description above. Light (default) and dark themes are chosen in Settings, Appearance, and stored as `ui.dark_theme`; the brand accent is pink `#F0829C` with dark text on it. The logo is a pixel P drawn from squares with a pink top-right corner. The add box shows an "Open torrent file…" menu, and an "Open torrent…" button sits beside Add. The details pane spans the window below the list and sidebar, with tabs Overview, Chunks (placeholder), Files, Peers and Trackers. qBittorrent import lives in Settings, Import: find or choose the folder, review the counts, then import; torrents with missing files are only included when ticked.
 
 ### Following, tags and chunks (redesign slice 2)
 
@@ -247,3 +247,7 @@ Example job: `{"id":"abc123","name":"example","size_bytes":1500000000,"progress"
 *   **E2E/Integration**: Manual pass: add magnet, add `.torrent`, add RSS feed with filter, hit caps with two 1GB+ jobs, pause and restart app and check resume. Pass criteria: caps reached, resume works, no unreported errors, peers stay within caps.
 
 *Drafted with EGM*
+
+### Matching the approved mock
+
+The Torrents sidebar filters by All, Downloading, Seeding, Finished and Needs attention; every torrent is in exactly one of the last four, and unfinished paused torrents count as Downloading. Settings sections are Downloads, Import, Feeds, Speed, Seeding, Appearance and Advanced; connection, peer and blocklist options live in Advanced. A .torrent file dropped on the window opens the Add window. Not built from the mock: the Zen Kaku Gothic New and DotGothic16 fonts (the system font is used), and the Feeds options for waiting on a preferred group and replacing with a better release.
