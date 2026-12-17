@@ -117,6 +117,8 @@ fn add_feed_rejects_id_collision_with_different_url() {
         audio_codec: String::new(),
         version: String::new(),
         group: String::new(),
+        follow_quality: String::new(),
+        show_folders: true,
         last_seen: None,
         seen: Vec::new(),
     };
@@ -135,6 +137,8 @@ fn add_feed_rejects_id_collision_with_different_url() {
         audio_codec: String::new(),
         version: String::new(),
         group: String::new(),
+        follow_quality: String::new(),
+        show_folders: true,
         last_seen: None,
         seen: Vec::new(),
     };

@@ -17,7 +17,7 @@ pub struct CmdError {
 }
 
 impl CmdError {
-    fn new(code: &str, message: impl Into<String>) -> Self {
+    pub(crate) fn new(code: &str, message: impl Into<String>) -> Self {
         Self {
             code: code.to_owned(),
             message: message.into(),
@@ -865,6 +865,32 @@ pub fn create_job_tag(store: &Store, job_id: &str, tag: &str) -> Result<String, 
     Ok(name)
 }
 
+/// Give a followed show's new download the tags set on the show.
+pub fn copy_show_tags(store: &Store, show: &str, job_id: &str) -> Result<(), CmdError> {
+    let mut tags = store.load_tags()?;
+    let id = crate::following::show_tag_id(&crate::following::show_key(show));
+    let names = tags.tags_for(&id);
+    if names.is_empty() {
+        return Ok(());
+    }
+    for name in names {
+        tags.assign(job_id, &name)
+            .map_err(|e| CmdError::new("bad_tag", e.to_string()))?;
+    }
+    store.save_tags(&tags)?;
+    Ok(())
+}
+
+/// Jobs carrying `tag`; an empty tag keeps every job.
+pub fn jobs_with_tag(jobs: Vec<Job>, tags: &crate::tags::Tags, tag: &str) -> Vec<Job> {
+    if tag.is_empty() {
+        return jobs;
+    }
+    jobs.into_iter()
+        .filter(|j| tags.is_assigned(&j.id, tag))
+        .collect()
+}
+
 /// Drop a removed job's tag assignments; tag names stay available.
 pub fn forget_job_tags(store: &Store, job_id: &str) -> Result<(), CmdError> {
     let mut tags = store.load_tags()?;
@@ -1060,6 +1086,51 @@ pub fn rename_feed(store: &Store, id: &str, name: &str) -> Result<(), CmdError> 
     };
     feed.name = name.trim().to_owned();
     store.add_feed(&feed).map_err(CmdError::from)
+}
+
+/// Quality and folder used for shows followed from a feed.
+pub fn set_feed_follow_options(
+    store: &Store,
+    id: &str,
+    quality: &str,
+    folder: &str,
+    own_folders: bool,
+) -> Result<(), CmdError> {
+    let Some(mut feed) = store.load_feeds()?.into_iter().find(|f| f.id == id) else {
+        return Err(CmdError::new("not_found", "feed not found"));
+    };
+    feed.follow_quality = quality.trim().to_owned();
+    feed.rule_dir = folder.trim().to_owned();
+    feed.show_folders = own_folders;
+    store.add_feed(&feed).map_err(CmdError::from)
+}
+
+/// Search tab: like [`search_entries_filtered`], optionally narrowed to
+/// shows carrying `tag`. A tag alone lists everything from those shows.
+pub fn search_hits(
+    store: &Store,
+    query: &str,
+    facets: &FacetFilter,
+    tag: &str,
+) -> Result<Vec<CachedEntry>, CmdError> {
+    if tag.is_empty() {
+        return search_entries_filtered(store, query, facets);
+    }
+    let tags = store.load_tags()?;
+    let picks = store.load_picks()?;
+    let mut hits = Vec::new();
+    for (_, entries) in store.load_all_entry_caches()? {
+        hits.extend(entries.into_iter().filter(|e| {
+            crate::rules::all_words_hit(&e.title, query)
+                && crate::rules::facet_matches(&e.title, facets)
+                && crate::following::show_of(&e.title, &picks).is_some_and(|(show, _)| {
+                    let id = crate::following::show_tag_id(&crate::following::show_key(&show));
+                    tags.is_assigned(&id, tag)
+                })
+        }));
+    }
+    hits.sort_by(|a, b| b.time.cmp(&a.time).then_with(|| a.title.cmp(&b.title)));
+    Ok(hits)
 }
 
 /// Cached entries for one feed, newest first, optionally filtered by a
@@ -1571,6 +1642,7 @@ fn apply_series_input(series: &mut Series, input: &SeriesInput) -> Result<(), Cm
         avoided_groups: split_list(&input.avoided_groups),
         wait_hours,
         batch,
+        max_resolution: series.profile.max_resolution.clone(),
     };
     Ok(())
 }
