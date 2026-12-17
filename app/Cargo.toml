@@ -15,7 +15,7 @@ bytes = "1"
 feed-rs = "2"
 librqbit = "9"
 reqwest = { version = "0.13", features = ["cookies"] }
-slint = "1"
+slint = { version = "1", features = ["unstable-winit-030"] }
 rfd = "0.15"
 url = "2"
 flate2 = "1"

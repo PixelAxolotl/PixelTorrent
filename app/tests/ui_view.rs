@@ -1,4 +1,6 @@
-use pixeltorrent::commands::{query_jobs, save_ui_prefs, status_counts, SortField, StatusFilter};
+use pixeltorrent::commands::{
+    dropped_torrent, query_jobs, save_ui_prefs, status_counts, SortField, StatusFilter,
+};
 use pixeltorrent::engine::{Job, JobState};
 use pixeltorrent::store::{Store, UiPrefs};
 use std::path::PathBuf;
@@ -216,4 +218,19 @@ fn every_job_lands_in_one_sidebar_group() {
     for key in ["all", "downloading", "seeding", "finished", "attention"] {
         assert_eq!(StatusFilter::from_key(key).as_key(), key);
     }
+}
+
+#[test]
+fn only_existing_torrent_files_are_accepted_when_dropped() {
+    let dir = fresh_dir();
+    let torrent = dir.join("Show.TORRENT");
+    let other = dir.join("notes.txt");
+    std::fs::write(&torrent, b"d").unwrap();
+    std::fs::write(&other, b"x").unwrap();
+    assert_eq!(
+        dropped_torrent(&torrent),
+        Some(torrent.to_string_lossy().into_owned())
+    );
+    assert_eq!(dropped_torrent(&other), None);
+    assert_eq!(dropped_torrent(&dir.join("missing.torrent")), None);
 }

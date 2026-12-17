@@ -1951,3 +1951,11 @@ pub fn qb_import_execute<B: crate::engine::Backend + RememberSource>(
     }
     Ok(summary)
 }
+
+/// The path to add for a file dropped on the window, if it is a torrent file.
+pub fn dropped_torrent(path: &std::path::Path) -> Option<String> {
+    let torrent = path
+        .extension()
+        .is_some_and(|ext| ext.eq_ignore_ascii_case("torrent"));
+    (torrent && path.is_file()).then(|| path.to_string_lossy().into_owned())
+}
