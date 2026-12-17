@@ -89,6 +89,9 @@ pub struct UiPrefs {
     /// `NoSubfolder`, anything else `Subfolder`.
     #[serde(default)]
     pub content_layout: Option<ContentLayout>,
+    /// Dark window colours; false is the light theme.
+    #[serde(default)]
+    pub dark_theme: bool,
 }
 
 impl UiPrefs {
@@ -177,6 +180,7 @@ impl Default for UiPrefs {
             show_ratio: true,
             save_in_folder: true,
             content_layout: None,
+            dark_theme: false,
         }
     }
 }
