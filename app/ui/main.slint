@@ -1562,7 +1562,7 @@ export component Main inherits Window {
                         HorizontalLayout {
                             spacing: 8px;
                             add-input := PtInput {
-                                placeholder-text: "Paste a magnet link and press Enter";
+                                placeholder-text: "Paste a magnet link, or drop a .torrent file here";
                                 text <=> root.magnet-link;
                                 horizontal-stretch: 1;
                                 changed has-focus => { torrents.add-menu-open = self.has-focus; }

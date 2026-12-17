@@ -20,6 +20,7 @@ use pixeltorrent::series_poll;
 use pixeltorrent::store::{CachedEntry, ContentLayout, Feed, Store, UiPrefs};
 use pixeltorrent::tags::Tags;
 use pixeltorrent::trackers;
+use slint::winit_030::{winit::event::WindowEvent, EventResult, WinitWindowAccessor};
 use slint::{ComponentHandle, Model, ModelRc, SharedString, VecModel};
 use std::cell::RefCell;
 use std::collections::{HashMap, HashSet};
@@ -2633,6 +2634,34 @@ fn wire_qb_import(window: &Main, shared: &Arc<Shared>) {
     }
 }
 
+/// Open the Add window for a .torrent file dropped on the main window.
+fn accept_dropped_torrents(window: &Main, shared: &Arc<Shared>) {
+    let weak = window.as_weak();
+    let shared = shared.clone();
+    window.window().on_winit_window_event(move |_, event| {
+        if let WindowEvent::DroppedFile(path) = event {
+            let path = path.clone();
+            let weak = weak.clone();
+            let shared = shared.clone();
+            // Windows cannot be created from inside a window event.
+            let _ = slint::invoke_from_event_loop(move || {
+                let Some(w) = weak.upgrade() else { return };
+                let Some(file) = commands::dropped_torrent(&path) else {
+                    w.set_status("Only .torrent files can be dropped here".into());
+                    return;
+                };
+                if lock_add(&shared).is_some() {
+                    w.set_status("Finish the open Add window, then drop the next file".into());
+                    return;
+                }
+                *lock_add(&shared) = Some(PendingSource::File(file));
+                open_add_window(&shared);
+            });
+        }
+        EventResult::Propagate
+    });
+}
+
 fn main() {
     let dir = data_dir();
     if let Err(e) = std::fs::create_dir_all(&dir) {
@@ -4659,5 +4688,6 @@ fn main() {
         });
     }
 
+    accept_dropped_torrents(&window, &shared);
     window.run().expect("slint event loop failed");
 }
