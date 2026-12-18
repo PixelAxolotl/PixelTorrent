@@ -201,7 +201,10 @@ pub fn wire(window: &Main, shared: &Arc<Shared>) {
             next.script_cmd = w.get_auto_script_cmd().trim().to_owned();
             match commit(&shared, next) {
                 Ok(()) => w.set_auto_status("Saved.".into()),
-                Err(e) => w.set_auto_status(format!("Not saved: {e}").into()),
+                Err(e) => {
+                    log::error!("automation: cannot save general settings: {e}");
+                    w.set_auto_status(format!("Not saved: {e}").into());
+                }
             }
         });
     }
@@ -218,7 +221,10 @@ pub fn wire(window: &Main, shared: &Arc<Shared>) {
                 automation::EncryptionMode::from_key(w.get_xfer_encryption().as_str());
             match commit(&shared, next) {
                 Ok(()) => w.set_xfer_status("Saved.".into()),
-                Err(e) => w.set_xfer_status(format!("Not saved: {e}").into()),
+                Err(e) => {
+                    log::error!("automation: cannot save transfer settings: {e}");
+                    w.set_xfer_status(format!("Not saved: {e}").into());
+                }
             }
         });
     }
@@ -231,7 +237,10 @@ pub fn wire(window: &Main, shared: &Arc<Shared>) {
             next.schedule_enabled = on;
             match commit(&shared, next) {
                 Ok(()) => w.set_sched_status("".into()),
-                Err(e) => w.set_sched_status(format!("Not saved: {e}").into()),
+                Err(e) => {
+                    log::error!("automation: cannot save schedule toggle: {e}");
+                    w.set_sched_status(format!("Not saved: {e}").into());
+                }
             }
         });
     }
@@ -272,7 +281,10 @@ pub fn wire(window: &Main, shared: &Arc<Shared>) {
                     set_schedule_rows(&w, &auto);
                     w.set_sched_status("Window added.".into());
                 }
-                Err(e) => w.set_sched_status(format!("Not added: {e}").into()),
+                Err(e) => {
+                    log::error!("automation: cannot add schedule window: {e}");
+                    w.set_sched_status(format!("Not added: {e}").into());
+                }
             }
         });
     }
@@ -291,7 +303,10 @@ pub fn wire(window: &Main, shared: &Arc<Shared>) {
                     set_schedule_rows(&w, &next);
                     w.set_sched_status("".into());
                 }
-                Err(e) => w.set_sched_status(format!("Not saved: {e}").into()),
+                Err(e) => {
+                    log::error!("automation: cannot remove schedule window: {e}");
+                    w.set_sched_status(format!("Not saved: {e}").into());
+                }
             }
         });
     }
@@ -317,7 +332,10 @@ pub fn wire(window: &Main, shared: &Arc<Shared>) {
                     set_group_rows(&w, &auto, &jobs);
                     w.set_group_status("Group added.".into());
                 }
-                Err(e) => w.set_group_status(format!("Not added: {e}").into()),
+                Err(e) => {
+                    log::error!("automation: cannot add throttle group: {e}");
+                    w.set_group_status(format!("Not added: {e}").into());
+                }
             }
         });
     }
@@ -338,7 +356,10 @@ pub fn wire(window: &Main, shared: &Arc<Shared>) {
                     set_group_rows(&w, &next, &jobs);
                     w.set_group_status("".into());
                 }
-                Err(e) => w.set_group_status(format!("Not saved: {e}").into()),
+                Err(e) => {
+                    log::error!("automation: cannot remove throttle group: {e}");
+                    w.set_group_status(format!("Not saved: {e}").into());
+                }
             }
         });
     }
@@ -360,7 +381,10 @@ pub fn wire(window: &Main, shared: &Arc<Shared>) {
                     let jobs = lock_engine(&shared).jobs();
                     set_group_rows(&w, &next, &jobs);
                 }
-                Err(e) => w.set_group_status(format!("Not saved: {e}").into()),
+                Err(e) => {
+                    log::error!("automation: cannot assign throttle group: {e}");
+                    w.set_group_status(format!("Not saved: {e}").into());
+                }
             }
         });
     }
@@ -403,7 +427,13 @@ pub fn wire(window: &Main, shared: &Arc<Shared>) {
                         .into(),
                     );
                 }
-                Err(e) => w.set_status(format!("profile not applied: {e}").into()),
+                Err(e) => {
+                    log::error!(
+                        "automation: cannot apply peer profile {}: {e}",
+                        profile.label
+                    );
+                    w.set_status(format!("profile not applied: {e}").into());
+                }
             }
         });
     }
@@ -458,7 +488,10 @@ pub fn wire(window: &Main, shared: &Arc<Shared>) {
                             )
                             .into(),
                         ),
-                        Err(e) => w.set_create_status(format!("Not created: {}", e.message).into()),
+                        Err(e) => {
+                            log::error!("create: [{}] {}", e.code, e.message);
+                            w.set_create_status(format!("Not created: {}", e.message).into());
+                        }
                     }
                 });
             });

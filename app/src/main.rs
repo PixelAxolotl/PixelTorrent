@@ -14,6 +14,7 @@ use pixeltorrent::commands::{self, CmdError, SortField, StatusCounts, StatusFilt
 use pixeltorrent::engine::{AddOptions, Backend, Engine, EngineCaps, Job, JobState};
 use pixeltorrent::following;
 use pixeltorrent::geoip;
+use pixeltorrent::logging;
 use pixeltorrent::net;
 use pixeltorrent::peersession::{ListedFile, PeerSession, SessionConfig, Source};
 use pixeltorrent::release;
@@ -176,8 +177,36 @@ fn data_dir() -> PathBuf {
 }
 
 fn fatal(msg: String) -> ! {
+    log::error!("fatal: {msg}");
     eprintln!("pixeltorrent: {msg}");
     std::process::exit(1);
+}
+
+fn report_error(window: &Main, context: &str, message: impl std::fmt::Display) {
+    log::error!("{context}: {message}");
+    window.set_status(format!("{context}: {message}").into());
+}
+
+fn report_cmd_error(window: &Main, context: &str, error: &CmdError) {
+    log::error!("{context}: [{}] {}", error.code, error.message);
+    window.set_status(error.message.clone().into());
+}
+
+/// Like `report_cmd_error`, but the status line keeps its context prefix.
+fn report_cmd_error_prefixed(window: &Main, context: &str, error: &CmdError) {
+    log::error!("{context}: [{}] {}", error.code, error.message);
+    window.set_status(format!("{context}: {}", error.message).into());
+}
+
+fn log_worker_notice(message: &str) {
+    if message.starts_with("trackers: refreshed")
+        || message.starts_with("moved ")
+        || message.starts_with("watch folder: added")
+    {
+        log::info!("worker: {message}");
+    } else {
+        log::warn!("worker: {message}");
+    }
 }
 
 fn fmt_size(bytes: u64) -> String {
@@ -519,7 +548,7 @@ fn run_search(window: &Main, store: &Store, query: &str) {
             window.set_result_groups(ModelRc::new(Rc::new(VecModel::from(groups))));
             window.set_status("".into());
         }
-        Err(e) => window.set_status(e.message.into()),
+        Err(e) => report_cmd_error(window, "search failed", &e),
     }
 }
 
@@ -552,7 +581,7 @@ fn recompute_jobs(window: &Main, shared: &Arc<Shared>) {
 fn persist_prefs(shared: &Arc<Shared>, window: &Main, prefs: &UiPrefs) {
     let store = lock_store(shared);
     if let Err(e) = commands::save_ui_prefs(&store, prefs.clone()) {
-        window.set_status(format!("ui preferences not saved: {}", e.message).into());
+        report_cmd_error_prefixed(window, "ui preferences not saved", &e);
     }
 }
 
@@ -708,7 +737,7 @@ fn save_stats_if_dirty(shared: &Arc<Shared>) {
         tracker.stats().clone()
     };
     if let Err(e) = lock_store(shared).save_stats(&snapshot) {
-        eprintln!("pixeltorrent: cannot save lifetime stats: {e}");
+        log::error!("cannot save lifetime stats: {e}");
         lock_stats(shared).mark_unsaved();
     }
 }
@@ -1058,7 +1087,7 @@ fn open_or_reveal_job(window: &Main, shared: &Arc<Shared>, id: &str, reveal: boo
     let details = match details {
         Ok(d) => d,
         Err(e) => {
-            window.set_status(e.message.into());
+            report_cmd_error(window, "command failed", &e);
             return;
         }
     };
@@ -1068,7 +1097,7 @@ fn open_or_reveal_job(window: &Main, shared: &Arc<Shared>, id: &str, reveal: boo
     }
     let dir = PathBuf::from(&details.content_dir);
     if !dir.exists() {
-        window.set_status(format!("download folder not found: {}", dir.display()).into());
+        report_error(window, "download folder not found", dir.display());
         return;
     }
     let mut video = commands::job_video_path(&details);
@@ -1096,7 +1125,7 @@ fn open_or_reveal_job(window: &Main, shared: &Arc<Shared>, id: &str, reveal: boo
     };
     match result {
         Ok(_) => window.set_status("".into()),
-        Err(e) => window.set_status(format!("cannot open in Explorer: {e}").into()),
+        Err(e) => report_error(window, "cannot open in Explorer", e),
     }
 }
 
@@ -1121,7 +1150,7 @@ fn confirm_add(shared: &Arc<Shared>, pending: PendingSource, dest: AddDestinatio
         return;
     }
     if let Err(e) = std::fs::create_dir_all(&dest.dir) {
-        w.set_status(format!("cannot create folder: {e}").into());
+        report_error(&w, "cannot create folder", e);
         return;
     }
     let mut engine = lock_engine(shared);
@@ -1144,7 +1173,7 @@ fn confirm_add(shared: &Arc<Shared>, pending: PendingSource, dest: AddDestinatio
             let id = match commands::check_magnet_new(&engine, &link) {
                 Ok(id) => id,
                 Err(e) => {
-                    w.set_status(e.message.into());
+                    report_cmd_error(&w, "command failed", &e);
                     return;
                 }
             };
@@ -1207,10 +1236,10 @@ fn confirm_torrent_bytes(
                     *lock_add(shared) = None;
                     refresh(w, shared, engine, store);
                 }
-                Err(e) => w.set_status(e.message.into()),
+                Err(e) => report_cmd_error(w, "command failed", &e),
             }
         }
-        Err(e) => w.set_status(e.message.into()),
+        Err(e) => report_cmd_error(w, "command failed", &e),
     }
 }
 
@@ -1244,7 +1273,7 @@ fn stage_magnet(shared: &Arc<Shared>, w: &Main, store: &Store, id: &str, source:
     if let Ok(mut settings) = store.load_settings() {
         settings.last_used_dir = dir;
         if let Err(e) = store.save_settings(&settings) {
-            w.set_status(format!("settings not saved: {e}").into());
+            report_error(w, "settings not saved", e);
             return false;
         }
     }
@@ -1306,7 +1335,7 @@ fn commit_new_files(shared: &Arc<Shared>) {
                     true
                 }
                 Err(e) => {
-                    w.set_status(e.message.into());
+                    report_cmd_error(&w, "command failed", &e);
                     false
                 }
             }
@@ -1333,7 +1362,7 @@ fn commit_new_files(shared: &Arc<Shared>) {
                 return;
             }
             if let Err(e) = std::fs::create_dir_all(&dir) {
-                w.set_status(format!("cannot create folder: {e}").into());
+                report_error(&w, "cannot create folder", e);
                 return;
             }
             let mut opts = commands::staged_add_options(&files, &checked, &priority, paused);
@@ -1347,7 +1376,7 @@ fn commit_new_files(shared: &Arc<Shared>) {
                     true
                 }
                 Err(e) => {
-                    w.set_status(e.message.into());
+                    report_cmd_error(&w, "command failed", &e);
                     false
                 }
             }
@@ -1633,12 +1662,12 @@ fn open_files_window(shared: &Arc<Shared>) {
                 only.map(|o| o.into_iter().collect()).unwrap_or_default(),
             ) {
                 if let Some(ref m) = main {
-                    m.set_status(e.message.into());
+                    report_cmd_error(m, "command failed", &e);
                 }
             } else {
                 if let Err(e) = commands::set_file_priorities(&mut engine, &id, order) {
                     if let Some(ref m) = main {
-                        m.set_status(e.message.into());
+                        report_cmd_error(m, "command failed", &e);
                     }
                 }
                 if let Some(ref m) = main {
@@ -1663,7 +1692,7 @@ fn finish_add(w: &Main, store: &Store, dir: &str) {
     if let Ok(mut settings) = store.load_settings() {
         settings.last_used_dir = dir.to_owned();
         if let Err(e) = store.save_settings(&settings) {
-            w.set_status(format!("added, but settings not saved: {e}").into());
+            report_error(w, "added, but settings not saved", e);
             return;
         }
     }
@@ -2509,13 +2538,13 @@ fn remove_job_from_ui(window: &Main, shared: &Arc<Shared>, id: &str, delete_data
     match commands::remove_job(&mut engine, id, delete_data) {
         Ok(()) => {
             if let Err(e) = commands::forget_job_tags(&store, id) {
-                window.set_status(e.message.into());
+                report_cmd_error(window, "command failed", &e);
             } else if let Ok(tags) = store.load_tags() {
                 *lock_tags(shared) = tags;
             }
             refresh(window, shared, &engine, &store);
         }
-        Err(e) => window.set_status(e.message.into()),
+        Err(e) => report_cmd_error(window, "command failed", &e),
     }
 }
 
@@ -2726,11 +2755,30 @@ fn accept_dropped_torrents(window: &Main, shared: &Arc<Shared>) {
 
 fn main() {
     let dir = data_dir();
+    let log_path = match logging::init(&dir) {
+        Ok(path) => Some(path),
+        Err(e) => {
+            eprintln!("pixeltorrent: file logging unavailable: {e}");
+            None
+        }
+    };
+    log::info!("PixelTorrent {} starting", env!("CARGO_PKG_VERSION"));
+    log::info!(
+        "data_dir={} log_file={}",
+        dir.display(),
+        log_path
+            .as_ref()
+            .map(|p| p.display().to_string())
+            .unwrap_or_else(|| "<unavailable>".to_owned())
+    );
     if let Err(e) = std::fs::create_dir_all(&dir) {
         fatal(format!("cannot create data dir {}: {e}", dir.display()));
     }
     let store = match Store::open(&dir) {
-        Ok(s) => s,
+        Ok(s) => {
+            log::info!("store opened at {}", dir.display());
+            s
+        }
         Err(e) => fatal(format!("cannot open store: {e}")),
     };
     let (mut settings, settings_notice) = match store.load_settings_recover() {
@@ -2738,10 +2786,31 @@ fn main() {
         Err(e) => fatal(format!("cannot load settings: {e}")),
     };
     if let Some(notice) = &settings_notice {
-        eprintln!("pixeltorrent: {notice}");
+        log::warn!("startup notice: {notice}");
     }
+    log::info!(
+        "settings loaded: per_torrent_cap={} total_cap={} max_active={} poll_secs={} save_path={} start_paused={} dark_theme={} listen_port={} upnp={} natpmp={} dht={} lsd={} trackers_disabled={} proxy_configured={} proxy_all={} blocklist_enabled={} geoip_enabled={}",
+        settings.per_torrent_cap,
+        settings.total_cap,
+        settings.max_active,
+        settings.poll_secs,
+        settings.save_path,
+        settings.start_paused,
+        settings.ui.dark_theme,
+        settings.listen_port,
+        settings.upnp,
+        settings.natpmp_enabled,
+        settings.dht_enabled,
+        settings.lsd_enabled,
+        settings.disable_trackers,
+        !settings.proxy_url.trim().is_empty(),
+        settings.proxy_all,
+        settings.blocklist_enabled,
+        settings.geoip_enabled,
+    );
     if settings.save_path.trim().is_empty() {
         settings.save_path = dir.join("downloads").to_string_lossy().into_owned();
+        log::info!("no save path configured; using {}", settings.save_path);
         if let Err(e) = store.save_settings(&settings) {
             fatal(format!("cannot save settings: {e}"));
         }
@@ -2757,7 +2826,10 @@ fn main() {
         Err(e) => fatal(format!("invalid proxy settings: {e}")),
     };
     let http = Arc::new(match RealHttp::with_proxy(proxy_plan.http_proxy_url()) {
-        Ok(h) => h,
+        Ok(h) => {
+            log::info!("http client ready");
+            h
+        }
         Err(e) => fatal(format!("cannot start http client: {e}")),
     });
     let mut startup_network_problems: Vec<String> = Vec::new();
@@ -2775,11 +2847,17 @@ fn main() {
             &out,
             &fetch,
         ) {
-            Ok(path) => path,
+            Ok(path) => {
+                match path.as_deref() {
+                    Some(p) => log::info!("blocklist ready: {}", p.display()),
+                    None => log::info!("blocklist ready (nothing configured)"),
+                }
+                path
+            }
             Err(e) => {
                 // Fail closed: an enabled blocklist that cannot load blocks
                 // every peer instead of letting traffic through.
-                eprintln!("pixeltorrent: blocklist failed, denying all peers: {e}");
+                log::error!("blocklist failed, denying all peers: {e}");
                 startup_network_problems.push(format!("blocklist failed ({e}); all peers blocked"));
                 if let Err(we) = blocklist::write_normalized(&out, &blocklist::deny_all()) {
                     fatal(format!("cannot write fail-closed blocklist: {we}"));
@@ -2792,9 +2870,12 @@ fn main() {
     };
     let geoip = if settings.geoip_enabled {
         match geoip::GeoIp::open(std::path::Path::new(settings.geoip_db_path.trim())) {
-            Ok(db) => Some(Arc::new(db)),
+            Ok(db) => {
+                log::info!("geoip database loaded: {}", settings.geoip_db_path);
+                Some(Arc::new(db))
+            }
             Err(e) => {
-                eprintln!("pixeltorrent: geoip database unavailable: {e}");
+                log::error!("geoip database unavailable: {e}");
                 startup_network_problems.push(format!("geoip unavailable: {e}"));
                 None
             }
@@ -2809,7 +2890,10 @@ fn main() {
     session_config.fastresume_dir = Some(data_dir().join("fastresume"));
     let backend =
         match PeerSession::new_with_config(settings.save_path.clone().into(), session_config) {
-            Ok(b) => b,
+            Ok(b) => {
+                log::info!("torrent session started: save_path={}", settings.save_path);
+                b
+            }
             Err(e) => fatal(format!("cannot start torrent session: {e}")),
         };
     // Speed caps are session-live (the session build does not apply them).
@@ -2817,8 +2901,14 @@ fn main() {
         let (down, up) = commands::effective_caps(&settings);
         backend.apply_caps(down, up);
     }
-    if let Ok(Some(raw)) = store.load_trackers() {
-        backend.set_trackers(trackers::parse_tracker_list(&raw));
+    match store.load_trackers() {
+        Ok(Some(raw)) => {
+            let parsed = trackers::parse_tracker_list(&raw);
+            log::info!("tracker list loaded: {} entries", parsed.len());
+            backend.set_trackers(parsed);
+        }
+        Ok(None) => log::info!("no cached tracker list"),
+        Err(e) => log::warn!("cannot load cached tracker list: {e}"),
     }
     let mut engine = Engine::new(backend.clone(), store.clone(), EngineCaps::from(&settings));
     engine.set_seeding(
@@ -2829,13 +2919,18 @@ fn main() {
     let resume_warnings = match engine.load_resumes() {
         Ok(warnings) => warnings,
         Err(e) => {
-            eprintln!("pixeltorrent: skipping resume state: {e}");
+            log::error!("skipping resume state: {e}");
             Vec::new()
         }
     };
     for warning in &resume_warnings {
-        eprintln!("pixeltorrent: resume: {warning}");
+        log::warn!("resume: {warning}");
     }
+    log::info!(
+        "resumes loaded: jobs={} warnings={}",
+        engine.jobs().len(),
+        resume_warnings.len()
+    );
     let (request_tx, request_rx) = mpsc::channel::<WorkerRequest>();
     let (initial_stats, stats_notice) = match store.load_stats() {
         Ok(s) => (s, None),
@@ -2845,7 +2940,9 @@ fn main() {
         ),
     };
     if let Some(notice) = &stats_notice {
-        eprintln!("pixeltorrent: {notice}");
+        log::warn!("startup notice: {notice}");
+    } else {
+        log::info!("lifetime stats loaded");
     }
     let initial_stats = stats::StatsTracker::new(initial_stats, rss::now_unix());
     let (initial_automation, automation_notice) = match store.load_automation() {
@@ -2855,10 +2952,16 @@ fn main() {
             Some(format!("automation settings unreadable: {e}")),
         ),
     };
+    if let Some(notice) = &automation_notice {
+        log::warn!("startup notice: {notice}");
+    }
     let (initial_tags, tags_notice) = match store.load_tags() {
         Ok(tags) => (tags, None),
         Err(e) => (Tags::default(), Some(format!("tags unreadable: {e}"))),
     };
+    if let Some(notice) = &tags_notice {
+        log::warn!("startup notice: {notice}");
+    }
     let shared = Arc::new(Shared {
         engine: Mutex::new(engine),
         store: Mutex::new(store),
@@ -2888,7 +2991,10 @@ fn main() {
         shared.backend.set_encryption(auto.encryption);
         shared.backend.set_web_seeds(auto.web_seeds);
     }
-    let window = Main::new().expect("slint window failed");
+    let window = Main::new().unwrap_or_else(|e| {
+        log::error!("cannot create main window: {e}");
+        panic!("slint window failed: {e}");
+    });
     window.set_dark_theme(settings.ui.dark_theme);
     *lock_main(&shared) = Some(window.as_weak());
     {
@@ -2913,6 +3019,10 @@ fn main() {
     if !startup_problems.is_empty() {
         window.set_status(startup_problems.join(" | ").into());
     }
+    log::info!(
+        "main window ready; startup_problems={}",
+        startup_problems.len()
+    );
 
     macro_rules! action {
         ($register:ident, $run:expr) => {{
@@ -2928,7 +3038,11 @@ fn main() {
                         w.set_status("".into());
                         refresh(&w, &shared, &engine, &store);
                     }
-                    Err(e) => w.set_status(e.message.into()),
+                    Err(e) => report_cmd_error(
+                        &w,
+                        concat!("action ", stringify!($register), " failed"),
+                        &e,
+                    ),
                 }
             });
         }};
@@ -2985,7 +3099,7 @@ fn main() {
                 match commands::check_magnet_new(&engine, &link) {
                     Ok(id) => id,
                     Err(e) => {
-                        w.set_status(e.message.into());
+                        report_cmd_error(&w, "command failed", &e);
                         return;
                     }
                 }
@@ -3024,7 +3138,7 @@ fn main() {
             match engine.file_list(&id) {
                 Err(e) => {
                     let msg: CmdError = e.into();
-                    w.set_status(msg.message.into());
+                    report_cmd_error(&w, "command failed", &msg);
                 }
                 Ok(None) => w.set_status("file list not available yet".into()),
                 Ok(Some(files)) => {
@@ -3077,7 +3191,7 @@ fn main() {
             let feeds = match store.load_feeds() {
                 Ok(f) => f,
                 Err(e) => {
-                    w.set_status(format!("feeds unreadable: {e}").into());
+                    report_error(&w, "feeds unreadable", e);
                     return;
                 }
             };
@@ -3134,7 +3248,7 @@ fn main() {
                 }
                 Err(e) => {
                     w.set_feed_form_error(e.message.clone().into());
-                    w.set_status(e.message.into());
+                    report_cmd_error(&w, "command failed", &e);
                 }
             }
         });
@@ -3156,7 +3270,7 @@ fn main() {
                     w.set_status("".into());
                     refresh(&w, &shared, &engine, &store);
                 }
-                Err(e) => w.set_status(e.message.into()),
+                Err(e) => report_cmd_error(&w, "command failed", &e),
             }
         });
     }
@@ -3172,7 +3286,7 @@ fn main() {
             w.set_selected_feed_id(id);
             let store = lock_store(&shared);
             if let Err(e) = update_feed_panel(&w, &store) {
-                w.set_status(format!("feeds unreadable: {e}").into());
+                report_error(&w, "feeds unreadable", e);
             }
         });
     }
@@ -3187,11 +3301,11 @@ fn main() {
             if let Some((feed_id, entry_key)) = split_feed_row_key(key.as_ref()) {
                 let store = lock_store(&shared);
                 if let Err(e) = store.mark_items_read(feed_id, &[entry_key.to_owned()]) {
-                    w.set_status(format!("mark read failed: {e}").into());
+                    report_error(&w, "mark read failed", e);
                     return;
                 }
                 if let Err(e) = update_feed_panel(&w, &store) {
-                    w.set_status(format!("feeds unreadable: {e}").into());
+                    report_error(&w, "feeds unreadable", e);
                 }
             }
         });
@@ -3207,7 +3321,7 @@ fn main() {
             let caches = match store.load_all_entry_caches() {
                 Ok(c) => c,
                 Err(e) => {
-                    w.set_status(format!("feeds unreadable: {e}").into());
+                    report_error(&w, "feeds unreadable", e);
                     return;
                 }
             };
@@ -3217,12 +3331,12 @@ fn main() {
                 }
                 let keys: Vec<String> = list.iter().map(|e| e.key.clone()).collect();
                 if let Err(e) = store.mark_items_read(feed_id, &keys) {
-                    w.set_status(format!("mark read failed: {e}").into());
+                    report_error(&w, "mark read failed", e);
                     return;
                 }
             }
             if let Err(e) = update_feed_panel(&w, &store) {
-                w.set_status(format!("feeds unreadable: {e}").into());
+                report_error(&w, "feeds unreadable", e);
             }
         });
     }
@@ -3235,7 +3349,7 @@ fn main() {
             w.set_feed_item_query(query);
             let store = lock_store(&shared);
             if let Err(e) = update_feed_panel(&w, &store) {
-                w.set_status(format!("feeds unreadable: {e}").into());
+                report_error(&w, "feeds unreadable", e);
             }
         });
     }
@@ -3263,11 +3377,11 @@ fn main() {
             let Some(w) = weak.upgrade() else { return };
             let store = lock_store(&shared);
             if let Err(e) = commands::migrate_feed_rules(&store) {
-                w.set_status(format!("rule migration failed: {}", e.message).into());
+                report_cmd_error_prefixed(&w, "rule migration failed", &e);
                 return;
             }
             if let Err(e) = refresh_dl_rules(&w, &store) {
-                w.set_status(format!("rules unreadable: {e}").into());
+                report_error(&w, "rules unreadable", e);
                 return;
             }
             // Keep the previous selection when it still exists.
@@ -3281,7 +3395,7 @@ fn main() {
             let selected = w.get_dl_selected_id().to_string();
             if !selected.is_empty() {
                 if let Err(e) = load_dl_editor(&w, &store, &selected) {
-                    w.set_status(format!("rules unreadable: {e}").into());
+                    report_error(&w, "rules unreadable", e);
                     return;
                 }
             }
@@ -3315,10 +3429,10 @@ fn main() {
                     if let Err(e) =
                         refresh_dl_rules(&w, &store).and_then(|()| load_dl_editor(&w, &store, &id))
                     {
-                        w.set_status(format!("rules unreadable: {e}").into());
+                        report_error(&w, "rules unreadable", e);
                     }
                 }
-                Err(e) => w.set_status(e.message.into()),
+                Err(e) => report_cmd_error(&w, "command failed", &e),
             }
         });
     }
@@ -3330,7 +3444,7 @@ fn main() {
             let Some(w) = weak.upgrade() else { return };
             let store = lock_store(&shared);
             if let Err(e) = load_dl_editor(&w, &store, id.as_ref()) {
-                w.set_status(format!("rules unreadable: {e}").into());
+                report_error(&w, "rules unreadable", e);
             }
         });
     }
@@ -3349,10 +3463,10 @@ fn main() {
             match commands::toggle_rule(&store, id.as_ref(), enabled) {
                 Ok(()) => {
                     if let Err(e) = refresh_dl_rules(&w, &store) {
-                        w.set_status(format!("rules unreadable: {e}").into());
+                        report_error(&w, "rules unreadable", e);
                     }
                 }
-                Err(e) => w.set_status(e.message.into()),
+                Err(e) => report_cmd_error(&w, "command failed", &e),
             }
         });
     }
@@ -3370,7 +3484,7 @@ fn main() {
                 Ok(_) => {
                     w.set_dl_selected_id("".into());
                     if let Err(e) = refresh_dl_rules(&w, &store) {
-                        w.set_status(format!("rules unreadable: {e}").into());
+                        report_error(&w, "rules unreadable", e);
                         return;
                     }
                     if let Ok(rules) = commands::list_rules(&store) {
@@ -3378,12 +3492,12 @@ fn main() {
                             let first_id = first.id.clone();
                             w.set_dl_selected_id(first_id.clone().into());
                             if let Err(e) = load_dl_editor(&w, &store, &first_id) {
-                                w.set_status(format!("rules unreadable: {e}").into());
+                                report_error(&w, "rules unreadable", e);
                             }
                         }
                     }
                 }
-                Err(e) => w.set_status(e.message.into()),
+                Err(e) => report_cmd_error(&w, "command failed", &e),
             }
         });
     }
@@ -3403,10 +3517,10 @@ fn main() {
                     if let Err(e) = refresh_dl_rules(&w, &store)
                         .and_then(|()| load_dl_editor(&w, &store, &new_id))
                     {
-                        w.set_status(format!("rules unreadable: {e}").into());
+                        report_error(&w, "rules unreadable", e);
                     }
                 }
-                Err(e) => w.set_status(e.message.into()),
+                Err(e) => report_cmd_error(&w, "command failed", &e),
             }
         });
     }
@@ -3424,12 +3538,12 @@ fn main() {
                     if let Err(e) =
                         refresh_dl_rules(&w, &store).and_then(|()| load_dl_editor(&w, &store, &id))
                     {
-                        w.set_status(format!("rules unreadable: {e}").into());
+                        report_error(&w, "rules unreadable", e);
                     }
                 }
                 Err(e) => {
                     w.set_dl_error(e.message.clone().into());
-                    w.set_status(e.message.into());
+                    report_cmd_error(&w, "command failed", &e);
                 }
             }
         });
@@ -3442,7 +3556,7 @@ fn main() {
             let Some(w) = weak.upgrade() else { return };
             let store = lock_store(&shared);
             if let Err(e) = refresh_dl_preview(&w, &store) {
-                w.set_status(format!("preview failed: {e}").into());
+                report_error(&w, "preview failed", e);
             }
         });
     }
@@ -3489,7 +3603,7 @@ fn main() {
             if let Err(e) =
                 rebuild_dl_facets(&w, &store).and_then(|()| refresh_dl_preview(&w, &store))
             {
-                w.set_status(format!("rules unreadable: {e}").into());
+                report_error(&w, "rules unreadable", e);
             }
         });
     }
@@ -3502,7 +3616,7 @@ fn main() {
             w.set_dl_show(text);
             let store = lock_store(&shared);
             if let Err(e) = refresh_dl_preview(&w, &store) {
-                w.set_status(format!("preview failed: {e}").into());
+                report_error(&w, "preview failed", e);
             }
         });
     }
@@ -3561,7 +3675,7 @@ fn main() {
                     set_search_tag_options(&w, &lock_store(&shared));
                     recompute_jobs(&w, &shared);
                 }
-                Err(e) => w.set_status(e.message.into()),
+                Err(e) => report_cmd_error(&w, "command failed", &e),
             }
         });
     }
@@ -3590,7 +3704,7 @@ fn main() {
                     set_search_tag_options(&w, &lock_store(&shared));
                     recompute_jobs(&w, &shared);
                 }
-                Err(e) => w.set_status(e.message.into()),
+                Err(e) => report_cmd_error(&w, "command failed", &e),
             }
         });
     }
@@ -3606,7 +3720,7 @@ fn main() {
                     w.set_status("".into());
                     push_details(&w, &shared, &engine, id.as_ref());
                 }
-                Err(e) => w.set_status(e.message.into()),
+                Err(e) => report_cmd_error(&w, "command failed", &e),
             }
         });
     }
@@ -3774,7 +3888,7 @@ fn main() {
                     w.set_status("".into());
                     refresh(&w, &shared, &engine, &store);
                 }
-                Err(e) => w.set_status(e.message.into()),
+                Err(e) => report_cmd_error(&w, "command failed", &e),
             }
         });
     }
@@ -3821,7 +3935,7 @@ fn main() {
                     let store = lock_store(&shared);
                     refresh(&w, &shared, &engine, &store);
                 }
-                Err(e) => w.set_status(e.message.into()),
+                Err(e) => report_cmd_error(&w, "command failed", &e),
             }
         });
     }
@@ -3836,7 +3950,7 @@ fn main() {
                 match store.load_settings() {
                     Ok(s) => s,
                     Err(e) => {
-                        w.set_status(e.to_string().into());
+                        report_error(&w, "cannot load settings", e);
                         return;
                     }
                 }
@@ -3858,7 +3972,7 @@ fn main() {
                     let store = lock_store(&shared);
                     refresh(&w, &shared, &engine, &store);
                 }
-                Err(e) => w.set_status(e.message.into()),
+                Err(e) => report_cmd_error(&w, "command failed", &e),
             }
         });
     }
@@ -3876,7 +3990,7 @@ fn main() {
                     w.set_preset_alt_down(s.alt_down_cap_kbps.to_string().into());
                     w.set_preset_alt_up(s.alt_up_cap_kbps.to_string().into());
                 }
-                Err(e) => w.set_status(e.to_string().into()),
+                Err(e) => report_error(&w, "cannot load settings", e),
             }
         });
     }
@@ -3904,7 +4018,7 @@ fn main() {
                     let store = lock_store(&shared);
                     refresh(&w, &shared, &engine, &store);
                 }
-                Err(e) => w.set_status(e.message.into()),
+                Err(e) => report_cmd_error(&w, "command failed", &e),
             }
         });
     }
@@ -3994,7 +4108,7 @@ fn main() {
             let store = lock_store(&shared);
             match following::follow(&store, feed_id.as_ref(), show.as_ref(), rss::now_unix()) {
                 Ok(_) => w.set_status("".into()),
-                Err(e) => w.set_status(e.message.into()),
+                Err(e) => report_cmd_error(&w, "command failed", &e),
             }
             refresh_shows(&w, &store);
         });
@@ -4008,7 +4122,7 @@ fn main() {
             let store = lock_store(&shared);
             match following::unfollow(&store, series_id.as_ref()) {
                 Ok(()) => w.set_status("".into()),
-                Err(e) => w.set_status(e.message.into()),
+                Err(e) => report_cmd_error(&w, "command failed", &e),
             }
             refresh_shows(&w, &store);
         });
@@ -4022,7 +4136,7 @@ fn main() {
             let store = lock_store(&shared);
             match following::pick_show(&store, item.as_ref(), show.as_ref()) {
                 Ok(()) => w.set_status("".into()),
-                Err(e) => w.set_status(e.message.into()),
+                Err(e) => report_cmd_error(&w, "command failed", &e),
             }
             refresh_shows(&w, &store);
         });
@@ -4100,6 +4214,7 @@ fn main() {
         let weak = window.as_weak();
         let shared = shared.clone();
         std::thread::spawn(move || {
+            log::info!("worker thread started");
             let (event_tx, event_rx) = mpsc::channel::<WorkerEvent>();
             let mut tick: u64 = 0;
             let mut dialog_seq: u64 = 0;
@@ -4193,6 +4308,7 @@ fn main() {
                                 }
                             }
                             if let Some(e) = give_up {
+                                log::error!("worker: metadata fetch failed for {id}: {e}");
                                 lock_engine(&shared)
                                     .mark_error(&id, format!("metadata fetch failed: {e}"));
                             }
@@ -4214,7 +4330,10 @@ fn main() {
                                     }
                                 });
                             }
-                            Err(e) => problems.push(format!("hit download failed: {e}")),
+                            Err(e) => {
+                                log::error!("worker: hit download failed: {e}");
+                                problems.push(format!("hit download failed: {e}"));
+                            }
                         },
                     }
                 }
@@ -4753,6 +4872,9 @@ fn main() {
                         }
                     });
                 }
+                for problem in &problems {
+                    log_worker_notice(problem);
+                }
                 let weak = weak.clone();
                 let shared = shared.clone();
                 let _ = slint::invoke_from_event_loop(move || {
@@ -4832,13 +4954,15 @@ fn main() {
             match shared.engine.lock() {
                 Ok(mut engine) => {
                     if let Err(e) = engine.save_all() {
-                        eprintln!("pixeltorrent: save on close failed: {e}");
+                        log::error!("save on close failed: {e}");
+                    } else {
+                        log::info!("state saved on close");
                     }
                 }
                 Err(poisoned) => {
-                    eprintln!("pixeltorrent: engine lock poisoned on close; saving anyway");
+                    log::error!("engine lock poisoned on close; saving anyway");
                     if let Err(e) = poisoned.into_inner().save_all() {
-                        eprintln!("pixeltorrent: save on close failed: {e}");
+                        log::error!("save on close failed: {e}");
                     }
                 }
             }

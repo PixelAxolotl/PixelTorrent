@@ -329,7 +329,7 @@ impl PeerSession {
             // A store that cannot be created only costs the speedup.
             match rt.block_on(librqbit::DirBitVFactory::new(dir, CONCURRENT_CHECKS)) {
                 Ok(f) => opts.bitv_factory = Some(Arc::new(f)),
-                Err(e) => eprintln!("pixeltorrent: fast resume unavailable: {e:#}"),
+                Err(e) => log::warn!("fast resume unavailable (continuing without it): {e:#}"),
             }
         }
         let session = rt
@@ -779,7 +779,7 @@ impl Backend for PeerSession {
                 return;
             }
             if let Err(e) = self.block(self.session.update_only_files(handle, only)) {
-                eprintln!("pixeltorrent: update_only_files failed: {e:#}");
+                log::error!("update_only_files failed for {} files: {e:#}", only.len());
             }
         }
     }
@@ -956,7 +956,10 @@ impl Backend for PeerSession {
                 return;
             }
             if let Err(e) = self.block(self.session.update_file_priorities(handle, order)) {
-                eprintln!("pixeltorrent: update_file_priorities failed: {e:#}");
+                log::error!(
+                    "update_file_priorities failed for {} files: {e:#}",
+                    order.len()
+                );
             }
         }
     }

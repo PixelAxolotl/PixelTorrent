@@ -406,12 +406,26 @@ pub fn local_time_now() -> (u8, u16) {
 /// `.torrent` files waiting in a watch folder, oldest name first. Files
 /// already renamed to `.added` or `.failed` are not listed.
 pub fn scan_watch_dir(dir: &Path) -> Vec<PathBuf> {
-    let Ok(read) = std::fs::read_dir(dir) else {
-        return Vec::new();
+    let read = match std::fs::read_dir(dir) {
+        Ok(read) => read,
+        Err(e) => {
+            if e.kind() != std::io::ErrorKind::NotFound {
+                log::warn!(
+                    "automation: cannot read watch folder {}: {e}",
+                    dir.display()
+                );
+            }
+            return Vec::new();
+        }
     };
     let mut out: Vec<PathBuf> = read
-        .filter_map(|e| e.ok())
-        .map(|e| e.path())
+        .filter_map(|entry| match entry {
+            Ok(entry) => Some(entry.path()),
+            Err(e) => {
+                log::warn!("automation: cannot read entry in {}: {e}", dir.display());
+                None
+            }
+        })
         .filter(|p| {
             p.is_file()
                 && p.extension()
@@ -509,7 +523,9 @@ pub fn spawn_script(
     let mut child = cmd.spawn()?;
     // Reap the child off-thread so it never lingers as a zombie handle.
     std::thread::spawn(move || {
-        let _ = child.wait();
+        if let Err(e) = child.wait() {
+            log::warn!("automation: cannot wait for completion script: {e}");
+        }
     });
     Ok(())
 }
@@ -557,7 +573,12 @@ pub fn move_files(old_base: &Path, new_base: &Path, files: &[String]) -> std::io
     dirs.dedup();
     for dir in dirs {
         if dir.starts_with(old_base) {
-            let _ = std::fs::remove_dir(&dir);
+            if let Err(e) = std::fs::remove_dir(&dir) {
+                log::warn!(
+                    "automation: cannot remove emptied folder {}: {e}",
+                    dir.display()
+                );
+            }
         }
     }
     Ok(moved)

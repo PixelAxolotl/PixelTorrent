@@ -7,6 +7,7 @@ pub mod engine;
 pub mod following;
 pub mod geoip;
 pub mod library;
+pub mod logging;
 pub mod net;
 pub mod organize;
 pub mod peersession;

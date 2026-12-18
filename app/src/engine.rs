@@ -794,6 +794,7 @@ impl<B: Backend> Engine<B> {
                         waiting.insert(id);
                     }
                     Err(e) => {
+                        log::error!("engine: cannot admit job {id}: {e}");
                         if let Some(job) = self.jobs.get_mut(&id) {
                             job.state = JobState::Error;
                             job.error = Some(e.to_string());
@@ -1623,7 +1624,12 @@ impl<B: Backend> Engine<B> {
                 .map(|mut it| it.next().is_none())
                 .unwrap_or(false);
             if empty {
-                let _ = std::fs::remove_dir(&canon);
+                if let Err(e) = std::fs::remove_dir(&canon) {
+                    log::warn!(
+                        "engine: cannot remove empty folder {}: {e}",
+                        canon.display()
+                    );
+                }
             }
         }
         match problem {
@@ -1902,7 +1908,9 @@ impl<B: Backend> Engine<B> {
                     if self.seed_remove {
                         remove_ids.push(id);
                     } else {
-                        let _ = self.backend.pause_torrent(&handle);
+                        if let Err(e) = self.backend.pause_torrent(&handle) {
+                            log::warn!("engine: seed-goal pause failed for {id}: {e}");
+                        }
                         pause_ids.push(id);
                     }
                 }
@@ -1932,13 +1940,18 @@ impl<B: Backend> Engine<B> {
             match self.remove(&id, false) {
                 Ok(()) => {}
                 Err(e) => {
+                    log::error!("engine: seed-goal remove failed for {id} ({name}): {e}");
                     if let Some(job) = self.jobs.get_mut(&id) {
                         job.state = JobState::Error;
                         job.error = Some(format!("seed goal remove of {name}: {e}"));
                     }
                     // Share-goal pause also survives a restart.
                     if let Some(job) = self.jobs.get(&id) {
-                        let _ = self.save_job_resume(&id, job);
+                        if let Err(se) = self.save_job_resume(&id, job) {
+                            log::error!(
+                                "engine: cannot save failed job {id} after seed goal: {se}"
+                            );
+                        }
                     }
                 }
             }
@@ -2003,6 +2016,12 @@ impl<B: Backend> Engine<B> {
             };
             if self.backend.set_torrent_limits(&handle, want.0, want.1) {
                 self.applied_limits.insert(id, want);
+            } else {
+                log::debug!(
+                    "engine: cannot apply speed limits down={} up={} to job {id} yet",
+                    want.0,
+                    want.1
+                );
             }
         }
         self.applied_limits
@@ -2082,7 +2101,9 @@ impl<B: Backend> Engine<B> {
             job.state = JobState::Queued;
         }
         if let Some(job) = self.jobs.get(&plan.id) {
-            let _ = self.save_job_resume(&plan.id, job);
+            if let Err(e) = self.save_job_resume(&plan.id, job) {
+                log::error!("engine: cannot save job {} after relocate: {e}", plan.id);
+            }
         }
         self.admit();
         failure
