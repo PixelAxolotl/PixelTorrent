@@ -1,4 +1,7 @@
 import { ListView, ScrollView, ComboBox, Palette } from "std-widgets.slint";
+import "fonts/ZenKakuGothicNew-Regular.ttf";
+import "fonts/ZenKakuGothicNew-Bold.ttf";
+import "fonts/DotGothic16-Regular.ttf";
 
 struct JobRow {
     id: string,
@@ -959,6 +962,7 @@ component FilePickerList inherits VerticalLayout {
 }
 
 export component AddWindow inherits Window {
+    default-font-family: "Zen Kaku Gothic New";
     in-out property <bool> dark-theme <=> Theme.dark;
     init => { Palette.color-scheme = root.dark-theme ? ColorScheme.dark : ColorScheme.light; }
     changed dark-theme => { Palette.color-scheme = root.dark-theme ? ColorScheme.dark : ColorScheme.light; }
@@ -1091,6 +1095,7 @@ export component AddWindow inherits Window {
 }
 
 export component FilesWindow inherits Window {
+    default-font-family: "Zen Kaku Gothic New";
     in-out property <bool> dark-theme <=> Theme.dark;
     init => { Palette.color-scheme = root.dark-theme ? ColorScheme.dark : ColorScheme.light; }
     changed dark-theme => { Palette.color-scheme = root.dark-theme ? ColorScheme.dark : ColorScheme.light; }
@@ -1158,6 +1163,7 @@ export component FilesWindow inherits Window {
 }
 
 export component Main inherits Window {
+    default-font-family: "Zen Kaku Gothic New";
     in-out property <bool> dark-theme <=> Theme.dark;
     init => { Palette.color-scheme = root.dark-theme ? ColorScheme.dark : ColorScheme.light; }
     changed dark-theme => { Palette.color-scheme = root.dark-theme ? ColorScheme.dark : ColorScheme.light; }
@@ -1452,8 +1458,9 @@ export component Main inherits Window {
                         }
                         Text {
                             text: "PixelTorrent";
-                            font-size: 16px;
-                            font-weight: 700;
+                            font-family: "DotGothic16";
+                            font-size: 18px;
+                            font-weight: 400;
                             color: Theme.text;
                             vertical-alignment: center;
                         }
