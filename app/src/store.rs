@@ -920,6 +920,35 @@ impl Store {
         Self::write_atomic(&self.tags_path(), &bytes)
     }
 
+    fn stats_path(&self) -> PathBuf {
+        self.dir.join("stats.json")
+    }
+
+    /// Lifetime totals; empty when none were saved. A corrupt main file falls
+    /// back to `stats.json.bak`.
+    pub fn load_stats(&self) -> Result<crate::stats::LifetimeStats, StoreError> {
+        let path = self.stats_path();
+        let Some(bytes) = Self::read_optional(&path)? else {
+            return Ok(Default::default());
+        };
+        if let Ok(stats) = serde_json::from_slice(&bytes) {
+            return Ok(stats);
+        }
+        let bak = Self::backup_path(&path);
+        if let Some(bak_bytes) = Self::read_optional(&bak)? {
+            if let Ok(stats) = serde_json::from_slice(&bak_bytes) {
+                let _ = Self::write_synced(&path, &bak_bytes);
+                return Ok(stats);
+            }
+        }
+        Err(StoreError::Corrupt { path })
+    }
+
+    pub fn save_stats(&self, stats: &crate::stats::LifetimeStats) -> Result<(), StoreError> {
+        let bytes = serde_json::to_vec_pretty(stats)?;
+        Self::write_atomic(&self.stats_path(), &bytes)
+    }
+
     fn trackers_path(&self) -> PathBuf {
         self.dir.join("trackers.txt")
     }

@@ -76,6 +76,8 @@ pub struct Job {
     pub state: JobState,
     pub error: Option<String>,
     pub uploaded_total: u64,
+    /// Bytes of this torrent already on disk (verified pieces).
+    pub downloaded_bytes: u64,
     pub ratio: f32,
     pub added_at: u64,
 }
@@ -1932,6 +1934,7 @@ impl<B: Backend> Engine<B> {
                     state,
                     error: job.error.clone(),
                     uploaded_total: job.uploaded_total,
+                    downloaded_bytes: stats.downloaded_bytes,
                     ratio,
                     added_at: job.added_at,
                 })

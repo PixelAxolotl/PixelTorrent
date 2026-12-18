@@ -32,6 +32,7 @@ fn job(id: &str, name: &str, state: JobState) -> Job {
         state,
         error: None,
         uploaded_total: 0,
+        downloaded_bytes: 500,
         ratio: 0.0,
         added_at: 0,
     }
