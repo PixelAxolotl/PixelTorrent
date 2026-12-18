@@ -1282,6 +1282,23 @@ export component Main inherits Window {
     in-out property <bool> geoip-enabled: false;
     in-out property <string> geoip-db-path;
     in-out property <bool> start-paused: false;
+    // Background section: notices, tray, disk guard, risky files, updates.
+    in-out property <bool> q-notify-complete: true;
+    in-out property <bool> q-notify-errors: true;
+    in-out property <bool> q-to-tray: false;
+    in-out property <bool> q-autostart: false;
+    in-out property <bool> q-disk-guard: true;
+    in-out property <string> q-disk-min-mb: "2048";
+    in-out property <bool> q-warn-suspicious: true;
+    in-out property <bool> q-update-check: false;
+    in-out property <bool> q-blocklist-auto: false;
+    in-out property <string> q-blocklist-days: "7";
+    in-out property <string> q-message: "";
+    // Per-torrent limits popup (filled by open-limits).
+    in-out property <string> limits-name: "";
+    in-out property <string> limits-down: "";
+    in-out property <string> limits-up: "";
+    in-out property <string> limits-ratio: "";
     // Speed popup editors (copied from settings when the menu opens).
     in-out property <string> preset-down;
     in-out property <string> preset-up;
@@ -1328,7 +1345,7 @@ export component Main inherits Window {
         root.tag-menu.length == 1 ? 30px :
         root.tag-menu.length == 2 ? 60px :
         root.tag-menu.length == 3 ? 90px : 120px;
-    property <length> menu-height: 330px + root.menu-tags-height; // sum of menu rows/padding/dividers + tag rows
+    property <length> menu-height: 390px + root.menu-tags-height; // sum of menu rows/padding/dividers + tag rows
     property <bool> tag-focus-pending: false;
 
     callback add-magnet(string);
@@ -1401,6 +1418,15 @@ export component Main inherits Window {
     callback filter-feed-entries(string);
     callback refresh-feeds();
     callback save-settings();
+    callback save-quiet();
+    callback set-default-handler();
+    callback use-recommended-blocklist();
+    callback backup-settings();
+    callback restore-settings();
+    callback check-updates();
+    callback force-start-job(string);
+    callback open-limits(string);
+    callback save-limits(string, string, string, string);
     callback toggle-speed-mode();
     callback set-speed-mode(bool);
     callback prepare-speed-menu();
@@ -4153,6 +4179,11 @@ export component Main inherits Window {
                             clicked => { root.settings-section = 6; }
                         }
                         NavTab {
+                            label: "Background";
+                            active: root.settings-section == 9;
+                            clicked => { root.settings-section = 9; }
+                        }
+                        NavTab {
                             label: "Statistics";
                             active: root.settings-section == 8;
                             clicked => { root.settings-section = 8; }
@@ -4552,6 +4583,184 @@ export component Main inherits Window {
                             }
                         }
 
+                        if root.settings-section == 9: SectionCard {
+                            title: "Background";
+                            Text {
+                                text: "How PixelTorrent behaves while you are doing something else.";
+                                font-size: 11px;
+                                color: Theme.text-dim;
+                                wrap: word-wrap;
+                            }
+                            Text {
+                                text: "Notifications";
+                                font-size: 12px;
+                                font-weight: 700;
+                                color: Theme.text;
+                            }
+                            PtCheck {
+                                text: "Tell me when a download finishes";
+                                checked <=> root.q-notify-complete;
+                            }
+                            PtCheck {
+                                text: "Tell me when a download fails";
+                                checked <=> root.q-notify-errors;
+                            }
+                            PtCheck {
+                                text: "Warn me about program files (.exe, .msi, .bat, .scr, .lnk and similar): leave them unticked in the file list and flag them when the download finishes";
+                                checked <=> root.q-warn-suspicious;
+                            }
+                            Text {
+                                text: "Tray and startup";
+                                font-size: 12px;
+                                font-weight: 700;
+                                color: Theme.text;
+                            }
+                            PtCheck {
+                                text: "Keep running in the tray when I close or minimize the window (use Quit in the tray menu to exit)";
+                                checked <=> root.q-to-tray;
+                            }
+                            PtCheck {
+                                text: "Start with Windows, minimized to the tray";
+                                checked <=> root.q-autostart;
+                            }
+                            Text {
+                                text: "Disk space";
+                                font-size: 12px;
+                                font-weight: 700;
+                                color: Theme.text;
+                            }
+                            PtCheck {
+                                text: "Pause downloads when the drive is nearly full";
+                                checked <=> root.q-disk-guard;
+                            }
+                            HorizontalLayout {
+                                spacing: 10px;
+                                Text {
+                                    text: "Pause below this much free space (MB)";
+                                    width: 240px;
+                                    font-size: 12px;
+                                    color: Theme.text-muted;
+                                    vertical-alignment: center;
+                                    wrap: word-wrap;
+                                }
+                                PtInput {
+                                    text <=> root.q-disk-min-mb;
+                                    horizontal-stretch: 1;
+                                }
+                            }
+                            Text {
+                                text: "Blocklist";
+                                font-size: 12px;
+                                font-weight: 700;
+                                color: Theme.text;
+                            }
+                            Text {
+                                text: "A blocklist stops known bad addresses from connecting to you. One click turns on a recommended list (takes effect after a restart).";
+                                font-size: 11px;
+                                color: Theme.text-dim;
+                                wrap: word-wrap;
+                            }
+                            HorizontalLayout {
+                                alignment: start;
+                                PtButton {
+                                    text: "Use the recommended blocklist";
+                                    clicked => { root.use-recommended-blocklist(); }
+                                }
+                            }
+                            PtCheck {
+                                text: "Refresh the blocklist automatically";
+                                checked <=> root.q-blocklist-auto;
+                            }
+                            HorizontalLayout {
+                                spacing: 10px;
+                                Text {
+                                    text: "Days between refreshes";
+                                    width: 240px;
+                                    font-size: 12px;
+                                    color: Theme.text-muted;
+                                    vertical-alignment: center;
+                                }
+                                PtInput {
+                                    text <=> root.q-blocklist-days;
+                                    horizontal-stretch: 1;
+                                }
+                            }
+                            Text {
+                                text: "Opening links and files";
+                                font-size: 12px;
+                                font-weight: 700;
+                                color: Theme.text;
+                            }
+                            Text {
+                                text: "Register PixelTorrent for magnet links and .torrent files. Windows keeps the final say, so it opens its Default apps page where you pick PixelTorrent.";
+                                font-size: 11px;
+                                color: Theme.text-dim;
+                                wrap: word-wrap;
+                            }
+                            HorizontalLayout {
+                                alignment: start;
+                                PtButton {
+                                    text: "Make PixelTorrent the default";
+                                    clicked => { root.set-default-handler(); }
+                                }
+                            }
+                            Text {
+                                text: "Updates";
+                                font-size: 12px;
+                                font-weight: 700;
+                                color: Theme.text;
+                            }
+                            PtCheck {
+                                text: "Check for a newer version once a day (contacts GitHub; nothing is installed for you)";
+                                checked <=> root.q-update-check;
+                            }
+                            HorizontalLayout {
+                                alignment: start;
+                                PtButton {
+                                    text: "Check now";
+                                    clicked => { root.check-updates(); }
+                                }
+                            }
+                            Text {
+                                text: "Backup";
+                                font-size: 12px;
+                                font-weight: 700;
+                                color: Theme.text;
+                            }
+                            Text {
+                                text: "Save your settings, feeds, rules and followed shows to one file, or restore them from one. The file contains your feed addresses, so keep it private.";
+                                font-size: 11px;
+                                color: Theme.text-dim;
+                                wrap: word-wrap;
+                            }
+                            HorizontalLayout {
+                                alignment: start;
+                                spacing: 8px;
+                                PtButton {
+                                    text: "Back up…";
+                                    clicked => { root.backup-settings(); }
+                                }
+                                PtButton {
+                                    text: "Restore…";
+                                    clicked => { root.restore-settings(); }
+                                }
+                            }
+                            if root.q-message != "": Text {
+                                text: root.q-message;
+                                font-size: 12px;
+                                color: Theme.text;
+                                wrap: word-wrap;
+                            }
+                            HorizontalLayout {
+                                alignment: end;
+                                PtButton {
+                                    text: "Save";
+                                    variant: "primary";
+                                    clicked => { root.save-quiet(); }
+                                }
+                            }
+                        }
+
                         if root.settings-section == 6: SectionCard {
                             title: "Appearance";
                             Text {
@@ -4886,6 +5095,21 @@ export component Main inherits Window {
                             root.pause-job(root.menu-job-id);
                         }
                         context-menu.close();
+                    }
+                }
+                MenuEntry {
+                    label: "Force start";
+                    clicked => {
+                        root.force-start-job(root.menu-job-id);
+                        context-menu.close();
+                    }
+                }
+                MenuEntry {
+                    label: "Speed & ratio limits…";
+                    clicked => {
+                        root.open-limits(root.menu-job-id);
+                        context-menu.close();
+                        limits-popup.show();
                     }
                 }
                 MenuEntry {
@@ -5392,6 +5616,102 @@ export component Main inherits Window {
                         clicked => {
                             root.create-tag(root.menu-job-id, root.tag-input);
                             tag-popup.close();
+                        }
+                    }
+                }
+            }
+        }
+    }
+    // Per-torrent speed and ratio overrides for the torrent that opened the menu.
+    limits-popup := PopupWindow {
+        x: (root.width - self.width) / 2;
+        y: (root.height - self.height) / 2;
+        width: 360px;
+        height: 260px;
+        close-policy: PopupClosePolicy.close-on-click-outside;
+
+        Rectangle {
+            background: Theme.surface;
+            border-width: 1px;
+            border-color: Theme.border;
+            border-radius: Theme.radius-lg;
+
+            VerticalLayout {
+                padding: 14px;
+                spacing: 10px;
+
+                Text {
+                    text: "Limits for this torrent";
+                    font-size: 13px;
+                    font-weight: 700;
+                    color: Theme.text;
+                }
+                Text {
+                    text: root.limits-name;
+                    font-size: 11px;
+                    color: Theme.text-dim;
+                    overflow: elide;
+                }
+                HorizontalLayout {
+                    spacing: 10px;
+                    Text {
+                        text: "Download (KB/s)";
+                        width: 130px;
+                        font-size: 12px;
+                        color: Theme.text-muted;
+                        vertical-alignment: center;
+                    }
+                    PtInput {
+                        text <=> root.limits-down;
+                        placeholder-text: "0 = use the global limit";
+                        horizontal-stretch: 1;
+                    }
+                }
+                HorizontalLayout {
+                    spacing: 10px;
+                    Text {
+                        text: "Upload (KB/s)";
+                        width: 130px;
+                        font-size: 12px;
+                        color: Theme.text-muted;
+                        vertical-alignment: center;
+                    }
+                    PtInput {
+                        text <=> root.limits-up;
+                        placeholder-text: "0 = use the global limit";
+                        horizontal-stretch: 1;
+                    }
+                }
+                HorizontalLayout {
+                    spacing: 10px;
+                    Text {
+                        text: "Seed until ratio";
+                        width: 130px;
+                        font-size: 12px;
+                        color: Theme.text-muted;
+                        vertical-alignment: center;
+                    }
+                    PtInput {
+                        text <=> root.limits-ratio;
+                        placeholder-text: "0 = use the global goal";
+                        horizontal-stretch: 1;
+                    }
+                }
+                HorizontalLayout {
+                    alignment: end;
+                    spacing: 8px;
+                    PtButton {
+                        text: "Cancel";
+                        compact: true;
+                        clicked => { limits-popup.close(); }
+                    }
+                    PtButton {
+                        text: "Save";
+                        compact: true;
+                        variant: "primary";
+                        clicked => {
+                            root.save-limits(root.menu-job-id, root.limits-down, root.limits-up, root.limits-ratio);
+                            limits-popup.close();
                         }
                     }
                 }

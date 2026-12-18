@@ -1,0 +1,347 @@
+//! Quiet-background behaviour: preferences, low-disk guard, suspicious-file
+//! detection, completion/error notices and the optional update check.
+//!
+//! Everything here is plain logic so it can be tested without a window. The
+//! tray icon and toast plumbing live in `tray.rs`.
+
+use crate::engine::{Job, JobState};
+use crate::peersession::ListedFile;
+use serde::{Deserialize, Serialize};
+use std::collections::HashMap;
+use std::path::Path;
+
+/// Settings for notifications, tray, disk guard and update check. Missing
+/// fields in older settings files take the defaults below.
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+#[serde(default)]
+pub struct QuietPrefs {
+    /// Desktop notice when a download finishes.
+    pub notify_complete: bool,
+    /// Desktop notice when a download fails.
+    pub notify_errors: bool,
+    /// Closing/minimizing the window hides it to the tray instead.
+    pub minimize_to_tray: bool,
+    /// Launch with Windows, hidden in the tray.
+    pub start_with_windows: bool,
+    /// Pause downloads when free space on the save drive runs low.
+    pub disk_guard: bool,
+    /// Free space (MiB) below which downloads are held.
+    pub disk_min_mb: u64,
+    /// Un-tick risky file types in the picker and warn when they finish.
+    pub warn_suspicious: bool,
+    /// Ask GitHub once a day whether a newer release exists.
+    pub update_check: bool,
+    /// Unix time of the last update check.
+    pub update_checked_at: u64,
+    /// Refresh the blocklist in the background.
+    pub blocklist_auto_update: bool,
+    /// Days between blocklist refreshes.
+    pub blocklist_update_days: u32,
+    /// Unix time the blocklist was last refreshed successfully.
+    pub blocklist_updated_at: u64,
+}
+
+impl Default for QuietPrefs {
+    fn default() -> Self {
+        Self {
+            notify_complete: true,
+            notify_errors: true,
+            minimize_to_tray: false,
+            start_with_windows: false,
+            disk_guard: true,
+            disk_min_mb: 2048,
+            warn_suspicious: true,
+            update_check: false,
+            update_checked_at: 0,
+            blocklist_auto_update: false,
+            blocklist_update_days: 7,
+            blocklist_updated_at: 0,
+        }
+    }
+}
+
+// ---------------------------------------------------------------- disk guard
+
+fn fmt_bytes(bytes: u64) -> String {
+    const GIB: f64 = 1024.0 * 1024.0 * 1024.0;
+    const MIB: f64 = 1024.0 * 1024.0;
+    let b = bytes as f64;
+    if b >= GIB {
+        format!("{:.1} GB", b / GIB)
+    } else {
+        format!("{:.0} MB", b / MIB)
+    }
+}
+
+/// Decide whether downloads should be held. `free` is the free space on the
+/// save drive (`None` when it could not be read: never block on a guess).
+/// Once blocked, free space must climb 10% past the limit before release,
+/// so a drive hovering at the limit does not flap.
+pub fn disk_block_reason(
+    free: Option<u64>,
+    prefs: &QuietPrefs,
+    was_blocked: bool,
+    drive: &str,
+) -> Option<String> {
+    if !prefs.disk_guard || prefs.disk_min_mb == 0 {
+        return None;
+    }
+    let free = free?;
+    let min = prefs.disk_min_mb.saturating_mul(1024 * 1024);
+    let release = min.saturating_add(min / 10);
+    let blocked = if was_blocked {
+        free < release
+    } else {
+        free < min
+    };
+    blocked.then(|| {
+        format!(
+            "Downloads are paused: only {} is free on {}. They will continue once at least {} is free.",
+            fmt_bytes(free),
+            drive,
+            fmt_bytes(release)
+        )
+    })
+}
+
+/// Free bytes available to the current user on the drive holding `path`.
+/// Walks up to the nearest existing folder so a not-yet-created save path
+/// still resolves. `None` off Windows or when the call fails.
+#[cfg(windows)]
+pub fn free_bytes(path: &Path) -> Option<u64> {
+    use std::os::windows::ffi::OsStrExt;
+    use windows_sys::Win32::Storage::FileSystem::GetDiskFreeSpaceExW;
+    let mut probe = path.to_path_buf();
+    while !probe.exists() {
+        if !probe.pop() {
+            return None;
+        }
+    }
+    let wide: Vec<u16> = probe.as_os_str().encode_wide().chain(Some(0)).collect();
+    let mut avail: u64 = 0;
+    let mut total: u64 = 0;
+    let mut free: u64 = 0;
+    // SAFETY: `wide` is NUL-terminated and the out-pointers are valid.
+    let ok = unsafe { GetDiskFreeSpaceExW(wide.as_ptr(), &mut avail, &mut total, &mut free) };
+    (ok != 0).then_some(avail)
+}
+
+#[cfg(not(windows))]
+pub fn free_bytes(_path: &Path) -> Option<u64> {
+    None
+}
+
+/// Drive label for messages ("D:" for `D:\Downloads`), or the path itself.
+pub fn drive_label(path: &str) -> String {
+    let b = path.as_bytes();
+    if b.len() >= 2 && b[1] == b':' && b[0].is_ascii_alphabetic() {
+        path[..2].to_ascii_uppercase()
+    } else {
+        "the save folder's drive".to_owned()
+    }
+}
+
+// ---------------------------------------------------------- suspicious files
+
+const RISKY_EXTENSIONS: &[&str] = &[
+    "exe", "scr", "bat", "cmd", "com", "pif", "lnk", "msi", "vbs", "vbe", "ps1", "hta",
+];
+
+/// True for file types that run code when opened. Only the final extension
+/// counts, so `movie.mkv.exe` is flagged and `exe.txt` is not.
+pub fn is_suspicious(path: &str) -> bool {
+    let name = path.rsplit(['/', '\\']).next().unwrap_or(path);
+    match name.rsplit_once('.') {
+        Some((stem, ext)) if !stem.is_empty() || !ext.is_empty() => {
+            let ext = ext.trim().to_ascii_lowercase();
+            RISKY_EXTENSIONS.contains(&ext.as_str())
+        }
+        _ => false,
+    }
+}
+
+/// Initial tick state for the file picker: everything on, except risky
+/// types when the warning is enabled.
+pub fn default_checked(files: &[ListedFile], warn: bool) -> Vec<bool> {
+    files
+        .iter()
+        .map(|f| !(warn && is_suspicious(&f.path)))
+        .collect()
+}
+
+/// Risky paths among `paths`, in order.
+pub fn suspicious_among<'a>(paths: impl IntoIterator<Item = &'a str>) -> Vec<String> {
+    paths
+        .into_iter()
+        .filter(|p| is_suspicious(p))
+        .map(str::to_owned)
+        .collect()
+}
+
+// ------------------------------------------------------------------- notices
+
+/// One desktop notice to show.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct Notice {
+    pub title: String,
+    pub body: String,
+    /// True when the notice warns about risky files or an error.
+    pub warning: bool,
+}
+
+/// Watches job states between ticks and turns completions and failures into
+/// notices. The first sighting of a job never notifies, so reopening the app
+/// does not announce everything that finished earlier.
+#[derive(Debug, Default)]
+pub struct NoticeTracker {
+    seen: HashMap<String, JobState>,
+}
+
+impl NoticeTracker {
+    /// `risky_files` returns the risky file names of a just-finished job
+    /// (only called when the warning is enabled).
+    pub fn observe(
+        &mut self,
+        jobs: &[Job],
+        prefs: &QuietPrefs,
+        risky_files: &dyn Fn(&str) -> Vec<String>,
+    ) -> Vec<Notice> {
+        let mut out = Vec::new();
+        for job in jobs {
+            let prev = self.seen.insert(job.id.clone(), job.state);
+            let Some(prev) = prev else { continue };
+            if prev == job.state {
+                continue;
+            }
+            match job.state {
+                JobState::Done if prev != JobState::Done && prefs.notify_complete => {
+                    let risky = if prefs.warn_suspicious {
+                        risky_files(&job.id)
+                    } else {
+                        Vec::new()
+                    };
+                    if risky.is_empty() {
+                        out.push(Notice {
+                            title: "Download complete".to_owned(),
+                            body: job.name.clone(),
+                            warning: false,
+                        });
+                    } else {
+                        out.push(Notice {
+                            title: "Download complete: check these files".to_owned(),
+                            body: format!(
+                                "{} contains {}. Don't open programs you didn't expect.",
+                                job.name,
+                                risky_summary(&risky)
+                            ),
+                            warning: true,
+                        });
+                    }
+                }
+                JobState::Error if prefs.notify_errors => {
+                    out.push(Notice {
+                        title: "Download failed".to_owned(),
+                        body: match &job.error {
+                            Some(e) if !e.is_empty() => format!("{}: {e}", job.name),
+                            _ => job.name.clone(),
+                        },
+                        warning: true,
+                    });
+                }
+                _ => {}
+            }
+        }
+        let live: std::collections::HashSet<&str> = jobs.iter().map(|j| j.id.as_str()).collect();
+        self.seen.retain(|id, _| live.contains(id.as_str()));
+        out
+    }
+}
+
+fn risky_summary(risky: &[String]) -> String {
+    let name = |p: &String| p.rsplit(['/', '\\']).next().unwrap_or(p).to_owned();
+    match risky {
+        [one] => format!("a program file ({})", name(one)),
+        [first, rest @ ..] => format!(
+            "{} program files (including {})",
+            rest.len() + 1,
+            name(first)
+        ),
+        [] => String::new(),
+    }
+}
+
+// -------------------------------------------------------------- update check
+
+/// A release found by the update check.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct ReleaseInfo {
+    pub tag: String,
+    pub url: String,
+}
+
+/// GitHub's "latest release" endpoint for this project.
+pub const LATEST_RELEASE_API: &str =
+    "https://api.github.com/repos/PixelAxolotl/PixelTorrent/releases/latest";
+
+/// Pull the tag and page URL out of a GitHub release JSON document.
+pub fn parse_release(json: &str) -> Option<ReleaseInfo> {
+    let v: serde_json::Value = serde_json::from_str(json).ok()?;
+    let tag = v.get("tag_name")?.as_str()?.trim().to_owned();
+    if tag.is_empty() {
+        return None;
+    }
+    let url = v
+        .get("html_url")
+        .and_then(|u| u.as_str())
+        .filter(|u| u.starts_with("https://"))
+        .unwrap_or("https://github.com/PixelAxolotl/PixelTorrent/releases")
+        .to_owned();
+    Some(ReleaseInfo { tag, url })
+}
+
+fn version_parts(v: &str) -> Option<Vec<u64>> {
+    let v = v.trim().trim_start_matches(['v', 'V']);
+    let core = v.split(['-', '+']).next()?;
+    let parts: Option<Vec<u64>> = core.split('.').map(|p| p.parse().ok()).collect();
+    parts.filter(|p| !p.is_empty())
+}
+
+/// True when `candidate` (a release tag) is newer than `current`.
+/// Unparseable versions are never "newer".
+pub fn is_newer(current: &str, candidate: &str) -> bool {
+    let (Some(mut a), Some(mut b)) = (version_parts(current), version_parts(candidate)) else {
+        return false;
+    };
+    let n = a.len().max(b.len());
+    a.resize(n, 0);
+    b.resize(n, 0);
+    b > a
+}
+
+/// True when a periodic task last run at `last` is due again.
+pub fn is_due(last: u64, now: u64, interval_secs: u64) -> bool {
+    last == 0 || now.saturating_sub(last) >= interval_secs
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn extension_checks_use_the_last_extension() {
+        assert!(is_suspicious("setup.EXE"));
+        assert!(is_suspicious("dir\\crack.scr"));
+        assert!(is_suspicious("movie.mkv.exe"));
+        assert!(!is_suspicious("exe.txt"));
+        assert!(!is_suspicious("movie.mkv"));
+        assert!(!is_suspicious("noextension"));
+    }
+
+    #[test]
+    fn versions_compare_numerically() {
+        assert!(is_newer("0.1.0", "v0.2.0"));
+        assert!(is_newer("0.9.0", "0.10.0"));
+        assert!(!is_newer("0.2.0", "v0.2"));
+        assert!(!is_newer("1.0.0", "garbage"));
+    }
+}
