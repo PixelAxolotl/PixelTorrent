@@ -17,6 +17,7 @@ use pixeltorrent::rss::{self, NewLink, RealHttp};
 use pixeltorrent::rules::{self, DownloadRule, FacetFilter, SimpleFacets};
 use pixeltorrent::series::{record_episode, JobAction};
 use pixeltorrent::series_poll;
+use pixeltorrent::stats;
 use pixeltorrent::store::{CachedEntry, ContentLayout, Feed, Store, UiPrefs};
 use pixeltorrent::tags::Tags;
 use pixeltorrent::trackers;
@@ -55,6 +56,8 @@ struct Shared {
     selected: Mutex<Option<String>>,
     /// Cached tags.json contents; updated on every tag mutation.
     tags: Mutex<Tags>,
+    /// Lifetime stats tracker; leaf lock, never held with engine or store.
+    stats: Mutex<stats::StatsTracker>,
 }
 
 /// Live torrent-table view: persisted preferences plus the transient name
@@ -650,6 +653,58 @@ fn lock_selected(shared: &Arc<Shared>) -> MutexGuard<'_, Option<String>> {
 
 fn lock_tags(shared: &Arc<Shared>) -> MutexGuard<'_, Tags> {
     shared.tags.lock().unwrap_or_else(|e| e.into_inner())
+}
+
+fn lock_stats(shared: &Arc<Shared>) -> MutexGuard<'_, stats::StatsTracker> {
+    shared.stats.lock().unwrap_or_else(|e| e.into_inner())
+}
+
+type StatsLines = (Vec<stats::StatLine>, Vec<stats::StatLine>);
+
+fn stat_rows(lines: Vec<stats::StatLine>) -> ModelRc<StatRow> {
+    ModelRc::new(Rc::new(VecModel::from(
+        lines
+            .into_iter()
+            .map(|l| StatRow {
+                label: l.label.into(),
+                value: l.value.into(),
+            })
+            .collect::<Vec<_>>(),
+    )))
+}
+
+/// Fold the latest snapshot into the lifetime totals and build the Stats tab
+/// lines. Takes only the stats lock; `save_path` comes from the caller.
+fn update_stats(
+    shared: &Arc<Shared>,
+    jobs: &[Job],
+    elapsed_secs: u64,
+    save_path: &str,
+) -> StatsLines {
+    let disk = stats::disk_space(std::path::Path::new(save_path));
+    let mut tracker = lock_stats(shared);
+    tracker.observe(jobs, elapsed_secs);
+    (
+        stats::headline_lines(tracker.stats(), disk.map(|d| d.0)),
+        stats::detail_lines(&tracker, jobs, disk),
+    )
+}
+
+/// Write the lifetime totals if they changed. Store lock is taken after the
+/// stats lock is released, keeping the stats lock a leaf.
+fn save_stats_if_dirty(shared: &Arc<Shared>) {
+    let snapshot = {
+        let mut tracker = lock_stats(shared);
+        if !tracker.is_dirty() {
+            return;
+        }
+        tracker.mark_saved();
+        tracker.stats().clone()
+    };
+    if let Err(e) = lock_store(shared).save_stats(&snapshot) {
+        eprintln!("pixeltorrent: cannot save lifetime stats: {e}");
+        lock_stats(shared).mark_unsaved();
+    }
 }
 
 // Worker-to-UI details payload for the selected torrent only.
@@ -2775,6 +2830,17 @@ fn main() {
         eprintln!("pixeltorrent: resume: {warning}");
     }
     let (request_tx, request_rx) = mpsc::channel::<WorkerRequest>();
+    let (initial_stats, stats_notice) = match store.load_stats() {
+        Ok(s) => (s, None),
+        Err(e) => (
+            stats::LifetimeStats::default(),
+            Some(format!("lifetime stats unreadable, starting over: {e}")),
+        ),
+    };
+    if let Some(notice) = &stats_notice {
+        eprintln!("pixeltorrent: {notice}");
+    }
+    let initial_stats = stats::StatsTracker::new(initial_stats, rss::now_unix());
     let (initial_tags, tags_notice) = match store.load_tags() {
         Ok(tags) => (tags, None),
         Err(e) => (Tags::default(), Some(format!("tags unreadable: {e}"))),
@@ -2797,6 +2863,7 @@ fn main() {
         }),
         selected: Mutex::new(None),
         tags: Mutex::new(initial_tags),
+        stats: Mutex::new(initial_stats),
     });
 
     let window = Main::new().expect("slint window failed");
@@ -4014,6 +4081,7 @@ fn main() {
             let mut dialog_inflight: Option<u64> = None;
             let mut dialog_next_tick: u64 = 0;
             let mut job_tries: HashMap<String, JobTry> = HashMap::new();
+            let mut last_stats_at = std::time::Instant::now();
             loop {
                 std::thread::sleep(Duration::from_secs(1));
                 tick += 1;
@@ -4122,15 +4190,21 @@ fn main() {
                         },
                     }
                 }
-                let (rows, summary, counts, tags) = {
+                let (rows, summary, counts, tags, stat_lines) = {
                     let mut engine = lock_engine(&shared);
                     engine.tick();
                     let all_jobs = engine.jobs();
                     let view = view_snapshot(&shared);
-                    let reduced = lock_store(&shared)
+                    let (reduced, save_path) = lock_store(&shared)
                         .load_settings()
-                        .map(|s| s.speed_reduced)
-                        .unwrap_or(false);
+                        .map(|s| (s.speed_reduced, s.save_path))
+                        .unwrap_or((false, String::new()));
+                    let now = std::time::Instant::now();
+                    let elapsed = ((now.duration_since(last_stats_at).as_millis() as u64 + 500)
+                        / 1000)
+                        .min(30);
+                    last_stats_at = now;
+                    let stat_lines = update_stats(&shared, &all_jobs, elapsed, &save_path);
                     let summary = summary_text(&all_jobs, reduced);
                     let counts = commands::status_counts(&all_jobs);
                     let filtered = commands::query_jobs(
@@ -4146,8 +4220,11 @@ fn main() {
                         .iter()
                         .map(|j| job_row(j, &tags))
                         .collect::<Vec<_>>();
-                    (rows, summary, counts, tags)
+                    (rows, summary, counts, tags, stat_lines)
                 };
+                if tick.is_multiple_of(30) {
+                    save_stats_if_dirty(&shared);
+                }
                 // Details for the selected id only: peer snapshots stay bounded.
                 let detail = {
                     let engine = lock_engine(&shared);
@@ -4604,6 +4681,8 @@ fn main() {
                     if let Some(w) = weak.upgrade() {
                         w.set_jobs(ModelRc::new(Rc::new(VecModel::from(rows))));
                         w.set_summary_text(summary.into());
+                        w.set_stats_headline(stat_rows(stat_lines.0));
+                        w.set_stats_rows(stat_rows(stat_lines.1));
                         w.set_count_all(counts.all as i32);
                         w.set_count_downloading(counts.downloading as i32);
                         w.set_count_seeding(counts.seeding as i32);
@@ -4671,6 +4750,7 @@ fn main() {
     {
         let shared = shared.clone();
         window.window().on_close_requested(move || {
+            save_stats_if_dirty(&shared);
             match shared.engine.lock() {
                 Ok(mut engine) => {
                     if let Err(e) = engine.save_all() {
