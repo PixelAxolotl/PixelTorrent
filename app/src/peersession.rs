@@ -36,6 +36,9 @@ pub struct SessionConfig {
     pub blocklist_path: Option<PathBuf>,
     pub proxy: ProxyPlan,
     pub geoip: Option<Arc<GeoIp>>,
+    /// Folder for saved have-piece lists. With it, restarting only spot-checks
+    /// pieces instead of re-hashing every torrent's data.
+    pub fastresume_dir: Option<PathBuf>,
 }
 
 impl Default for SessionConfig {
@@ -55,6 +58,7 @@ impl Default for SessionConfig {
             blocklist_path: None,
             proxy: ProxyPlan::default(),
             geoip: None,
+            fastresume_dir: None,
         }
     }
 }
@@ -83,6 +87,7 @@ impl SessionConfig {
             proxy: crate::net::proxy_plan(&settings.proxy_url, settings.proxy_all)
                 .unwrap_or_default(),
             geoip: None,
+            fastresume_dir: None,
         }
     }
 }
@@ -311,7 +316,14 @@ impl PeerSession {
             .build()
             .map_err(|e| e.to_string())?;
         let strict = config.proxy.strict;
-        let opts = build_options(&config);
+        let mut opts = build_options(&config);
+        if let Some(dir) = config.fastresume_dir.clone() {
+            // A store that cannot be created only costs the speedup.
+            match rt.block_on(librqbit::DirBitVFactory::new(dir, 8)) {
+                Ok(f) => opts.bitv_factory = Some(Arc::new(f)),
+                Err(e) => eprintln!("pixeltorrent: fast resume unavailable: {e:#}"),
+            }
+        }
         let session = rt
             .block_on(librqbit::Session::new_with_opts(
                 default_output_folder.clone(),

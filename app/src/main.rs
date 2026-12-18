@@ -2744,6 +2744,7 @@ fn main() {
     session_config.blocklist_path = blocklist_path;
     session_config.proxy = proxy_plan;
     session_config.geoip = geoip;
+    session_config.fastresume_dir = Some(data_dir().join("fastresume"));
     let backend =
         match PeerSession::new_with_config(settings.save_path.clone().into(), session_config) {
             Ok(b) => b,
