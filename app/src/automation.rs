@@ -562,3 +562,72 @@ pub fn move_files(old_base: &Path, new_base: &Path, files: &[String]) -> std::io
     }
     Ok(moved)
 }
+
+const DAY_NAMES: [&str; 7] = ["Mon", "Tue", "Wed", "Thu", "Fri", "Sat", "Sun"];
+
+/// Bitmask from seven day flags, Monday first.
+pub fn days_mask(flags: &[bool]) -> u8 {
+    flags
+        .iter()
+        .take(7)
+        .enumerate()
+        .filter(|(_, on)| **on)
+        .fold(0u8, |m, (i, _)| m | (1 << i))
+}
+
+/// Short label for a day mask: "Every day", "Mon-Fri", "Sat, Sun", ...
+pub fn days_label(mask: u8) -> String {
+    let mask = mask & ALL_DAYS;
+    if mask == ALL_DAYS {
+        return "Every day".to_owned();
+    }
+    if mask == 0 {
+        return "No days".to_owned();
+    }
+    let on: Vec<usize> = (0..7).filter(|i| mask & (1 << i) != 0).collect();
+    let contiguous = on.windows(2).all(|w| w[1] == w[0] + 1);
+    if on.len() >= 3 && contiguous {
+        return format!("{}-{}", DAY_NAMES[on[0]], DAY_NAMES[on[on.len() - 1]]);
+    }
+    on.iter()
+        .map(|i| DAY_NAMES[*i])
+        .collect::<Vec<_>>()
+        .join(", ")
+}
+
+/// Minutes since midnight from "H:MM" or "HH:MM"; `None` when malformed.
+pub fn parse_hhmm(text: &str) -> Option<u16> {
+    let (h, m) = text.trim().split_once(':')?;
+    if m.len() != 2 || h.is_empty() || h.len() > 2 {
+        return None;
+    }
+    let (h, m): (u16, u16) = (h.parse().ok()?, m.parse().ok()?);
+    (h < 24 && m < 60).then_some(h * 60 + m)
+}
+
+pub fn fmt_hhmm(minutes: u16) -> String {
+    format!("{:02}:{:02}", minutes / 60, minutes % 60)
+}
+
+fn fmt_cap(kbps: u32) -> String {
+    if kbps == 0 {
+        "unlimited".to_owned()
+    } else {
+        format!("{kbps} KiB/s")
+    }
+}
+
+/// One line describing a rule's window, for the schedule list.
+pub fn describe_window(rule: &ScheduleRule) -> String {
+    format!(
+        "{} {}-{}",
+        days_label(rule.days),
+        fmt_hhmm(rule.start_min),
+        fmt_hhmm(rule.end_min)
+    )
+}
+
+/// "Down 500 KiB/s · Up unlimited".
+pub fn describe_caps(down_kbps: u32, up_kbps: u32) -> String {
+    format!("Down {} · Up {}", fmt_cap(down_kbps), fmt_cap(up_kbps))
+}

@@ -366,6 +366,11 @@ impl PeerSession {
         self.session.announce_port()
     }
 
+    /// In-order piece fetching (true) or random-start (false), session-wide.
+    pub fn set_sequential(&self, sequential: bool) {
+        self.session.set_sequential(sequential);
+    }
+
     /// Current NAT-PMP state (gateway, external address, mapped port, error).
     pub fn natpmp_status(&self) -> crate::net::NatPmpStatus {
         guard(&self.natpmp)

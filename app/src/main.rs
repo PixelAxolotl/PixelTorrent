@@ -4,6 +4,10 @@
 
 slint::include_modules!();
 
+mod automation_ui;
+
+use pixeltorrent::automation::{self, Automation};
+use pixeltorrent::autorun;
 use pixeltorrent::blocklist;
 use pixeltorrent::commands::QbPreviewRow;
 use pixeltorrent::commands::{self, CmdError, SortField, StatusCounts, StatusFilter};
@@ -58,6 +62,8 @@ struct Shared {
     tags: Mutex<Tags>,
     /// Lifetime stats tracker; leaf lock, never held with engine or store.
     stats: Mutex<stats::StatsTracker>,
+    /// Cached automation.json; leaf lock, updated on every save.
+    automation: Mutex<Automation>,
 }
 
 /// Live torrent-table view: persisted preferences plus the transient name
@@ -2491,6 +2497,7 @@ fn refresh(window: &Main, shared: &Arc<Shared>, engine: &Engine<PeerSession>, st
         }
         Err(e) => problems.push(format!("settings unreadable: {e}")),
     }
+    automation_ui::refresh(window, shared, store, &jobs);
     if !problems.is_empty() {
         window.set_status(problems.join(" | ").into());
     }
@@ -2841,6 +2848,13 @@ fn main() {
         eprintln!("pixeltorrent: {notice}");
     }
     let initial_stats = stats::StatsTracker::new(initial_stats, rss::now_unix());
+    let (initial_automation, automation_notice) = match store.load_automation() {
+        Ok(a) => (a, None),
+        Err(e) => (
+            Automation::default(),
+            Some(format!("automation settings unreadable: {e}")),
+        ),
+    };
     let (initial_tags, tags_notice) = match store.load_tags() {
         Ok(tags) => (tags, None),
         Err(e) => (Tags::default(), Some(format!("tags unreadable: {e}"))),
@@ -2864,8 +2878,10 @@ fn main() {
         selected: Mutex::new(None),
         tags: Mutex::new(initial_tags),
         stats: Mutex::new(initial_stats),
+        automation: Mutex::new(initial_automation),
     });
 
+    shared.backend.set_sequential(automation_ui::current(&shared).sequential);
     let window = Main::new().expect("slint window failed");
     window.set_dark_theme(settings.ui.dark_theme);
     *lock_main(&shared) = Some(window.as_weak());
@@ -2880,6 +2896,9 @@ fn main() {
         startup_problems.push(notice);
     }
     if let Some(notice) = tags_notice {
+        startup_problems.push(notice);
+    }
+    if let Some(notice) = automation_notice {
         startup_problems.push(notice);
     }
     for warning in &resume_warnings {
@@ -4082,6 +4101,9 @@ fn main() {
             let mut dialog_next_tick: u64 = 0;
             let mut job_tries: HashMap<String, JobTry> = HashMap::new();
             let mut last_stats_at = std::time::Instant::now();
+            // Caps last pushed by the speed schedule (None while it is idle).
+            let mut sched_applied: Option<(u32, u32)> = None;
+            let mut sched_on = false;
             loop {
                 std::thread::sleep(Duration::from_secs(1));
                 tick += 1;
@@ -4222,6 +4244,53 @@ fn main() {
                         .collect::<Vec<_>>();
                     (rows, summary, counts, tags, stat_lines)
                 };
+                // Automation: speed schedule, speed groups, post-completion
+                // actions and the watch folder. No lock is held here; each
+                // helper takes the locks it needs, briefly.
+                {
+                    let auto = automation_ui::current(&shared);
+                    if auto.schedule_enabled || sched_on {
+                        let settings = lock_store(&shared).load_settings();
+                        if let Ok(settings) = settings {
+                            if auto.schedule_enabled {
+                                let (weekday, minute) = automation::local_time_now();
+                                let want =
+                                    automation::effective_caps_at(&settings, &auto, weekday, minute);
+                                // Re-assert now and then: a manual speed change
+                                // in between would otherwise stick.
+                                if sched_applied != Some(want) || tick.is_multiple_of(10) {
+                                    shared.backend.apply_caps(want.0, want.1);
+                                    sched_applied = Some(want);
+                                }
+                                sched_on = true;
+                            } else {
+                                // Turning the schedule off re-applied the base caps.
+                                sched_on = false;
+                                sched_applied = None;
+                            }
+                        }
+                    }
+                    {
+                        let mut engine = lock_engine(&shared);
+                        let running = engine.running_ids();
+                        engine.apply_torrent_limits(&auto.group_limits(&running));
+                    }
+                    problems.extend(autorun::handle_completions(&shared.engine, &auto));
+                    if auto.watch_enabled && tick.is_multiple_of(5) {
+                        let dir = PathBuf::from(auto.watch_dir.trim());
+                        for outcome in autorun::scan_watch_folder(&shared.engine, &shared.store, &dir)
+                        {
+                            match (&outcome.added, &outcome.error) {
+                                (Some(_), None) => {
+                                    problems.push(format!("watch folder: added {}", outcome.file))
+                                }
+                                (_, Some(e)) => problems
+                                    .push(format!("watch folder: {}: {e}", outcome.file)),
+                                _ => {}
+                            }
+                        }
+                    }
+                }
                 if tick.is_multiple_of(30) {
                     save_stats_if_dirty(&shared);
                 }
@@ -4770,5 +4839,6 @@ fn main() {
     }
 
     accept_dropped_torrents(&window, &shared);
+    automation_ui::wire(&window, &shared);
     window.run().expect("slint event loop failed");
 }

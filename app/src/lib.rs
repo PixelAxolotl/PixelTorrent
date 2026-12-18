@@ -2,6 +2,7 @@ pub mod automation;
 pub mod autorun;
 pub mod blocklist;
 pub mod commands;
+pub mod create;
 pub mod engine;
 pub mod following;
 pub mod geoip;

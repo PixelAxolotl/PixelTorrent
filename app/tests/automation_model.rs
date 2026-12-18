@@ -233,3 +233,22 @@ fn script_runs_with_env() {
     let text = std::fs::read_to_string(&out).unwrap();
     assert!(text.contains("n1") && text.contains('7'), "{text}");
 }
+
+#[test]
+fn day_and_time_text() {
+    assert_eq!(days_mask(&[true, true, true, true, true, false, false]), 0b0011111);
+    assert_eq!(days_label(0b0011111), "Mon-Fri");
+    assert_eq!(days_label(ALL_DAYS), "Every day");
+    assert_eq!(days_label(0b1100000), "Sat, Sun");
+    assert_eq!(days_label(0b0000101), "Mon, Wed");
+    assert_eq!(days_label(0), "No days");
+    assert_eq!(parse_hhmm("22:00"), Some(1320));
+    assert_eq!(parse_hhmm(" 6:05 "), Some(365));
+    for bad in ["24:00", "12:60", "1200", "12:5", ":30", "ab:cd", ""] {
+        assert_eq!(parse_hhmm(bad), None, "{bad}");
+    }
+    assert_eq!(fmt_hhmm(365), "06:05");
+    let rule = ScheduleRule { days: 0b0011111, start_min: 1320, end_min: 360, down_kbps: 0, up_kbps: 50 };
+    assert_eq!(describe_window(&rule), "Mon-Fri 22:00-06:00");
+    assert_eq!(describe_caps(0, 50), "Down unlimited · Up 50 KiB/s");
+}
