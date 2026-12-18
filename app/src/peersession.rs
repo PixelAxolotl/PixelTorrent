@@ -221,6 +221,8 @@ pub struct PeerSession {
     session: Arc<librqbit::Session>,
     sources: Arc<Mutex<HashMap<String, Source>>>,
     limits: Arc<Mutex<HashMap<String, u32>>>,
+    /// Per-torrent speed caps in KiB/s (down, up), applied at add time.
+    speed_limits: Arc<Mutex<HashMap<String, (u32, u32)>>>,
     pending_dirs: Arc<Mutex<HashMap<String, String>>>,
     pending_specs: Arc<Mutex<HashMap<String, AddSpec>>>,
     /// One-shot overwrite flags set via `set_import_overwrite`, consumed by
@@ -420,6 +422,7 @@ impl PeerSession {
             session,
             sources: Arc::new(Mutex::new(HashMap::new())),
             limits: Arc::new(Mutex::new(HashMap::new())),
+            speed_limits: Arc::new(Mutex::new(HashMap::new())),
             pending_dirs: Arc::new(Mutex::new(HashMap::new())),
             pending_specs: Arc::new(Mutex::new(HashMap::new())),
             pending_overwrite: Arc::new(Mutex::new(HashSet::new())),
@@ -466,6 +469,10 @@ impl PeerSession {
             .copied()
             .map(|l| l as usize);
         let trackers = guard(&self.trackers).clone();
+        let (down_kbps, up_kbps) = guard(&self.speed_limits)
+            .get(infohash)
+            .copied()
+            .unwrap_or((0, 0));
         let spec = guard(&self.pending_specs).remove(infohash);
         let (output_folder, only_files, file_priorities) = match spec {
             Some(spec) => {
@@ -516,6 +523,10 @@ impl PeerSession {
             file_priorities,
             force_tracker_interval: *guard(&self.tracker_interval),
             disable_trackers: *guard(&self.disable_trackers),
+            ratelimits: librqbit::limits::LimitsConfig {
+                download_bps: std::num::NonZeroU32::new(down_kbps.saturating_mul(1000)),
+                upload_bps: std::num::NonZeroU32::new(up_kbps.saturating_mul(1000)),
+            },
             trackers: if trackers.is_empty() {
                 None
             } else {
@@ -584,6 +595,15 @@ impl Backend for PeerSession {
         self.session
             .ratelimits
             .set_upload_bps(NonZeroU32::new(up_kbps.saturating_mul(1000)));
+    }
+
+    fn set_torrent_limits(&mut self, infohash: &str, down_kbps: u32, up_kbps: u32) {
+        let mut map = guard(&self.speed_limits);
+        if down_kbps == 0 && up_kbps == 0 {
+            map.remove(infohash);
+        } else {
+            map.insert(infohash.to_owned(), (down_kbps, up_kbps));
+        }
     }
 
     fn add_torrent(&mut self, infohash: &str) -> Result<Self::Handle, EngineError> {
