@@ -240,6 +240,9 @@ pub struct PeerSession {
     natpmp: Arc<Mutex<Option<NatPmpHandle>>>,
 }
 
+/// Torrents hash-checked at the same time at startup (librqbit default: 3).
+const CONCURRENT_CHECKS: usize = 20;
+
 /// Single builder for the librqbit session options: listener, DHT, LSD,
 /// IPv4 and the blocklist only take effect when the session is created
 /// (restart); speed caps are applied live right after creation, peer caps
@@ -252,6 +255,11 @@ fn build_options(config: &SessionConfig) -> librqbit::SessionOptions {
         dht: config.dht_enabled.then(librqbit::DhtSessionConfig::default),
         disable_trackers: config.disable_trackers,
         peer_limit: Some(config.per_torrent_cap.max(1) as usize),
+        // How many torrents may be checked at once. The session's blocking
+        // spawner allows 8 concurrent hashers by default, which would cap the
+        // checks below this, so it is raised to match.
+        concurrent_init_limit: Some(CONCURRENT_CHECKS),
+        runtime_worker_threads: Some(CONCURRENT_CHECKS),
         disable_local_service_discovery: !config.lsd_enabled,
         ipv4_only: config.ipv4_only,
         listen: config.enable_incoming.then(|| librqbit::ListenerOptions {
@@ -319,7 +327,7 @@ impl PeerSession {
         let mut opts = build_options(&config);
         if let Some(dir) = config.fastresume_dir.clone() {
             // A store that cannot be created only costs the speedup.
-            match rt.block_on(librqbit::DirBitVFactory::new(dir, 8)) {
+            match rt.block_on(librqbit::DirBitVFactory::new(dir, CONCURRENT_CHECKS)) {
                 Ok(f) => opts.bitv_factory = Some(Arc::new(f)),
                 Err(e) => eprintln!("pixeltorrent: fast resume unavailable: {e:#}"),
             }
