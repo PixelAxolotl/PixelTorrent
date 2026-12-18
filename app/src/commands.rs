@@ -1959,3 +1959,118 @@ pub fn dropped_torrent(path: &std::path::Path) -> Option<String> {
         .is_some_and(|ext| ext.eq_ignore_ascii_case("torrent"));
     (torrent && path.is_file()).then(|| path.to_string_lossy().into_owned())
 }
+
+/// Raw text from the Background settings section.
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
+pub struct QuietInput {
+    pub notify_complete: bool,
+    pub notify_errors: bool,
+    pub minimize_to_tray: bool,
+    pub start_with_windows: bool,
+    pub disk_guard: bool,
+    pub disk_min_mb: String,
+    pub warn_suspicious: bool,
+    pub update_check: bool,
+    pub blocklist_auto_update: bool,
+    pub blocklist_update_days: String,
+}
+
+/// Validate and save the Background section. Only the fields of
+/// `QuietPrefs` the form owns change; timestamps are kept.
+pub fn apply_quiet(store: &Store, input: &QuietInput) -> Result<Settings, CmdError> {
+    let disk_min_mb: u64 = input
+        .disk_min_mb
+        .trim()
+        .parse()
+        .map_err(|_| bad_settings("disk space", "must be a number of megabytes"))?;
+    if disk_min_mb > 100_000_000 {
+        return Err(bad_settings("disk space", "is far too large"));
+    }
+    let days: u32 = input
+        .blocklist_update_days
+        .trim()
+        .parse()
+        .map_err(|_| bad_settings("blocklist days", "must be a whole number"))?;
+    if !(1..=365).contains(&days) {
+        return Err(bad_settings("blocklist days", "must be 1-365"));
+    }
+    let mut settings = store.load_settings().map_err(CmdError::from)?;
+    let q = &mut settings.quiet;
+    q.notify_complete = input.notify_complete;
+    q.notify_errors = input.notify_errors;
+    q.minimize_to_tray = input.minimize_to_tray;
+    q.start_with_windows = input.start_with_windows;
+    q.disk_guard = input.disk_guard;
+    q.disk_min_mb = disk_min_mb;
+    q.warn_suspicious = input.warn_suspicious;
+    q.update_check = input.update_check;
+    q.blocklist_auto_update = input.blocklist_auto_update;
+    q.blocklist_update_days = days;
+    store.save_settings(&settings).map_err(CmdError::from)?;
+    Ok(settings)
+}
+
+/// One-click recommended blocklist: enable it, point at the preset URL and
+/// turn on automatic refresh. Applies after a restart like other session
+/// settings.
+pub fn use_recommended_blocklist(store: &Store) -> Result<Settings, CmdError> {
+    let mut settings = store.load_settings().map_err(CmdError::from)?;
+    crate::blocklist::apply_recommended(&mut settings);
+    save_settings(store, &settings)?;
+    Ok(settings)
+}
+
+/// Start a job now, ignoring the queue limit.
+pub fn force_start_job<B: crate::engine::Backend>(
+    engine: &mut Engine<B>,
+    id: &str,
+) -> Result<(), CmdError> {
+    engine.force_start(id).map_err(CmdError::from)
+}
+
+/// Parse the limits popup (blank means "use the global setting") and apply
+/// it to one torrent.
+pub fn set_job_limits<B: crate::engine::Backend>(
+    engine: &mut Engine<B>,
+    id: &str,
+    down: &str,
+    up: &str,
+    ratio: &str,
+) -> Result<crate::engine::TorrentLimits, CmdError> {
+    let speed = |field: &str, v: &str| -> Result<u32, CmdError> {
+        let v = v.trim();
+        if v.is_empty() {
+            return Ok(0);
+        }
+        let n: u32 = v
+            .parse()
+            .map_err(|_| bad_settings(field, "must be a whole number of KB/s"))?;
+        if n > 10_000_000 {
+            return Err(bad_settings(field, "is too large"));
+        }
+        Ok(n)
+    };
+    let ratio = {
+        let v = ratio.trim();
+        if v.is_empty() {
+            0.0
+        } else {
+            let r: f32 = v
+                .parse()
+                .map_err(|_| bad_settings("ratio", "must be a number"))?;
+            if !r.is_finite() || !(0.0..=1000.0).contains(&r) {
+                return Err(bad_settings("ratio", "must be between 0 and 1000"));
+            }
+            r
+        }
+    };
+    let limits = crate::engine::TorrentLimits {
+        down_kbps: speed("download limit", down)?,
+        up_kbps: speed("upload limit", up)?,
+        ratio,
+    };
+    engine
+        .set_torrent_limits(id, limits)
+        .map_err(CmdError::from)?;
+    Ok(limits)
+}

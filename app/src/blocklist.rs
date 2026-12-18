@@ -387,6 +387,67 @@ pub fn prepare(
     Ok(Some(out_path.to_path_buf()))
 }
 
+/// The one-click preset: Bluetack "level 1" (known bad actors and anti-p2p
+/// ranges), served as a gzipped PeerGuardian list.
+pub const RECOMMENDED_URL: &str =
+    "https://list.iblocklist.com/?list=ydxerpxkpcfqjaybcssw&fileformat=p2p&archiveformat=gz";
+
+/// Turn the recommended blocklist on with automatic refresh. Leaves other
+/// settings alone; a local blocklist file path is cleared because the URL
+/// takes precedence over it anyway.
+pub fn apply_recommended(settings: &mut crate::store::Settings) {
+    settings.blocklist_enabled = true;
+    settings.blocklist_url = RECOMMENDED_URL.to_owned();
+    settings.blocklist_path.clear();
+    settings.quiet.blocklist_auto_update = true;
+    if settings.quiet.blocklist_update_days == 0 {
+        settings.quiet.blocklist_update_days = 7;
+    }
+}
+
+/// How `prepare_with_cache` got its list.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum CacheUse {
+    /// Downloaded and rewritten just now.
+    Fresh,
+    /// The saved copy was young enough, so nothing was downloaded.
+    Cached,
+    /// The download failed; the older saved copy is used instead. Carries
+    /// the failure text for the user.
+    Stale(String),
+}
+
+/// Like `prepare` for a URL source, but reuses the saved normalized copy:
+/// younger than `max_age` it is used as is (fast startup, one download per
+/// interval); when a refresh fails an older copy still beats no protection
+/// and beats blocking every peer because the network is down.
+pub fn prepare_with_cache(
+    url: &str,
+    out_path: &Path,
+    fetch: &dyn Fn(&str) -> Result<Vec<u8>, String>,
+    max_age: std::time::Duration,
+    now: std::time::SystemTime,
+) -> Result<(PathBuf, CacheUse), String> {
+    let saved = std::fs::metadata(out_path)
+        .ok()
+        .filter(|m| m.is_file() && m.len() > 0);
+    if let Some(meta) = &saved {
+        let age = meta
+            .modified()
+            .ok()
+            .and_then(|m| now.duration_since(m).ok());
+        if age.is_some_and(|a| a < max_age) {
+            return Ok((out_path.to_path_buf(), CacheUse::Cached));
+        }
+    }
+    match prepare(true, "", url, out_path, fetch) {
+        Ok(Some(path)) => Ok((path, CacheUse::Fresh)),
+        Ok(None) => Err("no blocklist source configured".to_owned()),
+        Err(e) if saved.is_some() => Ok((out_path.to_path_buf(), CacheUse::Stale(e))),
+        Err(e) => Err(e),
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;

@@ -282,6 +282,9 @@ pub struct Settings {
     /// Path to a MaxMind DB (.mmdb) country database.
     #[serde(default)]
     pub geoip_db_path: String,
+    /// Notifications, tray, disk guard, suspicious-file warning, update check.
+    #[serde(default)]
+    pub quiet: crate::quiet::QuietPrefs,
 }
 
 fn default_tracker_list_url() -> String {
@@ -329,6 +332,7 @@ impl Default for Settings {
             blocklist_path: String::new(),
             geoip_enabled: false,
             geoip_db_path: String::new(),
+            quiet: crate::quiet::QuietPrefs::default(),
         }
     }
 }
@@ -560,6 +564,13 @@ impl Store {
             }
         }
         map.insert(feed.id.clone(), feed.clone());
+        let bytes = serde_json::to_vec_pretty(&map)?;
+        Self::write_atomic(&self.feeds_path(), &bytes)
+    }
+
+    /// Replace the whole feed list atomically (backs up the old file).
+    pub fn save_feeds(&self, feeds: &[Feed]) -> Result<(), StoreError> {
+        let map: BTreeMap<&str, &Feed> = feeds.iter().map(|f| (f.id.as_str(), f)).collect();
         let bytes = serde_json::to_vec_pretty(&map)?;
         Self::write_atomic(&self.feeds_path(), &bytes)
     }

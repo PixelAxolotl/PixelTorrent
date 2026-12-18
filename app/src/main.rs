@@ -4,14 +4,17 @@
 
 slint::include_modules!();
 
+use pixeltorrent::backup;
 use pixeltorrent::blocklist;
 use pixeltorrent::commands::QbPreviewRow;
 use pixeltorrent::commands::{self, CmdError, SortField, StatusCounts, StatusFilter};
 use pixeltorrent::engine::{AddOptions, Backend, Engine, EngineCaps, Job, JobState};
 use pixeltorrent::following;
 use pixeltorrent::geoip;
+use pixeltorrent::instance;
 use pixeltorrent::net;
 use pixeltorrent::peersession::{ListedFile, PeerSession, SessionConfig, Source};
+use pixeltorrent::quiet;
 use pixeltorrent::release;
 use pixeltorrent::rss::{self, NewLink, RealHttp};
 use pixeltorrent::rules::{self, DownloadRule, FacetFilter, SimpleFacets};
@@ -21,6 +24,8 @@ use pixeltorrent::stats;
 use pixeltorrent::store::{CachedEntry, ContentLayout, Feed, Store, UiPrefs};
 use pixeltorrent::tags::Tags;
 use pixeltorrent::trackers;
+use pixeltorrent::tray;
+use pixeltorrent::winreg;
 use slint::winit_030::{winit::event::WindowEvent, EventResult, WinitWindowAccessor};
 use slint::{ComponentHandle, Model, ModelRc, SharedString, VecModel};
 use std::cell::RefCell;
@@ -28,6 +33,7 @@ use std::collections::{HashMap, HashSet};
 use std::os::windows::process::CommandExt;
 use std::path::{Path, PathBuf};
 use std::rc::Rc;
+use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::mpsc::{self, Sender};
 use std::sync::{Arc, Mutex, MutexGuard};
 use std::time::Duration;
@@ -58,6 +64,10 @@ struct Shared {
     tags: Mutex<Tags>,
     /// Lifetime stats tracker; leaf lock, never held with engine or store.
     stats: Mutex<stats::StatsTracker>,
+    /// Tray icon (notices and "keep running in the tray"); leaf lock.
+    tray: Mutex<Option<tray::Tray>>,
+    /// Mirror of the "keep running in the tray" setting for window events.
+    to_tray: AtomicBool,
 }
 
 /// Live torrent-table view: persisted preferences plus the transient name
@@ -1162,6 +1172,12 @@ fn confirm_torrent_bytes(
 ) {
     match commands::stage_torrent_bytes(engine, &bytes) {
         Ok(commands::StagedAdd::PickFiles { id, files }) => {
+            // Engine lock is held by the caller, so store may be taken here.
+            let warn = lock_store(shared)
+                .load_settings()
+                .map(|s| s.quiet.warn_suspicious)
+                .unwrap_or(true);
+            let checked = quiet::default_checked(&files, warn);
             *lock_files(shared) = Some(FileDialogState {
                 kind: FileDialogKind::NewFile {
                     bytes,
@@ -1169,7 +1185,7 @@ fn confirm_torrent_bytes(
                     dir: dest.dir,
                     paused: dest.paused,
                 },
-                checked: vec![true; files.len()],
+                checked,
                 priority: vec![1; files.len()],
                 files,
                 fetching: false,
@@ -2475,6 +2491,17 @@ fn refresh(window: &Main, shared: &Arc<Shared>, engine: &Engine<PeerSession>, st
             window.set_blocklist_path(settings.blocklist_path.clone().into());
             window.set_geoip_enabled(settings.geoip_enabled);
             window.set_geoip_db_path(settings.geoip_db_path.clone().into());
+            let q = &settings.quiet;
+            window.set_q_notify_complete(q.notify_complete);
+            window.set_q_notify_errors(q.notify_errors);
+            window.set_q_to_tray(q.minimize_to_tray);
+            window.set_q_autostart(q.start_with_windows);
+            window.set_q_disk_guard(q.disk_guard);
+            window.set_q_disk_min_mb(q.disk_min_mb.to_string().into());
+            window.set_q_warn_suspicious(q.warn_suspicious);
+            window.set_q_update_check(q.update_check);
+            window.set_q_blocklist_auto(q.blocklist_auto_update);
+            window.set_q_blocklist_days(q.blocklist_update_days.to_string().into());
             let mode = if settings.speed_reduced {
                 "Reduced"
             } else {
@@ -2694,6 +2721,24 @@ fn accept_dropped_torrents(window: &Main, shared: &Arc<Shared>) {
     let weak = window.as_weak();
     let shared = shared.clone();
     window.window().on_winit_window_event(move |_, event| {
+        // A zero-sized resize is how Windows reports minimizing.
+        if let WindowEvent::Resized(size) = event {
+            if (size.width == 0 || size.height == 0)
+                && shared.to_tray.load(Ordering::Relaxed)
+                && shared
+                    .tray
+                    .lock()
+                    .unwrap_or_else(|e| e.into_inner())
+                    .is_some()
+            {
+                let weak = weak.clone();
+                let _ = slint::invoke_from_event_loop(move || {
+                    if let Some(w) = weak.upgrade() {
+                        let _ = w.hide();
+                    }
+                });
+            }
+        }
         if let WindowEvent::DroppedFile(path) = event {
             let path = path.clone();
             let weak = weak.clone();
@@ -2717,11 +2762,531 @@ fn accept_dropped_torrents(window: &Main, shared: &Arc<Shared>) {
     });
 }
 
+/// Save engine and stats state; shared by every way of leaving the app.
+fn shutdown_save(shared: &Arc<Shared>) {
+    save_stats_if_dirty(shared);
+    match shared.engine.lock() {
+        Ok(mut engine) => {
+            if let Err(e) = engine.save_all() {
+                eprintln!("pixeltorrent: save on close failed: {e}");
+            }
+        }
+        Err(poisoned) => {
+            eprintln!("pixeltorrent: engine lock poisoned on close; saving anyway");
+            if let Err(e) = poisoned.into_inner().save_all() {
+                eprintln!("pixeltorrent: save on close failed: {e}");
+            }
+        }
+    }
+}
+
+/// Leave for real: save, remove the tray icon, stop the event loop.
+fn quit_app(shared: &Arc<Shared>) {
+    shutdown_save(shared);
+    // Dropping the tray removes its icon before the process ends.
+    let tray = shared.tray.lock().unwrap_or_else(|e| e.into_inner()).take();
+    drop(tray);
+    let _ = slint::quit_event_loop();
+}
+
+/// Bring the main window back from the tray or the taskbar.
+fn show_main_window(shared: &Arc<Shared>) {
+    let main = lock_main(shared).clone().and_then(|w| w.upgrade());
+    if let Some(w) = main {
+        w.window().set_minimized(false);
+        let _ = w.show();
+    }
+}
+
+/// Show a balloon/toast notice if the tray exists.
+fn tray_notify(shared: &Arc<Shared>, title: &str, body: &str, warning: bool) {
+    if let Some(t) = shared
+        .tray
+        .lock()
+        .unwrap_or_else(|e| e.into_inner())
+        .as_ref()
+    {
+        t.notify(title, body, warning);
+    }
+}
+
+/// Put text in the status bar from any thread.
+fn post_status(shared: &Arc<Shared>, text: String) {
+    let main = lock_main(shared).clone();
+    let _ = slint::invoke_from_event_loop(move || {
+        if let Some(w) = main.and_then(|w| w.upgrade()) {
+            w.set_status(text.into());
+        }
+    });
+}
+
+/// Put text under the Background section from any thread.
+fn post_quiet_message(shared: &Arc<Shared>, text: String) {
+    let main = lock_main(shared).clone();
+    let _ = slint::invoke_from_event_loop(move || {
+        if let Some(w) = main.and_then(|w| w.upgrade()) {
+            w.set_q_message(text.into());
+        }
+    });
+}
+
+/// Start the add flow for a magnet link, the same way the link box does.
+fn begin_magnet_add(w: &Main, shared: &Arc<Shared>, link: String) {
+    let id = {
+        let engine = lock_engine(shared);
+        match commands::check_magnet_new(&engine, &link) {
+            Ok(id) => id,
+            Err(e) => {
+                w.set_status(e.message.into());
+                return;
+            }
+        }
+    };
+    *lock_add(shared) = Some(PendingSource::Magnet(link.clone()));
+    open_add_window(shared);
+    let engine = lock_engine(shared);
+    let store = lock_store(shared);
+    if stage_magnet(shared, w, &store, &id, &link) {
+        refresh(w, shared, &engine, &store);
+    }
+}
+
+/// Open links or files handed to the app on the command line or forwarded
+/// from a second launch. Runs on the UI thread. With nothing to open the
+/// window is just brought forward.
+fn handle_launch_items(shared: &Arc<Shared>, items: Vec<instance::LaunchItem>) {
+    show_main_window(shared);
+    let main = lock_main(shared).clone().and_then(|w| w.upgrade());
+    let Some(w) = main else { return };
+    let mut items = items.into_iter();
+    let Some(first) = items.next() else { return };
+    let extra = items.count();
+    if lock_add(shared).is_some() {
+        w.set_status("Finish the open Add window, then open the link again".into());
+        return;
+    }
+    match first {
+        instance::LaunchItem::Magnet(link) => begin_magnet_add(&w, shared, link),
+        instance::LaunchItem::TorrentFile(path) => match commands::dropped_torrent(&path) {
+            Some(file) => {
+                *lock_add(shared) = Some(PendingSource::File(file));
+                open_add_window(shared);
+            }
+            None => w.set_status("That .torrent file could not be found".into()),
+        },
+    }
+    if extra > 0 {
+        w.set_status(
+            format!("{extra} more link(s) were not opened: add them one at a time").into(),
+        );
+    }
+}
+
+/// Per-worker state for the quiet-background checks.
+#[derive(Default)]
+struct QuietState {
+    notices: quiet::NoticeTracker,
+    disk_blocked: bool,
+}
+
+static BACKGROUND_BUSY: AtomicBool = AtomicBool::new(false);
+static UPDATE_ANNOUNCED: AtomicBool = AtomicBool::new(false);
+
+/// One second of quiet-background work: low-disk hold, completion and
+/// failure notices, and (every minute) the slow network chores.
+fn quiet_tick(shared: &Arc<Shared>, state: &mut QuietState, tick: u64) {
+    let (prefs, save_dir) = {
+        let store = lock_store(shared);
+        match store.load_settings() {
+            Ok(s) => {
+                let dir = commands::resolve_save_dir(&s, None);
+                let dir = if dir.trim().is_empty() {
+                    s.save_path.clone()
+                } else {
+                    dir
+                };
+                (s.quiet, dir)
+            }
+            Err(_) => return,
+        }
+    };
+    shared
+        .to_tray
+        .store(prefs.minimize_to_tray, Ordering::Relaxed);
+
+    if tick.is_multiple_of(5) {
+        let drive = quiet::drive_label(&save_dir);
+        let free = quiet::free_bytes(Path::new(&save_dir));
+        let reason = quiet::disk_block_reason(free, &prefs, state.disk_blocked, &drive);
+        if reason.is_some() != state.disk_blocked {
+            state.disk_blocked = reason.is_some();
+            lock_engine(shared).set_disk_block(reason.clone());
+            match reason {
+                Some(msg) => {
+                    post_status(shared, msg.clone());
+                    tray_notify(shared, "Downloads paused: low disk space", &msg, true);
+                }
+                None => {
+                    post_status(
+                        shared,
+                        "Enough disk space again: downloads resumed".to_owned(),
+                    );
+                }
+            }
+        }
+    }
+
+    let jobs = lock_engine(shared).jobs();
+    let risky = |id: &str| -> Vec<String> {
+        let engine = lock_engine(shared);
+        match engine.file_details(id) {
+            Ok(files) => quiet::suspicious_among(
+                files.iter().filter(|f| f.included).map(|f| f.name.as_str()),
+            ),
+            Err(_) => Vec::new(),
+        }
+    };
+    for n in state.notices.observe(&jobs, &prefs, &risky) {
+        tray_notify(shared, &n.title, &n.body, n.warning);
+    }
+
+    if tick % 60 == 7 && !BACKGROUND_BUSY.swap(true, Ordering::SeqCst) {
+        let shared = shared.clone();
+        std::thread::spawn(move || {
+            background_chores(&shared);
+            BACKGROUND_BUSY.store(false, Ordering::SeqCst);
+        });
+    }
+}
+
+/// Edit the saved quiet prefs under the store lock.
+fn update_quiet_prefs(shared: &Arc<Shared>, edit: impl FnOnce(&mut quiet::QuietPrefs)) {
+    let store = lock_store(shared);
+    if let Ok(mut settings) = store.load_settings() {
+        edit(&mut settings.quiet);
+        let _ = store.save_settings(&settings);
+    }
+}
+
+/// Fetch the latest release tag. `Ok(Some)` only when it is newer than this
+/// build.
+fn fetch_newer_release(shared: &Arc<Shared>) -> Result<Option<quiet::ReleaseInfo>, String> {
+    let bytes = shared
+        .http
+        .fetch_bytes_limit(quiet::LATEST_RELEASE_API, 1024 * 1024)?;
+    let text = String::from_utf8_lossy(&bytes);
+    let release = quiet::parse_release(&text).ok_or("the release answer was not understood")?;
+    Ok(quiet::is_newer(env!("CARGO_PKG_VERSION"), &release.tag).then_some(release))
+}
+
+/// Network chores with no lock held: refresh the blocklist and look for a
+/// newer release when due.
+fn background_chores(shared: &Arc<Shared>) {
+    let now = rss::now_unix();
+    let Ok(settings) = lock_store(shared).load_settings() else {
+        return;
+    };
+    let q = settings.quiet.clone();
+    let url = settings.blocklist_url.trim().to_owned();
+    let interval = u64::from(q.blocklist_update_days.max(1)) * 86_400;
+    if q.blocklist_auto_update
+        && settings.blocklist_enabled
+        && !url.is_empty()
+        && quiet::is_due(q.blocklist_updated_at, now, interval)
+    {
+        let out = data_dir().join("blocklist.normalized.txt");
+        let fetch = |u: &str| shared.http.fetch_bytes_limit(u, 64 * 1024 * 1024);
+        match blocklist::prepare(true, "", &url, &out, &fetch) {
+            Ok(_) => {
+                update_quiet_prefs(shared, |q| q.blocklist_updated_at = now);
+                post_status(
+                    shared,
+                    "Blocklist updated. It takes effect the next time PixelTorrent starts."
+                        .to_owned(),
+                );
+            }
+            Err(e) => {
+                // Try again in six hours rather than on the next minute.
+                let retry = now.saturating_sub(interval).saturating_add(6 * 3600);
+                update_quiet_prefs(shared, |q| q.blocklist_updated_at = retry);
+                post_status(shared, format!("Blocklist refresh failed: {e}"));
+            }
+        }
+    }
+    if q.update_check && quiet::is_due(q.update_checked_at, now, 86_400) {
+        update_quiet_prefs(shared, |q| q.update_checked_at = now);
+        if let Ok(Some(release)) = fetch_newer_release(shared) {
+            if !UPDATE_ANNOUNCED.swap(true, Ordering::SeqCst) {
+                let msg = format!("PixelTorrent {} is available: {}", release.tag, release.url);
+                post_status(shared, msg.clone());
+                tray_notify(shared, "Update available", &msg, false);
+            }
+        }
+    }
+}
+
+/// Callbacks for the Background settings section, backup/restore, update
+/// check and the per-torrent limits.
+fn wire_quiet(window: &Main, shared: &Arc<Shared>) {
+    {
+        let weak = window.as_weak();
+        let shared = shared.clone();
+        window.on_save_quiet(move || {
+            let Some(w) = weak.upgrade() else { return };
+            let input = commands::QuietInput {
+                notify_complete: w.get_q_notify_complete(),
+                notify_errors: w.get_q_notify_errors(),
+                minimize_to_tray: w.get_q_to_tray(),
+                start_with_windows: w.get_q_autostart(),
+                disk_guard: w.get_q_disk_guard(),
+                disk_min_mb: w.get_q_disk_min_mb().to_string(),
+                warn_suspicious: w.get_q_warn_suspicious(),
+                update_check: w.get_q_update_check(),
+                blocklist_auto_update: w.get_q_blocklist_auto(),
+                blocklist_update_days: w.get_q_blocklist_days().to_string(),
+            };
+            let result = {
+                let store = lock_store(&shared);
+                commands::apply_quiet(&store, &input)
+            };
+            match result {
+                Ok(saved) => {
+                    shared
+                        .to_tray
+                        .store(saved.quiet.minimize_to_tray, Ordering::Relaxed);
+                    let mut message = "Saved.".to_owned();
+                    match std::env::current_exe() {
+                        Ok(exe) => {
+                            if let Err(e) =
+                                winreg::set_autostart(saved.quiet.start_with_windows, &exe)
+                            {
+                                message = format!("Saved, but start with Windows failed: {e}");
+                            }
+                        }
+                        Err(e) => message = format!("Saved, but the program path is unknown: {e}"),
+                    }
+                    w.set_q_message(message.into());
+                }
+                Err(e) => w.set_q_message(e.message.into()),
+            }
+        });
+    }
+    {
+        let weak = window.as_weak();
+        let shared = shared.clone();
+        window.on_set_default_handler(move || {
+            let Some(w) = weak.upgrade() else { return };
+            let _ = &shared;
+            let message = match std::env::current_exe() {
+                Ok(exe) => match winreg::register_handlers(&exe) {
+                    Ok(()) => {
+                        winreg::open_default_apps_settings();
+                        "PixelTorrent is registered. In the Windows page that just opened, choose PixelTorrent for magnet links and .torrent files.".to_owned()
+                    }
+                    Err(e) => format!("Could not register: {e}"),
+                },
+                Err(e) => format!("Could not find the program path: {e}"),
+            };
+            w.set_q_message(message.into());
+        });
+    }
+    {
+        let weak = window.as_weak();
+        let shared = shared.clone();
+        window.on_use_recommended_blocklist(move || {
+            let Some(w) = weak.upgrade() else { return };
+            let result = {
+                let store = lock_store(&shared);
+                commands::use_recommended_blocklist(&store)
+            };
+            match result {
+                Ok(saved) => {
+                    w.set_blocklist_enabled(saved.blocklist_enabled);
+                    w.set_blocklist_url(saved.blocklist_url.clone().into());
+                    w.set_blocklist_path("".into());
+                    w.set_q_blocklist_auto(saved.quiet.blocklist_auto_update);
+                    w.set_q_blocklist_days(saved.quiet.blocklist_update_days.to_string().into());
+                    w.set_q_message(
+                        "Recommended blocklist turned on. It is downloaded when PixelTorrent next starts, then refreshed automatically."
+                            .into(),
+                    );
+                }
+                Err(e) => w.set_q_message(e.message.into()),
+            }
+        });
+    }
+    {
+        let weak = window.as_weak();
+        let shared = shared.clone();
+        window.on_backup_settings(move || {
+            let Some(w) = weak.upgrade() else { return };
+            let now = rss::now_unix();
+            let Some(path) = rfd::FileDialog::new()
+                .add_filter("PixelTorrent backup", &["json"])
+                .set_file_name(format!("PixelTorrent-backup-{}.json", date_short(now)))
+                .save_file()
+            else {
+                return;
+            };
+            let made = {
+                let store = lock_store(&shared);
+                backup::create(&store, now).and_then(|b| backup::to_json(&b))
+            };
+            let message = match made {
+                Ok(json) => match std::fs::write(&path, json) {
+                    Ok(()) => format!("Backup saved to {}", path.display()),
+                    Err(e) => format!("Could not write the backup: {e}"),
+                },
+                Err(e) => format!("Could not make the backup: {e}"),
+            };
+            w.set_q_message(message.into());
+        });
+    }
+    {
+        let weak = window.as_weak();
+        let shared = shared.clone();
+        window.on_restore_settings(move || {
+            let Some(w) = weak.upgrade() else { return };
+            let Some(path) = rfd::FileDialog::new()
+                .add_filter("PixelTorrent backup", &["json"])
+                .pick_file()
+            else {
+                return;
+            };
+            let parsed = std::fs::read_to_string(&path)
+                .map_err(|e| format!("Could not read the file: {e}"))
+                .and_then(|text| backup::parse(&text).map_err(|e| e.to_string()));
+            let backup_data = match parsed {
+                Ok(b) => b,
+                Err(e) => {
+                    w.set_q_message(e.into());
+                    return;
+                }
+            };
+            let sure = rfd::MessageDialog::new()
+                .set_title("Restore backup")
+                .set_description(format!(
+                    "Replace your current settings, feeds, rules and followed shows with the ones in this backup ({} feed(s), {} rule(s), {} followed show(s))? Torrents you are downloading are not affected.",
+                    backup_data.feeds.len(),
+                    backup_data.rules.len(),
+                    backup_data.series.len()
+                ))
+                .set_buttons(rfd::MessageButtons::YesNo)
+                .show();
+            if sure != rfd::MessageDialogResult::Yes {
+                return;
+            }
+            let engine = lock_engine(&shared);
+            let store = lock_store(&shared);
+            match backup::restore(&store, &backup_data) {
+                Ok(summary) => {
+                    lock_view(&shared).prefs = backup_data.settings.ui.clone();
+                    *lock_tags(&shared) = backup_data.tags.clone();
+                    shared
+                        .to_tray
+                        .store(backup_data.settings.quiet.minimize_to_tray, Ordering::Relaxed);
+                    refresh(&w, &shared, &engine, &store);
+                    w.set_q_message(summary.to_string().into());
+                }
+                Err(e) => w.set_q_message(format!("Restore failed: {e}").into()),
+            }
+        });
+    }
+    {
+        let weak = window.as_weak();
+        let shared = shared.clone();
+        window.on_check_updates(move || {
+            let Some(w) = weak.upgrade() else { return };
+            w.set_q_message("Checking…".into());
+            let shared = shared.clone();
+            std::thread::spawn(move || {
+                let text = match fetch_newer_release(&shared) {
+                    Ok(Some(r)) => format!("PixelTorrent {} is available: {}", r.tag, r.url),
+                    Ok(None) => format!(
+                        "You are up to date (version {}).",
+                        env!("CARGO_PKG_VERSION")
+                    ),
+                    Err(e) => format!("Could not check for updates: {e}"),
+                };
+                post_quiet_message(&shared, text);
+            });
+        });
+    }
+    {
+        let weak = window.as_weak();
+        let shared = shared.clone();
+        window.on_force_start_job(move |id| {
+            let Some(w) = weak.upgrade() else { return };
+            let mut engine = lock_engine(&shared);
+            let store = lock_store(&shared);
+            match commands::force_start_job(&mut engine, id.as_ref()) {
+                Ok(()) => {
+                    w.set_status("".into());
+                    refresh(&w, &shared, &engine, &store);
+                }
+                Err(e) => w.set_status(e.message.into()),
+            }
+        });
+    }
+    {
+        let weak = window.as_weak();
+        let shared = shared.clone();
+        window.on_open_limits(move |id| {
+            let Some(w) = weak.upgrade() else { return };
+            let engine = lock_engine(&shared);
+            let limits = engine.torrent_limits(id.as_ref());
+            let name = engine
+                .jobs()
+                .into_iter()
+                .find(|j| j.id == id.as_str())
+                .map(|j| j.name)
+                .unwrap_or_default();
+            let blank = |n: u32| if n == 0 { String::new() } else { n.to_string() };
+            w.set_limits_name(name.into());
+            w.set_limits_down(blank(limits.down_kbps).into());
+            w.set_limits_up(blank(limits.up_kbps).into());
+            w.set_limits_ratio(if limits.ratio > 0.0 {
+                limits.ratio.to_string().into()
+            } else {
+                "".into()
+            });
+        });
+    }
+    {
+        let weak = window.as_weak();
+        let shared = shared.clone();
+        window.on_save_limits(move |id, down, up, ratio| {
+            let Some(w) = weak.upgrade() else { return };
+            let mut engine = lock_engine(&shared);
+            let store = lock_store(&shared);
+            match commands::set_job_limits(&mut engine, id.as_ref(), &down, &up, &ratio) {
+                Ok(_) => {
+                    w.set_status("".into());
+                    refresh(&w, &shared, &engine, &store);
+                }
+                Err(e) => w.set_status(e.message.into()),
+            }
+        });
+    }
+}
+
 fn main() {
     let dir = data_dir();
     if let Err(e) = std::fs::create_dir_all(&dir) {
         fatal(format!("cannot create data dir {}: {e}", dir.display()));
     }
+    // One window per user: a second launch (for example Windows opening a
+    // magnet link) hands its arguments to the running copy and exits.
+    let raw_args: Vec<String> = std::env::args().skip(1).collect();
+    let launch = instance::parse_args(&raw_args);
+    let instance_listener = match instance::claim(&dir, &raw_args) {
+        Ok(instance::Claim::Forwarded) => return,
+        Ok(instance::Claim::Primary(l)) => Some(l),
+        Err(e) => {
+            eprintln!("pixeltorrent: single-instance check failed: {e}");
+            None
+        }
+    };
     let store = match Store::open(&dir) {
         Ok(s) => s,
         Err(e) => fatal(format!("cannot open store: {e}")),
@@ -2761,13 +3326,42 @@ fn main() {
     let blocklist_path = if blocklist_active {
         let out = dir.join("blocklist.normalized.txt");
         let fetch = |url: &str| http.fetch_bytes_limit(url, 64 * 1024 * 1024);
-        match blocklist::prepare(
-            true,
-            &settings.blocklist_path,
-            &settings.blocklist_url,
-            &out,
-            &fetch,
-        ) {
+        let url = settings.blocklist_url.trim().to_owned();
+        // With automatic refresh a young saved copy is reused (one download
+        // per interval) and an old one still beats blocking every peer when
+        // the network is down.
+        let prepared: Result<Option<PathBuf>, String> = if settings.quiet.blocklist_auto_update
+            && !url.is_empty()
+        {
+            let max_age = Duration::from_secs(
+                u64::from(settings.quiet.blocklist_update_days.max(1)) * 86_400,
+            );
+            blocklist::prepare_with_cache(&url, &out, &fetch, max_age, std::time::SystemTime::now())
+                .map(|(path, how)| {
+                    match how {
+                        blocklist::CacheUse::Fresh => {
+                            settings.quiet.blocklist_updated_at = rss::now_unix();
+                            if let Err(e) = store.save_settings(&settings) {
+                                eprintln!("pixeltorrent: cannot record blocklist refresh: {e}");
+                            }
+                        }
+                        blocklist::CacheUse::Cached => {}
+                        blocklist::CacheUse::Stale(e) => startup_network_problems.push(format!(
+                            "blocklist refresh failed ({e}); using the saved copy"
+                        )),
+                    }
+                    Some(path)
+                })
+        } else {
+            blocklist::prepare(
+                true,
+                &settings.blocklist_path,
+                &settings.blocklist_url,
+                &out,
+                &fetch,
+            )
+        };
+        match prepared {
             Ok(path) => path,
             Err(e) => {
                 // Fail closed: an enabled blocklist that cannot load blocks
@@ -2864,6 +3458,8 @@ fn main() {
         selected: Mutex::new(None),
         tags: Mutex::new(initial_tags),
         stats: Mutex::new(initial_stats),
+        tray: Mutex::new(None),
+        to_tray: AtomicBool::new(settings.quiet.minimize_to_tray),
     });
 
     let window = Main::new().expect("slint window failed");
@@ -2955,23 +3551,7 @@ fn main() {
                 w.set_status("magnet link is empty".into());
                 return;
             }
-            let id = {
-                let engine = lock_engine(&shared);
-                match commands::check_magnet_new(&engine, &link) {
-                    Ok(id) => id,
-                    Err(e) => {
-                        w.set_status(e.message.into());
-                        return;
-                    }
-                }
-            };
-            *lock_add(&shared) = Some(PendingSource::Magnet(link.clone()));
-            open_add_window(&shared);
-            let engine = lock_engine(&shared);
-            let store = lock_store(&shared);
-            if stage_magnet(&shared, &w, &store, &id, &link) {
-                refresh(&w, &shared, &engine, &store);
-            }
+            begin_magnet_add(&w, &shared, link);
         });
     }
 
@@ -3776,6 +4356,7 @@ fn main() {
     }
 
     wire_qb_import(&window, &shared);
+    wire_quiet(&window, &shared);
 
     {
         let weak = window.as_weak();
@@ -4082,6 +4663,7 @@ fn main() {
             let mut dialog_next_tick: u64 = 0;
             let mut job_tries: HashMap<String, JobTry> = HashMap::new();
             let mut last_stats_at = std::time::Instant::now();
+            let mut quiet_state = QuietState::default();
             loop {
                 std::thread::sleep(Duration::from_secs(1));
                 tick += 1;
@@ -4118,6 +4700,12 @@ fn main() {
                                 continue;
                             }
                             dialog_inflight = None;
+                            // Read before the files lock: store must not be
+                            // taken while a leaf lock is held.
+                            let warn_risky = lock_store(&shared)
+                                .load_settings()
+                                .map(|s| s.quiet.warn_suspicious)
+                                .unwrap_or(true);
                             let mut dlg = lock_files(&shared);
                             let Some(state) = dlg.as_mut() else { continue };
                             if !state.fetching {
@@ -4129,8 +4717,8 @@ fn main() {
                             };
                             match result {
                                 Ok(files) if !files.is_empty() => {
+                                    state.checked = quiet::default_checked(&files, warn_risky);
                                     state.files = files;
-                                    state.checked = vec![true; state.files.len()];
                                     state.priority = vec![1; state.files.len()];
                                     state.fetching = false;
                                     files_ready = true;
@@ -4225,6 +4813,7 @@ fn main() {
                 if tick.is_multiple_of(30) {
                     save_stats_if_dirty(&shared);
                 }
+                quiet_tick(&shared, &mut quiet_state, tick);
                 // Details for the selected id only: peer snapshots stay bounded.
                 let detail = {
                     let engine = lock_engine(&shared);
@@ -4750,25 +5339,61 @@ fn main() {
     {
         let shared = shared.clone();
         window.window().on_close_requested(move || {
-            save_stats_if_dirty(&shared);
-            match shared.engine.lock() {
-                Ok(mut engine) => {
-                    if let Err(e) = engine.save_all() {
-                        eprintln!("pixeltorrent: save on close failed: {e}");
-                    }
-                }
-                Err(poisoned) => {
-                    eprintln!("pixeltorrent: engine lock poisoned on close; saving anyway");
-                    if let Err(e) = poisoned.into_inner().save_all() {
-                        eprintln!("pixeltorrent: save on close failed: {e}");
-                    }
-                }
+            let tray_ready = shared
+                .tray
+                .lock()
+                .unwrap_or_else(|e| e.into_inner())
+                .is_some();
+            if shared.to_tray.load(Ordering::Relaxed) && tray_ready {
+                // Keep running in the tray; save now in case of a crash later.
+                save_stats_if_dirty(&shared);
+                return slint::CloseRequestResponse::HideWindow;
             }
-            let _ = slint::quit_event_loop();
+            quit_app(&shared);
             slint::CloseRequestResponse::HideWindow
         });
     }
 
     accept_dropped_torrents(&window, &shared);
-    window.run().expect("slint event loop failed");
+
+    // Tray icon: completion notices and "keep running in the tray".
+    match tray::Tray::start({
+        let shared = shared.clone();
+        move |event| {
+            let shared = shared.clone();
+            let _ = slint::invoke_from_event_loop(move || match event {
+                tray::TrayEvent::Open => show_main_window(&shared),
+                tray::TrayEvent::Quit => quit_app(&shared),
+            });
+        }
+    }) {
+        Ok(t) => *shared.tray.lock().unwrap_or_else(|e| e.into_inner()) = Some(t),
+        Err(e) => eprintln!("pixeltorrent: tray unavailable: {e}"),
+    }
+    let has_tray = shared
+        .tray
+        .lock()
+        .unwrap_or_else(|e| e.into_inner())
+        .is_some();
+
+    // Links forwarded by later launches, and the ones this launch carries.
+    let _instance_guard = instance_listener.map(|listener| {
+        let shared = shared.clone();
+        listener.serve(move |args| {
+            let items = instance::parse_args(&args).items;
+            let shared = shared.clone();
+            let _ = slint::invoke_from_event_loop(move || handle_launch_items(&shared, items));
+        })
+    });
+    if !launch.items.is_empty() {
+        let shared = shared.clone();
+        let items = launch.items.clone();
+        let _ = slint::invoke_from_event_loop(move || handle_launch_items(&shared, items));
+    }
+
+    // Started with Windows: stay in the tray until the user opens us.
+    if !(launch.minimized && has_tray) {
+        window.show().expect("window failed to open");
+    }
+    slint::run_event_loop_until_quit().expect("slint event loop failed");
 }
