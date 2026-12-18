@@ -1500,13 +1500,6 @@ export component Main inherits Window {
                             clicked => { root.active-tab = 2; }
                         }
                         NavTab {
-                            label: "Stats";
-                            active: root.active-tab == 4;
-                            underline: true;
-                            y: (parent.height - self.height) / 2;
-                            clicked => { root.active-tab = 4; }
-                        }
-                        NavTab {
                             label: "Settings";
                             active: root.active-tab == 3;
                             underline: true;
@@ -4119,12 +4112,68 @@ export component Main inherits Window {
                 }
             }
             // TAB 3: SETTINGS (sectioned)
-            // TAB 4: LIFETIME STATS
-            if root.active-tab == 4: ScrollView {
-                VerticalLayout {
-                    padding: 16px;
-                    spacing: 12px;
-                    alignment: start;
+            if root.active-tab == 3: HorizontalLayout {
+                spacing: 0px;
+
+                Rectangle {
+                    width: 170px;
+                    background: Theme.surface-alt;
+                    VerticalLayout {
+                        padding: 12px;
+                        spacing: 4px;
+                        alignment: start;
+                        NavTab {
+                            label: "Downloads";
+                            active: root.settings-section == 0;
+                            clicked => { root.settings-section = 0; }
+                        }
+                        NavTab {
+                            label: "Import";
+                            active: root.settings-section == 7;
+                            clicked => { root.settings-section = 7; }
+                        }
+                        NavTab {
+                            label: "Feeds";
+                            active: root.settings-section == 4;
+                            clicked => { root.settings-section = 4; }
+                        }
+                        NavTab {
+                            label: "Speed";
+                            active: root.settings-section == 2;
+                            clicked => { root.settings-section = 2; }
+                        }
+                        NavTab {
+                            label: "Seeding";
+                            active: root.settings-section == 5;
+                            clicked => { root.settings-section = 5; }
+                        }
+                        NavTab {
+                            label: "Appearance";
+                            active: root.settings-section == 6;
+                            clicked => { root.settings-section = 6; }
+                        }
+                        NavTab {
+                            label: "Statistics";
+                            active: root.settings-section == 8;
+                            clicked => { root.settings-section = 8; }
+                        }
+                        NavTab {
+                            label: "Advanced";
+                            active: root.settings-section == 1;
+                            clicked => { root.settings-section = 1; }
+                        }
+                    }
+                }
+
+                ScrollView {
+                    horizontal-stretch: 1;
+                    VerticalLayout {
+                        padding: 16px;
+                        spacing: 12px;
+                        alignment: start;
+
+                        if root.settings-section == 8: VerticalLayout {
+                            spacing: 12px;
 
                     HorizontalLayout {
                         spacing: 12px;
@@ -4198,63 +4247,7 @@ export component Main inherits Window {
                         color: Theme.text-dim;
                         wrap: word-wrap;
                     }
-                }
-            }
-
-            if root.active-tab == 3: HorizontalLayout {
-                spacing: 0px;
-
-                Rectangle {
-                    width: 170px;
-                    background: Theme.surface-alt;
-                    VerticalLayout {
-                        padding: 12px;
-                        spacing: 4px;
-                        alignment: start;
-                        NavTab {
-                            label: "Downloads";
-                            active: root.settings-section == 0;
-                            clicked => { root.settings-section = 0; }
                         }
-                        NavTab {
-                            label: "Import";
-                            active: root.settings-section == 7;
-                            clicked => { root.settings-section = 7; }
-                        }
-                        NavTab {
-                            label: "Feeds";
-                            active: root.settings-section == 4;
-                            clicked => { root.settings-section = 4; }
-                        }
-                        NavTab {
-                            label: "Speed";
-                            active: root.settings-section == 2;
-                            clicked => { root.settings-section = 2; }
-                        }
-                        NavTab {
-                            label: "Seeding";
-                            active: root.settings-section == 5;
-                            clicked => { root.settings-section = 5; }
-                        }
-                        NavTab {
-                            label: "Appearance";
-                            active: root.settings-section == 6;
-                            clicked => { root.settings-section = 6; }
-                        }
-                        NavTab {
-                            label: "Advanced";
-                            active: root.settings-section == 1;
-                            clicked => { root.settings-section = 1; }
-                        }
-                    }
-                }
-
-                ScrollView {
-                    horizontal-stretch: 1;
-                    VerticalLayout {
-                        padding: 16px;
-                        spacing: 12px;
-                        alignment: start;
 
                         if root.settings-section == 0: SectionCard {
                             title: "Downloads";
