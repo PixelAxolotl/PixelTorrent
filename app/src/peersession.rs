@@ -221,8 +221,6 @@ pub struct PeerSession {
     session: Arc<librqbit::Session>,
     sources: Arc<Mutex<HashMap<String, Source>>>,
     limits: Arc<Mutex<HashMap<String, u32>>>,
-    /// Per-torrent speed caps in KiB/s (down, up), applied at add time.
-    speed_limits: Arc<Mutex<HashMap<String, (u32, u32)>>>,
     pending_dirs: Arc<Mutex<HashMap<String, String>>>,
     pending_specs: Arc<Mutex<HashMap<String, AddSpec>>>,
     /// One-shot overwrite flags set via `set_import_overwrite`, consumed by
@@ -331,7 +329,7 @@ impl PeerSession {
             // A store that cannot be created only costs the speedup.
             match rt.block_on(librqbit::DirBitVFactory::new(dir, CONCURRENT_CHECKS)) {
                 Ok(f) => opts.bitv_factory = Some(Arc::new(f)),
-                Err(e) => eprintln!("pixeltorrent: fast resume unavailable: {e:#}"),
+                Err(e) => log::warn!("fast resume unavailable (continuing without it): {e:#}"),
             }
         }
         let session = rt
@@ -366,6 +364,33 @@ impl PeerSession {
     /// e.g. under a strict proxy).
     pub fn listen_port(&self) -> Option<u16> {
         self.session.announce_port()
+    }
+
+    /// In-order piece fetching (true) or random-start (false), session-wide.
+    pub fn set_sequential(&self, sequential: bool) {
+        self.session.set_sequential(sequential);
+    }
+
+    /// Fetch from HTTP web seeds listed in torrents (BEP 19).
+    pub fn set_web_seeds(&self, on: bool) {
+        self.session.set_web_seeds_enabled(on);
+    }
+
+    /// Super-seeding for peers that connect from now on.
+    pub fn set_super_seed(&self, on: bool) {
+        self.session.set_super_seed(on);
+    }
+
+    /// Peer-wire encryption policy for new connections.
+    pub fn set_encryption(&self, mode: crate::automation::EncryptionMode) {
+        use crate::automation::EncryptionMode as M;
+        use librqbit::mse::EncryptionPolicy as P;
+        self.session.set_encryption(match mode {
+            M::Disabled => P::Disabled,
+            M::Allow => P::Allow,
+            M::Prefer => P::Prefer,
+            M::Require => P::Require,
+        });
     }
 
     /// Current NAT-PMP state (gateway, external address, mapped port, error).
@@ -422,7 +447,6 @@ impl PeerSession {
             session,
             sources: Arc::new(Mutex::new(HashMap::new())),
             limits: Arc::new(Mutex::new(HashMap::new())),
-            speed_limits: Arc::new(Mutex::new(HashMap::new())),
             pending_dirs: Arc::new(Mutex::new(HashMap::new())),
             pending_specs: Arc::new(Mutex::new(HashMap::new())),
             pending_overwrite: Arc::new(Mutex::new(HashSet::new())),
@@ -469,10 +493,6 @@ impl PeerSession {
             .copied()
             .map(|l| l as usize);
         let trackers = guard(&self.trackers).clone();
-        let (down_kbps, up_kbps) = guard(&self.speed_limits)
-            .get(infohash)
-            .copied()
-            .unwrap_or((0, 0));
         let spec = guard(&self.pending_specs).remove(infohash);
         let (output_folder, only_files, file_priorities) = match spec {
             Some(spec) => {
@@ -504,14 +524,17 @@ impl PeerSession {
         // A magnet is only added once its metadata is known: librqbit's
         // add_torrent waits for metadata without a timeout, and that wait
         // must never happen while the engine lock is held.
+        let web_seeds;
         let add = match source {
             Source::Magnet { .. } => {
                 let Some(bytes) = guard(&self.resolved).get(infohash).cloned() else {
                     return Err(EngineError::NotReady(infohash.to_owned()));
                 };
+                web_seeds = crate::create::read_url_list(&bytes);
                 librqbit::AddTorrent::from_bytes(bytes::Bytes::from(bytes))
             }
             Source::TorrentBytes { bytes } => {
+                web_seeds = crate::create::read_url_list(bytes);
                 librqbit::AddTorrent::from_bytes(bytes::Bytes::from(bytes.clone()))
             }
         };
@@ -523,10 +546,6 @@ impl PeerSession {
             file_priorities,
             force_tracker_interval: *guard(&self.tracker_interval),
             disable_trackers: *guard(&self.disable_trackers),
-            ratelimits: librqbit::limits::LimitsConfig {
-                download_bps: std::num::NonZeroU32::new(down_kbps.saturating_mul(1000)),
-                upload_bps: std::num::NonZeroU32::new(up_kbps.saturating_mul(1000)),
-            },
             trackers: if trackers.is_empty() {
                 None
             } else {
@@ -549,7 +568,12 @@ impl PeerSession {
             Ok(res) => res.map_err(backend_err)?,
         };
         match resp.into_handle() {
-            Some(handle) => Ok(Some(handle)),
+            Some(handle) => {
+                if !web_seeds.is_empty() {
+                    self.session.set_web_seeds(handle.info_hash(), web_seeds);
+                }
+                Ok(Some(handle))
+            }
             None => Err(EngineError::Backend(format!(
                 "session returned no handle for {infohash}"
             ))),
@@ -595,15 +619,6 @@ impl Backend for PeerSession {
         self.session
             .ratelimits
             .set_upload_bps(NonZeroU32::new(up_kbps.saturating_mul(1000)));
-    }
-
-    fn set_torrent_limits(&mut self, infohash: &str, down_kbps: u32, up_kbps: u32) {
-        let mut map = guard(&self.speed_limits);
-        if down_kbps == 0 && up_kbps == 0 {
-            map.remove(infohash);
-        } else {
-            map.insert(infohash.to_owned(), (down_kbps, up_kbps));
-        }
     }
 
     fn add_torrent(&mut self, infohash: &str) -> Result<Self::Handle, EngineError> {
@@ -660,6 +675,17 @@ impl Backend for PeerSession {
         if let Some(h) = handle {
             guard(&self.limits).insert(h.info_hash().as_string(), limit);
         }
+    }
+
+    fn set_torrent_limits(&mut self, handle: &Self::Handle, down_kbps: u32, up_kbps: u32) -> bool {
+        use std::num::NonZeroU32;
+        let Some(live) = handle.as_ref().and_then(|h| h.live()) else {
+            return false;
+        };
+        let limits = live.ratelimits();
+        limits.set_download_bps(NonZeroU32::new(down_kbps.saturating_mul(1000)));
+        limits.set_upload_bps(NonZeroU32::new(up_kbps.saturating_mul(1000)));
+        true
     }
 
     fn set_output_dir(&mut self, infohash: &str, dir: String) {
@@ -753,7 +779,7 @@ impl Backend for PeerSession {
                 return;
             }
             if let Err(e) = self.block(self.session.update_only_files(handle, only)) {
-                eprintln!("pixeltorrent: update_only_files failed: {e:#}");
+                log::error!("update_only_files failed for {} files: {e:#}", only.len());
             }
         }
     }
@@ -930,7 +956,10 @@ impl Backend for PeerSession {
                 return;
             }
             if let Err(e) = self.block(self.session.update_file_priorities(handle, order)) {
-                eprintln!("pixeltorrent: update_file_priorities failed: {e:#}");
+                log::error!(
+                    "update_file_priorities failed for {} files: {e:#}",
+                    order.len()
+                );
             }
         }
     }

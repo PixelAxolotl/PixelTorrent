@@ -97,14 +97,20 @@ pub fn refresh_if_needed(
     let raw = match fetch(&settings.tracker_list_url) {
         Ok(raw) => raw,
         Err(e) => {
-            let _ = record_failure(store, now);
+            log::warn!("trackers: refresh failed, backing off: {e}");
+            if let Err(se) = record_failure(store, now) {
+                log::warn!("trackers: cannot record refresh failure: {se}");
+            }
             return Err(e);
         }
     };
     match apply_fetch(store, &raw, now) {
         Ok(n) => Ok(Some(n)),
         Err(e) => {
-            let _ = record_failure(store, now);
+            log::warn!("trackers: cannot apply fetched list: {e}");
+            if let Err(se) = record_failure(store, now) {
+                log::warn!("trackers: cannot record refresh failure: {se}");
+            }
             Err(e)
         }
     }

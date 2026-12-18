@@ -1,10 +1,32 @@
 use crate::series::{QualityProfile, Series};
+use serde::de::DeserializeOwned;
 use serde::{Deserialize, Serialize};
-use std::collections::BTreeMap;
+use std::collections::{BTreeMap, HashSet};
 use std::fmt;
 use std::fs;
 use std::io;
 use std::path::{Path, PathBuf};
+use std::sync::{Mutex, OnceLock};
+
+static CORRUPT_SEEN: OnceLock<Mutex<HashSet<PathBuf>>> = OnceLock::new();
+
+/// True only the first time a corrupt path is seen in this process, so a
+/// per-tick reload of the same broken file does not flood the log.
+fn log_corrupt_once(path: &Path) -> bool {
+    CORRUPT_SEEN
+        .get_or_init(|| Mutex::new(HashSet::new()))
+        .lock()
+        .unwrap_or_else(|e| e.into_inner())
+        .insert(path.to_path_buf())
+}
+
+fn clear_corrupt_log(path: &Path) {
+    CORRUPT_SEEN
+        .get_or_init(|| Mutex::new(HashSet::new()))
+        .lock()
+        .unwrap_or_else(|e| e.into_inner())
+        .remove(path);
+}
 
 #[derive(Debug)]
 pub enum StoreError {
@@ -472,17 +494,45 @@ impl Store {
         use std::io::Write;
         let tmp = path.with_extension("tmp");
         {
-            let mut file = fs::File::create(&tmp)?;
-            file.write_all(bytes)?;
-            file.sync_all()?;
+            let mut file = fs::File::create(&tmp).map_err(|e| {
+                log::error!(
+                    "store: cannot create temp file {} for {}: {e}",
+                    tmp.display(),
+                    path.display()
+                );
+                StoreError::Io(e)
+            })?;
+            file.write_all(bytes).map_err(|e| {
+                log::error!("store: cannot write temp file {}: {e}", tmp.display());
+                StoreError::Io(e)
+            })?;
+            file.sync_all().map_err(|e| {
+                log::error!("store: cannot sync temp file {}: {e}", tmp.display());
+                StoreError::Io(e)
+            })?;
         }
-        fs::rename(&tmp, path)?;
+        fs::rename(&tmp, path).map_err(|e| {
+            log::error!(
+                "store: cannot replace {} with {}: {e}",
+                path.display(),
+                tmp.display()
+            );
+            StoreError::Io(e)
+        })?;
         Ok(())
     }
 
     fn write_atomic(path: &Path, bytes: &[u8]) -> Result<(), StoreError> {
         if path.exists() {
-            fs::copy(path, Self::backup_path(path))?;
+            let bak = Self::backup_path(path);
+            fs::copy(path, &bak).map_err(|e| {
+                log::error!(
+                    "store: cannot back up {} to {}: {e}",
+                    path.display(),
+                    bak.display()
+                );
+                StoreError::Io(e)
+            })?;
         }
         Self::write_synced(path, bytes)
     }
@@ -491,7 +541,80 @@ impl Store {
         match fs::read(path) {
             Ok(bytes) => Ok(Some(bytes)),
             Err(e) if e.kind() == io::ErrorKind::NotFound => Ok(None),
-            Err(e) => Err(StoreError::Io(e)),
+            Err(e) => {
+                log::error!("store: cannot read {}: {e}", path.display());
+                Err(StoreError::Io(e))
+            }
+        }
+    }
+
+    /// Load JSON from `path`. A missing file yields `missing`; a corrupt main
+    /// file falls back to `<path>.bak` and heals the main file. The bool is true
+    /// when the value came from the backup. Every failure logs its detail.
+    fn load_json_backup<T: DeserializeOwned>(
+        path: &Path,
+        missing: T,
+    ) -> Result<(T, bool), StoreError> {
+        let Some(bytes) = Self::read_optional(path)? else {
+            return Ok((missing, false));
+        };
+        let main_err = match serde_json::from_slice::<T>(&bytes) {
+            Ok(value) => {
+                clear_corrupt_log(path);
+                return Ok((value, false));
+            }
+            Err(e) => e,
+        };
+        let report = log_corrupt_once(path);
+        let bak = Self::backup_path(path);
+        if report {
+            log::warn!(
+                "store: {} is corrupt ({main_err}); trying backup {}",
+                path.display(),
+                bak.display()
+            );
+        }
+        match Self::read_optional(&bak) {
+            Ok(Some(bak_bytes)) => match serde_json::from_slice::<T>(&bak_bytes) {
+                Ok(value) => {
+                    if let Err(e) = Self::write_synced(path, &bak_bytes) {
+                        if report {
+                            log::warn!(
+                                "store: loaded {} from backup but could not heal main file: {e}",
+                                path.display()
+                            );
+                        }
+                    } else {
+                        log::warn!("store: restored {} from backup", path.display());
+                        clear_corrupt_log(path);
+                    }
+                    Ok((value, true))
+                }
+                Err(e) => {
+                    if report {
+                        log::error!("store: backup {} is also corrupt: {e}", bak.display());
+                    }
+                    Err(StoreError::Corrupt {
+                        path: path.to_path_buf(),
+                    })
+                }
+            },
+            Ok(None) => {
+                if report {
+                    log::error!(
+                        "store: backup {} is missing; cannot recover {}",
+                        bak.display(),
+                        path.display()
+                    );
+                }
+                Err(StoreError::Corrupt {
+                    path: path.to_path_buf(),
+                })
+            }
+            Err(e) => {
+                log::error!("store: cannot read backup {}: {e}", bak.display());
+                Err(e)
+            }
         }
     }
 
@@ -507,25 +630,10 @@ impl Store {
     /// is corrupt. The second value carries a notice for the user when the
     /// backup was used. Only `Corrupt` is returned when both copies fail.
     pub fn load_settings_recover(&self) -> Result<(Settings, Option<String>), StoreError> {
-        let path = self.settings_path();
-        let Some(bytes) = Self::read_optional(&path)? else {
-            return Ok((Settings::default(), None));
-        };
-        if let Ok(settings) = serde_json::from_slice(&bytes) {
-            return Ok((settings, None));
-        }
-        let bak = Self::backup_path(&path);
-        if let Some(bak_bytes) = Self::read_optional(&bak)? {
-            if let Ok(settings) = serde_json::from_slice::<Settings>(&bak_bytes) {
-                // Heal the main file without touching the good backup.
-                let _ = Self::write_synced(&path, &bak_bytes);
-                return Ok((
-                    settings,
-                    Some("settings.json was corrupt; restored from backup".to_owned()),
-                ));
-            }
-        }
-        Err(StoreError::Corrupt { path })
+        let (settings, restored) =
+            Self::load_json_backup(&self.settings_path(), Settings::default())?;
+        let notice = restored.then(|| "settings.json was corrupt; restored from backup".to_owned());
+        Ok((settings, notice))
     }
 
     pub fn load_settings(&self) -> Result<Settings, StoreError> {
@@ -533,21 +641,7 @@ impl Store {
     }
 
     fn load_feed_map(&self) -> Result<BTreeMap<String, Feed>, StoreError> {
-        let path = self.feeds_path();
-        let Some(bytes) = Self::read_optional(&path)? else {
-            return Ok(BTreeMap::new());
-        };
-        if let Ok(map) = serde_json::from_slice(&bytes) {
-            return Ok(map);
-        }
-        let bak = Self::backup_path(&path);
-        if let Some(bak_bytes) = Self::read_optional(&bak)? {
-            if let Ok(map) = serde_json::from_slice::<BTreeMap<String, Feed>>(&bak_bytes) {
-                let _ = Self::write_synced(&path, &bak_bytes);
-                return Ok(map);
-            }
-        }
-        Err(StoreError::Corrupt { path })
+        Ok(Self::load_json_backup(&self.feeds_path(), BTreeMap::new())?.0)
     }
 
     pub fn load_feeds(&self) -> Result<Vec<Feed>, StoreError> {
@@ -590,23 +684,7 @@ impl Store {
     }
 
     fn load_rule_map(&self) -> Result<BTreeMap<String, crate::rules::DownloadRule>, StoreError> {
-        let path = self.rules_path();
-        let Some(bytes) = Self::read_optional(&path)? else {
-            return Ok(BTreeMap::new());
-        };
-        if let Ok(map) = serde_json::from_slice(&bytes) {
-            return Ok(map);
-        }
-        let bak = Self::backup_path(&path);
-        if let Some(bak_bytes) = Self::read_optional(&bak)? {
-            if let Ok(map) =
-                serde_json::from_slice::<BTreeMap<String, crate::rules::DownloadRule>>(&bak_bytes)
-            {
-                let _ = Self::write_synced(&path, &bak_bytes);
-                return Ok(map);
-            }
-        }
-        Err(StoreError::Corrupt { path })
+        Ok(Self::load_json_backup(&self.rules_path(), BTreeMap::new())?.0)
     }
 
     /// Download rules, sorted by id. Missing file means none yet; a corrupt
@@ -644,21 +722,7 @@ impl Store {
     }
 
     fn load_read_map(&self) -> Result<BTreeMap<String, Vec<String>>, StoreError> {
-        let path = self.read_path();
-        let Some(bytes) = Self::read_optional(&path)? else {
-            return Ok(BTreeMap::new());
-        };
-        if let Ok(map) = serde_json::from_slice(&bytes) {
-            return Ok(map);
-        }
-        let bak = Self::backup_path(&path);
-        if let Some(bak_bytes) = Self::read_optional(&bak)? {
-            if let Ok(map) = serde_json::from_slice::<BTreeMap<String, Vec<String>>>(&bak_bytes) {
-                let _ = Self::write_synced(&path, &bak_bytes);
-                return Ok(map);
-            }
-        }
-        Err(StoreError::Corrupt { path })
+        Ok(Self::load_json_backup(&self.read_path(), BTreeMap::new())?.0)
     }
 
     /// Read item keys per feed. Missing file means nothing read yet.
@@ -694,8 +758,10 @@ impl Store {
     pub fn load_queue(&self) -> Result<Vec<String>, StoreError> {
         let path = self.queue_path();
         match Self::read_optional(&path)? {
-            Some(bytes) => serde_json::from_slice(&bytes)
-                .map_err(|_| StoreError::Corrupt { path: path.clone() }),
+            Some(bytes) => serde_json::from_slice(&bytes).map_err(|e| {
+                log::error!("store: queue file {} is corrupt: {e}", path.display());
+                StoreError::Corrupt { path: path.clone() }
+            }),
             None => self.load_legacy_queue(),
         }
     }
@@ -706,17 +772,31 @@ impl Store {
             #[serde(default)]
             queue_order: Vec<String>,
         }
-        let Some(bytes) = Self::read_optional(&self.settings_path())? else {
+        let settings_path = self.settings_path();
+        let Some(bytes) = Self::read_optional(&settings_path)? else {
             return Ok(Vec::new());
         };
-        if let Ok(legacy) = serde_json::from_slice::<LegacyQueue>(&bytes) {
-            return Ok(legacy.queue_order);
+        match serde_json::from_slice::<LegacyQueue>(&bytes) {
+            Ok(legacy) => return Ok(legacy.queue_order),
+            Err(e) => {
+                log::warn!(
+                    "store: legacy queue in {} is unreadable: {e}",
+                    settings_path.display()
+                );
+            }
         }
-        let bak = Self::backup_path(&self.settings_path());
+        let bak = Self::backup_path(&settings_path);
         match Self::read_optional(&bak)? {
-            Some(bak_bytes) => Ok(serde_json::from_slice::<LegacyQueue>(&bak_bytes)
-                .map(|l| l.queue_order)
-                .unwrap_or_default()),
+            Some(bak_bytes) => match serde_json::from_slice::<LegacyQueue>(&bak_bytes) {
+                Ok(legacy) => Ok(legacy.queue_order),
+                Err(e) => {
+                    log::warn!(
+                        "store: legacy queue backup {} is unreadable: {e}",
+                        bak.display()
+                    );
+                    Ok(Vec::new())
+                }
+            },
             None => Ok(Vec::new()),
         }
     }
@@ -731,10 +811,12 @@ impl Store {
     }
 
     fn load_cache_map(&self) -> Result<BTreeMap<String, Vec<CachedEntry>>, StoreError> {
-        match Self::read_optional(&self.cache_path())? {
+        let path = self.cache_path();
+        match Self::read_optional(&path)? {
             None => Ok(BTreeMap::new()),
-            Some(bytes) => serde_json::from_slice(&bytes).map_err(|_| StoreError::Corrupt {
-                path: self.cache_path(),
+            Some(bytes) => serde_json::from_slice(&bytes).map_err(|e| {
+                log::error!("store: search cache {} is corrupt: {e}", path.display());
+                StoreError::Corrupt { path: path.clone() }
             }),
         }
     }
@@ -778,7 +860,14 @@ impl Store {
         let path = self.resume_path(infohash);
         let bak = self.resumes.join(format!("{infohash}.bak"));
         if path.exists() {
-            fs::copy(&path, &bak)?;
+            fs::copy(&path, &bak).map_err(|e| {
+                log::error!(
+                    "store: cannot back up resume {} to {}: {e}",
+                    path.display(),
+                    bak.display()
+                );
+                StoreError::Io(e)
+            })?;
         }
         Self::write_synced(&path, data)
     }
@@ -795,25 +884,71 @@ impl Store {
                 format!("no resume for {infohash}"),
             )));
         };
-        if serde_json::from_slice::<serde_json::Value>(&bytes).is_ok() {
-            return Ok(bytes);
-        }
-        let bak = self.resumes.join(format!("{infohash}.bak"));
-        if let Some(bak_bytes) = Self::read_optional(&bak)? {
-            if serde_json::from_slice::<serde_json::Value>(&bak_bytes).is_ok() {
-                let _ = Self::write_synced(&path, &bak_bytes);
-                return Ok(bak_bytes);
+        if let Err(main_err) = serde_json::from_slice::<serde_json::Value>(&bytes) {
+            let report = log_corrupt_once(&path);
+            let bak = self.resumes.join(format!("{infohash}.bak"));
+            if report {
+                log::warn!(
+                    "store: resume {} is corrupt ({main_err}); trying backup {}",
+                    path.display(),
+                    bak.display()
+                );
             }
+            match Self::read_optional(&bak) {
+                Ok(Some(bak_bytes)) => {
+                    match serde_json::from_slice::<serde_json::Value>(&bak_bytes) {
+                        Ok(_) => {
+                            if let Err(e) = Self::write_synced(&path, &bak_bytes) {
+                                if report {
+                                    log::warn!(
+                                        "store: loaded resume {infohash} from backup but could not heal main file: {e}"
+                                    );
+                                }
+                            } else {
+                                log::warn!("store: restored resume {infohash} from backup");
+                                clear_corrupt_log(&path);
+                            }
+                            return Ok(bak_bytes);
+                        }
+                        Err(e) => {
+                            if report {
+                                log::error!(
+                                    "store: resume backup {} is also corrupt: {e}",
+                                    bak.display()
+                                );
+                            }
+                        }
+                    }
+                }
+                Ok(None) => {
+                    if report {
+                        log::error!(
+                            "store: resume backup {} is missing; cannot recover {infohash}",
+                            bak.display()
+                        );
+                    }
+                }
+                Err(e) => {
+                    log::error!("store: cannot read resume backup {}: {e}", bak.display());
+                    return Err(e);
+                }
+            }
+            return Err(StoreError::Corrupt { path });
         }
-        Err(StoreError::Corrupt { path })
+        clear_corrupt_log(&path);
+        Ok(bytes)
     }
 
     pub fn remove_resume(&self, infohash: &str) -> Result<(), StoreError> {
         check_infohash(infohash)?;
-        match fs::remove_file(self.resume_path(infohash)) {
+        let path = self.resume_path(infohash);
+        match fs::remove_file(&path) {
             Ok(()) => Ok(()),
             Err(e) if e.kind() == io::ErrorKind::NotFound => Ok(()),
-            Err(e) => Err(StoreError::Io(e)),
+            Err(e) => {
+                log::error!("store: cannot remove resume {}: {e}", path.display());
+                Err(StoreError::Io(e))
+            }
         }
     }
 
@@ -837,21 +972,7 @@ impl Store {
     }
 
     fn load_series_map(&self) -> Result<BTreeMap<String, Series>, StoreError> {
-        let path = self.series_path();
-        let Some(bytes) = Self::read_optional(&path)? else {
-            return Ok(BTreeMap::new());
-        };
-        if let Ok(map) = serde_json::from_slice(&bytes) {
-            return Ok(map);
-        }
-        let bak = Self::backup_path(&path);
-        if let Some(bak_bytes) = Self::read_optional(&bak)? {
-            if let Ok(map) = serde_json::from_slice::<BTreeMap<String, Series>>(&bak_bytes) {
-                let _ = Self::write_synced(&path, &bak_bytes);
-                return Ok(map);
-            }
-        }
-        Err(StoreError::Corrupt { path })
+        Ok(Self::load_json_backup(&self.series_path(), BTreeMap::new())?.0)
     }
 
     /// All series, sorted by id. Missing file means none yet.
@@ -895,10 +1016,12 @@ impl Store {
 
     /// Remembered show choices for items the parser could not place.
     pub fn load_picks(&self) -> Result<crate::following::Picks, StoreError> {
-        match Self::read_optional(&self.picks_path())? {
+        let path = self.picks_path();
+        match Self::read_optional(&path)? {
             None => Ok(Default::default()),
-            Some(bytes) => serde_json::from_slice(&bytes).map_err(|_| StoreError::Corrupt {
-                path: self.picks_path(),
+            Some(bytes) => serde_json::from_slice(&bytes).map_err(|e| {
+                log::error!("store: picks file {} is corrupt: {e}", path.display());
+                StoreError::Corrupt { path: path.clone() }
             }),
         }
     }
@@ -909,21 +1032,7 @@ impl Store {
     }
 
     pub fn load_tags(&self) -> Result<crate::tags::Tags, StoreError> {
-        let path = self.tags_path();
-        let Some(bytes) = Self::read_optional(&path)? else {
-            return Ok(crate::tags::Tags::default());
-        };
-        if let Ok(tags) = serde_json::from_slice(&bytes) {
-            return Ok(tags);
-        }
-        let bak = Self::backup_path(&path);
-        if let Some(bak_bytes) = Self::read_optional(&bak)? {
-            if let Ok(tags) = serde_json::from_slice::<crate::tags::Tags>(&bak_bytes) {
-                let _ = Self::write_synced(&path, &bak_bytes);
-                return Ok(tags);
-            }
-        }
-        Err(StoreError::Corrupt { path })
+        Ok(Self::load_json_backup(&self.tags_path(), crate::tags::Tags::default())?.0)
     }
 
     pub fn save_tags(&self, tags: &crate::tags::Tags) -> Result<(), StoreError> {
@@ -938,26 +1047,31 @@ impl Store {
     /// Lifetime totals; empty when none were saved. A corrupt main file falls
     /// back to `stats.json.bak`.
     pub fn load_stats(&self) -> Result<crate::stats::LifetimeStats, StoreError> {
-        let path = self.stats_path();
-        let Some(bytes) = Self::read_optional(&path)? else {
-            return Ok(Default::default());
-        };
-        if let Ok(stats) = serde_json::from_slice(&bytes) {
-            return Ok(stats);
-        }
-        let bak = Self::backup_path(&path);
-        if let Some(bak_bytes) = Self::read_optional(&bak)? {
-            if let Ok(stats) = serde_json::from_slice(&bak_bytes) {
-                let _ = Self::write_synced(&path, &bak_bytes);
-                return Ok(stats);
-            }
-        }
-        Err(StoreError::Corrupt { path })
+        Ok(Self::load_json_backup(&self.stats_path(), crate::stats::LifetimeStats::default())?.0)
     }
 
     pub fn save_stats(&self, stats: &crate::stats::LifetimeStats) -> Result<(), StoreError> {
         let bytes = serde_json::to_vec_pretty(stats)?;
         Self::write_atomic(&self.stats_path(), &bytes)
+    }
+
+    fn automation_path(&self) -> PathBuf {
+        self.dir.join("automation.json")
+    }
+
+    /// Automation and transfer-behaviour settings; defaults when none were
+    /// saved. A corrupt main file falls back to `automation.json.bak`.
+    pub fn load_automation(&self) -> Result<crate::automation::Automation, StoreError> {
+        Ok(Self::load_json_backup(
+            &self.automation_path(),
+            crate::automation::Automation::default(),
+        )?
+        .0)
+    }
+
+    pub fn save_automation(&self, auto: &crate::automation::Automation) -> Result<(), StoreError> {
+        let bytes = serde_json::to_vec_pretty(auto)?;
+        Self::write_atomic(&self.automation_path(), &bytes)
     }
 
     fn trackers_path(&self) -> PathBuf {

@@ -12,6 +12,7 @@ tokio = { version = "1", features = ["macros", "rt-multi-thread", "sync", "time"
 serde = { version = "1", features = ["derive"] }
 serde_json = "1"
 bytes = "1"
+log = "0.4"
 feed-rs = "2"
 librqbit = "9"
 reqwest = { version = "0.13", features = ["cookies"] }
@@ -27,7 +28,7 @@ slint-build = "1"
 librqbit = { path = "../third-party/rqbit/crates/librqbit" }
 
 [target.'cfg(windows)'.dependencies]
-windows-sys = { version = "0.59", features = ["Win32_Foundation", "Win32_Storage_FileSystem", "Win32_NetworkManagement_IpHelper", "Win32_NetworkManagement_Ndis", "Win32_Networking_WinSock", "Win32_System_Registry", "Win32_System_LibraryLoader", "Win32_UI_Shell", "Win32_UI_WindowsAndMessaging", "Win32_Security", "Win32_Graphics_Gdi"] }
+windows-sys = { version = "0.59", features = ["Win32_Foundation", "Win32_Storage_FileSystem", "Win32_NetworkManagement_IpHelper", "Win32_NetworkManagement_Ndis", "Win32_Networking_WinSock", "Win32_System_Registry", "Win32_System_LibraryLoader", "Win32_UI_Shell", "Win32_UI_WindowsAndMessaging", "Win32_Security", "Win32_Graphics_Gdi", "Win32_System_SystemInformation"] }
 
 # Everyday release build: tuned for compile speed with a reasonably small exe.
 # No LTO, many codegen units, incremental. Debug info goes to the .pdb on MSVC.

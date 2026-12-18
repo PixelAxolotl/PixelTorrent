@@ -140,7 +140,8 @@ fn supported_link(link: &str) -> bool {
     }
     let lower = link.to_lowercase();
     let path = lower.split(['?', '#']).next().unwrap_or("");
-    (link.starts_with("http://") || link.starts_with("https://")) && path.ends_with(".torrent")
+    (link.starts_with("http://") || link.starts_with("https://"))
+        && (path.ends_with(".torrent") || path.ends_with("/torrent"))
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -572,8 +573,20 @@ pub fn fetch_candidates<H: Http>(
     let feeds = store.load_feeds()?;
     // A corrupt rules file never fails a poll: matching falls back to each
     // feed's own fields until rules load again.
-    let rules = store.load_rules().unwrap_or_default();
-    let series = store.load_series().unwrap_or_default();
+    let rules = match store.load_rules() {
+        Ok(rules) => rules,
+        Err(e) => {
+            log::warn!("rss: rules unavailable, matching without them: {e}");
+            Vec::new()
+        }
+    };
+    let series = match store.load_series() {
+        Ok(series) => series,
+        Err(e) => {
+            log::warn!("rss: series unavailable, matching without them: {e}");
+            Vec::new()
+        }
+    };
     let results = fetch_all_following(http, &feeds, &rules, &series, now);
     Ok(commit_results(store, &feeds, results))
 }

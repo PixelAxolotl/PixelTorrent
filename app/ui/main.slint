@@ -20,6 +20,23 @@ struct JobRow {
     tags-text: string,
 }
 
+struct SchedRow {
+    when: string,
+    caps: string,
+}
+
+struct GroupRow {
+    name: string,
+    caps: string,
+    members: string,
+}
+
+struct GroupAssignRow {
+    id: string,
+    name: string,
+    group: string,
+}
+
 struct StatRow {
     label: string,
     value: string,
@@ -845,6 +862,39 @@ component ChoiceChips inherits Rectangle {
     }
 }
 
+component PathRow inherits HorizontalLayout {
+    in property <string> label;
+    in-out property <string> value;
+    in property <bool> browse: true;
+    in property <string> placeholder;
+    callback browse-clicked();
+    spacing: 10px;
+    Text {
+        text: root.label;
+        width: 240px;
+        font-size: 12px;
+        color: Theme.text-muted;
+        vertical-alignment: center;
+        wrap: word-wrap;
+    }
+    PtInput {
+        text <=> root.value;
+        placeholder-text: root.placeholder;
+        horizontal-stretch: 1;
+    }
+    if root.browse: PtButton {
+        text: "Browse…";
+        compact: true;
+        clicked => { root.browse-clicked(); }
+    }
+}
+
+component Hint inherits Text {
+    font-size: 11px;
+    color: Theme.text-dim;
+    wrap: word-wrap;
+}
+
 component FormLabel inherits Text {
     width: 94px;
     font-size: 11px;
@@ -1359,6 +1409,60 @@ export component Main inherits Window {
     in-out property <bool> qb-include-incomplete: false;
     property <int> qb-selected: root.qb-ready + (root.qb-include-incomplete ? root.qb-incomplete : 0);
     callback qb-find();
+    // Automation, schedule, groups, transfers and torrent creation.
+    in-out property <bool> auto-watch-enabled;
+    in-out property <string> auto-watch-dir;
+    in-out property <bool> auto-move-enabled;
+    in-out property <string> auto-move-dir;
+    in-out property <bool> auto-script-enabled;
+    in-out property <string> auto-script-cmd;
+    in-out property <string> auto-status;
+    callback auto-save();
+    callback auto-browse-watch();
+    callback auto-browse-move();
+    in-out property <bool> sched-enabled;
+    in property <[SchedRow]> sched-rows;
+    in-out property <[bool]> sched-new-days: [true, true, true, true, true, false, false];
+    in-out property <string> sched-new-start: "22:00";
+    in-out property <string> sched-new-end: "06:00";
+    in-out property <string> sched-new-down: "0";
+    in-out property <string> sched-new-up: "0";
+    in-out property <string> sched-status;
+    callback sched-toggle(bool);
+    callback sched-add();
+    callback sched-remove(int);
+    in property <[GroupRow]> group-rows;
+    in property <[GroupAssignRow]> group-assign-rows;
+    in property <[string]> group-choices: ["None"];
+    in-out property <string> group-new-name;
+    in-out property <string> group-new-down: "0";
+    in-out property <string> group-new-up: "0";
+    in-out property <string> group-status;
+    callback group-add();
+    callback group-remove(int);
+    callback group-assign(string, string);
+    in-out property <bool> xfer-sequential: true;
+    in-out property <bool> xfer-superseed;
+    in-out property <bool> xfer-webseeds: true;
+    in-out property <string> xfer-encryption: "Allow";
+    in-out property <string> xfer-status;
+    callback xfer-save();
+    in property <[string]> profile-options;
+    in-out property <string> profile-value;
+    in property <string> profile-blurb;
+    in property <string> profile-numbers;
+    callback profile-apply(string);
+    in-out property <string> create-source;
+    in-out property <string> create-trackers;
+    in-out property <string> create-comment;
+    in-out property <string> create-webseeds;
+    in-out property <string> create-piece: "Auto";
+    in-out property <bool> create-private;
+    in-out property <string> create-status;
+    in-out property <bool> create-busy;
+    callback create-pick-file();
+    callback create-pick-folder();
+    callback create-run();
     callback qb-browse();
     callback qb-run();
     callback qb-cancel();
@@ -4180,13 +4284,33 @@ export component Main inherits Window {
                         }
                         NavTab {
                             label: "Background";
-                            active: root.settings-section == 9;
-                            clicked => { root.settings-section = 9; }
+                            active: root.settings-section == 13;
+                            clicked => { root.settings-section = 13; }
                         }
                         NavTab {
                             label: "Statistics";
                             active: root.settings-section == 8;
                             clicked => { root.settings-section = 8; }
+                        }
+                        NavTab {
+                            label: "Automation";
+                            active: root.settings-section == 9;
+                            clicked => { root.settings-section = 9; }
+                        }
+                        NavTab {
+                            label: "Schedule";
+                            active: root.settings-section == 10;
+                            clicked => { root.settings-section = 10; }
+                        }
+                        NavTab {
+                            label: "Transfers";
+                            active: root.settings-section == 11;
+                            clicked => { root.settings-section = 11; }
+                        }
+                        NavTab {
+                            label: "Create torrent";
+                            active: root.settings-section == 12;
+                            clicked => { root.settings-section = 12; }
                         }
                         NavTab {
                             label: "Advanced";
@@ -4583,7 +4707,7 @@ export component Main inherits Window {
                             }
                         }
 
-                        if root.settings-section == 9: SectionCard {
+                        if root.settings-section == 13: SectionCard {
                             title: "Background";
                             Text {
                                 text: "How PixelTorrent behaves while you are doing something else.";
@@ -4994,6 +5118,384 @@ export component Main inherits Window {
                                 PtInput {
                                     text <=> root.geoip-db-path;
                                     horizontal-stretch: 1;
+                                }
+                            }
+                        }
+
+                        if root.settings-section == 9: VerticalLayout {
+                            spacing: 12px;
+                            SectionCard {
+                                title: "Watch folder";
+                                PtCheck {
+                                    text: "Add .torrent files dropped into a folder";
+                                    checked <=> root.auto-watch-enabled;
+                                }
+                                PathRow {
+                                    label: "Folder to watch";
+                                    value <=> root.auto-watch-dir;
+                                    browse-clicked => { root.auto-browse-watch(); }
+                                }
+                                Hint { text: "New files are added with your default save folder and layout. Each one is renamed to .added once handled, or .failed if it is not a valid torrent."; }
+                            }
+                            SectionCard {
+                                title: "When a download finishes";
+                                PtCheck {
+                                    text: "Move finished downloads to another folder";
+                                    checked <=> root.auto-move-enabled;
+                                }
+                                PathRow {
+                                    label: "Move to";
+                                    value <=> root.auto-move-dir;
+                                    browse-clicked => { root.auto-browse-move(); }
+                                }
+                                Hint { text: "The torrent keeps seeding from the new folder. If the move fails, it keeps seeding from the old one."; }
+                                PtCheck {
+                                    text: "Run a command";
+                                    checked <=> root.auto-script-enabled;
+                                }
+                                PathRow {
+                                    label: "Command";
+                                    value <=> root.auto-script-cmd;
+                                    browse: false;
+                                    placeholder: "e.g. notify.cmd %N";
+                                }
+                                Hint { text: "%N is the name, %F the folder holding the files, %I the info hash and %Z the size in bytes. %N, %F and %I are quoted for you. The same values are also set as PT_NAME, PT_PATH, PT_INFOHASH and PT_SIZE."; }
+                            }
+                            HorizontalLayout {
+                                spacing: 12px;
+                                alignment: space-between;
+                                Text {
+                                    text: root.auto-status;
+                                    font-size: 12px;
+                                    color: Theme.text-dim;
+                                    vertical-alignment: center;
+                                    wrap: word-wrap;
+                                    horizontal-stretch: 1;
+                                }
+                                PtButton {
+                                    text: "Save";
+                                    variant: "primary";
+                                    clicked => { root.auto-save(); }
+                                }
+                            }
+                        }
+
+                        if root.settings-section == 10: VerticalLayout {
+                            spacing: 12px;
+                            SectionCard {
+                                title: "Speed schedule";
+                                PtCheck {
+                                    text: "Use scheduled speed limits";
+                                    checked: root.sched-enabled;
+                                    toggled(v) => { root.sched-enabled = v; root.sched-toggle(v); }
+                                }
+                                Hint { text: "Inside a window these limits replace your Normal limits. The Reduced mode, when switched on, always wins. 0 means unlimited. The first matching window applies."; }
+                                if root.sched-rows.length == 0: Text {
+                                    text: "No windows yet.";
+                                    font-size: 12px;
+                                    color: Theme.text-dim;
+                                }
+                                for row[i] in root.sched-rows: Rectangle {
+                                    height: 30px;
+                                    HorizontalLayout {
+                                        spacing: 10px;
+                                        Text {
+                                            text: row.when;
+                                            font-size: 12px;
+                                            color: Theme.text;
+                                            vertical-alignment: center;
+                                            horizontal-stretch: 1;
+                                            overflow: elide;
+                                        }
+                                        Text {
+                                            text: row.caps;
+                                            font-size: 12px;
+                                            color: Theme.text-muted;
+                                            vertical-alignment: center;
+                                        }
+                                        PtButton {
+                                            text: "Remove";
+                                            compact: true;
+                                            clicked => { root.sched-remove(i); }
+                                        }
+                                    }
+                                }
+                                Rectangle { height: 1px; background: Theme.border-subtle; }
+                                HorizontalLayout {
+                                    spacing: 4px;
+                                    alignment: start;
+                                    for day[i] in ["Mon", "Tue", "Wed", "Thu", "Fri", "Sat", "Sun"]: PtButton {
+                                        text: day;
+                                        compact: true;
+                                        selected: root.sched-new-days[i];
+                                        clicked => { root.sched-new-days[i] = !root.sched-new-days[i]; }
+                                    }
+                                }
+                                HorizontalLayout {
+                                    spacing: 8px;
+                                    Text { text: "From"; font-size: 12px; color: Theme.text-muted; vertical-alignment: center; }
+                                    PtInput { text <=> root.sched-new-start; width: 70px; }
+                                    Text { text: "to"; font-size: 12px; color: Theme.text-muted; vertical-alignment: center; }
+                                    PtInput { text <=> root.sched-new-end; width: 70px; }
+                                    Text { text: "Down KiB/s"; font-size: 12px; color: Theme.text-muted; vertical-alignment: center; }
+                                    PtInput { text <=> root.sched-new-down; width: 80px; }
+                                    Text { text: "Up KiB/s"; font-size: 12px; color: Theme.text-muted; vertical-alignment: center; }
+                                    PtInput { text <=> root.sched-new-up; width: 80px; }
+                                    PtButton {
+                                        text: "Add window";
+                                        compact: true;
+                                        clicked => { root.sched-add(); }
+                                    }
+                                }
+                                Hint { text: "Times are 24-hour local time. A window that ends before it starts runs overnight into the next day."; }
+                                if root.sched-status != "": Text {
+                                    text: root.sched-status;
+                                    font-size: 12px;
+                                    color: Theme.text-dim;
+                                    wrap: word-wrap;
+                                }
+                            }
+                            SectionCard {
+                                title: "Speed groups";
+                                Hint { text: "A group is a shared speed budget. Torrents in a group split its limit between them while they run. 0 means unlimited."; }
+                                if root.group-rows.length == 0: Text {
+                                    text: "No groups yet.";
+                                    font-size: 12px;
+                                    color: Theme.text-dim;
+                                }
+                                for row[i] in root.group-rows: Rectangle {
+                                    height: 30px;
+                                    HorizontalLayout {
+                                        spacing: 10px;
+                                        Text {
+                                            text: row.name;
+                                            font-size: 12px;
+                                            font-weight: 600;
+                                            color: Theme.text;
+                                            vertical-alignment: center;
+                                            width: 140px;
+                                            overflow: elide;
+                                        }
+                                        Text {
+                                            text: row.caps;
+                                            font-size: 12px;
+                                            color: Theme.text-muted;
+                                            vertical-alignment: center;
+                                            horizontal-stretch: 1;
+                                            overflow: elide;
+                                        }
+                                        Text {
+                                            text: row.members;
+                                            font-size: 12px;
+                                            color: Theme.text-dim;
+                                            vertical-alignment: center;
+                                        }
+                                        PtButton {
+                                            text: "Remove";
+                                            compact: true;
+                                            clicked => { root.group-remove(i); }
+                                        }
+                                    }
+                                }
+                                Rectangle { height: 1px; background: Theme.border-subtle; }
+                                HorizontalLayout {
+                                    spacing: 8px;
+                                    Text { text: "Name"; font-size: 12px; color: Theme.text-muted; vertical-alignment: center; }
+                                    PtInput { text <=> root.group-new-name; horizontal-stretch: 1; }
+                                    Text { text: "Down KiB/s"; font-size: 12px; color: Theme.text-muted; vertical-alignment: center; }
+                                    PtInput { text <=> root.group-new-down; width: 80px; }
+                                    Text { text: "Up KiB/s"; font-size: 12px; color: Theme.text-muted; vertical-alignment: center; }
+                                    PtInput { text <=> root.group-new-up; width: 80px; }
+                                    PtButton {
+                                        text: "Add group";
+                                        compact: true;
+                                        clicked => { root.group-add(); }
+                                    }
+                                }
+                                if root.group-status != "": Text {
+                                    text: root.group-status;
+                                    font-size: 12px;
+                                    color: Theme.text-dim;
+                                    wrap: word-wrap;
+                                }
+                            }
+                            if root.group-rows.length > 0: SectionCard {
+                                title: "Put torrents in a group";
+                                if root.group-assign-rows.length == 0: Text {
+                                    text: "Add a torrent first.";
+                                    font-size: 12px;
+                                    color: Theme.text-dim;
+                                }
+                                for row in root.group-assign-rows: VerticalLayout {
+                                    spacing: 4px;
+                                    Text {
+                                        text: row.name;
+                                        font-size: 12px;
+                                        color: Theme.text;
+                                        overflow: elide;
+                                    }
+                                    ChoiceChips {
+                                        options: root.group-choices;
+                                        value: row.group;
+                                        changed(v) => { root.group-assign(row.id, v); }
+                                    }
+                                }
+                            }
+                        }
+
+                        if root.settings-section == 11: VerticalLayout {
+                            spacing: 12px;
+                            SectionCard {
+                                title: "Download order";
+                                PtCheck {
+                                    text: "Download sequentially";
+                                    checked <=> root.xfer-sequential;
+                                    toggled(v) => { root.xfer-save(); }
+                                }
+                                Hint { text: "On (the default) fetches pieces in file order, so media can start playing early. Off starts each peer at a random point in the queue, which spreads requests across the swarm and suits plain downloads. Applies to pieces picked from now on."; }
+                                if root.xfer-status != "": Text {
+                                    text: root.xfer-status;
+                                    font-size: 12px;
+                                    color: Theme.text-dim;
+                                    wrap: word-wrap;
+                                }
+                            }
+                            SectionCard {
+                                title: "Seeding";
+                                PtCheck {
+                                    text: "Super-seed";
+                                    checked <=> root.xfer-superseed;
+                                    toggled(v) => { root.xfer-save(); }
+                                }
+                                Hint { text: "While you hold every piece, show peers nothing at first and hand each one a single piece at a time, offering another only after the last one turns up at someone else. It cuts the upload spent on copies of the same piece and suits the first seed of a new torrent. It applies to peers that connect after the change, and only while the torrent is complete."; }
+                            }
+                            SectionCard {
+                                title: "Web seeds";
+                                PtCheck {
+                                    text: "Download from web seeds";
+                                    checked <=> root.xfer-webseeds;
+                                    toggled(v) => { root.xfer-save(); }
+                                }
+                                Hint { text: "Some torrents list ordinary web servers that hold the files (BEP 19). When this is on, up to two of them are used alongside peers, and every piece is still checked against the torrent's hashes. Servers that ignore range requests are skipped. Counts against your speed limits."; }
+                            }
+                            SectionCard {
+                                title: "Connection encryption";
+                                ChoiceChips {
+                                    options: ["Disabled", "Allow", "Prefer", "Require"];
+                                    value: root.xfer-encryption;
+                                    changed(v) => { root.xfer-encryption = v; root.xfer-save(); }
+                                }
+                                Hint { text: "Disabled: plain connections only. Allow: connect plain, accept either (the default). Prefer: try encrypted first, fall back to plain. Require: encrypted only, peers that cannot do it are refused, which can shrink your swarm. This hides traffic from simple protocol filters; it is not strong secrecy. Applies to new connections."; }
+                            }
+                            SectionCard {
+                                title: "Peer profile";
+                                ChoiceChips {
+                                    options: root.profile-options;
+                                    value: root.profile-value;
+                                    changed(v) => { root.profile-apply(v); }
+                                }
+                                Hint { text: root.profile-blurb; }
+                                Text {
+                                    text: root.profile-numbers;
+                                    font-size: 12px;
+                                    color: Theme.text-muted;
+                                    wrap: word-wrap;
+                                }
+                                Hint { text: "A profile sets the peer limits, active-torrent limit and peer discovery in one go. Discovery changes apply after a restart. Fine-tune the numbers in Advanced; the label shows Custom once they no longer match a profile."; }
+                            }
+                        }
+
+                        if root.settings-section == 12: VerticalLayout {
+                            spacing: 12px;
+                            SectionCard {
+                                title: "Create a .torrent file";
+                                PathRow {
+                                    label: "File or folder to share";
+                                    value <=> root.create-source;
+                                    browse: false;
+                                }
+                                HorizontalLayout {
+                                    spacing: 8px;
+                                    alignment: start;
+                                    PtButton { text: "Choose file…"; compact: true; clicked => { root.create-pick-file(); } }
+                                    PtButton { text: "Choose folder…"; compact: true; clicked => { root.create-pick-folder(); } }
+                                }
+                                HorizontalLayout {
+                                    spacing: 10px;
+                                    Text {
+                                        text: "Trackers (one per line)";
+                                        width: 240px;
+                                        font-size: 12px;
+                                        color: Theme.text-muted;
+                                    }
+                                    Rectangle {
+                                        horizontal-stretch: 1;
+                                        height: 78px;
+                                        background: Theme.input-bg;
+                                        border-width: 1px;
+                                        border-color: Theme.border;
+                                        border-radius: Theme.radius;
+                                        TextInput {
+                                            x: 8px;
+                                            y: 6px;
+                                            width: parent.width - 16px;
+                                            height: parent.height - 12px;
+                                            text <=> root.create-trackers;
+                                            font-size: 12px;
+                                            color: Theme.text;
+                                            wrap: word-wrap;
+                                            single-line: false;
+                                        }
+                                    }
+                                }
+                                PathRow {
+                                    label: "Comment (optional)";
+                                    value <=> root.create-comment;
+                                    browse: false;
+                                }
+                                PathRow {
+                                    label: "Web seed URLs (optional, space separated)";
+                                    value <=> root.create-webseeds;
+                                    browse: false;
+                                    placeholder: "https://example.com/files/";
+                                }
+                                HorizontalLayout {
+                                    spacing: 10px;
+                                    Text {
+                                        text: "Piece size";
+                                        width: 240px;
+                                        font-size: 12px;
+                                        color: Theme.text-muted;
+                                        vertical-alignment: center;
+                                    }
+                                    ChoiceChips {
+                                        options: ["Auto", "256 KiB", "512 KiB", "1 MiB", "2 MiB", "4 MiB", "8 MiB", "16 MiB"];
+                                        value: root.create-piece;
+                                        changed(v) => { root.create-piece = v; }
+                                    }
+                                }
+                                PtCheck {
+                                    text: "Private torrent (no DHT or peer exchange)";
+                                    checked <=> root.create-private;
+                                }
+                                Hint { text: "The .torrent is saved next to the file or folder you chose. Hashing a big folder can take a while; you can keep using the app."; }
+                            }
+                            HorizontalLayout {
+                                spacing: 12px;
+                                alignment: space-between;
+                                Text {
+                                    text: root.create-status;
+                                    font-size: 12px;
+                                    color: Theme.text-dim;
+                                    vertical-alignment: center;
+                                    wrap: word-wrap;
+                                    horizontal-stretch: 1;
+                                }
+                                PtButton {
+                                    text: root.create-busy ? "Hashing…" : "Create torrent";
+                                    variant: "primary";
+                                    enabled: !root.create-busy;
+                                    clicked => { root.create-run(); }
                                 }
                             }
                         }
