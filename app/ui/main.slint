@@ -1425,6 +1425,7 @@ export component Main inherits Window {
     callback group-remove(int);
     callback group-assign(string, string);
     in-out property <bool> xfer-sequential: true;
+    in-out property <bool> xfer-superseed;
     in-out property <string> xfer-status;
     callback xfer-save();
     in property <[string]> profile-options;
@@ -5147,6 +5148,15 @@ export component Main inherits Window {
                                     color: Theme.text-dim;
                                     wrap: word-wrap;
                                 }
+                            }
+                            SectionCard {
+                                title: "Seeding";
+                                PtCheck {
+                                    text: "Super-seed";
+                                    checked <=> root.xfer-superseed;
+                                    toggled(v) => { root.xfer-save(); }
+                                }
+                                Hint { text: "While you hold every piece, show peers nothing at first and hand each one a single piece at a time, offering another only after the last one turns up at someone else. It cuts the upload spent on copies of the same piece and suits the first seed of a new torrent. It applies to peers that connect after the change, and only while the torrent is complete."; }
                             }
                             SectionCard {
                                 title: "Peer profile";

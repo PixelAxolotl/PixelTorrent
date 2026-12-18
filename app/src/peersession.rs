@@ -371,6 +371,11 @@ impl PeerSession {
         self.session.set_sequential(sequential);
     }
 
+    /// Super-seeding for peers that connect from now on.
+    pub fn set_super_seed(&self, on: bool) {
+        self.session.set_super_seed(on);
+    }
+
     /// Current NAT-PMP state (gateway, external address, mapped port, error).
     pub fn natpmp_status(&self) -> crate::net::NatPmpStatus {
         guard(&self.natpmp)

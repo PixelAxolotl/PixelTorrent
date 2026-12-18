@@ -34,6 +34,7 @@ fn commit(shared: &Arc<Shared>, next: Automation) -> Result<(), String> {
     };
     *lock_auto(shared) = next.clone();
     shared.backend.set_sequential(next.sequential);
+    shared.backend.set_super_seed(next.super_seed);
     if let Some(settings) = settings {
         let (weekday, minute) = automation::local_time_now();
         let (down, up) = automation::effective_caps_at(&settings, &next, weekday, minute);
@@ -141,6 +142,7 @@ pub fn refresh(w: &Main, shared: &Arc<Shared>, store: &Store, jobs: &[Job]) {
     w.set_auto_script_enabled(auto.script_enabled);
     w.set_auto_script_cmd(auto.script_cmd.clone().into());
     w.set_xfer_sequential(auto.sequential);
+    w.set_xfer_superseed(auto.super_seed);
     set_schedule_rows(w, &auto);
     set_group_rows(w, &auto, jobs);
     set_profile(w, store);
@@ -202,6 +204,7 @@ pub fn wire(window: &Main, shared: &Arc<Shared>) {
             let Some(w) = weak.upgrade() else { return };
             let mut next = current(&shared);
             next.sequential = w.get_xfer_sequential();
+            next.super_seed = w.get_xfer_superseed();
             match commit(&shared, next) {
                 Ok(()) => w.set_xfer_status("Saved.".into()),
                 Err(e) => w.set_xfer_status(format!("Not saved: {e}").into()),

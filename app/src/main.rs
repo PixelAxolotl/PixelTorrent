@@ -2881,7 +2881,11 @@ fn main() {
         automation: Mutex::new(initial_automation),
     });
 
-    shared.backend.set_sequential(automation_ui::current(&shared).sequential);
+    {
+        let auto = automation_ui::current(&shared);
+        shared.backend.set_sequential(auto.sequential);
+        shared.backend.set_super_seed(auto.super_seed);
+    }
     let window = Main::new().expect("slint window failed");
     window.set_dark_theme(settings.ui.dark_theme);
     *lock_main(&shared) = Some(window.as_weak());
