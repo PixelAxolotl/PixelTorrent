@@ -5,8 +5,10 @@
 slint::include_modules!();
 
 use pixeltorrent::blocklist;
+use pixeltorrent::commands::QbPreviewRow;
 use pixeltorrent::commands::{self, CmdError, SortField, StatusCounts, StatusFilter};
 use pixeltorrent::engine::{AddOptions, Backend, Engine, EngineCaps, Job, JobState};
+use pixeltorrent::following;
 use pixeltorrent::geoip;
 use pixeltorrent::net;
 use pixeltorrent::peersession::{ListedFile, PeerSession, SessionConfig, Source};
@@ -18,7 +20,9 @@ use pixeltorrent::series_poll;
 use pixeltorrent::store::{CachedEntry, ContentLayout, Feed, Store, UiPrefs};
 use pixeltorrent::tags::Tags;
 use pixeltorrent::trackers;
-use slint::{ComponentHandle, Model, ModelRc, VecModel};
+use slint::winit_030::{winit::event::WindowEvent, EventResult, WinitWindowAccessor};
+use slint::{ComponentHandle, Model, ModelRc, SharedString, VecModel};
+use std::cell::RefCell;
 use std::collections::{HashMap, HashSet};
 use std::os::windows::process::CommandExt;
 use std::path::{Path, PathBuf};
@@ -59,6 +63,8 @@ struct Shared {
 struct ViewState {
     prefs: UiPrefs,
     filter: String,
+    /// Torrent tag picked in the sidebar; empty shows every torrent.
+    tag: String,
 }
 
 /// What the add window is adding.
@@ -325,19 +331,19 @@ fn apply_view(window: &Main, jobs: &[Job], view: &ViewState, tags: &Tags, reduce
     let status = StatusFilter::from_key(&view.prefs.status_filter);
     let sort = SortField::from_key(&view.prefs.sort_by);
     let filtered = commands::query_jobs(jobs, &view.filter, status, sort, view.prefs.sort_desc);
+    let filtered = commands::jobs_with_tag(filtered, tags, &view.tag);
     window.set_jobs(jobs_model(&filtered, tags));
+    set_tag_filter_rows(window, jobs, tags, &view.tag);
     window.set_summary_text(summary_text(jobs, reduced).into());
 
     window.set_count_all(counts.all as i32);
-    window.set_count_active(counts.active as i32);
-    window.set_count_checking(counts.checking as i32);
-    window.set_count_queued(counts.queued as i32);
-    window.set_count_paused(counts.paused as i32);
-    window.set_count_done(counts.done as i32);
-    window.set_count_error(counts.error as i32);
+    window.set_count_downloading(counts.downloading as i32);
+    window.set_count_seeding(counts.seeding as i32);
+    window.set_count_finished(counts.finished as i32);
+    window.set_count_attention(counts.attention as i32);
 
     window.set_compact_view(view.prefs.compact_view);
-    window.set_status_filter(view.prefs.status_filter.clone().into());
+    window.set_status_filter(status.as_key().into());
     window.set_sort_by(view.prefs.sort_by.clone().into());
     window.set_sort_desc(view.prefs.sort_desc);
     window.set_show_status(view.prefs.show_status);
@@ -355,6 +361,168 @@ fn apply_view(window: &Main, jobs: &[Job], view: &ViewState, tags: &Tags, reduce
         .find(|j| j.id == selected.as_str())
         .is_some_and(|j| j.state == JobState::Paused);
     window.set_selected_paused(paused);
+}
+
+/// Rows that changed are updated in place, so a list that is being scrolled is
+/// not rebuilt on every tick. `None` means the current model was kept.
+fn changed_model<T: Clone + PartialEq + 'static>(
+    current: ModelRc<T>,
+    rows: Vec<T>,
+) -> Option<ModelRc<T>> {
+    if current.row_count() != rows.len() {
+        return Some(ModelRc::new(Rc::new(VecModel::from(rows))));
+    }
+    for (i, row) in rows.into_iter().enumerate() {
+        if current.row_data(i).as_ref() != Some(&row) {
+            current.set_row_data(i, row);
+        }
+    }
+    None
+}
+
+/// Sidebar tag list with how many torrents carry each.
+fn set_tag_filter_rows(window: &Main, jobs: &[Job], tags: &Tags, active: &str) {
+    let rows: Vec<TagCount> = tags
+        .names
+        .iter()
+        .map(|name| TagCount {
+            name: name.into(),
+            count: jobs
+                .iter()
+                .filter(|j| tags.is_assigned(&j.id, name))
+                .count()
+                .to_string()
+                .into(),
+        })
+        .collect();
+    window.set_tag_counts(ModelRc::new(Rc::new(VecModel::from(rows))));
+    window.set_tag_filter(active.into());
+}
+
+/// Sort the selected feed (or all feeds) into shows for the Following tab.
+fn refresh_shows(window: &Main, store: &Store) {
+    let selected = window.get_selected_feed_id().to_string();
+    let feeds = store.load_feeds().unwrap_or_default();
+    let series = store.load_series().unwrap_or_default();
+    let picks = store.load_picks().unwrap_or_default();
+    let tags = store.load_tags().unwrap_or_default();
+    let needle = window.get_show_query().to_string().to_lowercase();
+    let view = window.get_feed_view();
+    let mut cards = Vec::new();
+    let mut loose = Vec::new();
+    let mut names = std::collections::BTreeSet::new();
+    let (mut followed, mut total) = (0i32, 0i32);
+    for feed in &feeds {
+        let all = selected.is_empty() || selected == "all" || selected == "unread";
+        if !all && feed.id != selected {
+            continue;
+        }
+        let entries = store.load_entry_cache(&feed.id).unwrap_or_default();
+        let grouped = following::group_shows(&entries, &series, &feed.url, &picks);
+        for show in grouped.shows {
+            total += 1;
+            followed += i32::from(show.followed);
+            names.insert(show.title.clone());
+            if (view == 0 && !show.followed) || !show.title.to_lowercase().contains(&needle) {
+                continue;
+            }
+            let mut detail = if show.items == 0 {
+                "Not in the feed right now.".to_owned()
+            } else {
+                format!(
+                    "{} in this feed.",
+                    following::episode_summary(&show.episodes)
+                )
+            };
+            if show.followed {
+                let quality = series
+                    .iter()
+                    .find(|s| show.series_id.as_deref() == Some(s.id.as_str()))
+                    .map_or("", |s| s.profile.max_resolution.as_str());
+                detail += &format!(
+                    " {}. New episodes download on their own.",
+                    following::quality_label(quality)
+                );
+            }
+            cards.push(ShowCard {
+                feed_id: feed.id.clone().into(),
+                tags: tags
+                    .tags_for(&following::show_tag_id(&show.key))
+                    .join(", ")
+                    .into(),
+                key: show.key.into(),
+                title: show.title.into(),
+                detail: detail.into(),
+                series_id: show.series_id.unwrap_or_default().into(),
+                followed: show.followed,
+            });
+        }
+        loose.extend(grouped.unrecognised.into_iter().map(|e| LooseItem {
+            feed_id: feed.id.clone().into(),
+            title: e.title.into(),
+            link: e.link.into(),
+        }));
+    }
+    window.set_following_count(followed);
+    window.set_all_shows_count(total);
+    window.set_loose_count(loose.len() as i32);
+    window.set_show_cards(ModelRc::new(Rc::new(VecModel::from(cards))));
+    window.set_loose_items(ModelRc::new(Rc::new(VecModel::from(loose))));
+    window.set_show_names(ModelRc::new(Rc::new(VecModel::from(
+        names
+            .into_iter()
+            .map(SharedString::from)
+            .collect::<Vec<_>>(),
+    ))));
+}
+
+fn release_row(entry: &CachedEntry) -> ReleaseRow {
+    ReleaseRow {
+        title: entry.title.clone().into(),
+        badges: badge_line(&entry.title).into(),
+        link: entry.link.clone().into(),
+    }
+}
+
+/// Run the search the window currently describes and show grouped results.
+fn run_search(window: &Main, store: &Store, query: &str) {
+    let filter = facet_filter_from_rows(&window.get_search_facets().iter().collect::<Vec<_>>());
+    let tag = window.get_search_tag().to_string();
+    match commands::search_hits(store, query, &filter, &tag) {
+        Ok(hits) => {
+            let picks = store.load_picks().unwrap_or_default();
+            let groups: Vec<ResultGroup> = following::search_groups(&hits, &picks)
+                .into_iter()
+                .filter_map(|g| {
+                    let (best, others) = g.releases.split_first()?;
+                    Some(ResultGroup {
+                        heading: g.heading.into(),
+                        count_text: format!("{} releases found", g.releases.len()).into(),
+                        reason: following::pick_reason(&best.title, g.releases.len()).into(),
+                        best: release_row(best),
+                        others: ModelRc::new(Rc::new(VecModel::from(
+                            others.iter().map(release_row).collect::<Vec<_>>(),
+                        ))),
+                        open: false,
+                    })
+                })
+                .collect();
+            window.set_result_groups(ModelRc::new(Rc::new(VecModel::from(groups))));
+            window.set_status("".into());
+        }
+        Err(e) => window.set_status(e.message.into()),
+    }
+}
+
+fn set_search_tag_options(window: &Main, store: &Store) {
+    let names: Vec<SharedString> = store
+        .load_tags()
+        .unwrap_or_default()
+        .names
+        .into_iter()
+        .map(SharedString::from)
+        .collect();
+    window.set_search_tag_options(ModelRc::new(Rc::new(VecModel::from(names))));
 }
 
 /// Rebuild the torrent table from engine state and the current view snapshot.
@@ -755,8 +923,12 @@ fn push_details(w: &Main, shared: &Arc<Shared>, engine: &Engine<PeerSession>, id
             w.set_detail_progress(v.progress);
             w.set_detail_pieces(ModelRc::new(Rc::new(VecModel::from(v.pieces))));
             w.set_detail_pieces_text(v.pieces_text.into());
-            w.set_detail_peers(ModelRc::new(Rc::new(VecModel::from(v.peers))));
-            w.set_detail_trackers(ModelRc::new(Rc::new(VecModel::from(v.trackers))));
+            if let Some(model) = changed_model(w.get_detail_peers(), v.peers) {
+                w.set_detail_peers(model);
+            }
+            if let Some(model) = changed_model(w.get_detail_trackers(), v.trackers) {
+                w.set_detail_trackers(model);
+            }
             w.set_detail_files(ModelRc::new(Rc::new(VecModel::from(v.files))));
             *lock_selected(shared) = Some(id.to_owned());
         }
@@ -1164,6 +1336,7 @@ fn open_add_window_with(shared: &Arc<Shared>, layout: Option<ContentLayout>) {
         .unwrap_or_default();
     drop(store);
     let win = AddWindow::new().expect("add window failed");
+    win.set_dark_theme(view_snapshot(shared).prefs.dark_theme);
     win.set_source_summary(summary.into());
     win.set_save_dir(dir.into());
     win.set_content_layout(layout.as_key().into());
@@ -1303,6 +1476,7 @@ fn refresh_main(shared: &Arc<Shared>) {
 fn open_files_window(shared: &Arc<Shared>) {
     hide_files_window(shared);
     let win = FilesWindow::new().expect("files window failed");
+    win.set_dark_theme(view_snapshot(shared).prefs.dark_theme);
     {
         let itself = win.as_weak();
         let shared = shared.clone();
@@ -1708,6 +1882,8 @@ fn update_feed_panel(window: &Main, store: &Store) -> Result<(), String> {
     if window.get_selected_feed_id().as_str() != selected_id {
         window.set_selected_feed_id(selected_id.clone().into());
     }
+    refresh_shows(window, store);
+    set_search_tag_options(window, store);
     let mut providers = vec![
         FeedProviderRow {
             id: "all".into(),
@@ -2186,6 +2362,9 @@ fn reset_feed_form(window: &Main) {
     window.set_feed_form_error("".into());
     window.set_feed_url("".into());
     window.set_feed_name("".into());
+    window.set_follow_quality("".into());
+    window.set_follow_folder("".into());
+    window.set_follow_own_folder(true);
 }
 
 fn refresh(window: &Main, shared: &Arc<Shared>, engine: &Engine<PeerSession>, store: &Store) {
@@ -2330,6 +2509,159 @@ fn apply_torrent_bytes(
     .map_err(|e| e.message)
 }
 
+/// The scanned qBittorrent folder and its preview rows, waiting for "Import".
+type QbScan = Rc<RefCell<Option<(String, Vec<QbPreviewRow>)>>>;
+
+fn clear_qb_scan(window: &Main, scan: &QbScan) {
+    *scan.borrow_mut() = None;
+    window.set_qb_counts(ModelRc::default());
+    window.set_qb_ready(0);
+    window.set_qb_incomplete(0);
+    window.set_qb_include_incomplete(false);
+}
+
+fn scan_qb_dir(window: &Main, shared: &Arc<Shared>, scan: &QbScan, dir: String) {
+    clear_qb_scan(window, scan);
+    let rows = {
+        let engine = lock_engine(shared);
+        let store = lock_store(shared);
+        commands::qb_import_preview(&engine, &store, &dir)
+    };
+    let rows = match rows {
+        Ok(rows) => rows,
+        Err(e) => {
+            window.set_qb_message(e.message.into());
+            return;
+        }
+    };
+    if rows.is_empty() {
+        window.set_qb_message(format!("No torrents found in {dir}").into());
+        return;
+    }
+    let counts = commands::qb_counts(&rows);
+    let lines = [
+        ("Torrents found", counts.found),
+        ("Ready to import", counts.ready),
+        ("Missing some files", counts.incomplete),
+        ("Already in PixelTorrent", counts.already),
+        ("Could not be read", counts.unreadable),
+    ]
+    .into_iter()
+    .map(|(label, value)| FeedDetailRow {
+        label: label.into(),
+        value: value.to_string().into(),
+    })
+    .collect::<Vec<_>>();
+    window.set_qb_message(format!("Found in {dir}").into());
+    window.set_qb_counts(ModelRc::new(Rc::new(VecModel::from(lines))));
+    window.set_qb_ready(counts.ready as i32);
+    window.set_qb_incomplete(counts.incomplete as i32);
+    *scan.borrow_mut() = Some((dir, rows));
+}
+
+fn wire_qb_import(window: &Main, shared: &Arc<Shared>) {
+    let scan = QbScan::default();
+    {
+        let weak = window.as_weak();
+        let shared = shared.clone();
+        let scan = scan.clone();
+        window.on_qb_find(move || {
+            let Some(w) = weak.upgrade() else { return };
+            let local = std::env::var("LOCALAPPDATA").ok();
+            match commands::default_qb_dir(local.as_deref()) {
+                Some(dir) => scan_qb_dir(&w, &shared, &scan, dir),
+                None => {
+                    clear_qb_scan(&w, &scan);
+                    w.set_qb_message(
+                        "No qBittorrent torrents found on this computer. Use Choose a folder…"
+                            .into(),
+                    );
+                }
+            }
+        });
+    }
+    {
+        let weak = window.as_weak();
+        let shared = shared.clone();
+        let scan = scan.clone();
+        window.on_qb_browse(move || {
+            let Some(w) = weak.upgrade() else { return };
+            let Some(dir) = rfd::FileDialog::new().pick_folder() else {
+                return;
+            };
+            scan_qb_dir(&w, &shared, &scan, dir.to_string_lossy().into_owned());
+        });
+    }
+    {
+        let weak = window.as_weak();
+        let scan = scan.clone();
+        window.on_qb_cancel(move || {
+            let Some(w) = weak.upgrade() else { return };
+            clear_qb_scan(&w, &scan);
+            w.set_qb_message("".into());
+        });
+    }
+    {
+        let weak = window.as_weak();
+        let shared = shared.clone();
+        window.on_qb_run(move || {
+            let Some(w) = weak.upgrade() else { return };
+            let Some((dir, rows)) = scan.borrow().clone() else {
+                return;
+            };
+            let selected = commands::qb_selection(&rows, w.get_qb_include_incomplete());
+            let result = {
+                let mut engine = lock_engine(&shared);
+                let store = lock_store(&shared);
+                let result =
+                    commands::qb_import_execute(&mut engine, &store, &dir, Some(&selected));
+                refresh(&w, &shared, &engine, &store);
+                result
+            };
+            clear_qb_scan(&w, &scan);
+            let message = match result {
+                Ok(done) => {
+                    let mut text = format!("Imported {} torrents.", done.added);
+                    if !done.problems.is_empty() {
+                        text.push_str(&format!(" Problems: {}", done.problems.join("; ")));
+                    }
+                    text
+                }
+                Err(e) => e.message,
+            };
+            w.set_qb_message(message.into());
+        });
+    }
+}
+
+/// Open the Add window for a .torrent file dropped on the main window.
+fn accept_dropped_torrents(window: &Main, shared: &Arc<Shared>) {
+    let weak = window.as_weak();
+    let shared = shared.clone();
+    window.window().on_winit_window_event(move |_, event| {
+        if let WindowEvent::DroppedFile(path) = event {
+            let path = path.clone();
+            let weak = weak.clone();
+            let shared = shared.clone();
+            // Windows cannot be created from inside a window event.
+            let _ = slint::invoke_from_event_loop(move || {
+                let Some(w) = weak.upgrade() else { return };
+                let Some(file) = commands::dropped_torrent(&path) else {
+                    w.set_status("Only .torrent files can be dropped here".into());
+                    return;
+                };
+                if lock_add(&shared).is_some() {
+                    w.set_status("Finish the open Add window, then drop the next file".into());
+                    return;
+                }
+                *lock_add(&shared) = Some(PendingSource::File(file));
+                open_add_window(&shared);
+            });
+        }
+        EventResult::Propagate
+    });
+}
+
 fn main() {
     let dir = data_dir();
     if let Err(e) = std::fs::create_dir_all(&dir) {
@@ -2460,12 +2792,14 @@ fn main() {
         view: Mutex::new(ViewState {
             prefs: settings.ui.clone(),
             filter: String::new(),
+            tag: String::new(),
         }),
         selected: Mutex::new(None),
         tags: Mutex::new(initial_tags),
     });
 
     let window = Main::new().expect("slint window failed");
+    window.set_dark_theme(settings.ui.dark_theme);
     *lock_main(&shared) = Some(window.as_weak());
     {
         let engine = lock_engine(&shared);
@@ -2664,6 +2998,9 @@ fn main() {
             w.set_feed_form_id(feed.id.into());
             w.set_feed_url(feed.url.into());
             w.set_feed_name(feed.name.into());
+            w.set_follow_quality(feed.follow_quality.into());
+            w.set_follow_folder(feed.rule_dir.into());
+            w.set_follow_own_folder(feed.show_folders);
             w.set_feed_form_open(true);
         });
     }
@@ -2680,6 +3017,17 @@ fn main() {
             } else {
                 commands::rename_feed(&store, id.as_ref(), name.as_ref()).map(|()| None)
             };
+            let saved = saved.and_then(|new_id| {
+                let target = new_id.clone().unwrap_or_else(|| id.to_string());
+                commands::set_feed_follow_options(
+                    &store,
+                    &target,
+                    w.get_follow_quality().as_ref(),
+                    w.get_follow_folder().as_ref(),
+                    w.get_follow_own_folder(),
+                )?;
+                Ok(new_id)
+            });
             match saved {
                 Ok(new_id) => {
                     if let Some(new_id) = new_id {
@@ -3116,6 +3464,8 @@ fn main() {
                 Ok(_) => {
                     w.set_status("".into());
                     refresh_tag_menu(&w, &shared, id.as_ref());
+                    refresh_shows(&w, &lock_store(&shared));
+                    set_search_tag_options(&w, &lock_store(&shared));
                     recompute_jobs(&w, &shared);
                 }
                 Err(e) => w.set_status(e.message.into()),
@@ -3143,6 +3493,8 @@ fn main() {
                     w.set_tag_input("".into());
                     w.set_status("".into());
                     refresh_tag_menu(&w, &shared, id.as_ref());
+                    refresh_shows(&w, &lock_store(&shared));
+                    set_search_tag_options(&w, &lock_store(&shared));
                     recompute_jobs(&w, &shared);
                 }
                 Err(e) => w.set_status(e.message.into()),
@@ -3324,7 +3676,8 @@ fn main() {
                 content_layout: w.get_content_layout_default().to_string(),
             };
             match commands::apply_settings(&mut engine, &store, &input) {
-                Ok(_) => {
+                Ok(saved) => {
+                    lock_view(&shared).prefs = saved.ui;
                     w.set_status("".into());
                     refresh(&w, &shared, &engine, &store);
                 }
@@ -3332,6 +3685,29 @@ fn main() {
             }
         });
     }
+
+    {
+        let weak = window.as_weak();
+        let shared = shared.clone();
+        window.on_set_theme(move |dark| {
+            let Some(w) = weak.upgrade() else { return };
+            let prefs = {
+                let mut view = lock_view(&shared);
+                view.prefs.dark_theme = dark;
+                view.prefs.clone()
+            };
+            w.set_dark_theme(dark);
+            if let Some(a) = lock_add_window(&shared).clone().and_then(|a| a.upgrade()) {
+                a.set_dark_theme(dark);
+            }
+            if let Some(f) = lock_files_window(&shared).clone().and_then(|f| f.upgrade()) {
+                f.set_dark_theme(dark);
+            }
+            persist_prefs(&shared, &w, &prefs);
+        });
+    }
+
+    wire_qb_import(&window, &shared);
 
     {
         let weak = window.as_weak();
@@ -3446,23 +3822,8 @@ fn main() {
         window.on_search(move |query| {
             let Some(w) = weak.upgrade() else { return };
             let store = lock_store(&shared);
-            let filter = facet_filter_from_rows(&w.get_search_facets().iter().collect::<Vec<_>>());
-            match commands::search_entries_filtered(&store, query.as_ref(), &filter) {
-                Ok(hits) => {
-                    let rows: Vec<SearchRow> = hits
-                        .iter()
-                        .map(|h| SearchRow {
-                            title: h.title.clone().into(),
-                            badges: badge_line(&h.title).into(),
-                            info: h.link.clone().into(),
-                            link: h.link.clone().into(),
-                        })
-                        .collect();
-                    w.set_search_hits(ModelRc::new(Rc::new(VecModel::from(rows))));
-                    w.set_status("".into());
-                }
-                Err(e) => w.set_status(e.message.into()),
-            }
+            set_search_tag_options(&w, &store);
+            run_search(&w, &store, query.as_ref());
         });
     }
 
@@ -3483,27 +3844,117 @@ fn main() {
                 .collect();
             w.set_search_facets(ModelRc::new(Rc::new(VecModel::from(rows))));
             let store = lock_store(&shared);
-            let filter = facet_filter_from_rows(&w.get_search_facets().iter().collect::<Vec<_>>());
-            let query = w.get_search_query().to_string();
-            match commands::search_entries_filtered(&store, &query, &filter) {
-                Ok(hits) => {
-                    let rows: Vec<SearchRow> = hits
-                        .iter()
-                        .map(|h| SearchRow {
-                            title: h.title.clone().into(),
-                            badges: badge_line(&h.title).into(),
-                            info: h.link.clone().into(),
-                            link: h.link.clone().into(),
-                        })
-                        .collect();
-                    w.set_search_hits(ModelRc::new(Rc::new(VecModel::from(rows))));
-                    w.set_status("".into());
-                }
-                Err(e) => w.set_status(e.message.into()),
+            run_search(&w, &store, w.get_search_query().as_ref());
+        });
+    }
+
+    {
+        let weak = window.as_weak();
+        let shared = shared.clone();
+        window.on_set_search_tag(move |tag| {
+            let Some(w) = weak.upgrade() else { return };
+            w.set_search_tag(tag);
+            w.set_chip_open("".into());
+            let store = lock_store(&shared);
+            run_search(&w, &store, w.get_search_query().as_ref());
+        });
+    }
+
+    {
+        let weak = window.as_weak();
+        window.on_toggle_result(move |index| {
+            let Some(w) = weak.upgrade() else { return };
+            let groups = w.get_result_groups();
+            let index = usize::try_from(index).unwrap_or(usize::MAX);
+            if let Some(mut group) = groups.row_data(index) {
+                group.open = !group.open;
+                groups.set_row_data(index, group);
             }
         });
     }
 
+    {
+        let weak = window.as_weak();
+        let shared = shared.clone();
+        window.on_tag_filter_changed(move |tag| {
+            let Some(w) = weak.upgrade() else { return };
+            lock_view(&shared).tag = tag.to_string();
+            recompute_jobs(&w, &shared);
+        });
+    }
+
+    {
+        let weak = window.as_weak();
+        let shared = shared.clone();
+        window.on_refresh_shows(move || {
+            let Some(w) = weak.upgrade() else { return };
+            let store = lock_store(&shared);
+            refresh_shows(&w, &store);
+        });
+    }
+
+    {
+        let weak = window.as_weak();
+        let shared = shared.clone();
+        window.on_follow_show(move |feed_id, show| {
+            let Some(w) = weak.upgrade() else { return };
+            let store = lock_store(&shared);
+            match following::follow(&store, feed_id.as_ref(), show.as_ref(), rss::now_unix()) {
+                Ok(_) => w.set_status("".into()),
+                Err(e) => w.set_status(e.message.into()),
+            }
+            refresh_shows(&w, &store);
+        });
+    }
+
+    {
+        let weak = window.as_weak();
+        let shared = shared.clone();
+        window.on_unfollow_show(move |series_id| {
+            let Some(w) = weak.upgrade() else { return };
+            let store = lock_store(&shared);
+            match following::unfollow(&store, series_id.as_ref()) {
+                Ok(()) => w.set_status("".into()),
+                Err(e) => w.set_status(e.message.into()),
+            }
+            refresh_shows(&w, &store);
+        });
+    }
+
+    {
+        let weak = window.as_weak();
+        let shared = shared.clone();
+        window.on_pick_show(move |item, show| {
+            let Some(w) = weak.upgrade() else { return };
+            let store = lock_store(&shared);
+            match following::pick_show(&store, item.as_ref(), show.as_ref()) {
+                Ok(()) => w.set_status("".into()),
+                Err(e) => w.set_status(e.message.into()),
+            }
+            refresh_shows(&w, &store);
+        });
+    }
+
+    {
+        let weak = window.as_weak();
+        let shared = shared.clone();
+        window.on_open_show_tags(move |key| {
+            let Some(w) = weak.upgrade() else { return };
+            let id = following::show_tag_id(key.as_ref());
+            refresh_tag_menu(&w, &shared, &id);
+            w.set_show_tags_id(id.into());
+        });
+    }
+
+    {
+        let weak = window.as_weak();
+        window.on_browse_follow_folder(move || {
+            let Some(w) = weak.upgrade() else { return };
+            if let Some(dir) = rfd::FileDialog::new().pick_folder() {
+                w.set_follow_folder(dir.to_string_lossy().into_owned().into());
+            }
+        });
+    }
     {
         let weak = window.as_weak();
         let shared = shared.clone();
@@ -3689,6 +4140,7 @@ fn main() {
                         view.prefs.sort_desc,
                     );
                     let tags = lock_tags(&shared).clone();
+                    let filtered = commands::jobs_with_tag(filtered, &tags, &view.tag);
                     let rows = filtered
                         .iter()
                         .map(|j| job_row(j, &tags))
@@ -3852,8 +4304,9 @@ fn main() {
                     // Network phase with no lock held. A corrupt rules file
                     // fails closed: without rules no match is trustworthy,
                     // and the legacy feed fields must not decide alone.
+                    let followed = lock_store(&shared).load_series().unwrap_or_default();
                     let results = if rules_ok {
-                        rss::fetch_all_with_rules(&*shared.http, &feeds, &rules, now)
+                        rss::fetch_all_following(&*shared.http, &feeds, &rules, &followed, now)
                     } else {
                         Vec::new()
                     };
@@ -3901,6 +4354,10 @@ fn main() {
                             Err(e) => problems.push(format!("series hold: {e}")),
                         }
                     }
+                    // Best release of an episode first, so it is the one taken.
+                    ready.sort_by_key(|(item, _)| {
+                        std::cmp::Reverse(following::release_rank(&item.title))
+                    });
                     if !ready.is_empty() || !expired_holds.is_empty() {
                         let mut engine = lock_engine(&shared);
                         let store = lock_store(&shared);
@@ -4021,6 +4478,15 @@ fn main() {
                                                 now,
                                             );
                                             dirty.insert(idx);
+                                            if let Err(e) = commands::copy_show_tags(
+                                                &store,
+                                                &plan.series_title,
+                                                &id,
+                                            ) {
+                                                problems.push(e.message);
+                                            } else if let Ok(tags) = store.load_tags() {
+                                                *lock_tags(&shared) = tags;
+                                            }
                                         }
                                         Err(e) => {
                                             problems.push(format!(
@@ -4138,11 +4604,10 @@ fn main() {
                         w.set_jobs(ModelRc::new(Rc::new(VecModel::from(rows))));
                         w.set_summary_text(summary.into());
                         w.set_count_all(counts.all as i32);
-                        w.set_count_active(counts.active as i32);
-                        w.set_count_queued(counts.queued as i32);
-                        w.set_count_paused(counts.paused as i32);
-                        w.set_count_done(counts.done as i32);
-                        w.set_count_error(counts.error as i32);
+                        w.set_count_downloading(counts.downloading as i32);
+                        w.set_count_seeding(counts.seeding as i32);
+                        w.set_count_finished(counts.finished as i32);
+                        w.set_count_attention(counts.attention as i32);
                         match detail {
                             DetailUpdate::Show(id, v) => {
                                 w.set_selected_id(id.into());
@@ -4153,10 +4618,14 @@ fn main() {
                                     v.pieces,
                                 ))));
                                 w.set_detail_pieces_text(v.pieces_text.into());
-                                w.set_detail_peers(ModelRc::new(Rc::new(VecModel::from(v.peers))));
-                                w.set_detail_trackers(ModelRc::new(Rc::new(VecModel::from(
-                                    v.trackers,
-                                ))));
+                                if let Some(model) = changed_model(w.get_detail_peers(), v.peers) {
+                                    w.set_detail_peers(model);
+                                }
+                                if let Some(model) =
+                                    changed_model(w.get_detail_trackers(), v.trackers)
+                                {
+                                    w.set_detail_trackers(model);
+                                }
                                 w.set_detail_files(ModelRc::new(Rc::new(VecModel::from(v.files))));
                             }
                             DetailUpdate::Gone => {
@@ -4219,5 +4688,6 @@ fn main() {
         });
     }
 
+    accept_dropped_torrents(&window, &shared);
     window.run().expect("slint event loop failed");
 }
