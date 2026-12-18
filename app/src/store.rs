@@ -89,6 +89,9 @@ pub struct UiPrefs {
     /// `NoSubfolder`, anything else `Subfolder`.
     #[serde(default)]
     pub content_layout: Option<ContentLayout>,
+    /// Dark window colours; false is the light theme.
+    #[serde(default)]
+    pub dark_theme: bool,
 }
 
 impl UiPrefs {
@@ -177,6 +180,7 @@ impl Default for UiPrefs {
             show_ratio: true,
             save_in_folder: true,
             content_layout: None,
+            dark_theme: false,
         }
     }
 }
@@ -366,6 +370,12 @@ pub struct Feed {
     pub version: String,
     #[serde(default)]
     pub group: String,
+    /// Quality for shows followed from this feed: empty (best), "1080p" or "720p".
+    #[serde(default)]
+    pub follow_quality: String,
+    /// Give every followed show its own folder.
+    #[serde(default)]
+    pub show_folders: bool,
     pub last_seen: Option<u64>,
     pub seen: Vec<String>,
 }
@@ -387,6 +397,8 @@ impl Feed {
             audio_codec: String::new(),
             version: String::new(),
             group: String::new(),
+            follow_quality: String::new(),
+            show_folders: true,
             last_seen: None,
             seen: Vec::new(),
         }
@@ -866,6 +878,25 @@ impl Store {
 
     /// User-defined tag names and per-job assignments. Missing file means
     /// none yet; a corrupt main file falls back to `tags.json.bak`.
+    fn picks_path(&self) -> PathBuf {
+        self.dir.join("picks.json")
+    }
+
+    /// Remembered show choices for items the parser could not place.
+    pub fn load_picks(&self) -> Result<crate::following::Picks, StoreError> {
+        match Self::read_optional(&self.picks_path())? {
+            None => Ok(Default::default()),
+            Some(bytes) => serde_json::from_slice(&bytes).map_err(|_| StoreError::Corrupt {
+                path: self.picks_path(),
+            }),
+        }
+    }
+
+    pub fn save_picks(&self, picks: &crate::following::Picks) -> Result<(), StoreError> {
+        let bytes = serde_json::to_vec_pretty(picks)?;
+        Self::write_atomic(&self.picks_path(), &bytes)
+    }
+
     pub fn load_tags(&self) -> Result<crate::tags::Tags, StoreError> {
         let path = self.tags_path();
         let Some(bytes) = Self::read_optional(&path)? else {

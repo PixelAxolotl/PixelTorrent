@@ -1,4 +1,7 @@
-import { ListView, ScrollView, ComboBox } from "std-widgets.slint";
+import { ListView, ScrollView, ComboBox, Palette } from "std-widgets.slint";
+import "fonts/ZenKakuGothicNew-Regular.ttf";
+import "fonts/ZenKakuGothicNew-Bold.ttf";
+import "fonts/DotGothic16-Regular.ttf";
 
 struct JobRow {
     id: string,
@@ -20,6 +23,42 @@ struct JobRow {
 struct TagMenuItem {
     name: string,
     checked: bool,
+}
+
+export struct TagCount {
+    name: string,
+    count: string,
+}
+
+export struct ShowCard {
+    feed-id: string,
+    key: string,
+    title: string,
+    detail: string,
+    tags: string,
+    series-id: string,
+    followed: bool,
+}
+
+export struct LooseItem {
+    feed-id: string,
+    title: string,
+    link: string,
+}
+
+export struct ReleaseRow {
+    title: string,
+    badges: string,
+    link: string,
+}
+
+export struct ResultGroup {
+    heading: string,
+    count-text: string,
+    reason: string,
+    best: ReleaseRow,
+    others: [ReleaseRow],
+    open: bool,
 }
 
 struct FeedProviderRow {
@@ -74,13 +113,6 @@ struct FeedDetailRow {
     value: string,
 }
 
-struct SearchRow {
-    title: string,
-    badges: string,
-    info: string,
-    link: string,
-}
-
 struct DetailPeerRow {
     country: string,
     addr: string,
@@ -125,31 +157,41 @@ struct FileRow {
 }
 
 global Theme {
-    out property <color> bg: #0f172a;
-    out property <color> surface: #1e293b;
-    out property <color> surface-alt: #162032;
-    out property <color> surface-hover: #263449;
-    out property <color> surface-selected: #1c2f4a;
-    out property <color> input-bg: #0b1424;
-    out property <color> border: #334155;
-    out property <color> border-subtle: #223047;
-    out property <color> text: #f8fafc;
-    out property <color> text-muted: #94a3b8;
-    out property <color> text-dim: #8a99ae;
-    out property <color> accent: #3b82f6;
-    out property <color> accent-hover: #2563eb;
-    out property <color> accent-pressed: #1d4ed8;
-    out property <color> success: #22c55e;
-    out property <color> success-bg: #143326;
-    out property <color> warning: #f59e0b;
-    out property <color> warning-bg: #3b2a14;
-    out property <color> danger: #f87171;
-    out property <color> danger-bg: #3b1c22;
-    out property <color> danger-hover: #5c222a;
-    out property <color> danger-border: #7f1d1d;
+    // Set by each window from the saved preference; light by default.
+    in-out property <bool> dark: false;
+
+    out property <color> bg: dark ? #14161b : #e7e9e4;
+    out property <color> surface: dark ? #1d2027 : #f4f5f2;
+    out property <color> surface-alt: dark ? #191c22 : #eceee9;
+    out property <color> surface-hover: dark ? #2a2e38 : #e4e6e0;
+    out property <color> surface-selected: dark ? #3a2b35 : #f6dde1;
+    out property <color> input-bg: dark ? #252932 : #ffffff;
+    out property <color> border: dark ? #323640 : #c9ccc4;
+    out property <color> border-subtle: dark ? #2a2e37 : #dadcd5;
+    out property <color> text: dark ? #ece9e2 : #17191f;
+    out property <color> text-muted: dark ? #9a9fa9 : #50555d;
+    out property <color> text-dim: dark ? #8e939d : #5b6068;
+    // Brand pink. Text placed on it is always dark.
+    out property <color> accent: #f0829c;
+    out property <color> accent-hover: #ea6b89;
+    out property <color> accent-pressed: #e25579;
+    out property <color> on-accent: #17191f;
+    // Pink-family text that stays readable on the plain surfaces.
+    out property <color> accent-text: dark ? #f6a5b8 : #9c2a48;
+    out property <color> info: dark ? #43c6d8 : #126f7f;
+    out property <color> info-bg: dark ? #17333b : #d5ebee;
+    out property <color> success: dark ? #5dbb7e : #266b40;
+    out property <color> success-bg: dark ? #1b3426 : #d9eddf;
+    out property <color> warning: dark ? #e8c84f : #735a0c;
+    out property <color> warning-bg: dark ? #3a3218 : #f3eacb;
+    out property <color> danger: dark ? #ff8a8a : #ad2424;
+    out property <color> danger-bg: dark ? #3b2025 : #f7dcdc;
+    out property <color> danger-hover: dark ? #542a31 : #efc8c8;
+    out property <color> danger-border: dark ? #7f2f35 : #d99494;
+    out property <color> violet: dark ? #c3a6f5 : #6440a8;
+    out property <color> violet-bg: dark ? #2d2447 : #e8e0f7;
     out property <length> radius: 6px;
     out property <length> radius-lg: 8px;
-
     // Shared torrent table column widths (header and rows must match)
     out property <length> col-status: 64px;
     out property <length> col-progress: 78px;
@@ -197,9 +239,9 @@ component PtButton inherits Rectangle {
             font-weight: variant == "primary" || selected ? 600 : 500;
             color:
                 !enabled ? Theme.text-dim :
-                variant == "primary" ? #ffffff :
+                variant == "primary" ? Theme.on-accent :
                 variant == "danger" ? Theme.danger :
-                selected ? #93c5fd :
+                selected ? Theme.accent-text :
                 Theme.text;
             vertical-alignment: center;
             horizontal-alignment: center;
@@ -218,11 +260,15 @@ component PtInput inherits Rectangle {
     in-out property <string> text <=> input.text;
     in property <string> placeholder-text;
     in property <bool> enabled: true;
+    out property <bool> has-focus: input.has-focus;
     callback edited(string);
     callback accepted(string);
 
     public function focus-input() {
         input.focus();
+    }
+    public function blur-input() {
+        input.clear-focus();
     }
 
     height: 28px;
@@ -252,7 +298,7 @@ component PtInput inherits Rectangle {
         enabled: root.enabled;
         color: Theme.text;
         selection-background-color: Theme.accent;
-        selection-foreground-color: #ffffff;
+        selection-foreground-color: Theme.on-accent;
         font-size: 12px;
         vertical-alignment: center;
         edited => { root.edited(self.text); }
@@ -263,7 +309,7 @@ component PtInput inherits Rectangle {
 // Drawn check mark (Path, not a font glyph): Segoe UI has no check mark and
 // Slint does no per-glyph fallback, so a check Text renders as a tofu box.
 component PtTick inherits Path {
-    in property <color> tick-color: #ffffff;
+    in property <color> tick-color: Theme.on-accent;
 
     viewbox-width: 12;
     viewbox-height: 12;
@@ -349,11 +395,23 @@ component NavTab inherits Rectangle {
     in property <string> label;
     in property <string> badge: "";
     in property <bool> active: false;
+    in property <bool> underline: false;
     callback clicked();
 
     height: 32px;
     border-radius: Theme.radius;
-    background: active ? Theme.accent : (ta.has-hover ? Theme.surface-hover : transparent);
+    background:
+        active ? (root.underline ? Theme.surface : Theme.surface-selected) :
+        ta.has-hover ? Theme.surface-hover : transparent;
+
+    if root.active && root.underline: Rectangle {
+        x: 6px;
+        y: parent.height - 3px;
+        width: parent.width - 12px;
+        height: 3px;
+        border-radius: 1.5px;
+        background: Theme.accent;
+    }
 
     HorizontalLayout {
         padding-left: 12px;
@@ -363,28 +421,15 @@ component NavTab inherits Rectangle {
         Text {
             text: root.label;
             font-size: 13px;
-            font-weight: active ? 600 : 500;
-            color: active ? #ffffff : Theme.text-muted;
+            font-weight: active ? 700 : 500;
+            color: active ? Theme.text : Theme.text-muted;
             vertical-alignment: center;
         }
-        if root.badge != "": Rectangle {
-            height: 18px;
-            min-width: 20px;
-            border-radius: 9px;
-            background: active ? #1d4ed8 : Theme.surface;
-            y: (parent.height - self.height) / 2;
-            HorizontalLayout {
-                padding-left: 6px;
-                padding-right: 6px;
-                Text {
-                    text: root.badge;
-                    font-size: 11px;
-                    font-weight: 600;
-                    color: active ? #ffffff : Theme.text-muted;
-                    vertical-alignment: center;
-                    horizontal-alignment: center;
-                }
-            }
+        if root.badge != "": Text {
+            text: root.badge;
+            font-size: 11px;
+            color: Theme.text-dim;
+            vertical-alignment: center;
         }
     }
 
@@ -394,25 +439,54 @@ component NavTab inherits Rectangle {
     }
 }
 
+// The logo: a P built from square cells with a pink top-right corner.
+component PixelLogo inherits Rectangle {
+    property <length> cell: 3px;
+
+    width: cell * 5;
+    height: cell * 7;
+
+    for c in [
+        { x: 0, y: 0 }, { x: 1, y: 0 }, { x: 2, y: 0 }, { x: 3, y: 0 },
+        { x: 0, y: 1 }, { x: 4, y: 1 },
+        { x: 0, y: 2 }, { x: 4, y: 2 },
+        { x: 0, y: 3 }, { x: 1, y: 3 }, { x: 2, y: 3 }, { x: 3, y: 3 },
+        { x: 0, y: 4 },
+        { x: 0, y: 5 },
+        { x: 0, y: 6 },
+    ]: Rectangle {
+        x: c.x * root.cell;
+        y: c.y * root.cell;
+        width: root.cell;
+        height: root.cell;
+        background: Theme.text;
+    }
+    Rectangle {
+        x: 4 * root.cell;
+        y: 0;
+        width: root.cell;
+        height: root.cell;
+        background: Theme.accent;
+    }
+}
 component StateBadge inherits Rectangle {
     in property <string> state;
 
     height: 18px;
     border-radius: 9px;
     background:
-        state == "active" || state == "checking" ? #172e4f :
+        state == "active" || state == "checking" ? Theme.info-bg :
         state == "done" ? Theme.success-bg :
         state == "paused" ? Theme.warning-bg :
         state == "error" ? Theme.danger-bg :
         Theme.surface-alt;
     border-width: 1px;
     border-color:
-        state == "active" || state == "checking" ? #2563eb :
-        state == "done" ? #166534 :
-        state == "paused" ? #854d0e :
+        state == "active" || state == "checking" ? Theme.info.with-alpha(0.5) :
+        state == "done" ? Theme.success.with-alpha(0.5) :
+        state == "paused" ? Theme.warning.with-alpha(0.5) :
         state == "error" ? Theme.danger-border :
         Theme.border;
-
     HorizontalLayout {
         padding-left: 6px;
         padding-right: 6px;
@@ -422,7 +496,7 @@ component StateBadge inherits Rectangle {
             font-size: 10px;
             font-weight: 600;
             color:
-                state == "active" || state == "checking" ? #60a5fa :
+                state == "active" || state == "checking" ? Theme.info :
                 state == "done" ? Theme.success :
                 state == "paused" ? Theme.warning :
                 state == "error" ? Theme.danger :
@@ -438,7 +512,7 @@ component PtProgressBar inherits Rectangle {
 
     height: 6px;
     border-radius: 3px;
-    background: Theme.bg;
+    background: Theme.border;
     clip: true;
 
     Rectangle {
@@ -451,7 +525,7 @@ component PtProgressBar inherits Rectangle {
             state == "done" ? Theme.success :
             state == "paused" ? Theme.warning :
             state == "error" ? Theme.danger :
-            Theme.accent;
+            Theme.info;
     }
 }
 
@@ -505,7 +579,7 @@ component SidebarItem inherits Rectangle {
             text: root.count;
             font-size: 10px;
             font-weight: active ? 600 : 400;
-            color: active ? #93c5fd : Theme.text-dim;
+            color: active ? Theme.accent-text : Theme.text-dim;
             vertical-alignment: center;
         }
     }
@@ -583,14 +657,14 @@ component ColumnHeader inherits Rectangle {
             font-size: 10px;
             font-weight: 700;
             letter-spacing: 0.5px;
-            color: root.active == root.field ? #93c5fd : Theme.text-dim;
+            color: root.active == root.field ? Theme.accent-text : Theme.text-dim;
             vertical-alignment: center;
             overflow: elide;
         }
         if root.active == root.field: Text {
             text: root.desc ? "▼" : "▲";
             font-size: 8px;
-            color: #93c5fd;
+            color: Theme.accent-text;
             vertical-alignment: center;
         }
     }
@@ -714,19 +788,18 @@ component FeedBadge inherits Rectangle {
     border-radius: 11px;
     border-width: 1px;
     border-color:
-        kind == "quality" || kind == "resolution" || kind == "episode" ? #1f6f4a :
-        kind == "video" || kind == "audio" || kind == "subs" ? #2b4a7a :
-        kind == "source" || kind == "hdr" ? #6b4e1f :
-        kind == "version" || kind == "batch" ? #4c3a78 :
+        kind == "quality" || kind == "resolution" || kind == "episode" ? Theme.success.with-alpha(0.5) :
+        kind == "video" || kind == "audio" || kind == "subs" ? Theme.info.with-alpha(0.5) :
+        kind == "source" || kind == "hdr" ? Theme.warning.with-alpha(0.5) :
+        kind == "version" || kind == "batch" ? Theme.violet.with-alpha(0.5) :
         Theme.border;
 
     background:
         kind == "quality" || kind == "resolution" || kind == "episode" ? Theme.success-bg :
-        kind == "video" || kind == "audio" || kind == "subs" ? #172b4d :
+        kind == "video" || kind == "audio" || kind == "subs" ? Theme.info-bg :
         kind == "source" || kind == "hdr" ? Theme.warning-bg :
-        kind == "version" || kind == "batch" ? #2b1f4a :
+        kind == "version" || kind == "batch" ? Theme.violet-bg :
         Theme.surface;
-
     label := Text {
         x: 8px;
         y: 0;
@@ -736,10 +809,10 @@ component FeedBadge inherits Rectangle {
         font-size: 10px;
         font-weight: 600;
         color:
-            kind == "quality" || kind == "resolution" || kind == "episode" ? #86efac :
-            kind == "video" || kind == "audio" || kind == "subs" ? #93c5fd :
-            kind == "source" || kind == "hdr" ? #fcd34d :
-            kind == "version" || kind == "batch" ? #d8b4fe :
+            kind == "quality" || kind == "resolution" || kind == "episode" ? Theme.success :
+            kind == "video" || kind == "audio" || kind == "subs" ? Theme.info :
+            kind == "source" || kind == "hdr" ? Theme.warning :
+            kind == "version" || kind == "batch" ? Theme.violet :
             Theme.text-muted;
         horizontal-alignment: center;
         vertical-alignment: center;
@@ -889,6 +962,10 @@ component FilePickerList inherits VerticalLayout {
 }
 
 export component AddWindow inherits Window {
+    default-font-family: "Zen Kaku Gothic New";
+    in-out property <bool> dark-theme <=> Theme.dark;
+    init => { Palette.color-scheme = root.dark-theme ? ColorScheme.dark : ColorScheme.light; }
+    changed dark-theme => { Palette.color-scheme = root.dark-theme ? ColorScheme.dark : ColorScheme.light; }
     title: "Add torrent — PixelTorrent";
     preferred-width: 600px;
     preferred-height: 580px;
@@ -1018,6 +1095,10 @@ export component AddWindow inherits Window {
 }
 
 export component FilesWindow inherits Window {
+    default-font-family: "Zen Kaku Gothic New";
+    in-out property <bool> dark-theme <=> Theme.dark;
+    init => { Palette.color-scheme = root.dark-theme ? ColorScheme.dark : ColorScheme.light; }
+    changed dark-theme => { Palette.color-scheme = root.dark-theme ? ColorScheme.dark : ColorScheme.light; }
     title: "Choose files — PixelTorrent";
     preferred-width: 640px;
     preferred-height: 500px;
@@ -1082,6 +1163,10 @@ export component FilesWindow inherits Window {
 }
 
 export component Main inherits Window {
+    default-font-family: "Zen Kaku Gothic New";
+    in-out property <bool> dark-theme <=> Theme.dark;
+    init => { Palette.color-scheme = root.dark-theme ? ColorScheme.dark : ColorScheme.light; }
+    changed dark-theme => { Palette.color-scheme = root.dark-theme ? ColorScheme.dark : ColorScheme.light; }
     title: "PixelTorrent";
     preferred-width: 1160px;
     preferred-height: 720px;
@@ -1124,7 +1209,6 @@ export component Main inherits Window {
     in-out property <string> share-ratio;
     in-out property <string> tracker-url;
     in-out property <string> search-query;
-    in-out property <[SearchRow]> search-hits;
     in-out property <[FacetRow]> search-facets;
     // RSS downloader dialog state
     in-out property <bool> dl-open;
@@ -1212,12 +1296,10 @@ export component Main inherits Window {
     in-out property <bool> show-eta: true;
     in-out property <bool> show-ratio: true;
     in-out property <int> count-all: 0;
-    in-out property <int> count-active: 0;
-    in-out property <int> count-checking: 0;
-    in-out property <int> count-queued: 0;
-    in-out property <int> count-paused: 0;
-    in-out property <int> count-done: 0;
-    in-out property <int> count-error: 0;
+    in-out property <int> count-downloading: 0;
+    in-out property <int> count-seeding: 0;
+    in-out property <int> count-finished: 0;
+    in-out property <int> count-attention: 0;
     in-out property <bool> selected-paused: false;
 
     property <int> active-tab: 0;
@@ -1244,6 +1326,18 @@ export component Main inherits Window {
 
     callback add-magnet(string);
     callback add-file();
+    callback set-theme(bool);
+    // qBittorrent import (Settings > Import)
+    in-out property <string> qb-message;
+    in-out property <[FeedDetailRow]> qb-counts;
+    in-out property <int> qb-ready: 0;
+    in-out property <int> qb-incomplete: 0;
+    in-out property <bool> qb-include-incomplete: false;
+    property <int> qb-selected: root.qb-ready + (root.qb-include-incomplete ? root.qb-incomplete : 0);
+    callback qb-find();
+    callback qb-browse();
+    callback qb-run();
+    callback qb-cancel();
     callback open-files(string);
     callback browse-save-dir();
     callback pause-job(string);
@@ -1259,6 +1353,41 @@ export component Main inherits Window {
     callback save-feed(string, string, string);
     callback remove-feed(string);
     callback new-feed();
+
+    // Torrents: tag filter
+    in property <[TagCount]> tag-counts;
+    in property <string> tag-filter;
+    callback tag-filter-changed(string);
+
+    // Following: shows sorted out of the selected feed
+    in-out property <int> feed-view: 0;
+    in property <[ShowCard]> show-cards;
+    in property <[LooseItem]> loose-items;
+    in property <[string]> show-names;
+    in property <int> following-count;
+    in property <int> all-shows-count;
+    in property <int> loose-count;
+    in-out property <string> show-query;
+    in-out property <string> show-tags-id;
+    in-out property <string> show-tags-title;
+    in-out property <string> picking-title;
+    in-out property <string> follow-quality;
+    in-out property <string> follow-folder;
+    in-out property <bool> follow-own-folder: true;
+    callback refresh-shows();
+    callback follow-show(string, string);
+    callback unfollow-show(string);
+    callback open-show-tags(string);
+    callback pick-show(string, string);
+    callback browse-follow-folder();
+
+    // Search: grouped results and filter chips
+    in property <[ResultGroup]> result-groups;
+    in-out property <string> chip-open;
+    in property <[string]> search-tag-options;
+    in property <string> search-tag;
+    callback toggle-result(int);
+    callback set-search-tag(string);
     callback edit-feed(string);
     callback select-feed(string);
     callback select-feed-entry(string);
@@ -1308,7 +1437,7 @@ export component Main inherits Window {
         // Top App Bar
         Rectangle {
             height: 54px;
-            background: Theme.surface-alt;
+            background: Theme.bg;
 
             HorizontalLayout {
                 padding-left: 16px;
@@ -1322,32 +1451,20 @@ export component Main inherits Window {
 
                     // Brand mark
                     HorizontalLayout {
-                        spacing: 8px;
+                        spacing: 9px;
                         alignment: center;
-                        Rectangle {
-                            width: 24px;
-                            height: 24px;
-                            border-radius: 6px;
-                            background: Theme.accent;
+                        PixelLogo {
                             y: (parent.height - self.height) / 2;
-                            Text {
-                                text: "P";
-                                font-size: 14px;
-                                font-weight: 800;
-                                color: #ffffff;
-                                horizontal-alignment: center;
-                                vertical-alignment: center;
-                            }
                         }
                         Text {
                             text: "PixelTorrent";
-                            font-size: 15px;
-                            font-weight: 700;
+                            font-family: "DotGothic16";
+                            font-size: 18px;
+                            font-weight: 400;
                             color: Theme.text;
                             vertical-alignment: center;
                         }
                     }
-
                     // Primary navigation tabs
                     HorizontalLayout {
                         spacing: 4px;
@@ -1356,25 +1473,29 @@ export component Main inherits Window {
                             label: "Torrents";
                             badge: root.jobs.length > 0 ? "\{root.jobs.length}" : "";
                             active: root.active-tab == 0;
+                            underline: true;
                             y: (parent.height - self.height) / 2;
                             clicked => { root.active-tab = 0; }
                         }
                         NavTab {
-                            label: "Feeds";
-                            badge: root.feed-providers.length > 0 ? "\{root.feed-providers.length}" : "";
+                            label: "Following";
+                            badge: root.following-count > 0 ? "\{root.following-count}" : "";
                             active: root.active-tab == 1;
+                            underline: true;
                             y: (parent.height - self.height) / 2;
                             clicked => { root.active-tab = 1; }
                         }
                         NavTab {
                             label: "Search";
                             active: root.active-tab == 2;
+                            underline: true;
                             y: (parent.height - self.height) / 2;
                             clicked => { root.active-tab = 2; }
                         }
                         NavTab {
                             label: "Settings";
                             active: root.active-tab == 3;
+                            underline: true;
                             y: (parent.height - self.height) / 2;
                             clicked => { root.active-tab = 3; }
                         }
@@ -1427,7 +1548,10 @@ export component Main inherits Window {
             background: Theme.bg;
 
             // TAB 0: TORRENTS
-            if root.active-tab == 0: VerticalLayout {
+            if root.active-tab == 0: torrents := Rectangle {
+              property <bool> add-menu-open: false;
+
+              VerticalLayout {
                 spacing: 0px;
 
                 // Top control bar
@@ -1444,30 +1568,43 @@ export component Main inherits Window {
                         // Row 1: add torrent controls
                         HorizontalLayout {
                             spacing: 8px;
-                            PtInput {
-                                placeholder-text: "Paste magnet link and press Enter…";
+                            add-input := PtInput {
+                                placeholder-text: "Paste a magnet link, or drop a .torrent file here";
                                 text <=> root.magnet-link;
                                 horizontal-stretch: 1;
+                                changed has-focus => { torrents.add-menu-open = self.has-focus; }
                                 accepted => {
+                                    torrents.add-menu-open = false;
                                     if root.magnet-link != "" {
                                         root.add-magnet(root.magnet-link);
                                     }
                                 }
+                                // A second click on the focused box brings the menu back.
+                                if add-input.has-focus && !torrents.add-menu-open: TouchArea {
+                                    mouse-cursor: text;
+                                    clicked => { torrents.add-menu-open = true; }
+                                }
                             }
                             PtButton {
-                                text: "Add magnet";
+                                text: "Add";
                                 variant: "primary";
                                 compact: true;
                                 enabled: root.magnet-link != "";
-                                clicked => { root.add-magnet(root.magnet-link); }
+                                clicked => {
+                                    torrents.add-menu-open = false;
+                                    root.add-magnet(root.magnet-link);
+                                }
                             }
                             PtButton {
-                                text: "Add .torrent…";
+                                text: "Open torrent…";
                                 compact: true;
-                                clicked => { root.add-file(); }
+                                clicked => {
+                                    torrents.add-menu-open = false;
+                                    add-input.blur-input();
+                                    root.add-file();
+                                }
                             }
                         }
-
                         // Row 2: filter, selection actions, view controls
                         HorizontalLayout {
                             spacing: 6px;
@@ -1559,7 +1696,7 @@ export component Main inherits Window {
                     }
                 }
 
-                // Sidebar + torrent table + details
+                // Sidebar + torrent table
                 HorizontalLayout {
                     padding: 12px;
                     spacing: 12px;
@@ -1602,40 +1739,56 @@ export component Main inherits Window {
                                     clicked => { root.status-filter-changed("all"); }
                                 }
                                 SidebarItem {
-                                    label: "Active";
-                                    count: "\{root.count-active}";
-                                    active: root.status-filter == "active";
-                                    clicked => { root.status-filter-changed("active"); }
+                                    label: "Downloading";
+                                    count: "\{root.count-downloading}";
+                                    active: root.status-filter == "downloading";
+                                    clicked => { root.status-filter-changed("downloading"); }
                                 }
                                 SidebarItem {
-                                    label: "Checking";
-                                    count: "\{root.count-checking}";
-                                    active: root.status-filter == "checking";
-                                    clicked => { root.status-filter-changed("checking"); }
+                                    label: "Seeding";
+                                    count: "\{root.count-seeding}";
+                                    active: root.status-filter == "seeding";
+                                    clicked => { root.status-filter-changed("seeding"); }
                                 }
                                 SidebarItem {
-                                    label: "Queued";
-                                    count: "\{root.count-queued}";
-                                    active: root.status-filter == "queued";
-                                    clicked => { root.status-filter-changed("queued"); }
+                                    label: "Finished";
+                                    count: "\{root.count-finished}";
+                                    active: root.status-filter == "finished";
+                                    clicked => { root.status-filter-changed("finished"); }
                                 }
                                 SidebarItem {
-                                    label: "Paused";
-                                    count: "\{root.count-paused}";
-                                    active: root.status-filter == "paused";
-                                    clicked => { root.status-filter-changed("paused"); }
+                                    label: "Needs attention";
+                                    count: "\{root.count-attention}";
+                                    active: root.status-filter == "attention";
+                                    clicked => { root.status-filter-changed("attention"); }
                                 }
-                                SidebarItem {
-                                    label: "Completed";
-                                    count: "\{root.count-done}";
-                                    active: root.status-filter == "done";
-                                    clicked => { root.status-filter-changed("done"); }
+                                HorizontalLayout {
+                                    padding-left: 8px;
+                                    padding-top: 10px;
+                                    padding-bottom: 3px;
+                                    Text {
+                                        text: "TAGS";
+                                        font-size: 9px;
+                                        font-weight: 700;
+                                        letter-spacing: 0.8px;
+                                        color: Theme.text-dim;
+                                    }
                                 }
-                                SidebarItem {
-                                    label: "Errored";
-                                    count: "\{root.count-error}";
-                                    active: root.status-filter == "error";
-                                    clicked => { root.status-filter-changed("error"); }
+                                if root.tag-counts.length == 0: HorizontalLayout {
+                                    padding-left: 8px;
+                                    padding-right: 6px;
+                                    Text {
+                                        text: "Right-click a torrent to add a tag.";
+                                        font-size: 10px;
+                                        color: Theme.text-dim;
+                                        wrap: word-wrap;
+                                    }
+                                }
+                                for tag in root.tag-counts: SidebarItem {
+                                    label: tag.name;
+                                    count: tag.count;
+                                    active: root.tag-filter == tag.name;
+                                    clicked => { root.tag-filter-changed(root.tag-filter == tag.name ? "" : tag.name); }
                                 }
                             }
                         }
@@ -1791,7 +1944,7 @@ export component Main inherits Window {
                                             font-size: 10px;
                                             font-weight: 700;
                                             letter-spacing: 0.5px;
-                                            color: #93c5fd;
+                                            color: Theme.accent-text;
                                             vertical-alignment: center;
                                             overflow: elide;
                                         }
@@ -1823,7 +1976,7 @@ export component Main inherits Window {
                                     vertical-stretch: 1;
                                     title: root.filter-text == "" && root.status-filter == "all" ? "No torrents yet" : "No matching torrents";
                                     subtitle: root.filter-text == "" && root.status-filter == "all"
-                                        ? "Paste a magnet link above or click Add .torrent… to start downloading."
+                                        ? "Paste a magnet link above, or click Open torrent… to start downloading."
                                         : "Try a different filter, status, or clear the search box.";
                                 }
 
@@ -1878,7 +2031,7 @@ export component Main inherits Window {
                                                 text: job.tags-text;
                                                 font-size: 10px;
                                                 font-weight: 600;
-                                                color: #93c5fd;
+                                                color: Theme.accent-text;
                                                 horizontal-alignment: right;
                                                 vertical-alignment: center;
                                                 overflow: elide;
@@ -1925,7 +2078,7 @@ export component Main inherits Window {
                                                 width: Theme.col-down;
                                                 text: job.down-text;
                                                 font-size: 11px;
-                                                color: job.state == "active" ? #60a5fa : Theme.text-dim;
+                                                color: job.state == "active" ? Theme.info : Theme.text-dim;
                                                 horizontal-alignment: right;
                                                 vertical-alignment: center;
                                             }
@@ -2018,43 +2171,40 @@ export component Main inherits Window {
                             }
                         }
 
-                        // Details Drawer
-                        if root.selected-id != "": Rectangle {
-                            height: 248px;
-                            background: Theme.surface;
-                            border-width: 1px;
-                            border-color: Theme.border;
-                            border-radius: Theme.radius-lg;
-                            clip: true;
+                    }
+                }
+                // Details pane: the whole width of the window, under list and sidebar.
+                if root.selected-id != "": Rectangle {
+                    height: min(270px, torrents.height * 0.48);
+                    background: Theme.surface;
+                    clip: true;
 
-                            VerticalLayout {
-                                spacing: 0px;
+                    Rectangle {
+                        y: 0;
+                        height: 1px;
+                        width: parent.width;
+                        background: Theme.border;
+                    }
 
-                                // Drawer Header
-                                Rectangle {
-                                    height: 36px;
-                                    background: Theme.surface-alt;
+                    VerticalLayout {
+                        spacing: 0px;
+                        padding-top: 1px;
 
-                                    HorizontalLayout {
-                                        padding-left: 12px;
-                                        padding-right: 8px;
-                                        spacing: 8px;
-                                        alignment: space-between;
+                        Rectangle {
+                            height: 36px;
+                            background: Theme.bg;
 
-                                        HorizontalLayout {
-                                            spacing: 4px;
-                                            alignment: start;
-                                            Text {
-                                                text: "DETAILS";
-                                                font-size: 9px;
-                                                font-weight: 700;
-                                                letter-spacing: 0.8px;
-                                                color: Theme.text-dim;
-                                                vertical-alignment: center;
-                                            }
-                                            Rectangle { width: 8px; }
+                            HorizontalLayout {
+                                padding-left: 12px;
+                                padding-right: 8px;
+                                spacing: 8px;
+                                alignment: space-between;
+
+                                HorizontalLayout {
+                                    spacing: 4px;
+                                    alignment: start;
                                             PtButton {
-                                                text: "General";
+                                                text: "Overview";
                                                 compact: true;
                                                 variant: "ghost";
                                                 selected: root.detail-tab == 0;
@@ -2062,7 +2212,7 @@ export component Main inherits Window {
                                                 clicked => { root.detail-tab = 0; }
                                             }
                                             PtButton {
-                                                text: "Peers (\{root.detail-peers.length})";
+                                                text: "Chunks";
                                                 compact: true;
                                                 variant: "ghost";
                                                 selected: root.detail-tab == 1;
@@ -2070,7 +2220,7 @@ export component Main inherits Window {
                                                 clicked => { root.detail-tab = 1; }
                                             }
                                             PtButton {
-                                                text: "Trackers (\{root.detail-trackers.length})";
+                                                text: "Files (\{root.detail-files.length})";
                                                 compact: true;
                                                 variant: "ghost";
                                                 selected: root.detail-tab == 2;
@@ -2078,36 +2228,86 @@ export component Main inherits Window {
                                                 clicked => { root.detail-tab = 2; }
                                             }
                                             PtButton {
-                                                text: "Files (\{root.detail-files.length})";
+                                                text: "Peers (\{root.detail-peers.length})";
                                                 compact: true;
                                                 variant: "ghost";
                                                 selected: root.detail-tab == 3;
                                                 y: (parent.height - self.height) / 2;
                                                 clicked => { root.detail-tab = 3; }
                                             }
-                                        }
+                                            PtButton {
+                                                text: "Trackers (\{root.detail-trackers.length})";
+                                                compact: true;
+                                                variant: "ghost";
+                                                selected: root.detail-tab == 4;
+                                                y: (parent.height - self.height) / 2;
+                                                clicked => { root.detail-tab = 4; }
+                                            }
 
-                                        PtButton {
-                                            text: "×";
-                                            compact: true;
-                                            variant: "ghost";
-                                            y: (parent.height - self.height) / 2;
-                                            clicked => { root.clear-selection(); }
-                                        }
-                                    }
-
-                                    Rectangle {
-                                        y: parent.height - 1px;
-                                        height: 1px;
-                                        width: parent.width;
-                                        background: Theme.border;
-                                    }
                                 }
 
-                                // Drawer Body
+                                PtButton {
+                                    text: "×";
+                                    compact: true;
+                                    variant: "ghost";
+                                    y: (parent.height - self.height) / 2;
+                                    clicked => { root.clear-selection(); }
+                                }
+                            }
+
+                            Rectangle {
+                                y: parent.height - 1px;
+                                height: 1px;
+                                width: parent.width;
+                                background: Theme.border;
+                            }
+                        }
+
+                                // Pane body
                                 Rectangle {
                                     vertical-stretch: 1;
 
+                                    if root.detail-tab == 1 && root.detail-pieces.length == 0: EmptyState {
+                                        title: "No chunks to show yet";
+                                        subtitle: "The map appears once the torrent's details have been fetched.";
+                                    }
+                                    if root.detail-tab == 1 && root.detail-pieces.length > 0: VerticalLayout {
+                                        padding: 12px;
+                                        spacing: 8px;
+                                        HorizontalLayout {
+                                            spacing: 14px;
+                                            alignment: start;
+                                            Text { text: root.detail-pieces-text; font-size: 11px; color: Theme.text-muted; vertical-alignment: center; }
+                                            HorizontalLayout {
+                                                spacing: 4px;
+                                                Rectangle { width: 11px; height: 11px; y: (parent.height - self.height) / 2; border-radius: 2px; background: Theme.success; }
+                                                Text { text: "Downloaded"; font-size: 11px; color: Theme.text-muted; }
+                                            }
+                                            HorizontalLayout {
+                                                spacing: 4px;
+                                                Rectangle { width: 11px; height: 11px; y: (parent.height - self.height) / 2; border-radius: 2px; background: Theme.accent; }
+                                                Text { text: "Partly downloaded"; font-size: 11px; color: Theme.text-muted; }
+                                            }
+                                            HorizontalLayout {
+                                                spacing: 4px;
+                                                Rectangle { width: 11px; height: 11px; y: (parent.height - self.height) / 2; border-radius: 2px; background: Theme.border; }
+                                                Text { text: "Still needed"; font-size: 11px; color: Theme.text-muted; }
+                                            }
+                                        }
+                                        chunks := Flickable {
+                                            vertical-stretch: 1;
+                                            property <int> cols: max(1, floor(self.width / 13px));
+                                            content-height: max(self.height, ceil(root.detail-pieces.length / self.cols) * 13px);
+                                            for piece[i] in root.detail-pieces: Rectangle {
+                                                x: mod(i, chunks.cols) * 13px;
+                                                y: floor(i / chunks.cols) * 13px;
+                                                width: 11px;
+                                                height: 11px;
+                                                border-radius: 2px;
+                                                background: piece >= 0.999 ? Theme.success : piece > 0 ? Theme.accent : Theme.border;
+                                            }
+                                        }
+                                    }
                                     if root.detail-tab == 0: ScrollView {
                                         VerticalLayout {
                                             padding: 12px;
@@ -2127,7 +2327,7 @@ export component Main inherits Window {
                                                         for fill in root.detail-pieces: Rectangle {
                                                             horizontal-stretch: 1;
                                                             min-width: 1px;
-                                                            background: fill >= 1.0 ? Theme.accent : (fill > 0.0 ? Theme.accent-hover : transparent);
+                                                            background: fill >= 1.0 ? Theme.info : (fill > 0.0 ? Theme.accent : transparent);
                                                         }
                                                     }
                                                 }
@@ -2154,20 +2354,18 @@ export component Main inherits Window {
                                         }
                                     }
 
-                                    if root.detail-tab == 1 && root.detail-peers.length == 0: EmptyState {
+                                    if root.detail-tab == 3 && root.detail-peers.length == 0: EmptyState {
                                         title: "No connected peers";
                                         subtitle: "Peer transfer stats appear here while the torrent is active.";
                                     }
 
-                                    if root.detail-tab == 1 && root.detail-peers.length > 0: ScrollView {
-                                        horizontal-scrollbar-policy: ScrollBarPolicy.as-needed;
-                                        vertical-scrollbar-policy: ScrollBarPolicy.as-needed;
-
-                                        VerticalLayout {
-                                            width: max(780px, parent.width);
-                                            spacing: 0px;
-
+                                    if root.detail-tab == 3 && root.detail-peers.length > 0: VerticalLayout {
+                                        Rectangle {
+                                            height: 24px;
+                                            clip: true;
                                             Rectangle {
+                                                x: peer-list.content-x;
+                                                width: peer-list.content-width;
                                                 height: 24px;
                                                 background: Theme.surface-alt;
 
@@ -2190,7 +2388,10 @@ export component Main inherits Window {
                                                     Text { text: "RELEVANCE"; width: 54px; font-size: 9px; font-weight: 700; color: Theme.text-dim; vertical-alignment: center; overflow: elide; }
                                                 }
                                             }
-
+                                        }
+                                        peer-list := ListView {
+                                            vertical-stretch: 1;
+                                            content-width: max(780px, self.visible-width);
                                             for p in root.detail-peers: Rectangle {
                                                 height: 26px;
 
@@ -2223,20 +2424,18 @@ export component Main inherits Window {
                                         }
                                     }
 
-                                    if root.detail-tab == 2 && root.detail-trackers.length == 0: EmptyState {
+                                    if root.detail-tab == 4 && root.detail-trackers.length == 0: EmptyState {
                                         title: "No trackers";
                                         subtitle: "Tracker announce status appears here while the torrent is active.";
                                     }
 
-                                    if root.detail-tab == 2 && root.detail-trackers.length > 0: ScrollView {
-                                        horizontal-scrollbar-policy: ScrollBarPolicy.as-needed;
-                                        vertical-scrollbar-policy: ScrollBarPolicy.as-needed;
-
-                                        VerticalLayout {
-                                            width: max(880px, parent.width);
-                                            spacing: 0px;
-
+                                    if root.detail-tab == 4 && root.detail-trackers.length > 0: VerticalLayout {
+                                        Rectangle {
+                                            height: 24px;
+                                            clip: true;
                                             Rectangle {
+                                                x: tracker-list.content-x;
+                                                width: tracker-list.content-width;
                                                 height: 24px;
                                                 background: Theme.surface-alt;
 
@@ -2257,7 +2456,10 @@ export component Main inherits Window {
                                                     Text { text: "NEXT ANNOUNCE"; width: 76px; font-size: 9px; font-weight: 700; color: Theme.text-dim; vertical-alignment: center; horizontal-alignment: right; overflow: elide; }
                                                 }
                                             }
-
+                                        }
+                                        tracker-list := ListView {
+                                            vertical-stretch: 1;
+                                            content-width: max(880px, self.visible-width);
                                             for t in root.detail-trackers: Rectangle {
                                                 height: 26px;
 
@@ -2269,7 +2471,7 @@ export component Main inherits Window {
                                                     Text { text: t.url; horizontal-stretch: 2; min-width: 180px; font-size: 10px; font-weight: 500; color: Theme.text; vertical-alignment: center; overflow: elide; }
                                                     Text { text: t.tier; width: 38px; font-size: 10px; color: Theme.text-muted; vertical-alignment: center; horizontal-alignment: right; overflow: elide; }
                                                     Text { text: t.protocol; width: 58px; font-size: 10px; color: Theme.text-muted; vertical-alignment: center; overflow: elide; }
-                                                    Text { text: t.status; width: 62px; font-size: 10px; color: t.status == "Working" ? Theme.accent : Theme.text-muted; vertical-alignment: center; overflow: elide; }
+                                                    Text { text: t.status; width: 62px; font-size: 10px; color: t.status == "Working" ? Theme.success : Theme.text-muted; vertical-alignment: center; overflow: elide; }
                                                     Text { text: t.peers; width: 44px; font-size: 10px; color: Theme.text-dim; vertical-alignment: center; horizontal-alignment: right; overflow: elide; }
                                                     Text { text: t.seeds; width: 42px; font-size: 10px; color: Theme.text-dim; vertical-alignment: center; horizontal-alignment: right; overflow: elide; }
                                                     Text { text: t.leeches; width: 46px; font-size: 10px; color: Theme.text-dim; vertical-alignment: center; horizontal-alignment: right; overflow: elide; }
@@ -2288,12 +2490,12 @@ export component Main inherits Window {
                                         }
                                     }
 
-                                    if root.detail-tab == 3 && root.detail-files.length == 0: EmptyState {
+                                    if root.detail-tab == 2 && root.detail-files.length == 0: EmptyState {
                                         title: "File list unavailable";
                                         subtitle: "Waiting for torrent metadata.";
                                     }
 
-                                    if root.detail-tab == 3 && root.detail-files.length > 0: ListView {
+                                    if root.detail-tab == 2 && root.detail-files.length > 0: ListView {
                                         for f in root.detail-files: Rectangle {
                                             height: 34px;
                                             HorizontalLayout {
@@ -2332,10 +2534,60 @@ export component Main inherits Window {
                                 }
                             }
                         }
-                    }
-                }
-            }
 
+              }
+
+              // Menu under the add box. The click catcher starts below the box,
+              // so typing and the buttons beside it keep working.
+              if torrents.add-menu-open: TouchArea {
+                  x: 0;
+                  y: 40px;
+                  width: parent.width;
+                  height: parent.height - 40px;
+                  clicked => {
+                      torrents.add-menu-open = false;
+                      add-input.blur-input();
+                  }
+              }
+              if torrents.add-menu-open: Rectangle {
+                  x: 14px;
+                  y: 40px;
+                  width: add-input.width;
+                  height: 64px;
+                  background: Theme.input-bg;
+                  border-width: 1px;
+                  border-color: Theme.border;
+                  border-radius: Theme.radius-lg;
+                  drop-shadow-blur: 14px;
+                  drop-shadow-offset-y: 4px;
+                  drop-shadow-color: #00000033;
+
+                  TouchArea { }
+                  VerticalLayout {
+                      padding: 4px;
+                      spacing: 2px;
+                      alignment: start;
+                      MenuEntry {
+                          label: "Open torrent file…";
+                          clicked => {
+                              torrents.add-menu-open = false;
+                              add-input.blur-input();
+                              root.add-file();
+                          }
+                      }
+                      HorizontalLayout {
+                          padding-left: 10px;
+                          padding-right: 10px;
+                          Text {
+                              text: "Pick a .torrent file in File Explorer, or paste a magnet link and press Enter.";
+                              font-size: 11px;
+                              color: Theme.text-muted;
+                              overflow: elide;
+                          }
+                      }
+                  }
+              }
+            }
             // TAB 1: FEEDS
             if root.active-tab == 1: Rectangle {
                 background: Theme.bg;
@@ -2356,7 +2608,7 @@ export component Main inherits Window {
                             alignment: start;
 
                             PtButton {
-                                text: "New subscription";
+                                text: "Add a feed";
                                 variant: "primary";
                                 compact: true;
                                 y: (parent.height - self.height) / 2;
@@ -2374,6 +2626,12 @@ export component Main inherits Window {
                                 y: (parent.height - self.height) / 2;
                                 clicked => { root.mark-items-read(); }
                             }
+                            if root.feed-view == 3: PtButton {
+                                text: "Back to shows";
+                                compact: true;
+                                y: (parent.height - self.height) / 2;
+                                clicked => { root.feed-view = 0; root.refresh-shows(); }
+                            }
                             PtButton {
                                 text: "RSS Downloader…";
                                 compact: true;
@@ -2381,7 +2639,7 @@ export component Main inherits Window {
                                 clicked => { root.open-downloader(); }
                             }
                             Text {
-                                text: "New matches auto-download.";
+                                text: "Follow a show and new episodes download on their own.";
                                 font-size: 11px;
                                 color: Theme.text-dim;
                                 vertical-alignment: center;
@@ -2391,6 +2649,7 @@ export component Main inherits Window {
                             PtInput {
                                 width: 270px;
                                 placeholder-text: "Filter items in selected feed...";
+                                visible: root.feed-view == 3;
                                 text <=> root.feed-item-query;
                                 y: (parent.height - self.height) / 2;
                                 edited(text) => { root.filter-feed-entries(text); }
@@ -2461,7 +2720,7 @@ export component Main inherits Window {
                                 if root.feed-providers.length == 0: EmptyState {
                                     vertical-stretch: 1;
                                     title: "No feeds yet";
-                                    subtitle: "Use New subscription to add an RSS feed. Auto-download rules live in RSS Downloader.";
+                                    subtitle: "Add a feed and PixelTorrent sorts what is in it into shows.";
                                 }
 
                                 if root.feed-providers.length > 0: ListView {
@@ -2487,7 +2746,7 @@ export component Main inherits Window {
                                                     text: provider.title;
                                                     font-size: 12px;
                                                     font-weight: 600;
-                                                    color: provider.id == root.selected-feed-id ? #93c5fd : Theme.text;
+                                                    color: provider.id == root.selected-feed-id ? Theme.accent-text : Theme.text;
                                                     overflow: elide;
                                                 }
                                                 Text {
@@ -2516,8 +2775,118 @@ export component Main inherits Window {
                             }
                         }
 
+                        if root.feed-view != 3: Rectangle {
+                            horizontal-stretch: 1;
+                            background: Theme.surface;
+                            border-width: 1px;
+                            border-color: Theme.border;
+                            border-radius: Theme.radius-lg;
+                            clip: true;
+
+                            VerticalLayout {
+                                padding: 12px;
+                                spacing: 8px;
+
+                                HorizontalLayout {
+                                    spacing: 4px;
+                                    PtButton { text: "Following " + root.following-count; compact: true; selected: root.feed-view == 0; clicked => { root.feed-view = 0; root.refresh-shows(); } }
+                                    PtButton { text: "All shows " + root.all-shows-count; compact: true; selected: root.feed-view == 1; clicked => { root.feed-view = 1; root.refresh-shows(); } }
+                                    PtButton { text: "Not recognised " + root.loose-count; compact: true; selected: root.feed-view == 2; clicked => { root.feed-view = 2; root.refresh-shows(); } }
+                                    PtButton { text: "All items"; compact: true; clicked => { root.feed-view = 3; } }
+                                    Rectangle { horizontal-stretch: 1; }
+                                    PtInput {
+                                        width: 220px;
+                                        placeholder-text: "Find a show in this feed";
+                                        text <=> root.show-query;
+                                        edited(v) => { root.refresh-shows(); }
+                                    }
+                                }
+
+                                if root.feed-view != 2 && root.show-cards.length == 0: EmptyState {
+                                    vertical-stretch: 1;
+                                    title: root.feed-view == 0 ? "You are not following anything yet" : "No shows found";
+                                    subtitle: root.feed-view == 0 ? "Open All shows and press Follow." : "Press Update all to fetch the feed.";
+                                }
+                                if root.feed-view != 2 && root.show-cards.length > 0: ListView {
+                                    for card in root.show-cards: Rectangle {
+                                        height: 58px;
+                                        HorizontalLayout {
+                                            padding-left: 6px;
+                                            padding-right: 14px;
+                                            spacing: 8px;
+                                            VerticalLayout {
+                                                horizontal-stretch: 1;
+                                                alignment: center;
+                                                spacing: 3px;
+                                                Text { text: card.title; font-size: 13px; font-weight: 600; color: Theme.text; overflow: elide; }
+                                                Text { text: card.detail; font-size: 11px; color: Theme.text-muted; overflow: elide; }
+                                            }
+                                            Text { text: card.tags; font-size: 11px; color: Theme.accent-text; vertical-alignment: center; }
+                                            PtButton {
+                                                text: "Tags";
+                                                variant: "ghost";
+                                                compact: true;
+                                                y: (parent.height - self.height) / 2;
+                                                clicked => {
+                                                    root.show-tags-title = card.title;
+                                                    root.tag-input = "";
+                                                    root.open-show-tags(card.key);
+                                                }
+                                            }
+                                            PtButton {
+                                                width: 96px;
+                                                text: card.followed ? "Following" : "Follow";
+                                                variant: card.followed ? "secondary" : "primary";
+                                                selected: card.followed;
+                                                compact: true;
+                                                y: (parent.height - self.height) / 2;
+                                                clicked => {
+                                                    if card.followed {
+                                                        root.unfollow-show(card.series-id);
+                                                    } else {
+                                                        root.follow-show(card.feed-id, card.title);
+                                                    }
+                                                }
+                                            }
+                                        }
+                                        Rectangle { y: parent.height - 1px; height: 1px; width: parent.width; background: Theme.border-subtle; }
+                                    }
+                                }
+
+                                if root.feed-view == 2 && root.loose-items.length == 0: EmptyState {
+                                    vertical-stretch: 1;
+                                    title: "Everything was recognised";
+                                    subtitle: "Items without a show or episode number appear here.";
+                                }
+                                if root.feed-view == 2 && root.loose-items.length > 0: ListView {
+                                    for item in root.loose-items: Rectangle {
+                                        height: 44px;
+                                        HorizontalLayout {
+                                            padding-left: 6px;
+                                            padding-right: 14px;
+                                            spacing: 8px;
+                                            Text { text: item.title; font-size: 12px; color: Theme.text; vertical-alignment: center; overflow: elide; horizontal-stretch: 1; }
+                                            PtButton {
+                                                text: "Choose show";
+                                                compact: true;
+                                                y: (parent.height - self.height) / 2;
+                                                enabled: root.show-names.length > 0;
+                                                clicked => { root.picking-title = item.title; }
+                                            }
+                                            PtButton {
+                                                text: "Download";
+                                                compact: true;
+                                                y: (parent.height - self.height) / 2;
+                                                clicked => { root.download-hit(item.link, item.feed-id, item.title); }
+                                            }
+                                        }
+                                        Rectangle { y: parent.height - 1px; height: 1px; width: parent.width; background: Theme.border-subtle; }
+                                    }
+                                }
+                            }
+                        }
                         // MIDDLE: cached releases for selected provider
-                        Rectangle {
+                        if root.feed-view == 3: Rectangle {
                             horizontal-stretch: 1;
                             background: Theme.surface-alt;
                             border-width: 1px;
@@ -2610,7 +2979,7 @@ export component Main inherits Window {
                                             Text {
                                                 text: (item.unread ? "● " : "") + item.title;
                                                 font-size: 12px;
-                                                color: item.key == root.selected-feed-entry ? #e0edff : Theme.text;
+                                                color: item.key == root.selected-feed-entry ? Theme.text : Theme.text;
                                                 overflow: elide;
                                             }
                                             HorizontalLayout {
@@ -2619,7 +2988,7 @@ export component Main inherits Window {
                                                     text: item.badges;
                                                     font-size: 11px;
                                                     font-weight: 600;
-                                                    color: #93c5fd;
+                                                    color: Theme.accent-text;
                                                     horizontal-stretch: 1;
                                                     overflow: elide;
                                                 }
@@ -2643,7 +3012,7 @@ export component Main inherits Window {
                         }
 
                         // RIGHT: selected release details and rule match
-                        Rectangle {
+                        if root.feed-view == 3: Rectangle {
                             width: 318px;
                             background: Theme.surface-alt;
                             border-width: 1px;
@@ -2720,7 +3089,7 @@ export component Main inherits Window {
                                             height: 34px;
                                             border-radius: Theme.radius;
                                             border-width: 1px;
-                                            border-color: root.feed-detail-matches ? #1f6f4a : #6b4e1f;
+                                            border-color: root.feed-detail-matches ? Theme.success.with-alpha(0.5) : Theme.warning.with-alpha(0.5);
                                             background: root.feed-detail-matches ? Theme.success-bg : Theme.warning-bg;
                                             HorizontalLayout {
                                                 padding-left: 10px;
@@ -2729,7 +3098,7 @@ export component Main inherits Window {
                                                     text: root.feed-detail-match;
                                                     font-size: 11px;
                                                     font-weight: 600;
-                                                    color: root.feed-detail-matches ? #86efac : #fcd34d;
+                                                    color: root.feed-detail-matches ? Theme.success : Theme.warning;
                                                     vertical-alignment: center;
                                                     overflow: elide;
                                                 }
@@ -2844,7 +3213,7 @@ export component Main inherits Window {
                                     spacing: 8px;
 
                                     Text {
-                                        text: root.feed-form-mode == "add" ? "New RSS subscription" : "Edit RSS subscription";
+                                        text: root.feed-form-mode == "add" ? "Add a feed" : "Edit feed";
                                         font-size: 14px;
                                         font-weight: 600;
                                         color: Theme.text;
@@ -2872,13 +3241,14 @@ export component Main inherits Window {
                                     padding-top: 14px;
                                     padding-bottom: 14px;
                                     spacing: 10px;
+                                    alignment: start;
 
                                     HorizontalLayout {
                                         spacing: 10px;
                                         VerticalLayout {
                                             horizontal-stretch: 2;
                                             spacing: 4px;
-                                            Text { text: "Feed URL"; font-size: 11px; color: Theme.text-muted; }
+                                            Text { text: "Feed link"; font-size: 11px; color: Theme.text-muted; }
                                             PtInput {
                                                 placeholder-text: "https://example.com/rss.xml";
                                                 text <=> root.feed-url;
@@ -2898,13 +3268,36 @@ export component Main inherits Window {
                                         }
                                     }
 
+                                    Text { text: "Quality for shows you follow"; font-size: 11px; color: Theme.text-muted; }
+                                    HorizontalLayout {
+                                        spacing: 4px;
+                                        alignment: start;
+                                        PtButton { text: "Best"; compact: true; selected: root.follow-quality == ""; clicked => { root.follow-quality = ""; } }
+                                        PtButton { text: "1080p, smaller"; compact: true; selected: root.follow-quality == "1080p"; clicked => { root.follow-quality = "1080p"; } }
+                                        PtButton { text: "720p, small"; compact: true; selected: root.follow-quality == "720p"; clicked => { root.follow-quality = "720p"; } }
+                                    }
+                                    Text { text: "Save in folder (empty uses your download folder)"; font-size: 11px; color: Theme.text-muted; }
+                                    HorizontalLayout {
+                                        spacing: 8px;
+                                        PtInput { text <=> root.follow-folder; horizontal-stretch: 1; }
+                                        PtButton { text: "Browse"; compact: true; clicked => { root.browse-follow-folder(); } }
+                                    }
+                                    HorizontalLayout {
+                                        spacing: 8px;
+                                        alignment: start;
+                                        PtBox {
+                                            checked: root.follow-own-folder;
+                                            y: (parent.height - self.height) / 2;
+                                            toggled(v) => { root.follow-own-folder = v; }
+                                        }
+                                        Text { text: "Give each show its own folder"; font-size: 12px; color: Theme.text; vertical-alignment: center; }
+                                    }
                                     Text {
-                                        text: "Matching rules live in RSS Downloader. New items download automatically when an enabled rule matches.";
+                                        text: "No filter needed. Nothing downloads until you follow a show.";
                                         font-size: 11px;
                                         color: Theme.text-dim;
                                         wrap: word-wrap;
                                     }
-
                                     Rectangle { height: 1px; background: Theme.border-subtle; }
 
                                     if root.feed-form-error != "": Text {
@@ -2936,7 +3329,7 @@ export component Main inherits Window {
                                         }
                                     }
                                     PtButton {
-                                        text: root.feed-form-mode == "add" ? "Add subscription" : "Save";
+                                        text: root.feed-form-mode == "add" ? "Add feed" : "Save";
                                         variant: "primary";
                                         clicked => {
                                             root.save-feed(
@@ -2947,6 +3340,84 @@ export component Main inherits Window {
                                         }
                                     }
                                 }
+                            }
+                        }
+                    }
+                }
+                if root.show-tags-id != "": Rectangle {
+                    background: #b8000000;
+                    TouchArea { clicked => { root.show-tags-id = ""; } }
+                    Rectangle {
+                        width: 320px;
+                        height: 340px;
+                        background: Theme.surface;
+                        border-width: 1px;
+                        border-color: Theme.border;
+                        border-radius: Theme.radius-lg;
+                        TouchArea { clicked => {} }
+                        VerticalLayout {
+                            padding: 14px;
+                            spacing: 8px;
+                            Text { text: "Tags for " + root.show-tags-title; font-size: 13px; font-weight: 600; color: Theme.text; overflow: elide; }
+                            Text { text: "New downloads of this show get the same tags."; font-size: 11px; color: Theme.text-dim; wrap: word-wrap; }
+                            ScrollView {
+                                vertical-stretch: 1;
+                                VerticalLayout {
+                                    alignment: start;
+                                    for tag in root.tag-menu: MenuEntry {
+                                        label: tag.name;
+                                        show-check: true;
+                                        checked: tag.checked;
+                                        clicked => { root.toggle-tag(root.show-tags-id, tag.name); }
+                                    }
+                                }
+                            }
+                            HorizontalLayout {
+                                spacing: 8px;
+                                PtInput {
+                                    horizontal-stretch: 1;
+                                    placeholder-text: "New tag";
+                                    text <=> root.tag-input;
+                                    accepted(v) => { root.create-tag(root.show-tags-id, root.tag-input); }
+                                }
+                                PtButton { text: "Add"; compact: true; clicked => { root.create-tag(root.show-tags-id, root.tag-input); } }
+                                PtButton { text: "Done"; compact: true; variant: "primary"; clicked => { root.show-tags-id = ""; } }
+                            }
+                        }
+                    }
+                }
+                if root.picking-title != "": Rectangle {
+                    background: #b8000000;
+                    TouchArea { clicked => { root.picking-title = ""; } }
+                    Rectangle {
+                        width: 360px;
+                        height: 360px;
+                        background: Theme.surface;
+                        border-width: 1px;
+                        border-color: Theme.border;
+                        border-radius: Theme.radius-lg;
+                        TouchArea { clicked => {} }
+                        VerticalLayout {
+                            padding: 14px;
+                            spacing: 8px;
+                            Text { text: "Which show is this?"; font-size: 13px; font-weight: 600; color: Theme.text; }
+                            Text { text: root.picking-title; font-size: 11px; color: Theme.text-muted; wrap: word-wrap; }
+                            ScrollView {
+                                vertical-stretch: 1;
+                                VerticalLayout {
+                                    alignment: start;
+                                    for name in root.show-names: MenuEntry {
+                                        label: name;
+                                        clicked => {
+                                            root.pick-show(root.picking-title, name);
+                                            root.picking-title = "";
+                                        }
+                                    }
+                                }
+                            }
+                            HorizontalLayout {
+                                alignment: end;
+                                PtButton { text: "Cancel"; compact: true; clicked => { root.picking-title = ""; } }
                             }
                         }
                     }
@@ -3074,7 +3545,7 @@ export component Main inherits Window {
                                                         Text {
                                                             text: rule.name;
                                                             font-size: 12px;
-                                                            color: rule.id == root.dl-selected-id ? #93c5fd : Theme.text;
+                                                            color: rule.id == root.dl-selected-id ? Theme.accent-text : Theme.text;
                                                             vertical-alignment: center;
                                                             overflow: elide;
                                                         }
@@ -3158,7 +3629,7 @@ export component Main inherits Window {
                                                                 Text {
                                                                     text: s;
                                                                     font-size: 11px;
-                                                                    color: #93c5fd;
+                                                                    color: Theme.accent-text;
                                                                     vertical-alignment: center;
                                                                     overflow: elide;
                                                                 }
@@ -3479,7 +3950,7 @@ export component Main inherits Window {
                         padding: 12px;
                         spacing: 8px;
                         PtInput {
-                            placeholder-text: "Search cached feed entries and press Enter…";
+                            placeholder-text: "Search your feeds and press Enter";
                             text <=> root.search-query;
                             horizontal-stretch: 1;
                             accepted => { root.search(root.search-query); }
@@ -3493,7 +3964,30 @@ export component Main inherits Window {
                     }
                 }
 
-                if root.search-facets.length > 0: Rectangle {
+                HorizontalLayout {
+                    spacing: 6px;
+                    alignment: start;
+                    for cat in ["Resolution", "Video", "Audio", "Source", "Group"]: PtButton {
+                        text: cat == "Resolution" ? "Quality" : cat;
+                        compact: true;
+                        selected: root.chip-open == cat;
+                        clicked => { root.chip-open = root.chip-open == cat ? "" : cat; }
+                    }
+                    PtButton {
+                        text: root.search-tag == "" ? "Tags: any" : "Tags: " + root.search-tag;
+                        compact: true;
+                        selected: root.chip-open == "Tags" || root.search-tag != "";
+                        clicked => { root.chip-open = root.chip-open == "Tags" ? "" : "Tags"; }
+                    }
+                    Text {
+                        text: "Searching what your feeds already found. No indexer needed.";
+                        font-size: 11px;
+                        color: Theme.text-dim;
+                        vertical-alignment: center;
+                    }
+                }
+
+                if root.chip-open != "": Rectangle {
                     background: Theme.surface;
                     border-width: 1px;
                     border-color: Theme.border;
@@ -3505,19 +3999,36 @@ export component Main inherits Window {
                         VerticalLayout {
                             padding: 8px;
                             spacing: 2px;
-                            for facet in root.search-facets: HorizontalLayout {
-                                spacing: 8px;
-                                PtBox {
-                                    checked: facet.checked;
-                                    y: (parent.height - self.height) / 2;
-                                    toggled(v) => { root.search-toggle-facet(facet.index); }
+                            alignment: start;
+                            if root.chip-open != "Tags": VerticalLayout {
+                                spacing: 2px;
+                                for facet in root.search-facets: Rectangle {
+                                    height: facet.category == root.chip-open ? 20px : 0px;
+                                    clip: true;
+                                    if facet.category == root.chip-open: HorizontalLayout {
+                                        spacing: 8px;
+                                        alignment: start;
+                                        PtBox {
+                                            checked: facet.checked;
+                                            y: (parent.height - self.height) / 2;
+                                            toggled(v) => { root.search-toggle-facet(facet.index); }
+                                        }
+                                        Text { text: facet.value; font-size: 12px; color: Theme.text; vertical-alignment: center; }
+                                    }
                                 }
-                                Text {
-                                    text: facet.category + ": " + facet.value;
-                                    font-size: 11px;
-                                    color: Theme.text;
-                                    vertical-alignment: center;
-                                    overflow: elide;
+                            }
+                            if root.chip-open == "Tags": VerticalLayout {
+                                MenuEntry {
+                                    label: "Any tag";
+                                    show-check: true;
+                                    checked: root.search-tag == "";
+                                    clicked => { root.set-search-tag(""); }
+                                }
+                                for tag in root.search-tag-options: MenuEntry {
+                                    label: tag;
+                                    show-check: true;
+                                    checked: root.search-tag == tag;
+                                    clicked => { root.set-search-tag(tag); }
                                 }
                             }
                         }
@@ -3532,62 +4043,67 @@ export component Main inherits Window {
                     border-radius: Theme.radius-lg;
                     clip: true;
 
-                    if root.search-hits.length == 0: EmptyState {
-                        title: "No search results";
-                        subtitle: "Enter keywords above to search across cached RSS feed items.";
+                    if root.result-groups.length == 0: EmptyState {
+                        title: "No results";
+                        subtitle: "Type part of a name to search everything your feeds have listed.";
                     }
 
-                    if root.search-hits.length > 0: ListView {
-                        for hit in root.search-hits: Rectangle {
-                            height: 72px;
+                    if root.result-groups.length > 0: ListView {
+                        for group[index] in root.result-groups: VerticalLayout {
+                            padding-left: 14px;
+                            padding-right: 18px;
+                            padding-top: 10px;
+                            padding-bottom: 10px;
+                            spacing: 6px;
                             HorizontalLayout {
-                                padding-left: 14px;
-                                padding-right: 12px;
+                                spacing: 10px;
+                                Text { text: group.heading; font-size: 13px; font-weight: 700; color: Theme.text; overflow: elide; horizontal-stretch: 1; }
+                                if group.others.length > 0: PtButton {
+                                    text: group.open ? "Hide others" : group.count-text;
+                                    variant: "ghost";
+                                    compact: true;
+                                    clicked => { root.toggle-result(index); }
+                                }
+                            }
+                            HorizontalLayout {
                                 spacing: 12px;
                                 VerticalLayout {
                                     horizontal-stretch: 1;
                                     alignment: center;
                                     spacing: 2px;
-                                    Text {
-                                        text: hit.title;
-                                        font-size: 13px;
-                                        font-weight: 500;
-                                        color: Theme.text;
-                                        overflow: elide;
-                                    }
-                                    Text {
-                                        text: hit.badges;
-                                        font-size: 11px;
-                                        font-weight: 600;
-                                        color: #93c5fd;
-                                        overflow: elide;
-                                    }
-                                    Text {
-                                        text: hit.info;
-                                        font-size: 11px;
-                                        color: Theme.text-dim;
-                                        overflow: elide;
-                                    }
+                                    Text { text: group.best.title; font-size: 12px; color: Theme.text; overflow: elide; }
+                                    Text { text: "Recommended. " + group.reason; font-size: 11px; color: Theme.accent-text; overflow: elide; }
                                 }
                                 PtButton {
                                     text: "Download";
                                     variant: "primary";
                                     compact: true;
                                     y: (parent.height - self.height) / 2;
-                                    clicked => { root.download-hit(hit.link, "", ""); }
+                                    clicked => { root.download-hit(group.best.link, "", ""); }
                                 }
                             }
-                            Rectangle {
-                                y: parent.height - 1px;
-                                height: 1px;
-                                width: parent.width;
-                                background: Theme.border-subtle;
+                            if group.open: VerticalLayout {
+                                spacing: 4px;
+                                for other in group.others: HorizontalLayout {
+                                    spacing: 12px;
+                                    VerticalLayout {
+                                        horizontal-stretch: 1;
+                                        alignment: center;
+                                        Text { text: other.title; font-size: 12px; color: Theme.text-muted; overflow: elide; }
+                                        Text { text: other.badges; font-size: 10px; color: Theme.text-dim; overflow: elide; }
+                                    }
+                                    PtButton {
+                                        text: "Download";
+                                        compact: true;
+                                        clicked => { root.download-hit(other.link, "", ""); }
+                                    }
+                                }
                             }
+                            Rectangle { height: 1px; background: Theme.border-subtle; }
                         }
                     }
                 }
             }
-
             // TAB 3: SETTINGS (sectioned)
             if root.active-tab == 3: HorizontalLayout {
                 spacing: 0px;
@@ -3605,9 +4121,14 @@ export component Main inherits Window {
                             clicked => { root.settings-section = 0; }
                         }
                         NavTab {
-                            label: "Connection";
-                            active: root.settings-section == 1;
-                            clicked => { root.settings-section = 1; }
+                            label: "Import";
+                            active: root.settings-section == 7;
+                            clicked => { root.settings-section = 7; }
+                        }
+                        NavTab {
+                            label: "Feeds";
+                            active: root.settings-section == 4;
+                            clicked => { root.settings-section = 4; }
                         }
                         NavTab {
                             label: "Speed";
@@ -3615,19 +4136,19 @@ export component Main inherits Window {
                             clicked => { root.settings-section = 2; }
                         }
                         NavTab {
-                            label: "BitTorrent";
-                            active: root.settings-section == 3;
-                            clicked => { root.settings-section = 3; }
-                        }
-                        NavTab {
-                            label: "RSS";
-                            active: root.settings-section == 4;
-                            clicked => { root.settings-section = 4; }
-                        }
-                        NavTab {
                             label: "Seeding";
                             active: root.settings-section == 5;
                             clicked => { root.settings-section = 5; }
+                        }
+                        NavTab {
+                            label: "Appearance";
+                            active: root.settings-section == 6;
+                            clicked => { root.settings-section = 6; }
+                        }
+                        NavTab {
+                            label: "Advanced";
+                            active: root.settings-section == 1;
+                            clicked => { root.settings-section = 1; }
                         }
                     }
                 }
@@ -3640,12 +4161,12 @@ export component Main inherits Window {
                         alignment: start;
 
                         if root.settings-section == 0: SectionCard {
-                            title: "DOWNLOADS";
+                            title: "Downloads";
                             HorizontalLayout {
                                 spacing: 10px;
                                 Text {
                                     text: "Default save path";
-                                    width: 190px;
+                                    width: 240px;
                                     font-size: 12px;
                                     color: Theme.text-muted;
                                     vertical-alignment: center;
@@ -3664,7 +4185,7 @@ export component Main inherits Window {
                                 spacing: 10px;
                                 Text {
                                     text: "Default content layout";
-                                    width: 190px;
+                                    width: 240px;
                                     font-size: 12px;
                                     color: Theme.text-muted;
                                     vertical-alignment: center;
@@ -3688,92 +4209,127 @@ export component Main inherits Window {
                                 text: "Start new downloads paused";
                                 checked <=> root.start-paused;
                             }
-                        }
-
-                        if root.settings-section == 1: SectionCard {
-                            title: "CONNECTION";
+                            HorizontalLayout {
+                                spacing: 10px;
+                                Text {
+                                    text: "Downloads at the same time";
+                                    width: 240px;
+                                    font-size: 12px;
+                                    color: Theme.text-muted;
+                                    vertical-alignment: center;
+                                    wrap: word-wrap;
+                                }
+                                PtInput {
+                                    text <=> root.max-active;
+                                    horizontal-stretch: 1;
+                                }
+                            }
                             Text {
-                                text: "Changes here apply after restart.";
+                                text: "Others wait in line.";
                                 font-size: 11px;
-                                color: Theme.warning;
+                                color: Theme.text-dim;
                                 wrap: word-wrap;
                             }
-                            PtCheck {
-                                text: "Enable incoming connections";
-                                checked <=> root.listen-enabled;
+                        }
+
+                        if root.settings-section == 7: SectionCard {
+                            title: "Import from qBittorrent";
+                            Text {
+                                text: "Bring your torrents over. Your files stay where they are. Close qBittorrent first, so both apps don't share the same files at once.";
+                                font-size: 12px;
+                                color: Theme.text-muted;
+                                wrap: word-wrap;
                             }
+                            HorizontalLayout {
+                                alignment: start;
+                                spacing: 8px;
+                                PtButton {
+                                    text: "Find my qBittorrent torrents";
+                                    variant: "primary";
+                                    clicked => { root.qb-find(); }
+                                }
+                                PtButton {
+                                    text: "Choose a folder…";
+                                    clicked => { root.qb-browse(); }
+                                }
+                            }
+                            if root.qb-message != "": Text {
+                                text: root.qb-message;
+                                font-size: 12px;
+                                color: Theme.text;
+                                wrap: word-wrap;
+                            }
+                            for row in root.qb-counts: HorizontalLayout {
+                                spacing: 10px;
+                                Text {
+                                    text: row.label;
+                                    width: 240px;
+                                    font-size: 12px;
+                                    color: Theme.text-muted;
+                                }
+                                Text {
+                                    text: row.value;
+                                    font-size: 12px;
+                                    color: Theme.text;
+                                }
+                            }
+                            if root.qb-incomplete > 0: PtCheck {
+                                text: "Also import the ones with missing files (the missing parts download again)";
+                                checked <=> root.qb-include-incomplete;
+                            }
+                            if root.qb-counts.length > 0: HorizontalLayout {
+                                alignment: start;
+                                spacing: 8px;
+                                PtButton {
+                                    text: "Import \{root.qb-selected}";
+                                    variant: "primary";
+                                    enabled: root.qb-selected > 0;
+                                    clicked => { root.qb-run(); }
+                                }
+                                PtButton {
+                                    text: "Cancel";
+                                    clicked => { root.qb-cancel(); }
+                                }
+                            }
+                        }
+
+                        if root.settings-section == 4: SectionCard {
+                            title: "Feeds";
                             HorizontalLayout {
                                 spacing: 10px;
                                 Text {
-                                    text: "Listen port (0 = random)";
-                                    width: 190px;
+                                    text: "Check feeds every (seconds)";
+                                    width: 240px;
                                     font-size: 12px;
                                     color: Theme.text-muted;
                                     vertical-alignment: center;
+                                    wrap: word-wrap;
                                 }
                                 PtInput {
-                                    text <=> root.listen-port;
+                                    text <=> root.poll-secs;
                                     horizontal-stretch: 1;
                                 }
                             }
-                            PtCheck {
-                                text: "UPnP port forwarding";
-                                checked <=> root.upnp-enabled;
-                            }
-                            PtCheck {
-                                text: "IPv4 only";
-                                checked <=> root.ipv4-only;
-                            }
-                            PtCheck {
-                                text: "Enable uTP transport";
-                                checked <=> root.utp-enabled;
-                            }
-                            PtCheck {
-                                text: "Forward listen port with NAT-PMP";
-                                checked <=> root.natpmp-enabled;
+                            Text {
+                                text: "Shorter means new episodes show up sooner.";
+                                font-size: 11px;
+                                color: Theme.text-dim;
+                                wrap: word-wrap;
                             }
                             HorizontalLayout {
-                                spacing: 10px;
-                                Text {
-                                    text: "Proxy URL (socks5:// or http://)";
-                                    width: 190px;
-                                    font-size: 12px;
-                                    color: Theme.text-muted;
-                                    vertical-alignment: center;
-                                }
-                                PtInput {
-                                    text <=> root.proxy-url;
-                                    horizontal-stretch: 1;
-                                }
-                            }
-                            PtCheck {
-                                text: "Route all traffic through the proxy (fail closed)";
-                                checked <=> root.proxy-all;
-                            }
-                            PtCheck {
-                                text: "Show peer countries from a GeoIP database";
-                                checked <=> root.geoip-enabled;
-                            }
-                            HorizontalLayout {
-                                spacing: 10px;
-                                Text {
-                                    text: "GeoIP database (.mmdb)";
-                                    width: 190px;
-                                    font-size: 12px;
-                                    color: Theme.text-muted;
-                                    vertical-alignment: center;
-                                }
-                                PtInput {
-                                    text <=> root.geoip-db-path;
-                                    horizontal-stretch: 1;
+                                alignment: start;
+                                PtButton {
+                                    text: "Manage your feeds";
+                                    compact: true;
+                                    clicked => { root.active-tab = 1; }
                                 }
                             }
                         }
 
                         if root.settings-section == 2: SectionCard {
-                            title: "SPEED";
+                            title: "Speed";
                             Text {
-                                text: root.speed-reduced ? "Live mode: Reduced (left-click the top-right pill to switch)" : "Live mode: Normal (left-click the top-right pill to switch)";
+                                text: "0 means no limit. Changes apply as soon as you save.";
                                 font-size: 11px;
                                 color: Theme.text-dim;
                                 wrap: word-wrap;
@@ -3781,11 +4337,12 @@ export component Main inherits Window {
                             HorizontalLayout {
                                 spacing: 10px;
                                 Text {
-                                    text: "Download cap (KiB/s, 0 = ∞)";
-                                    width: 190px;
+                                    text: "Download limit (KiB/s)";
+                                    width: 240px;
                                     font-size: 12px;
                                     color: Theme.text-muted;
                                     vertical-alignment: center;
+                                    wrap: word-wrap;
                                 }
                                 PtInput {
                                     text <=> root.down-cap;
@@ -3795,25 +4352,39 @@ export component Main inherits Window {
                             HorizontalLayout {
                                 spacing: 10px;
                                 Text {
-                                    text: "Upload cap (KiB/s, 0 = ∞)";
-                                    width: 190px;
+                                    text: "Upload limit (KiB/s)";
+                                    width: 240px;
                                     font-size: 12px;
                                     color: Theme.text-muted;
                                     vertical-alignment: center;
+                                    wrap: word-wrap;
                                 }
                                 PtInput {
                                     text <=> root.up-cap;
                                     horizontal-stretch: 1;
                                 }
                             }
+                            Text {
+                                text: "Slow mode";
+                                font-size: 12px;
+                                font-weight: 700;
+                                color: Theme.text;
+                            }
+                            Text {
+                                text: "Click the speed button at the top right to switch quickly.";
+                                font-size: 11px;
+                                color: Theme.text-dim;
+                                wrap: word-wrap;
+                            }
                             HorizontalLayout {
                                 spacing: 10px;
                                 Text {
-                                    text: "Reduced down (KiB/s, 0 = ∞)";
-                                    width: 190px;
+                                    text: "Download limit in slow mode (KiB/s)";
+                                    width: 240px;
                                     font-size: 12px;
                                     color: Theme.text-muted;
                                     vertical-alignment: center;
+                                    wrap: word-wrap;
                                 }
                                 PtInput {
                                     text <=> root.alt-down-cap;
@@ -3823,11 +4394,12 @@ export component Main inherits Window {
                             HorizontalLayout {
                                 spacing: 10px;
                                 Text {
-                                    text: "Reduced up (KiB/s, 0 = ∞)";
-                                    width: 190px;
+                                    text: "Upload limit in slow mode (KiB/s)";
+                                    width: 240px;
                                     font-size: 12px;
                                     color: Theme.text-muted;
                                     vertical-alignment: center;
+                                    wrap: word-wrap;
                                 }
                                 PtInput {
                                     text <=> root.alt-up-cap;
@@ -3835,23 +4407,169 @@ export component Main inherits Window {
                                 }
                             }
                             Text {
-                                text: "Caps apply immediately. Right-click the top-right pill to edit presets without opening Settings.";
+                                text: root.speed-reduced ? "Slow mode is on now." : "Slow mode is off now.";
+                                font-size: 11px;
+                                color: Theme.text-dim;
+                            }
+                        }
+
+                        if root.settings-section == 5: SectionCard {
+                            title: "Seeding";
+                            HorizontalLayout {
+                                spacing: 10px;
+                                Text {
+                                    text: "Stop seeding at ratio (0 = no goal)";
+                                    width: 240px;
+                                    font-size: 12px;
+                                    color: Theme.text-muted;
+                                    vertical-alignment: center;
+                                    wrap: word-wrap;
+                                }
+                                PtInput {
+                                    text <=> root.share-ratio;
+                                    horizontal-stretch: 1;
+                                }
+                            }
+                            Text {
+                                text: "Ratio is how much you have uploaded compared to what you downloaded.";
                                 font-size: 11px;
                                 color: Theme.text-dim;
                                 wrap: word-wrap;
                             }
-                        }
-
-                        if root.settings-section == 3: SectionCard {
-                            title: "BITTORRENT";
                             HorizontalLayout {
                                 spacing: 10px;
                                 Text {
-                                    text: "Peer connections per torrent";
-                                    width: 190px;
+                                    text: "Or after this many minutes (0 = no goal)";
+                                    width: 240px;
                                     font-size: 12px;
                                     color: Theme.text-muted;
                                     vertical-alignment: center;
+                                    wrap: word-wrap;
+                                }
+                                PtInput {
+                                    text <=> root.seed-time;
+                                    horizontal-stretch: 1;
+                                }
+                            }
+                            Text {
+                                text: "Whichever comes first.";
+                                font-size: 11px;
+                                color: Theme.text-dim;
+                                wrap: word-wrap;
+                            }
+                            PtCheck {
+                                text: "Remove the torrent when a goal is met, instead of pausing it (files are kept)";
+                                checked <=> root.seed-remove;
+                            }
+                        }
+
+                        if root.settings-section == 6: SectionCard {
+                            title: "Appearance";
+                            Text {
+                                text: "Choose how PixelTorrent looks. The change is saved straight away.";
+                                font-size: 12px;
+                                color: Theme.text-muted;
+                                wrap: word-wrap;
+                            }
+                            HorizontalLayout {
+                                alignment: start;
+                                spacing: 8px;
+                                PtButton {
+                                    text: "Light";
+                                    selected: !root.dark-theme;
+                                    clicked => { root.set-theme(false); }
+                                }
+                                PtButton {
+                                    text: "Dark";
+                                    selected: root.dark-theme;
+                                    clicked => { root.set-theme(true); }
+                                }
+                            }
+                        }
+
+                        if root.settings-section == 1: SectionCard {
+                            title: "Advanced";
+                            Text {
+                                text: "You can ignore everything here. The defaults work for most people. Items marked * need a restart.";
+                                font-size: 11px;
+                                color: Theme.text-dim;
+                                wrap: word-wrap;
+                            }
+                            Text {
+                                text: "Connection";
+                                font-size: 12px;
+                                font-weight: 700;
+                                color: Theme.text;
+                            }
+                            PtCheck {
+                                text: "Let other people connect to you *";
+                                checked <=> root.listen-enabled;
+                            }
+                            HorizontalLayout {
+                                spacing: 10px;
+                                Text {
+                                    text: "Port for incoming connections (0 = random) *";
+                                    width: 240px;
+                                    font-size: 12px;
+                                    color: Theme.text-muted;
+                                    vertical-alignment: center;
+                                    wrap: word-wrap;
+                                }
+                                PtInput {
+                                    text <=> root.listen-port;
+                                    horizontal-stretch: 1;
+                                }
+                            }
+                            PtCheck {
+                                text: "Open the port on your router automatically (UPnP) *";
+                                checked <=> root.upnp-enabled;
+                            }
+                            PtCheck {
+                                text: "Open the port with NAT-PMP *";
+                                checked <=> root.natpmp-enabled;
+                            }
+                            PtCheck {
+                                text: "Use IPv4 only *";
+                                checked <=> root.ipv4-only;
+                            }
+                            PtCheck {
+                                text: "Use the uTP protocol *";
+                                checked <=> root.utp-enabled;
+                            }
+                            HorizontalLayout {
+                                spacing: 10px;
+                                Text {
+                                    text: "Proxy (socks5:// or http://) *";
+                                    width: 240px;
+                                    font-size: 12px;
+                                    color: Theme.text-muted;
+                                    vertical-alignment: center;
+                                    wrap: word-wrap;
+                                }
+                                PtInput {
+                                    text <=> root.proxy-url;
+                                    horizontal-stretch: 1;
+                                }
+                            }
+                            PtCheck {
+                                text: "Send all traffic through the proxy, and stop if it fails *";
+                                checked <=> root.proxy-all;
+                            }
+                            Text {
+                                text: "Finding peers";
+                                font-size: 12px;
+                                font-weight: 700;
+                                color: Theme.text;
+                            }
+                            HorizontalLayout {
+                                spacing: 10px;
+                                Text {
+                                    text: "Connections per torrent";
+                                    width: 240px;
+                                    font-size: 12px;
+                                    color: Theme.text-muted;
+                                    vertical-alignment: center;
+                                    wrap: word-wrap;
                                 }
                                 PtInput {
                                     text <=> root.per-torrent-cap;
@@ -3861,69 +4579,85 @@ export component Main inherits Window {
                             HorizontalLayout {
                                 spacing: 10px;
                                 Text {
-                                    text: "Total peer connections";
-                                    width: 190px;
+                                    text: "Connections in total";
+                                    width: 240px;
                                     font-size: 12px;
                                     color: Theme.text-muted;
                                     vertical-alignment: center;
+                                    wrap: word-wrap;
                                 }
                                 PtInput {
                                     text <=> root.total-cap;
                                     horizontal-stretch: 1;
                                 }
                             }
-                            HorizontalLayout {
-                                spacing: 10px;
-                                Text {
-                                    text: "Max active downloads";
-                                    width: 190px;
-                                    font-size: 12px;
-                                    color: Theme.text-muted;
-                                    vertical-alignment: center;
-                                }
-                                PtInput {
-                                    text <=> root.max-active;
-                                    horizontal-stretch: 1;
-                                }
-                            }
                             PtCheck {
-                                text: "Enable DHT (applies after restart)";
+                                text: "Find peers without a tracker (DHT) *";
                                 checked <=> root.dht-enabled;
                             }
                             PtCheck {
-                                text: "Local service discovery (applies after restart)";
+                                text: "Find peers on your own network *";
                                 checked <=> root.lsd-enabled;
                             }
                             PtCheck {
-                                text: "Disable trackers (new downloads)";
+                                text: "Ignore trackers on new downloads";
                                 checked <=> root.disable-trackers;
                             }
                             HorizontalLayout {
                                 spacing: 10px;
                                 Text {
-                                    text: "Force tracker interval, s (0 = default, new downloads)";
-                                    width: 190px;
+                                    text: "Ask trackers again every (seconds, 0 = automatic)";
+                                    width: 240px;
                                     font-size: 12px;
                                     color: Theme.text-muted;
                                     vertical-alignment: center;
+                                    wrap: word-wrap;
                                 }
                                 PtInput {
                                     text <=> root.tracker-interval;
                                     horizontal-stretch: 1;
                                 }
                             }
+                            HorizontalLayout {
+                                spacing: 10px;
+                                Text {
+                                    text: "Extra tracker list (web address)";
+                                    width: 240px;
+                                    font-size: 12px;
+                                    color: Theme.text-muted;
+                                    vertical-alignment: center;
+                                    wrap: word-wrap;
+                                }
+                                PtInput {
+                                    text <=> root.tracker-url;
+                                    horizontal-stretch: 1;
+                                }
+                            }
+                            Text {
+                                text: "Added to new downloads.";
+                                font-size: 11px;
+                                color: Theme.text-dim;
+                                wrap: word-wrap;
+                            }
+                            Text {
+                                text: "Blocking and countries";
+                                font-size: 12px;
+                                font-weight: 700;
+                                color: Theme.text;
+                            }
                             PtCheck {
-                                text: "Use a blocklist (applies after restart)";
+                                text: "Block addresses from a blocklist *";
                                 checked <=> root.blocklist-enabled;
                             }
                             HorizontalLayout {
                                 spacing: 10px;
                                 Text {
                                     text: "Blocklist file (optional)";
-                                    width: 190px;
+                                    width: 240px;
                                     font-size: 12px;
                                     color: Theme.text-muted;
                                     vertical-alignment: center;
+                                    wrap: word-wrap;
                                 }
                                 PtInput {
                                     text <=> root.blocklist-path;
@@ -3933,94 +4667,40 @@ export component Main inherits Window {
                             HorizontalLayout {
                                 spacing: 10px;
                                 Text {
-                                    text: "Blocklist URL (applies after restart)";
-                                    width: 190px;
+                                    text: "Blocklist web address *";
+                                    width: 240px;
                                     font-size: 12px;
                                     color: Theme.text-muted;
                                     vertical-alignment: center;
+                                    wrap: word-wrap;
                                 }
                                 PtInput {
                                     text <=> root.blocklist-url;
                                     horizontal-stretch: 1;
                                 }
                             }
-                        }
-
-                        if root.settings-section == 4: SectionCard {
-                            title: "RSS & TRACKERS";
-                            HorizontalLayout {
-                                spacing: 10px;
-                                Text {
-                                    text: "Feed poll interval (seconds)";
-                                    width: 190px;
-                                    font-size: 12px;
-                                    color: Theme.text-muted;
-                                    vertical-alignment: center;
-                                }
-                                PtInput {
-                                    text <=> root.poll-secs;
-                                    horizontal-stretch: 1;
-                                }
-                            }
-                            HorizontalLayout {
-                                spacing: 10px;
-                                Text {
-                                    text: "Tracker list URL";
-                                    width: 190px;
-                                    font-size: 12px;
-                                    color: Theme.text-muted;
-                                    vertical-alignment: center;
-                                }
-                                PtInput {
-                                    text <=> root.tracker-url;
-                                    horizontal-stretch: 1;
-                                }
-                            }
-                        }
-
-                        if root.settings-section == 5: SectionCard {
-                            title: "SEEDING GOALS";
-                            HorizontalLayout {
-                                spacing: 10px;
-                                Text {
-                                    text: "Seed ratio goal (0 = off)";
-                                    width: 190px;
-                                    font-size: 12px;
-                                    color: Theme.text-muted;
-                                    vertical-alignment: center;
-                                }
-                                PtInput {
-                                    text <=> root.share-ratio;
-                                    horizontal-stretch: 1;
-                                }
-                            }
-                            HorizontalLayout {
-                                spacing: 10px;
-                                Text {
-                                    text: "Seed time, minutes (0 = off)";
-                                    width: 190px;
-                                    font-size: 12px;
-                                    color: Theme.text-muted;
-                                    vertical-alignment: center;
-                                }
-                                PtInput {
-                                    text <=> root.seed-time;
-                                    horizontal-stretch: 1;
-                                }
-                            }
                             PtCheck {
-                                text: "Remove instead of pausing when a goal is met (keeps data)";
-                                checked <=> root.seed-remove;
+                                text: "Show which country peers are in *";
+                                checked <=> root.geoip-enabled;
                             }
-                            Text {
-                                text: "Goals apply immediately and never auto-resume.";
-                                font-size: 11px;
-                                color: Theme.text-dim;
-                                wrap: word-wrap;
+                            HorizontalLayout {
+                                spacing: 10px;
+                                Text {
+                                    text: "Country database file (.mmdb) *";
+                                    width: 240px;
+                                    font-size: 12px;
+                                    color: Theme.text-muted;
+                                    vertical-alignment: center;
+                                    wrap: word-wrap;
+                                }
+                                PtInput {
+                                    text <=> root.geoip-db-path;
+                                    horizontal-stretch: 1;
+                                }
                             }
                         }
 
-                        HorizontalLayout {
+                        if root.settings-section < 6: HorizontalLayout {
                             alignment: space-between;
                             Text {
                                 text: "Engine limits: " + root.caps-text;

@@ -17,7 +17,7 @@ pub struct CmdError {
 }
 
 impl CmdError {
-    fn new(code: &str, message: impl Into<String>) -> Self {
+    pub(crate) fn new(code: &str, message: impl Into<String>) -> Self {
         Self {
             code: code.to_owned(),
             message: message.into(),
@@ -578,23 +578,20 @@ pub fn list_jobs<B: crate::engine::Backend>(engine: &Engine<B>) -> Result<Vec<Jo
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum StatusFilter {
     All,
-    Active,
-    Checking,
-    Queued,
-    Paused,
-    Done,
-    Error,
+    Downloading,
+    Seeding,
+    Finished,
+    Attention,
 }
 
 impl StatusFilter {
+    /// Accepts the current keys and the ones older settings files saved.
     pub fn from_key(key: &str) -> Self {
         match key {
-            "active" => Self::Active,
-            "checking" => Self::Checking,
-            "queued" => Self::Queued,
-            "paused" => Self::Paused,
-            "done" => Self::Done,
-            "error" => Self::Error,
+            "downloading" | "active" | "checking" | "queued" | "paused" => Self::Downloading,
+            "seeding" | "done" => Self::Seeding,
+            "finished" => Self::Finished,
+            "attention" | "error" => Self::Attention,
             _ => Self::All,
         }
     }
@@ -602,16 +599,23 @@ impl StatusFilter {
     pub fn as_key(self) -> &'static str {
         match self {
             Self::All => "all",
-            Self::Active => "active",
-            Self::Checking => "checking",
-            Self::Queued => "queued",
-            Self::Paused => "paused",
-            Self::Done => "done",
-            Self::Error => "error",
+            Self::Downloading => "downloading",
+            Self::Seeding => "seeding",
+            Self::Finished => "finished",
+            Self::Attention => "attention",
+        }
+    }
+
+    /// The sidebar group a job belongs to. Every job is in exactly one.
+    pub fn of(job: &Job) -> Self {
+        match job.state {
+            JobState::Error => Self::Attention,
+            JobState::Done => Self::Seeding,
+            _ if job.progress >= 100.0 => Self::Finished,
+            _ => Self::Downloading,
         }
     }
 }
-
 /// Column or preset used to order the torrent table.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum SortField {
@@ -680,14 +684,11 @@ impl SortField {
 #[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
 pub struct StatusCounts {
     pub all: usize,
-    pub active: usize,
-    pub checking: usize,
-    pub queued: usize,
-    pub paused: usize,
-    pub done: usize,
-    pub error: usize,
+    pub downloading: usize,
+    pub seeding: usize,
+    pub finished: usize,
+    pub attention: usize,
 }
-
 fn state_rank(state: JobState) -> u8 {
     match state {
         JobState::Active => 0,
@@ -705,30 +706,20 @@ pub fn status_counts(jobs: &[Job]) -> StatusCounts {
         ..Default::default()
     };
     for job in jobs {
-        match job.state {
-            JobState::Active => counts.active += 1,
-            JobState::Checking => counts.checking += 1,
-            JobState::Queued => counts.queued += 1,
-            JobState::Paused => counts.paused += 1,
-            JobState::Done => counts.done += 1,
-            JobState::Error => counts.error += 1,
+        match StatusFilter::of(job) {
+            StatusFilter::All => {}
+            StatusFilter::Downloading => counts.downloading += 1,
+            StatusFilter::Seeding => counts.seeding += 1,
+            StatusFilter::Finished => counts.finished += 1,
+            StatusFilter::Attention => counts.attention += 1,
         }
     }
     counts
 }
 
 fn matches_status(job: &Job, status: StatusFilter) -> bool {
-    match status {
-        StatusFilter::All => true,
-        StatusFilter::Active => job.state == JobState::Active,
-        StatusFilter::Checking => job.state == JobState::Checking,
-        StatusFilter::Queued => job.state == JobState::Queued,
-        StatusFilter::Paused => job.state == JobState::Paused,
-        StatusFilter::Done => job.state == JobState::Done,
-        StatusFilter::Error => job.state == JobState::Error,
-    }
+    status == StatusFilter::All || StatusFilter::of(job) == status
 }
-
 fn compare_eta(a: Option<u64>, b: Option<u64>, desc: bool) -> std::cmp::Ordering {
     use std::cmp::Ordering;
     match (a, b) {
@@ -863,6 +854,32 @@ pub fn create_job_tag(store: &Store, job_id: &str, tag: &str) -> Result<String, 
         .map_err(|e| CmdError::new("bad_tag", e.to_string()))?;
     store.save_tags(&tags)?;
     Ok(name)
+}
+
+/// Give a followed show's new download the tags set on the show.
+pub fn copy_show_tags(store: &Store, show: &str, job_id: &str) -> Result<(), CmdError> {
+    let mut tags = store.load_tags()?;
+    let id = crate::following::show_tag_id(&crate::following::show_key(show));
+    let names = tags.tags_for(&id);
+    if names.is_empty() {
+        return Ok(());
+    }
+    for name in names {
+        tags.assign(job_id, &name)
+            .map_err(|e| CmdError::new("bad_tag", e.to_string()))?;
+    }
+    store.save_tags(&tags)?;
+    Ok(())
+}
+
+/// Jobs carrying `tag`; an empty tag keeps every job.
+pub fn jobs_with_tag(jobs: Vec<Job>, tags: &crate::tags::Tags, tag: &str) -> Vec<Job> {
+    if tag.is_empty() {
+        return jobs;
+    }
+    jobs.into_iter()
+        .filter(|j| tags.is_assigned(&j.id, tag))
+        .collect()
 }
 
 /// Drop a removed job's tag assignments; tag names stay available.
@@ -1060,6 +1077,51 @@ pub fn rename_feed(store: &Store, id: &str, name: &str) -> Result<(), CmdError> 
     };
     feed.name = name.trim().to_owned();
     store.add_feed(&feed).map_err(CmdError::from)
+}
+
+/// Quality and folder used for shows followed from a feed.
+pub fn set_feed_follow_options(
+    store: &Store,
+    id: &str,
+    quality: &str,
+    folder: &str,
+    own_folders: bool,
+) -> Result<(), CmdError> {
+    let Some(mut feed) = store.load_feeds()?.into_iter().find(|f| f.id == id) else {
+        return Err(CmdError::new("not_found", "feed not found"));
+    };
+    feed.follow_quality = quality.trim().to_owned();
+    feed.rule_dir = folder.trim().to_owned();
+    feed.show_folders = own_folders;
+    store.add_feed(&feed).map_err(CmdError::from)
+}
+
+/// Search tab: like [`search_entries_filtered`], optionally narrowed to
+/// shows carrying `tag`. A tag alone lists everything from those shows.
+pub fn search_hits(
+    store: &Store,
+    query: &str,
+    facets: &FacetFilter,
+    tag: &str,
+) -> Result<Vec<CachedEntry>, CmdError> {
+    if tag.is_empty() {
+        return search_entries_filtered(store, query, facets);
+    }
+    let tags = store.load_tags()?;
+    let picks = store.load_picks()?;
+    let mut hits = Vec::new();
+    for (_, entries) in store.load_all_entry_caches()? {
+        hits.extend(entries.into_iter().filter(|e| {
+            crate::rules::all_words_hit(&e.title, query)
+                && crate::rules::facet_matches(&e.title, facets)
+                && crate::following::show_of(&e.title, &picks).is_some_and(|(show, _)| {
+                    let id = crate::following::show_tag_id(&crate::following::show_key(&show));
+                    tags.is_assigned(&id, tag)
+                })
+        }));
+    }
+    hits.sort_by(|a, b| b.time.cmp(&a.time).then_with(|| a.title.cmp(&b.title)));
+    Ok(hits)
 }
 
 /// Cached entries for one feed, newest first, optionally filtered by a
@@ -1571,6 +1633,7 @@ fn apply_series_input(series: &mut Series, input: &SeriesInput) -> Result<(), Cm
         avoided_groups: split_list(&input.avoided_groups),
         wait_hours,
         batch,
+        max_resolution: series.profile.max_resolution.clone(),
     };
     Ok(())
 }
@@ -1689,6 +1752,56 @@ pub struct QbImportSummary {
     pub skipped: usize,
     pub failed: usize,
     pub problems: Vec<String>,
+}
+
+/// Where qBittorrent keeps its data on Windows, if it has any there.
+pub fn default_qb_dir(local_app_data: Option<&str>) -> Option<String> {
+    let dir = Path::new(local_app_data?).join("qBittorrent");
+    dir.join("BT_backup")
+        .is_dir()
+        .then(|| dir.to_string_lossy().into_owned())
+}
+
+/// Preview rows grouped the way the import screen reports them.
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
+pub struct QbCounts {
+    pub found: usize,
+    pub ready: usize,
+    pub incomplete: usize,
+    pub already: usize,
+    pub unreadable: usize,
+}
+
+fn qb_incomplete(row: &QbPreviewRow) -> bool {
+    row.missing_files > 0 || row.short_files > 0
+}
+
+pub fn qb_counts(rows: &[QbPreviewRow]) -> QbCounts {
+    let mut counts = QbCounts {
+        found: rows.len(),
+        ..Default::default()
+    };
+    for row in rows {
+        if row.error.is_some() {
+            counts.unreadable += 1;
+        } else if row.already_added {
+            counts.already += 1;
+        } else if qb_incomplete(row) {
+            counts.incomplete += 1;
+        } else {
+            counts.ready += 1;
+        }
+    }
+    counts
+}
+
+/// Info hashes to hand to `qb_import_execute`.
+pub fn qb_selection(rows: &[QbPreviewRow], include_incomplete: bool) -> Vec<String> {
+    rows.iter()
+        .filter(|r| r.error.is_none() && !r.already_added)
+        .filter(|r| include_incomplete || !qb_incomplete(r))
+        .map(|r| r.info_hash.clone())
+        .collect()
 }
 
 fn preview_row(plan: &ImportPlan, already_added: bool) -> QbPreviewRow {
@@ -1837,4 +1950,12 @@ pub fn qb_import_execute<B: crate::engine::Backend + RememberSource>(
         }
     }
     Ok(summary)
+}
+
+/// The path to add for a file dropped on the window, if it is a torrent file.
+pub fn dropped_torrent(path: &std::path::Path) -> Option<String> {
+    let torrent = path
+        .extension()
+        .is_some_and(|ext| ext.eq_ignore_ascii_case("torrent"));
+    (torrent && path.is_file()).then(|| path.to_string_lossy().into_owned())
 }

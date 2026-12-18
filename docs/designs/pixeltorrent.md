@@ -80,6 +80,17 @@ Networking and safety: Settings gains a NETWORKING & SAFETY card (`listen_port`,
 
 Limits: per-torrent cap 50 and total cap 200 guard CPU and home routers. Queue caps active downloads at 5; the rest wait in FIFO order. Speed is capped by seed supply and bandwidth, not peer count. Starting defaults; confirm with a load test before release.
 
+### Look and layout (redesign slice 1)
+
+This replaces the matching parts of the UI description above. Light (default) and dark themes are chosen in Settings, Appearance, and stored as `ui.dark_theme`; the brand accent is pink `#F0829C` with dark text on it. The logo is a pixel P drawn from squares with a pink top-right corner. The add box shows an "Open torrent file…" menu, and an "Open torrent…" button sits beside Add. The details pane spans the window below the list and sidebar, with tabs Overview, Chunks (placeholder), Files, Peers and Trackers. qBittorrent import lives in Settings, Import: find or choose the folder, review the counts, then import; torrents with missing files are only included when ticked.
+
+### Following, tags and chunks (redesign slice 2)
+
+- **Following** (was Feeds): a feed needs no filter. Every item is listed and sorted into shows by parsing the release name. Following a show creates a series that matches that name exactly; episodes already listed are marked as out, so only newer ones download. Items that cannot be placed sit under "Not recognised", where a show can be picked once and is remembered (`picks.json`). The add-a-feed dialog sets the quality ceiling (best, 1080p, 720p) and the save folder for followed shows. "All items" keeps the previous item list and the RSS Downloader rules.
+- When several releases of an episode arrive together, the highest quality one is tried first.
+- **Tags**: the Torrents sidebar filters by tag. Shows can be tagged too; their downloads get the same tags, and Search can narrow to a tag.
+- **Search**: results are grouped by show and episode with a recommended release; filters are chips.
+- **Chunks**: a square per piece (or group of pieces) showing downloaded, partly downloaded and still needed.
 ## Alternatives Considered
 
 Kept: managed Rust torrent core for direct peer-cap and queue control with no C++ toolchain.
@@ -236,3 +247,7 @@ Example job: `{"id":"abc123","name":"example","size_bytes":1500000000,"progress"
 *   **E2E/Integration**: Manual pass: add magnet, add `.torrent`, add RSS feed with filter, hit caps with two 1GB+ jobs, pause and restart app and check resume. Pass criteria: caps reached, resume works, no unreported errors, peers stay within caps.
 
 *Drafted with EGM*
+
+### Matching the approved mock
+
+The Torrents sidebar filters by All, Downloading, Seeding, Finished and Needs attention; every torrent is in exactly one of the last four, and unfinished paused torrents count as Downloading. Settings sections are Downloads, Import, Feeds, Speed, Seeding, Appearance and Advanced; connection, peer and blocklist options live in Advanced. A .torrent file dropped on the window opens the Add window. Fonts: Zen Kaku Gothic New (Regular and Bold) is the UI font and DotGothic16 is used for the wordmark only. Both are bundled inside the exe from `app/ui/fonts/` and are licensed under the SIL Open Font License 1.1; the license texts (`OFL-*.txt`) sit next to the font files and must stay with them. Not built from the mock: the Feeds options for waiting on a preferred group and replacing with a better release.
