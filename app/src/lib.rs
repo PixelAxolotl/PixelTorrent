@@ -1,11 +1,15 @@
+pub mod automation;
+pub mod autorun;
 pub mod backup;
 pub mod blocklist;
 pub mod commands;
+pub mod create;
 pub mod engine;
 pub mod following;
 pub mod geoip;
 pub mod instance;
 pub mod library;
+pub mod logging;
 pub mod net;
 pub mod organize;
 pub mod peersession;

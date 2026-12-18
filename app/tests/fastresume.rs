@@ -46,6 +46,7 @@ fn fixture(name: &str) -> Fixture {
                     name: Some("Show"),
                     trackers: vec![],
                     piece_length: Some(16384),
+                    ..Default::default()
                 },
                 &librqbit::spawn_utils::BlockingSpawner::new(2),
             )

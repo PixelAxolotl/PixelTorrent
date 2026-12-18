@@ -5,7 +5,7 @@ use pixeltorrent::engine::{
     Backend, Engine, EngineCaps, EngineError, JobState, TorrentLimits, TorrentStats,
 };
 use pixeltorrent::store::Store;
-use std::collections::HashMap;
+use std::collections::BTreeMap;
 use std::path::PathBuf;
 use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::{Arc, Mutex};
@@ -22,13 +22,11 @@ fn fresh_dir() -> PathBuf {
 #[derive(Default)]
 struct Log {
     next: usize,
-    limits: HashMap<String, (u32, u32)>,
+    applied: Vec<(usize, u32, u32)>,
     paused: Vec<usize>,
     resumed: Vec<usize>,
     removed: Vec<usize>,
     added: Vec<String>,
-    /// Limits in force when each add happened.
-    limits_at_add: Vec<(String, (u32, u32))>,
     uploaded: u64,
     size: u64,
 }
@@ -48,20 +46,19 @@ impl Fake {
 impl Backend for Fake {
     type Handle = usize;
 
-    fn set_torrent_limits(&mut self, infohash: &str, down_kbps: u32, up_kbps: u32) {
+    fn set_torrent_limits(&mut self, handle: &usize, down_kbps: u32, up_kbps: u32) -> bool {
         self.0
             .lock()
             .unwrap()
-            .limits
-            .insert(infohash.to_owned(), (down_kbps, up_kbps));
+            .applied
+            .push((*handle, down_kbps, up_kbps));
+        true
     }
     fn add_torrent(&mut self, infohash: &str) -> Result<usize, EngineError> {
         let mut log = self.0.lock().unwrap();
         log.next += 1;
         let handle = log.next;
-        let lim = log.limits.get(infohash).copied().unwrap_or((0, 0));
         log.added.push(infohash.to_owned());
-        log.limits_at_add.push((infohash.to_owned(), lim));
         Ok(handle)
     }
     fn restore_torrent(&mut self, infohash: &str, _resume: &[u8]) -> Result<usize, EngineError> {
@@ -229,32 +226,7 @@ fn disk_block_holds_running_and_new_downloads_until_released() {
 }
 
 #[test]
-fn speed_limits_reach_the_backend_at_add_time() {
-    let dir = fresh_dir();
-    let (mut engine, fake) = engine_in(&dir, 5);
-    add(&mut engine, "aa");
-    engine.pause("aa").unwrap();
-    engine
-        .set_torrent_limits(
-            "aa",
-            TorrentLimits {
-                down_kbps: 500,
-                up_kbps: 50,
-                ratio: 0.0,
-            },
-        )
-        .unwrap();
-    assert_eq!(engine.torrent_limits("aa").down_kbps, 500);
-    // Not live yet, so the backend has only seen the first add.
-    assert_eq!(fake.0.lock().unwrap().added.len(), 1);
-    assert!(engine.torrent_limits("zz").is_default());
-    assert!(engine
-        .set_torrent_limits("zz", TorrentLimits::default())
-        .is_err());
-}
-
-#[test]
-fn changing_speed_limits_on_a_live_job_re_adds_it_with_the_new_caps() {
+fn own_speed_limits_override_the_group_caps_live() {
     let dir = fresh_dir();
     let (mut engine, fake) = engine_in(&dir, 5);
     add(&mut engine, "aa");
@@ -268,11 +240,22 @@ fn changing_speed_limits_on_a_live_job_re_adds_it_with_the_new_caps() {
             },
         )
         .unwrap();
+    // The group says 500 down / 40 up; the torrent's own download cap wins,
+    // its unset upload cap falls back to the group's.
+    let mut group = BTreeMap::new();
+    group.insert("aa".to_owned(), (500u32, 40u32));
+    engine.apply_torrent_limits(&group);
+    assert_eq!(fake.0.lock().unwrap().applied, vec![(1, 100, 40)]);
+    // Unchanged limits are not pushed again.
+    engine.apply_torrent_limits(&group);
+    assert_eq!(fake.0.lock().unwrap().applied.len(), 1);
+    // Nothing is torn down to change a cap.
+    assert!(fake.0.lock().unwrap().removed.is_empty());
     assert_eq!(state(&engine, "aa"), JobState::Active);
-    let log = fake.0.lock().unwrap();
-    assert_eq!(log.removed.len(), 1);
-    assert_eq!(log.added.len(), 2);
-    assert_eq!(log.limits_at_add[1], ("aa".to_owned(), (100, 0)));
+    assert!(engine.torrent_limits("zz").is_default());
+    assert!(engine
+        .set_torrent_limits("zz", TorrentLimits::default())
+        .is_err());
 }
 
 #[test]

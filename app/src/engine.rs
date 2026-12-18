@@ -407,9 +407,6 @@ pub trait Backend {
     fn configure_add(&mut self, _infohash: &str, _spec: &AddSpec) {}
     /// Live speed caps in KiB/s; 0 means unlimited.
     fn apply_caps(&self, _down_kbps: u32, _up_kbps: u32) {}
-    /// Per-torrent speed caps in KiB/s (0 = none) for the next add/restore
-    /// of this infohash. Default ignores it so existing backends compile.
-    fn set_torrent_limits(&mut self, _infohash: &str, _down_kbps: u32, _up_kbps: u32) {}
     /// Per-add tracker overrides for newly added torrents (disable flag plus
     /// forced re-announce interval in seconds, 0 = default). Default ignores
     /// it so existing backends keep compiling; PeerSession honours it.
@@ -424,6 +421,16 @@ pub trait Backend {
     fn resume_torrent(&mut self, handle: &Self::Handle) -> Result<(), EngineError>;
     fn remove_torrent(&mut self, handle: &Self::Handle) -> Result<(), EngineError>;
     fn set_peer_limit(&mut self, handle: &Self::Handle, limit: u32);
+    /// Per-torrent speed caps in KiB/s (0 = unlimited). Returns false when
+    /// the torrent cannot take them yet, so the caller retries later.
+    fn set_torrent_limits(
+        &mut self,
+        _handle: &Self::Handle,
+        _down_kbps: u32,
+        _up_kbps: u32,
+    ) -> bool {
+        true
+    }
     fn set_output_dir(&mut self, infohash: &str, dir: String);
     fn source_data(&self, infohash: &str) -> Option<Vec<u8>>;
     fn file_list(&self, handle: &Self::Handle) -> Option<Vec<ListedFile>>;
@@ -587,6 +594,35 @@ pub struct Engine<B: Backend> {
     /// Plain-language reason new downloads are held (low disk space).
     /// `None` when admission is open.
     disk_block: Option<String>,
+    /// Jobs that reached Done since the last `take_completions`.
+    completions: Vec<CompletedJob>,
+    /// Jobs whose files are being relocated; they stay out of admission.
+    moving: HashSet<String>,
+    /// Per-torrent caps last pushed to the backend (KiB/s), so unchanged
+    /// limits are not re-applied every tick.
+    applied_limits: HashMap<String, (u32, u32)>,
+}
+
+/// A download that just finished, for post-completion actions.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct CompletedJob {
+    pub id: String,
+    pub name: String,
+    pub size_bytes: u64,
+    /// Folder holding the job's content right now.
+    pub dir: String,
+}
+
+/// What a relocation needs from the caller: move `files` (relative paths)
+/// from `old_base` to `new_base` with no engine lock held, then report back
+/// through `relocate_finish`.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct RelocatePlan {
+    pub id: String,
+    pub old_base: std::path::PathBuf,
+    pub new_base: std::path::PathBuf,
+    pub files: Vec<String>,
+    pub new_output_dir: String,
 }
 
 // Gaps past this are treated as sleep/resume and not counted as active time.
@@ -609,6 +645,9 @@ impl<B: Backend> Engine<B> {
             limits: HashMap::new(),
             forced: HashSet::new(),
             disk_block: None,
+            completions: Vec::new(),
+            moving: HashSet::new(),
+            applied_limits: HashMap::new(),
         }
     }
 
@@ -740,9 +779,6 @@ impl<B: Backend> Engine<B> {
             }
         };
         self.backend.configure_add(id, &spec);
-        let limits = self.limits.get(id).copied().unwrap_or_default();
-        self.backend
-            .set_torrent_limits(id, limits.down_kbps, limits.up_kbps);
         let overwrite = self.jobs.get(id).map(|job| job.overwrite).unwrap_or(false);
         self.backend.set_import_overwrite(id, overwrite);
         let handle = match &resume {
@@ -827,6 +863,7 @@ impl<B: Backend> Engine<B> {
                         waiting.insert(id);
                     }
                     Err(e) => {
+                        log::error!("engine: cannot admit job {id}: {e}");
                         if let Some(job) = self.jobs.get_mut(&id) {
                             job.state = JobState::Error;
                             job.error = Some(e.to_string());
@@ -1107,6 +1144,10 @@ impl<B: Backend> Engine<B> {
         if !self.jobs.contains_key(id) {
             return Err(EngineError::UnknownId(id.to_owned()));
         }
+        // Files are being moved: the relocation re-admits the job itself.
+        if self.moving.contains(id) {
+            return Ok(());
+        }
         if self
             .jobs
             .get(id)
@@ -1135,8 +1176,8 @@ impl<B: Backend> Engine<B> {
     }
 
     /// Set per-torrent speed caps (KiB/s) and ratio goal; zero clears a
-    /// field. A live job is restarted in the backend so the new speed caps
-    /// take effect now (librqbit fixes them when the torrent is added).
+    /// field. Speed caps reach the backend through `apply_torrent_limits`
+    /// (the worker calls it every tick), so they take effect live.
     pub fn set_torrent_limits(
         &mut self,
         id: &str,
@@ -1145,58 +1186,17 @@ impl<B: Backend> Engine<B> {
         if !self.jobs.contains_key(id) {
             return Err(EngineError::UnknownId(id.to_owned()));
         }
-        let old = self.torrent_limits(id);
         if limits.is_default() {
             self.limits.remove(id);
         } else {
             self.limits.insert(id.to_owned(), limits);
         }
-        let speeds_changed = old.down_kbps != limits.down_kbps || old.up_kbps != limits.up_kbps;
-        let live = self.jobs.get(id).is_some_and(|j| {
-            j.handle.is_some() && matches!(j.state, JobState::Active | JobState::Done)
-        });
-        if speeds_changed && live {
-            self.restart_in_backend(id)?;
-        } else if let Some(job) = self.jobs.get(id) {
+        if let Some(job) = self.jobs.get(id) {
             if job.handle.is_some() {
                 self.save_job_resume(id, job)?;
             }
         }
         Ok(())
-    }
-
-    /// Drop the backend handle (keeping data) and add it back from its
-    /// resume data, so options fixed at add time are picked up again.
-    fn restart_in_backend(&mut self, id: &str) -> Result<(), EngineError> {
-        let (handle, was_done) = match self.jobs.get(id) {
-            Some(job) => (job.handle.clone(), job.state == JobState::Done),
-            None => return Err(EngineError::UnknownId(id.to_owned())),
-        };
-        let Some(handle) = handle else { return Ok(()) };
-        if let Some(job) = self.jobs.get(id) {
-            self.save_job_resume(id, job)?;
-        }
-        let resume = self.resume_for(id)?;
-        self.backend.remove_torrent(&handle)?;
-        if let Some(job) = self.jobs.get_mut(id) {
-            job.handle = None;
-            job.last_uploaded = 0;
-            job.state = JobState::Queued;
-        }
-        let forced = self.forced.contains(id);
-        let result = self.admit_one(id, resume);
-        if let Some(job) = self.jobs.get_mut(id) {
-            match &result {
-                Ok(()) if was_done => job.state = JobState::Done,
-                Ok(()) => {}
-                Err(e) => {
-                    job.state = JobState::Error;
-                    job.error = Some(e.to_string());
-                }
-            }
-        }
-        let _ = forced;
-        result
     }
 
     /// Start a job now, ignoring the queue limit and the disk guard. The
@@ -1797,7 +1797,12 @@ impl<B: Backend> Engine<B> {
                 .map(|mut it| it.next().is_none())
                 .unwrap_or(false);
             if empty {
-                let _ = std::fs::remove_dir(&canon);
+                if let Err(e) = std::fs::remove_dir(&canon) {
+                    log::warn!(
+                        "engine: cannot remove empty folder {}: {e}",
+                        canon.display()
+                    );
+                }
             }
         }
         match problem {
@@ -2040,6 +2045,7 @@ impl<B: Backend> Engine<B> {
         let now = now_unix();
         let mut pause_ids = Vec::new();
         let mut remove_ids = Vec::new();
+        let mut finished: Vec<(String, String, u64)> = Vec::new();
         for id in self.order.clone() {
             let handle = self.jobs.get(&id).and_then(|j| j.handle.clone());
             if let Some(handle) = handle {
@@ -2062,6 +2068,7 @@ impl<B: Backend> Engine<B> {
                         // First completion wins: pause/resume must not restart the clock.
                         if job.completed_at.is_none() {
                             job.completed_at = Some(now);
+                            finished.push((id.clone(), job.name.clone(), stats.size_bytes));
                         }
                     }
                     if job.state == JobState::Done {
@@ -2088,7 +2095,9 @@ impl<B: Backend> Engine<B> {
                     if self.seed_remove {
                         remove_ids.push(id);
                     } else {
-                        let _ = self.backend.pause_torrent(&handle);
+                        if let Err(e) = self.backend.pause_torrent(&handle) {
+                            log::warn!("engine: seed-goal pause failed for {id}: {e}");
+                        }
                         pause_ids.push(id);
                     }
                 }
@@ -2098,6 +2107,15 @@ impl<B: Backend> Engine<B> {
             if let Some(job) = self.jobs.get_mut(&id) {
                 job.state = JobState::Paused;
             }
+        }
+        for (id, name, size_bytes) in finished {
+            let dir = self.content_dir(&id).to_string_lossy().into_owned();
+            self.completions.push(CompletedJob {
+                id,
+                name,
+                size_bytes,
+                dir,
+            });
         }
         // Remove without deleting data; failures surface as job errors.
         for id in remove_ids {
@@ -2109,18 +2127,183 @@ impl<B: Backend> Engine<B> {
             match self.remove(&id, false) {
                 Ok(()) => {}
                 Err(e) => {
+                    log::error!("engine: seed-goal remove failed for {id} ({name}): {e}");
                     if let Some(job) = self.jobs.get_mut(&id) {
                         job.state = JobState::Error;
                         job.error = Some(format!("seed goal remove of {name}: {e}"));
                     }
                     // Share-goal pause also survives a restart.
                     if let Some(job) = self.jobs.get(&id) {
-                        let _ = self.save_job_resume(&id, job);
+                        if let Err(se) = self.save_job_resume(&id, job) {
+                            log::error!(
+                                "engine: cannot save failed job {id} after seed goal: {se}"
+                            );
+                        }
                     }
                 }
             }
         }
         self.admit();
+    }
+
+    /// Downloads that finished since the last call, oldest first.
+    pub fn take_completions(&mut self) -> Vec<CompletedJob> {
+        std::mem::take(&mut self.completions)
+    }
+
+    /// Folder holding a job's content: its output dir (or the default save
+    /// path) joined with its per-torrent folder.
+    pub fn content_dir(&self, id: &str) -> std::path::PathBuf {
+        let Some(job) = self.jobs.get(id) else {
+            return std::path::PathBuf::new();
+        };
+        let base = if job.output_dir.is_empty() {
+            self.store
+                .load_settings()
+                .map(|s| s.save_path)
+                .unwrap_or_default()
+        } else {
+            job.output_dir.clone()
+        };
+        let mut path = std::path::PathBuf::from(base);
+        if !job.folder.is_empty() && job.folder != "." {
+            path.push(&job.folder);
+        }
+        path
+    }
+
+    /// Ids of jobs with a live backend handle (downloading or seeding).
+    pub fn running_ids(&self) -> Vec<String> {
+        self.order
+            .iter()
+            .filter(|id| {
+                self.jobs
+                    .get(*id)
+                    .is_some_and(|j| matches!(j.state, JobState::Active | JobState::Done))
+            })
+            .cloned()
+            .collect()
+    }
+
+    /// Push per-torrent speed caps (KiB/s, 0 = unlimited) to running jobs.
+    /// Jobs missing from `limits` go back to unlimited. Only changes reach
+    /// the backend.
+    pub fn apply_torrent_limits(
+        &mut self,
+        limits: &std::collections::BTreeMap<String, (u32, u32)>,
+    ) {
+        for id in self.running_ids() {
+            let mut want = limits.get(&id).copied().unwrap_or((0, 0));
+            // A per-torrent override beats the group's cap for the direction
+            // it sets; zero keeps the group (or unlimited).
+            if let Some(own) = self.limits.get(&id) {
+                if own.down_kbps > 0 {
+                    want.0 = own.down_kbps;
+                }
+                if own.up_kbps > 0 {
+                    want.1 = own.up_kbps;
+                }
+            }
+            let have = self.applied_limits.get(&id).copied().unwrap_or((0, 0));
+            if want == have {
+                continue;
+            }
+            let Some(handle) = self.jobs.get(&id).and_then(|j| j.handle.clone()) else {
+                continue;
+            };
+            if self.backend.set_torrent_limits(&handle, want.0, want.1) {
+                self.applied_limits.insert(id, want);
+            } else {
+                log::debug!(
+                    "engine: cannot apply speed limits down={} up={} to job {id} yet",
+                    want.0,
+                    want.1
+                );
+            }
+        }
+        self.applied_limits
+            .retain(|id, _| self.jobs.contains_key(id));
+    }
+
+    /// First half of moving a job's files to `new_dir`: take it out of the
+    /// backend (keeping its data) and describe the move. The caller moves
+    /// the files without holding the engine lock and then calls
+    /// [`Engine::relocate_finish`], whatever the outcome.
+    pub fn relocate_begin(&mut self, id: &str, new_dir: &str) -> Result<RelocatePlan, EngineError> {
+        let (handle, folder) = {
+            let job = self
+                .jobs
+                .get(id)
+                .ok_or_else(|| EngineError::UnknownId(id.to_owned()))?;
+            if self.moving.contains(id) {
+                return Err(EngineError::Backend(format!("{id} is already moving")));
+            }
+            (job.handle.clone(), job.folder.clone())
+        };
+        let Some(handle) = handle else {
+            return Err(EngineError::Backend(format!("{id} has no data to move")));
+        };
+        let files: Vec<String> = self
+            .backend
+            .file_list(&handle)
+            .unwrap_or_default()
+            .into_iter()
+            .map(|f| f.path)
+            .collect();
+        let old_base = self.content_dir(id);
+        let mut new_base = std::path::PathBuf::from(new_dir);
+        if !folder.is_empty() && folder != "." {
+            new_base.push(&folder);
+        }
+        if old_base == new_base {
+            return Err(EngineError::Backend("already in that folder".to_owned()));
+        }
+        if let Some(job) = self.jobs.get(id) {
+            self.save_job_resume(id, job)?;
+        }
+        self.backend.remove_torrent(&handle)?;
+        self.applied_limits.remove(id);
+        self.moving.insert(id.to_owned());
+        if let Some(job) = self.jobs.get_mut(id) {
+            job.handle = None;
+            job.state = JobState::Paused;
+        }
+        Ok(RelocatePlan {
+            id: id.to_owned(),
+            old_base,
+            new_base,
+            files,
+            new_output_dir: new_dir.to_owned(),
+        })
+    }
+
+    /// Second half of a move. On success the job points at the new folder;
+    /// on failure it goes back to the old one. Either way it is re-admitted
+    /// (files are checked, then seeding continues) and a failure message is
+    /// returned.
+    pub fn relocate_finish(
+        &mut self,
+        plan: &RelocatePlan,
+        moved: Result<(), String>,
+    ) -> Option<String> {
+        self.moving.remove(&plan.id);
+        let failure = moved.err();
+        if let Some(job) = self.jobs.get_mut(&plan.id) {
+            if failure.is_none() {
+                job.output_dir = plan.new_output_dir.clone();
+            }
+            // Existing files are reused and verified, not rewritten.
+            job.overwrite = true;
+            job.handle = None;
+            job.state = JobState::Queued;
+        }
+        if let Some(job) = self.jobs.get(&plan.id) {
+            if let Err(e) = self.save_job_resume(&plan.id, job) {
+                log::error!("engine: cannot save job {} after relocate: {e}", plan.id);
+            }
+        }
+        self.admit();
+        failure
     }
 
     pub fn jobs(&self) -> Vec<Job> {
