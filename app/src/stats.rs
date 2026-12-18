@@ -1,0 +1,311 @@
+//! Lifetime statistics: byte totals, torrent counts and run time that survive
+//! restarts. The engine already keeps a per-torrent upload total on disk; this
+//! module turns the live job snapshots into monotonic deltas so the totals
+//! also include torrents that were removed later.
+
+use std::collections::HashMap;
+use std::path::Path;
+
+use serde::{Deserialize, Serialize};
+
+use crate::engine::{Job, JobState};
+
+/// Persisted totals (`stats.json`). Every field defaults so older files load.
+#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(default)]
+pub struct LifetimeStats {
+    pub downloaded_bytes: u64,
+    pub uploaded_bytes: u64,
+    pub torrents_added: u64,
+    pub torrents_completed: u64,
+    pub run_secs: u64,
+    pub launches: u64,
+    /// Unix seconds of the first launch that recorded stats; 0 = unknown.
+    pub first_run_at: u64,
+    pub peak_down_speed: u64,
+    pub peak_up_speed: u64,
+}
+
+impl LifetimeStats {
+    /// Uploaded / downloaded; `None` until something was downloaded.
+    pub fn ratio(&self) -> Option<f64> {
+        (self.downloaded_bytes > 0)
+            .then(|| self.uploaded_bytes as f64 / self.downloaded_bytes as f64)
+    }
+}
+
+#[derive(Debug, Clone, Copy)]
+struct Seen {
+    downloaded: u64,
+    uploaded: u64,
+    done: bool,
+}
+
+/// Folds successive job snapshots into [`LifetimeStats`]. The first snapshot
+/// of a process only sets baselines (those bytes were counted by an earlier
+/// run); torrents that show up later count from zero.
+#[derive(Debug)]
+pub struct StatsTracker {
+    stats: LifetimeStats,
+    seen: HashMap<String, Seen>,
+    baselined: bool,
+    session_down: u64,
+    session_up: u64,
+    session_secs: u64,
+    dirty: bool,
+}
+
+impl StatsTracker {
+    /// Start a new run: counts one launch and stamps the first-run time.
+    pub fn new(mut stats: LifetimeStats, now_unix: u64) -> Self {
+        stats.launches += 1;
+        if stats.first_run_at == 0 {
+            stats.first_run_at = now_unix;
+        }
+        Self {
+            stats,
+            seen: HashMap::new(),
+            baselined: false,
+            session_down: 0,
+            session_up: 0,
+            session_secs: 0,
+            dirty: true,
+        }
+    }
+
+    pub fn stats(&self) -> &LifetimeStats {
+        &self.stats
+    }
+
+    pub fn session_bytes(&self) -> (u64, u64) {
+        (self.session_down, self.session_up)
+    }
+
+    pub fn session_secs(&self) -> u64 {
+        self.session_secs
+    }
+
+    /// True when totals changed since the last [`mark_saved`](Self::mark_saved).
+    pub fn is_dirty(&self) -> bool {
+        self.dirty
+    }
+
+    pub fn mark_unsaved(&mut self) {
+        self.dirty = true;
+    }
+
+    pub fn mark_saved(&mut self) {
+        self.dirty = false;
+    }
+
+    /// Record one snapshot taken `elapsed_secs` after the previous one.
+    pub fn observe(&mut self, jobs: &[Job], elapsed_secs: u64) {
+        self.stats.run_secs += elapsed_secs;
+        self.session_secs += elapsed_secs;
+        let baseline = !self.baselined;
+        self.baselined = true;
+        let mut live_ids: Vec<&str> = Vec::with_capacity(jobs.len());
+        let mut down_speed = 0;
+        let mut up_speed = 0;
+        for job in jobs {
+            live_ids.push(job.id.as_str());
+            down_speed += job.down_speed;
+            up_speed += job.up_speed;
+            let now = Seen {
+                downloaded: job.downloaded_bytes,
+                uploaded: job.uploaded_total,
+                done: job.state == JobState::Done,
+            };
+            match self.seen.get(&job.id).copied() {
+                Some(prev) => {
+                    let d = now.downloaded.saturating_sub(prev.downloaded);
+                    let u = now.uploaded.saturating_sub(prev.uploaded);
+                    self.stats.downloaded_bytes += d;
+                    self.stats.uploaded_bytes += u;
+                    self.session_down += d;
+                    self.session_up += u;
+                    if now.done && !prev.done {
+                        self.stats.torrents_completed += 1;
+                    }
+                }
+                None if baseline => {}
+                None => {
+                    self.stats.torrents_added += 1;
+                    self.stats.downloaded_bytes += now.downloaded;
+                    self.stats.uploaded_bytes += now.uploaded;
+                    self.session_down += now.downloaded;
+                    self.session_up += now.uploaded;
+                    if now.done {
+                        self.stats.torrents_completed += 1;
+                    }
+                }
+            }
+            self.seen.insert(job.id.clone(), now);
+        }
+        self.seen.retain(|id, _| live_ids.contains(&id.as_str()));
+        self.stats.peak_down_speed = self.stats.peak_down_speed.max(down_speed);
+        self.stats.peak_up_speed = self.stats.peak_up_speed.max(up_speed);
+        self.dirty = true;
+    }
+}
+
+/// Free and total bytes on the volume holding `path` (nearest existing parent).
+#[cfg(windows)]
+pub fn disk_space(path: &Path) -> Option<(u64, u64)> {
+    use std::os::windows::ffi::OsStrExt;
+    use windows_sys::Win32::Storage::FileSystem::GetDiskFreeSpaceExW;
+
+    let mut probe = path;
+    while !probe.exists() {
+        probe = probe.parent()?;
+    }
+    let wide: Vec<u16> = probe.as_os_str().encode_wide().chain(Some(0)).collect();
+    let (mut free, mut total, mut total_free) = (0u64, 0u64, 0u64);
+    // SAFETY: `wide` is NUL-terminated and the out pointers are valid u64s.
+    let ok = unsafe { GetDiskFreeSpaceExW(wide.as_ptr(), &mut free, &mut total, &mut total_free) };
+    (ok != 0).then_some((free, total))
+}
+
+#[cfg(not(windows))]
+pub fn disk_space(_path: &Path) -> Option<(u64, u64)> {
+    None
+}
+
+pub fn fmt_bytes(bytes: u64) -> String {
+    const UNITS: [&str; 5] = ["B", "kB", "MB", "GB", "TB"];
+    let mut value = bytes as f64;
+    let mut unit = 0;
+    while value >= 1024.0 && unit < UNITS.len() - 1 {
+        value /= 1024.0;
+        unit += 1;
+    }
+    if unit == 0 {
+        format!("{bytes} B")
+    } else {
+        format!("{value:.1} {}", UNITS[unit])
+    }
+}
+
+pub fn fmt_duration(secs: u64) -> String {
+    let (d, h, m) = (secs / 86_400, secs % 86_400 / 3600, secs % 3600 / 60);
+    if d > 0 {
+        format!("{d}d {h}h")
+    } else if h > 0 {
+        format!("{h}h {m:02}m")
+    } else if m > 0 {
+        format!("{m}m")
+    } else {
+        format!("{secs}s")
+    }
+}
+
+pub fn fmt_ratio(ratio: Option<f64>) -> String {
+    ratio.map_or_else(|| "-".to_string(), |r| format!("{r:.2}"))
+}
+
+/// Civil date (UTC) from unix seconds, as `YYYY-MM-DD`.
+pub fn fmt_date(unix: u64) -> String {
+    if unix == 0 {
+        return "-".into();
+    }
+    // Howard Hinnant's days-to-civil conversion.
+    let z = (unix / 86_400) as i64 + 719_468;
+    let era = z.div_euclid(146_097);
+    let doe = z.rem_euclid(146_097);
+    let yoe = (doe - doe / 1460 + doe / 36_524 - doe / 146_096) / 365;
+    let doy = doe - (365 * yoe + yoe / 4 - yoe / 100);
+    let mp = (5 * doy + 2) / 153;
+    let day = doy - (153 * mp + 2) / 5 + 1;
+    let month = if mp < 10 { mp + 3 } else { mp - 9 };
+    let year = yoe + era * 400 + i64::from(month <= 2);
+    format!("{year:04}-{month:02}-{day:02}")
+}
+
+/// One label/value line for the Stats tab.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct StatLine {
+    pub label: String,
+    pub value: String,
+}
+
+fn line(label: &str, value: String) -> StatLine {
+    StatLine {
+        label: label.into(),
+        value,
+    }
+}
+
+/// Headline tiles: downloaded, uploaded, ratio, free disk.
+pub fn headline_lines(stats: &LifetimeStats, free: Option<u64>) -> Vec<StatLine> {
+    vec![
+        line("Downloaded", fmt_bytes(stats.downloaded_bytes)),
+        line("Uploaded", fmt_bytes(stats.uploaded_bytes)),
+        line("Seed ratio", fmt_ratio(stats.ratio())),
+        line("Free disk", free.map_or_else(|| "-".into(), fmt_bytes)),
+    ]
+}
+
+/// Detail rows under the tiles.
+pub fn detail_lines(
+    tracker: &StatsTracker,
+    jobs: &[Job],
+    disk: Option<(u64, u64)>,
+) -> Vec<StatLine> {
+    let s = tracker.stats();
+    let on_disk: u64 = jobs.iter().map(|j| j.downloaded_bytes).sum();
+    let count = |f: fn(&Job) -> bool| jobs.iter().filter(|j| f(j)).count();
+    let (sd, su) = tracker.session_bytes();
+    let session_ratio = (sd > 0).then(|| su as f64 / sd as f64);
+    let mut lines = vec![
+        line("Torrents in list", jobs.len().to_string()),
+        line(
+            "Downloading",
+            count(|j| j.state == JobState::Active && j.progress < 100.0).to_string(),
+        ),
+        line(
+            "Seeding",
+            count(|j| j.state == JobState::Active && j.progress >= 100.0).to_string(),
+        ),
+        line("Finished", count(|j| j.state == JobState::Done).to_string()),
+        line("Torrents added (lifetime)", s.torrents_added.to_string()),
+        line(
+            "Torrents completed (lifetime)",
+            s.torrents_completed.to_string(),
+        ),
+        line("Data held by listed torrents", fmt_bytes(on_disk)),
+    ];
+    if let Some((free, total)) = disk {
+        lines.push(line("Disk total", fmt_bytes(total)));
+        let used = total.saturating_sub(free);
+        let pct = if total > 0 {
+            used as f64 * 100.0 / total as f64
+        } else {
+            0.0
+        };
+        lines.push(line(
+            "Disk used",
+            format!("{} ({pct:.0}%)", fmt_bytes(used)),
+        ));
+    }
+    lines.extend([
+        line("This session downloaded", fmt_bytes(sd)),
+        line("This session uploaded", fmt_bytes(su)),
+        line("This session ratio", fmt_ratio(session_ratio)),
+        line(
+            "Uptime (this session)",
+            fmt_duration(tracker.session_secs()),
+        ),
+        line("Uptime (lifetime)", fmt_duration(s.run_secs)),
+        line("Launches", s.launches.to_string()),
+        line(
+            "Peak download speed",
+            format!("{}/s", fmt_bytes(s.peak_down_speed)),
+        ),
+        line(
+            "Peak upload speed",
+            format!("{}/s", fmt_bytes(s.peak_up_speed)),
+        ),
+        line("Tracking since", fmt_date(s.first_run_at)),
+    ]);
+    lines
+}

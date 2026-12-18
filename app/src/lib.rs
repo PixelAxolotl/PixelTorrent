@@ -13,6 +13,7 @@ pub mod rss;
 pub mod rules;
 pub mod series;
 pub mod series_poll;
+pub mod stats;
 pub mod store;
 pub mod tags;
 pub mod trackers;

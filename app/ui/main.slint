@@ -20,6 +20,11 @@ struct JobRow {
     tags-text: string,
 }
 
+struct StatRow {
+    label: string,
+    value: string,
+}
+
 struct TagMenuItem {
     name: string,
     checked: bool,
@@ -1175,6 +1180,8 @@ export component Main inherits Window {
     background: Theme.bg;
 
     in-out property <[JobRow]> jobs;
+    in-out property <[StatRow]> stats-headline;
+    in-out property <[StatRow]> stats-rows;
     in-out property <string> magnet-link;
     in-out property <string> status;
     in-out property <string> summary-text;
@@ -1491,6 +1498,13 @@ export component Main inherits Window {
                             underline: true;
                             y: (parent.height - self.height) / 2;
                             clicked => { root.active-tab = 2; }
+                        }
+                        NavTab {
+                            label: "Stats";
+                            active: root.active-tab == 4;
+                            underline: true;
+                            y: (parent.height - self.height) / 2;
+                            clicked => { root.active-tab = 4; }
                         }
                         NavTab {
                             label: "Settings";
@@ -4105,6 +4119,88 @@ export component Main inherits Window {
                 }
             }
             // TAB 3: SETTINGS (sectioned)
+            // TAB 4: LIFETIME STATS
+            if root.active-tab == 4: ScrollView {
+                VerticalLayout {
+                    padding: 16px;
+                    spacing: 12px;
+                    alignment: start;
+
+                    HorizontalLayout {
+                        spacing: 12px;
+                        for tile[i] in root.stats-headline: Rectangle {
+                            horizontal-stretch: 1;
+                            height: 92px;
+                            background: Theme.surface;
+                            border-width: 1px;
+                            border-color: Theme.border;
+                            border-radius: Theme.radius-lg;
+                            if i == 2: Rectangle {
+                                x: 0px;
+                                y: 14px;
+                                width: 3px;
+                                height: parent.height - 28px;
+                                background: Theme.accent;
+                            }
+                            VerticalLayout {
+                                padding: 16px;
+                                spacing: 6px;
+                                alignment: center;
+                                Text {
+                                    text: tile.label;
+                                    font-size: 12px;
+                                    color: Theme.text-muted;
+                                }
+                                Text {
+                                    text: tile.value;
+                                    font-size: 24px;
+                                    font-weight: 700;
+                                    color: i == 2 ? Theme.accent-text : Theme.text;
+                                    overflow: elide;
+                                }
+                            }
+                        }
+                    }
+
+                    SectionCard {
+                        title: "Lifetime and session";
+                        for row[i] in root.stats-rows: Rectangle {
+                            height: 28px;
+                            if i > 0: Rectangle {
+                                y: 0px;
+                                height: 1px;
+                                width: parent.width;
+                                background: Theme.border;
+                            }
+                            HorizontalLayout {
+                                spacing: 10px;
+                                Text {
+                                    text: row.label;
+                                    font-size: 13px;
+                                    color: Theme.text-muted;
+                                    vertical-alignment: center;
+                                    horizontal-stretch: 1;
+                                }
+                                Text {
+                                    text: row.value;
+                                    font-size: 13px;
+                                    font-weight: 600;
+                                    color: Theme.text;
+                                    vertical-alignment: center;
+                                    horizontal-alignment: right;
+                                }
+                            }
+                        }
+                    }
+                    Text {
+                        text: "Totals are kept across restarts. Ratio is uploaded divided by downloaded over the app's whole lifetime; free disk is for the default save folder.";
+                        font-size: 11px;
+                        color: Theme.text-dim;
+                        wrap: word-wrap;
+                    }
+                }
+            }
+
             if root.active-tab == 3: HorizontalLayout {
                 spacing: 0px;
 
