@@ -160,6 +160,27 @@ pub struct JobDetails {
     pub wasted_bytes: u64,
 }
 
+/// Per-torrent overrides of the global speed caps and seed ratio goal.
+/// Zero means "use the global setting" for every field.
+#[derive(Debug, Clone, Copy, Default, PartialEq, Serialize, Deserialize)]
+pub struct TorrentLimits {
+    /// Download cap in KiB/s.
+    #[serde(default)]
+    pub down_kbps: u32,
+    /// Upload cap in KiB/s.
+    #[serde(default)]
+    pub up_kbps: u32,
+    /// Seed-to-ratio goal for this torrent.
+    #[serde(default)]
+    pub ratio: f32,
+}
+
+impl TorrentLimits {
+    pub fn is_default(&self) -> bool {
+        self.down_kbps == 0 && self.up_kbps == 0 && self.ratio <= 0.0
+    }
+}
+
 #[derive(Debug, Clone, Copy)]
 pub struct EngineCaps {
     pub per_torrent: u32,
@@ -386,6 +407,9 @@ pub trait Backend {
     fn configure_add(&mut self, _infohash: &str, _spec: &AddSpec) {}
     /// Live speed caps in KiB/s; 0 means unlimited.
     fn apply_caps(&self, _down_kbps: u32, _up_kbps: u32) {}
+    /// Per-torrent speed caps in KiB/s (0 = none) for the next add/restore
+    /// of this infohash. Default ignores it so existing backends compile.
+    fn set_torrent_limits(&mut self, _infohash: &str, _down_kbps: u32, _up_kbps: u32) {}
     /// Per-add tracker overrides for newly added torrents (disable flag plus
     /// forced re-announce interval in seconds, 0 = default). Default ignores
     /// it so existing backends keep compiling; PeerSession honours it.
@@ -491,6 +515,12 @@ struct ResumeFile {
     /// Download priority order (None = default order).
     #[serde(default)]
     file_priorities: Option<Vec<usize>>,
+    /// Per-torrent speed/ratio overrides.
+    #[serde(default)]
+    limits: Option<TorrentLimits>,
+    /// Force-started jobs ignore the active-download limit.
+    #[serde(default)]
+    forced: bool,
 }
 
 impl ResumeFile {
@@ -549,6 +579,14 @@ pub struct Engine<B: Backend> {
     /// When a seeding goal is met: remove the job (false pauses it).
     seed_remove: bool,
     last_tick: Option<Instant>,
+    /// Per-torrent overrides; absent means all-global.
+    limits: HashMap<String, TorrentLimits>,
+    /// Jobs started with "force start": they bypass the queue limit and do
+    /// not use up one of its slots.
+    forced: HashSet<String>,
+    /// Plain-language reason new downloads are held (low disk space).
+    /// `None` when admission is open.
+    disk_block: Option<String>,
 }
 
 // Gaps past this are treated as sleep/resume and not counted as active time.
@@ -568,6 +606,9 @@ impl<B: Backend> Engine<B> {
             seed_time_secs: 0,
             seed_remove: false,
             last_tick: None,
+            limits: HashMap::new(),
+            forced: HashSet::new(),
+            disk_block: None,
         }
     }
 
@@ -605,8 +646,8 @@ impl<B: Backend> Engine<B> {
 
     fn active_count(&self) -> usize {
         self.jobs
-            .values()
-            .filter(|j| j.state == JobState::Active)
+            .iter()
+            .filter(|(id, j)| j.state == JobState::Active && !self.forced.contains(*id))
             .count()
     }
 
@@ -699,6 +740,9 @@ impl<B: Backend> Engine<B> {
             }
         };
         self.backend.configure_add(id, &spec);
+        let limits = self.limits.get(id).copied().unwrap_or_default();
+        self.backend
+            .set_torrent_limits(id, limits.down_kbps, limits.up_kbps);
         let overwrite = self.jobs.get(id).map(|job| job.overwrite).unwrap_or(false);
         self.backend.set_import_overwrite(id, overwrite);
         let handle = match &resume {
@@ -733,12 +777,43 @@ impl<B: Backend> Engine<B> {
         // Jobs whose metadata is not ready stay queued and are skipped for
         // the rest of this pass so other queued jobs can still start.
         let mut waiting: HashSet<String> = HashSet::new();
+        // Forced jobs bypass both the queue limit and the disk guard: the
+        // user asked for them explicitly.
+        let forced: Vec<String> = self
+            .order
+            .iter()
+            .filter(|id| {
+                self.forced.contains(*id)
+                    && self
+                        .jobs
+                        .get(*id)
+                        .is_some_and(|j| j.state == JobState::Queued)
+            })
+            .cloned()
+            .collect();
+        for id in forced {
+            match self.admit_one(&id, None) {
+                Ok(()) => {}
+                Err(EngineError::NotReady(_)) => {}
+                Err(e) => {
+                    if let Some(job) = self.jobs.get_mut(&id) {
+                        job.state = JobState::Error;
+                        job.error = Some(e.to_string());
+                    }
+                }
+            }
+        }
+        if self.disk_block.is_some() {
+            self.rebalance();
+            return;
+        }
         while self.active_count() < self.caps.max_active as usize {
             let next = self
                 .order
                 .iter()
                 .find(|id| {
                     !waiting.contains(*id)
+                        && !self.forced.contains(*id)
                         && self
                             .jobs
                             .get(*id)
@@ -978,6 +1053,8 @@ impl<B: Backend> Engine<B> {
             paused: job.state == JobState::Paused,
             only_files,
             file_priorities,
+            limits: self.limits.get(id).copied().filter(|l| !l.is_default()),
+            forced: self.forced.contains(id),
             backend,
         };
         let bytes = serde_json::to_vec_pretty(&file)?;
@@ -986,6 +1063,7 @@ impl<B: Backend> Engine<B> {
     }
 
     pub fn pause(&mut self, id: &str) -> Result<(), EngineError> {
+        self.forced.remove(id);
         let (state, has_handle, handle) = {
             let job = self
                 .jobs
@@ -1049,6 +1127,146 @@ impl<B: Backend> Engine<B> {
             self.admit();
         }
         Ok(())
+    }
+
+    /// Per-torrent overrides for `id` (all zero when none are set).
+    pub fn torrent_limits(&self, id: &str) -> TorrentLimits {
+        self.limits.get(id).copied().unwrap_or_default()
+    }
+
+    /// Set per-torrent speed caps (KiB/s) and ratio goal; zero clears a
+    /// field. A live job is restarted in the backend so the new speed caps
+    /// take effect now (librqbit fixes them when the torrent is added).
+    pub fn set_torrent_limits(
+        &mut self,
+        id: &str,
+        limits: TorrentLimits,
+    ) -> Result<(), EngineError> {
+        if !self.jobs.contains_key(id) {
+            return Err(EngineError::UnknownId(id.to_owned()));
+        }
+        let old = self.torrent_limits(id);
+        if limits.is_default() {
+            self.limits.remove(id);
+        } else {
+            self.limits.insert(id.to_owned(), limits);
+        }
+        let speeds_changed = old.down_kbps != limits.down_kbps || old.up_kbps != limits.up_kbps;
+        let live = self.jobs.get(id).is_some_and(|j| {
+            j.handle.is_some() && matches!(j.state, JobState::Active | JobState::Done)
+        });
+        if speeds_changed && live {
+            self.restart_in_backend(id)?;
+        } else if let Some(job) = self.jobs.get(id) {
+            if job.handle.is_some() {
+                self.save_job_resume(id, job)?;
+            }
+        }
+        Ok(())
+    }
+
+    /// Drop the backend handle (keeping data) and add it back from its
+    /// resume data, so options fixed at add time are picked up again.
+    fn restart_in_backend(&mut self, id: &str) -> Result<(), EngineError> {
+        let (handle, was_done) = match self.jobs.get(id) {
+            Some(job) => (job.handle.clone(), job.state == JobState::Done),
+            None => return Err(EngineError::UnknownId(id.to_owned())),
+        };
+        let Some(handle) = handle else { return Ok(()) };
+        if let Some(job) = self.jobs.get(id) {
+            self.save_job_resume(id, job)?;
+        }
+        let resume = self.resume_for(id)?;
+        self.backend.remove_torrent(&handle)?;
+        if let Some(job) = self.jobs.get_mut(id) {
+            job.handle = None;
+            job.last_uploaded = 0;
+            job.state = JobState::Queued;
+        }
+        let forced = self.forced.contains(id);
+        let result = self.admit_one(id, resume);
+        if let Some(job) = self.jobs.get_mut(id) {
+            match &result {
+                Ok(()) if was_done => job.state = JobState::Done,
+                Ok(()) => {}
+                Err(e) => {
+                    job.state = JobState::Error;
+                    job.error = Some(e.to_string());
+                }
+            }
+        }
+        let _ = forced;
+        result
+    }
+
+    /// Start a job now, ignoring the queue limit and the disk guard. The
+    /// job does not use up a queue slot, and pausing it returns it to the
+    /// normal queue.
+    pub fn force_start(&mut self, id: &str) -> Result<(), EngineError> {
+        let state = self
+            .jobs
+            .get(id)
+            .map(|j| j.state)
+            .ok_or_else(|| EngineError::UnknownId(id.to_owned()))?;
+        match state {
+            JobState::Queued | JobState::Paused | JobState::Error => {
+                self.forced.insert(id.to_owned());
+                if let Some(job) = self.jobs.get_mut(id) {
+                    job.state = JobState::Queued;
+                    job.error = None;
+                }
+                self.admit();
+            }
+            JobState::Active => {
+                // Already running: just stop it counting against the limit.
+                self.forced.insert(id.to_owned());
+                self.admit();
+            }
+            _ => {}
+        }
+        Ok(())
+    }
+
+    pub fn is_forced(&self, id: &str) -> bool {
+        self.forced.contains(id)
+    }
+
+    /// Hold new downloads with a plain-language reason (low disk space), or
+    /// release them with `None`. Running non-forced downloads go back to
+    /// the queue (paused in the backend) and resume once released.
+    pub fn set_disk_block(&mut self, reason: Option<String>) {
+        let blocking = reason.is_some();
+        self.disk_block = reason;
+        if blocking {
+            let ids: Vec<String> = self
+                .order
+                .iter()
+                .filter(|id| {
+                    !self.forced.contains(*id)
+                        && self
+                            .jobs
+                            .get(*id)
+                            .is_some_and(|j| j.state == JobState::Active && j.handle.is_some())
+                })
+                .cloned()
+                .collect();
+            for id in ids {
+                let handle = self.jobs.get(&id).and_then(|j| j.handle.clone());
+                if let Some(handle) = handle {
+                    if self.backend.pause_torrent(&handle).is_ok() {
+                        if let Some(job) = self.jobs.get_mut(&id) {
+                            job.state = JobState::Queued;
+                        }
+                    }
+                }
+            }
+        } else {
+            self.admit();
+        }
+    }
+
+    pub fn disk_block(&self) -> Option<&str> {
+        self.disk_block.as_deref()
     }
 
     /// Put a queued job without a backend handle into `Error` with a message.
@@ -1391,6 +1609,8 @@ impl<B: Backend> Engine<B> {
             }
         }
         self.jobs.remove(id);
+        self.limits.remove(id);
+        self.forced.remove(id);
         self.order.retain(|other| other != id);
         self.rebalance();
         if let Some(e) = problem {
@@ -1714,6 +1934,12 @@ impl<B: Backend> Engine<B> {
             if let Some(order) = &file.file_priorities {
                 self.pending_priorities.insert(id.clone(), order.clone());
             }
+            if let Some(l) = file.limits.filter(|l| !l.is_default()) {
+                self.limits.insert(id.clone(), l);
+            }
+            if file.forced && !file.paused {
+                self.forced.insert(id.clone());
+            }
             let state = if file.paused {
                 JobState::Paused
             } else {
@@ -1741,7 +1967,11 @@ impl<B: Backend> Engine<B> {
                     added_at: file.added_at,
                 },
             );
-            if !file.paused && self.active_count() < self.caps.max_active as usize {
+            if !file.paused
+                && (self.forced.contains(&id)
+                    || (self.disk_block.is_none()
+                        && self.active_count() < self.caps.max_active as usize))
+            {
                 match self.admit_one(&id, Some(file)) {
                     Ok(()) => {}
                     Err(EngineError::NotReady(_)) => {}
@@ -1839,10 +2069,14 @@ impl<B: Backend> Engine<B> {
                     }
                     // Seeding goals: ratio, time since done, or both. One-way:
                     // disabling a goal never auto-resumes.
-                    let ratio_met = ratio > 0.0
+                    let goal = match self.limits.get(&id) {
+                        Some(l) if l.ratio > 0.0 => l.ratio,
+                        _ => ratio,
+                    };
+                    let ratio_met = goal > 0.0
                         && job.state == JobState::Done
                         && stats.size_bytes > 0
-                        && job.uploaded_total as f32 >= ratio * stats.size_bytes as f32;
+                        && job.uploaded_total as f32 >= goal * stats.size_bytes as f32;
                     // Seed-time goal counts measured seeding ticks, the same counter the "Seeded For" display reads.
                     let time_met = time_limit > 0
                         && job.state == JobState::Done
