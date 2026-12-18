@@ -1,3 +1,5 @@
+pub mod automation;
+pub mod autorun;
 pub mod blocklist;
 pub mod commands;
 pub mod engine;

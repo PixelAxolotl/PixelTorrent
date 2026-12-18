@@ -1,0 +1,364 @@
+use pixeltorrent::automation::Automation;
+use pixeltorrent::autorun;
+use pixeltorrent::engine::{
+    AddSpec, Backend, Engine, EngineCaps, EngineError, JobState, PeerRow, RememberSource,
+    TorrentStats,
+};
+use pixeltorrent::peersession::ListedFile;
+use pixeltorrent::store::Store;
+use std::collections::HashSet;
+use std::path::PathBuf;
+use std::sync::atomic::{AtomicU64, Ordering};
+use std::sync::{Arc, Mutex};
+
+static NEXT: AtomicU64 = AtomicU64::new(0);
+
+fn fresh_dir(tag: &str) -> PathBuf {
+    let dir = std::env::temp_dir().join(format!(
+        "pt-complete-{tag}-{}-{}",
+        std::process::id(),
+        NEXT.fetch_add(1, Ordering::SeqCst)
+    ));
+    let _ = std::fs::remove_dir_all(&dir);
+    std::fs::create_dir_all(&dir).unwrap();
+    dir
+}
+
+#[derive(Default)]
+struct Fake {
+    next: usize,
+    removed: Vec<usize>,
+    specs: Vec<(String, AddSpec)>,
+    overwrite: Vec<(String, bool)>,
+    files: Vec<String>,
+    stats: TorrentStats,
+    limit_calls: Vec<(usize, u32, u32)>,
+    not_live: bool,
+    remembered: Arc<Mutex<Vec<String>>>,
+}
+
+impl RememberSource for Fake {
+    fn remember_torrent_bytes(&self, infohash: &str, _bytes: Vec<u8>) {
+        self.remembered.lock().unwrap().push(infohash.to_owned());
+    }
+}
+
+impl Backend for Fake {
+    type Handle = usize;
+    fn configure_add(&mut self, id: &str, spec: &AddSpec) {
+        self.specs.push((id.to_owned(), spec.clone()));
+    }
+    fn set_import_overwrite(&mut self, id: &str, overwrite: bool) {
+        self.overwrite.push((id.to_owned(), overwrite));
+    }
+    fn add_torrent(&mut self, _id: &str) -> Result<usize, EngineError> {
+        self.next += 1;
+        Ok(self.next)
+    }
+    fn restore_torrent(&mut self, id: &str, _resume: &[u8]) -> Result<usize, EngineError> {
+        self.add_torrent(id)
+    }
+    fn pause_torrent(&mut self, _h: &usize) -> Result<(), EngineError> {
+        Ok(())
+    }
+    fn resume_torrent(&mut self, _h: &usize) -> Result<(), EngineError> {
+        Ok(())
+    }
+    fn remove_torrent(&mut self, h: &usize) -> Result<(), EngineError> {
+        self.removed.push(*h);
+        Ok(())
+    }
+    fn set_peer_limit(&mut self, _h: &usize, _l: u32) {}
+    fn set_torrent_limits(&mut self, h: &usize, d: u32, u: u32) -> bool {
+        if self.not_live {
+            return false;
+        }
+        self.limit_calls.push((*h, d, u));
+        true
+    }
+    fn set_output_dir(&mut self, _id: &str, _dir: String) {}
+    fn source_data(&self, _id: &str) -> Option<Vec<u8>> {
+        Some(br#"{"Magnet":{"link":"magnet:?xt=urn:btih:aa"}}"#.to_vec())
+    }
+    fn file_list(&self, _h: &usize) -> Option<Vec<ListedFile>> {
+        Some(
+            self.files
+                .iter()
+                .enumerate()
+                .map(|(index, path)| ListedFile {
+                    index,
+                    path: path.clone(),
+                    len: 1,
+                })
+                .collect(),
+        )
+    }
+    fn current_only(&self, _h: &usize) -> Option<Vec<usize>> {
+        None
+    }
+    fn set_only_files(&mut self, _h: &usize, _o: &HashSet<usize>) {}
+    fn current_priorities(&self, _h: &usize) -> Option<Vec<usize>> {
+        None
+    }
+    fn set_file_priorities(&mut self, _h: &usize, _o: &[usize]) {}
+    fn peer_rows(&self, _h: &usize) -> Vec<PeerRow> {
+        Vec::new()
+    }
+    fn file_progress(&self, _h: &usize) -> Vec<u64> {
+        Vec::new()
+    }
+    fn session_uploaded(&self, _h: &usize) -> u64 {
+        0
+    }
+    fn resolve_files(&self, _l: &str) -> Result<Vec<ListedFile>, EngineError> {
+        Err(EngineError::Backend("n/a".into()))
+    }
+    fn stats(&self, _h: &usize) -> TorrentStats {
+        self.stats.clone()
+    }
+    fn resume_data(&self, _h: &usize) -> Vec<u8> {
+        br#"{"t":1}"#.to_vec()
+    }
+}
+
+fn finished_stats() -> TorrentStats {
+    TorrentStats {
+        size_bytes: 100,
+        downloaded_bytes: 100,
+        ..Default::default()
+    }
+}
+
+fn engine_with(dir: &PathBuf, backend: Fake) -> Engine<Fake> {
+    Engine::new(
+        backend,
+        Store::open(dir).unwrap(),
+        EngineCaps {
+            per_torrent: 50,
+            total: 200,
+            max_active: 5,
+        },
+    )
+}
+
+#[test]
+fn completion_fires_once_with_content_dir() {
+    let dir = fresh_dir("once");
+    let save = dir.join("dl");
+    let backend = Fake {
+        stats: finished_stats(),
+        ..Default::default()
+    };
+    let mut engine = engine_with(&dir, backend);
+    engine
+        .add("aa".into(), "Show".into(), save.to_string_lossy().into_owned())
+        .unwrap();
+    assert!(engine.take_completions().is_empty());
+    engine.tick_elapsed(1);
+    let done = engine.take_completions();
+    assert_eq!(done.len(), 1);
+    assert_eq!(done[0].id, "aa");
+    assert_eq!(done[0].size_bytes, 100);
+    assert!(done[0].dir.starts_with(&save.to_string_lossy().into_owned()));
+    engine.tick_elapsed(1);
+    assert!(engine.take_completions().is_empty(), "fires only once");
+}
+
+#[test]
+fn move_on_complete_relocates_and_keeps_seeding() {
+    let dir = fresh_dir("move");
+    let save = dir.join("dl");
+    let dest = dir.join("done");
+    let backend = Fake {
+        stats: finished_stats(),
+        files: vec!["a.bin".into(), "sub/b.bin".into()],
+        ..Default::default()
+    };
+    let engine = Mutex::new(engine_with(&dir, backend));
+    {
+        let mut e = engine.lock().unwrap();
+        e.add("aa".into(), "Show".into(), save.to_string_lossy().into_owned())
+            .unwrap();
+        e.tick_elapsed(1);
+        let content = e.content_dir("aa");
+        std::fs::create_dir_all(content.join("sub")).unwrap();
+        std::fs::write(content.join("a.bin"), b"A").unwrap();
+        std::fs::write(content.join("sub/b.bin"), b"B").unwrap();
+    }
+    let mut auto = Automation::default();
+    auto.move_enabled = true;
+    auto.move_dir = dest.to_string_lossy().into_owned();
+    let notes = autorun::handle_completions(&engine, &auto);
+    assert!(notes.iter().any(|n| n.starts_with("moved")), "{notes:?}");
+
+    let e = engine.lock().unwrap();
+    let new_content = e.content_dir("aa");
+    assert!(new_content.starts_with(&dest));
+    assert_eq!(std::fs::read(new_content.join("sub/b.bin")).unwrap(), b"B");
+    // The torrent was taken out of the backend and re-added at the new
+    // folder over the moved files, so it keeps seeding.
+    assert_eq!(e.backend().removed.len(), 1);
+    let (_, spec) = e.backend().specs.last().unwrap();
+    assert_eq!(spec.output_dir, dest.to_string_lossy());
+    assert_eq!(e.backend().overwrite.last().unwrap(), &("aa".to_owned(), true));
+    let job = e.jobs().into_iter().find(|j| j.id == "aa").unwrap();
+    assert_eq!(job.state, JobState::Active);
+}
+
+#[test]
+fn failed_move_goes_back_to_the_old_folder() {
+    let dir = fresh_dir("movefail");
+    let save = dir.join("dl");
+    let dest = dir.join("done");
+    let backend = Fake {
+        stats: finished_stats(),
+        files: vec!["a.bin".into()],
+        ..Default::default()
+    };
+    let engine = Mutex::new(engine_with(&dir, backend));
+    {
+        let mut e = engine.lock().unwrap();
+        e.add("aa".into(), "Show".into(), save.to_string_lossy().into_owned())
+            .unwrap();
+        e.tick_elapsed(1);
+        let content = e.content_dir("aa");
+        std::fs::create_dir_all(&content).unwrap();
+        std::fs::write(content.join("a.bin"), b"A").unwrap();
+        // A file of that name already sits in the destination.
+        let target = dest.join(content.strip_prefix(&save).unwrap());
+        std::fs::create_dir_all(&target).unwrap();
+        std::fs::write(target.join("a.bin"), b"other").unwrap();
+    }
+    let mut auto = Automation::default();
+    auto.move_enabled = true;
+    auto.move_dir = dest.to_string_lossy().into_owned();
+    let notes = autorun::handle_completions(&engine, &auto);
+    assert!(notes.iter().any(|n| n.contains("failed")), "{notes:?}");
+    let e = engine.lock().unwrap();
+    assert!(e.content_dir("aa").starts_with(&save), "still in the old folder");
+    assert_eq!(std::fs::read(e.content_dir("aa").join("a.bin")).unwrap(), b"A");
+    let spec = &e.backend().specs.last().unwrap().1;
+    assert_eq!(spec.output_dir, save.to_string_lossy());
+    assert_eq!(
+        e.jobs().into_iter().find(|j| j.id == "aa").unwrap().state,
+        JobState::Active
+    );
+}
+
+#[test]
+fn script_gets_the_final_path() {
+    let dir = fresh_dir("script");
+    let out = dir.join("out.txt");
+    let backend = Fake {
+        stats: finished_stats(),
+        ..Default::default()
+    };
+    let engine = Mutex::new(engine_with(&dir, backend));
+    {
+        let mut e = engine.lock().unwrap();
+        e.add("aa".into(), "Show".into(), dir.to_string_lossy().into_owned())
+            .unwrap();
+        e.tick_elapsed(1);
+    }
+    let mut auto = Automation::default();
+    auto.script_enabled = true;
+    auto.script_cmd = format!("echo %N %I > \"{}\"", out.display());
+    assert!(autorun::handle_completions(&engine, &auto).is_empty());
+    for _ in 0..50 {
+        if std::fs::read_to_string(&out).map(|t| !t.is_empty()).unwrap_or(false) {
+            break;
+        }
+        std::thread::sleep(std::time::Duration::from_millis(100));
+    }
+    let text = std::fs::read_to_string(&out).unwrap();
+    assert!(text.contains("Show") && text.contains("aa"), "{text}");
+}
+
+#[test]
+fn torrent_limits_apply_only_on_change_and_retry_when_not_live() {
+    let dir = fresh_dir("limits");
+    let backend = Fake {
+        stats: TorrentStats {
+            size_bytes: 100,
+            downloaded_bytes: 5,
+            ..Default::default()
+        },
+        ..Default::default()
+    };
+    let mut engine = engine_with(&dir, backend);
+    engine.add("aa".into(), "A".into(), String::new()).unwrap();
+    let mut want = std::collections::BTreeMap::new();
+    want.insert("aa".to_owned(), (300, 20));
+    engine.apply_torrent_limits(&want);
+    engine.apply_torrent_limits(&want);
+    assert_eq!(engine.backend().limit_calls.len(), 1, "unchanged: not re-applied");
+    want.clear();
+    engine.apply_torrent_limits(&want);
+    assert_eq!(engine.backend().limit_calls.last().unwrap().1, 0, "back to unlimited");
+
+    let mut engine = engine_with(
+        &fresh_dir("limits2"),
+        Fake {
+            not_live: true,
+            ..Default::default()
+        },
+    );
+    engine.add("aa".into(), "A".into(), String::new()).unwrap();
+    let mut want = std::collections::BTreeMap::new();
+    want.insert("aa".to_owned(), (300, 20));
+    engine.apply_torrent_limits(&want);
+    assert!(engine.backend().limit_calls.is_empty());
+}
+
+fn tiny_torrent() -> Vec<u8> {
+    let mut v = b"d4:infod6:lengthi5e4:name5:a.bin12:piece lengthi16384e6:pieces20:".to_vec();
+    v.extend_from_slice(&[7u8; 20]);
+    v.extend_from_slice(b"ee");
+    v
+}
+
+#[test]
+fn watch_folder_adds_and_marks_files() {
+    let dir = fresh_dir("watch");
+    let watch = dir.join("watch");
+    std::fs::create_dir_all(&watch).unwrap();
+    let good = watch.join("good.torrent");
+    let bad = watch.join("bad.torrent");
+    std::fs::write(&good, tiny_torrent()).unwrap();
+    std::fs::write(&bad, b"not a torrent").unwrap();
+    for f in [&good, &bad] {
+        let old = std::time::SystemTime::now() - std::time::Duration::from_secs(60);
+        std::fs::File::options().write(true).open(f).unwrap().set_modified(old).unwrap();
+    }
+    let remembered = Arc::new(Mutex::new(Vec::new()));
+    let backend = Fake {
+        remembered: remembered.clone(),
+        ..Default::default()
+    };
+    let engine = Mutex::new(engine_with(&dir, backend));
+    let store = Mutex::new(Store::open(&dir).unwrap());
+    let out = autorun::scan_watch_folder(&engine, &store, &watch);
+    assert_eq!(out.len(), 2);
+    let ok = out.iter().find(|o| o.file == "good.torrent").unwrap();
+    assert!(ok.added.is_some() && ok.error.is_none(), "{ok:?}");
+    let failed = out.iter().find(|o| o.file == "bad.torrent").unwrap();
+    assert!(failed.added.is_none() && failed.error.is_some());
+    assert!(watch.join("good.torrent.added").exists());
+    assert!(watch.join("bad.torrent.failed").exists());
+    assert_eq!(engine.lock().unwrap().jobs().len(), 1);
+    assert_eq!(remembered.lock().unwrap().len(), 1);
+    // Second pass finds nothing left to do.
+    assert!(autorun::scan_watch_folder(&engine, &store, &watch).is_empty());
+}
+
+#[test]
+fn watch_folder_leaves_brand_new_files_for_next_pass() {
+    let dir = fresh_dir("fresh");
+    let watch = dir.join("watch");
+    std::fs::create_dir_all(&watch).unwrap();
+    std::fs::write(watch.join("new.torrent"), tiny_torrent()).unwrap();
+    let engine = Mutex::new(engine_with(&dir, Fake::default()));
+    let store = Mutex::new(Store::open(&dir).unwrap());
+    assert!(autorun::scan_watch_folder(&engine, &store, &watch).is_empty());
+    assert!(watch.join("new.torrent").exists());
+}

@@ -642,6 +642,17 @@ impl Backend for PeerSession {
         }
     }
 
+    fn set_torrent_limits(&mut self, handle: &Self::Handle, down_kbps: u32, up_kbps: u32) -> bool {
+        use std::num::NonZeroU32;
+        let Some(live) = handle.as_ref().and_then(|h| h.live()) else {
+            return false;
+        };
+        let limits = live.ratelimits();
+        limits.set_download_bps(NonZeroU32::new(down_kbps.saturating_mul(1000)));
+        limits.set_upload_bps(NonZeroU32::new(up_kbps.saturating_mul(1000)));
+        true
+    }
+
     fn set_output_dir(&mut self, infohash: &str, dir: String) {
         guard(&self.pending_dirs).insert(infohash.to_owned(), dir);
     }

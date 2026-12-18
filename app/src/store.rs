@@ -949,6 +949,35 @@ impl Store {
         Self::write_atomic(&self.stats_path(), &bytes)
     }
 
+    fn automation_path(&self) -> PathBuf {
+        self.dir.join("automation.json")
+    }
+
+    /// Automation and transfer-behaviour settings; defaults when none were
+    /// saved. A corrupt main file falls back to `automation.json.bak`.
+    pub fn load_automation(&self) -> Result<crate::automation::Automation, StoreError> {
+        let path = self.automation_path();
+        let Some(bytes) = Self::read_optional(&path)? else {
+            return Ok(Default::default());
+        };
+        if let Ok(auto) = serde_json::from_slice(&bytes) {
+            return Ok(auto);
+        }
+        let bak = Self::backup_path(&path);
+        if let Some(bak_bytes) = Self::read_optional(&bak)? {
+            if let Ok(auto) = serde_json::from_slice(&bak_bytes) {
+                let _ = Self::write_synced(&path, &bak_bytes);
+                return Ok(auto);
+            }
+        }
+        Err(StoreError::Corrupt { path })
+    }
+
+    pub fn save_automation(&self, auto: &crate::automation::Automation) -> Result<(), StoreError> {
+        let bytes = serde_json::to_vec_pretty(auto)?;
+        Self::write_atomic(&self.automation_path(), &bytes)
+    }
+
     fn trackers_path(&self) -> PathBuf {
         self.dir.join("trackers.txt")
     }

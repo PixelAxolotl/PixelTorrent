@@ -27,7 +27,7 @@ slint-build = "1"
 librqbit = { path = "../third-party/rqbit/crates/librqbit" }
 
 [target.'cfg(windows)'.dependencies]
-windows-sys = { version = "0.59", features = ["Win32_Foundation", "Win32_Storage_FileSystem", "Win32_NetworkManagement_IpHelper", "Win32_NetworkManagement_Ndis", "Win32_Networking_WinSock"] }
+windows-sys = { version = "0.59", features = ["Win32_Foundation", "Win32_Storage_FileSystem", "Win32_NetworkManagement_IpHelper", "Win32_NetworkManagement_Ndis", "Win32_Networking_WinSock", "Win32_System_SystemInformation"] }
 
 # Everyday release build: tuned for compile speed with a reasonably small exe.
 # No LTO, many codegen units, incremental. Debug info goes to the .pdb on MSVC.
