@@ -371,9 +371,26 @@ impl PeerSession {
         self.session.set_sequential(sequential);
     }
 
+    /// Fetch from HTTP web seeds listed in torrents (BEP 19).
+    pub fn set_web_seeds(&self, on: bool) {
+        self.session.set_web_seeds_enabled(on);
+    }
+
     /// Super-seeding for peers that connect from now on.
     pub fn set_super_seed(&self, on: bool) {
         self.session.set_super_seed(on);
+    }
+
+    /// Peer-wire encryption policy for new connections.
+    pub fn set_encryption(&self, mode: crate::automation::EncryptionMode) {
+        use crate::automation::EncryptionMode as M;
+        use librqbit::mse::EncryptionPolicy as P;
+        self.session.set_encryption(match mode {
+            M::Disabled => P::Disabled,
+            M::Allow => P::Allow,
+            M::Prefer => P::Prefer,
+            M::Require => P::Require,
+        });
     }
 
     /// Current NAT-PMP state (gateway, external address, mapped port, error).
@@ -507,14 +524,17 @@ impl PeerSession {
         // A magnet is only added once its metadata is known: librqbit's
         // add_torrent waits for metadata without a timeout, and that wait
         // must never happen while the engine lock is held.
+        let web_seeds;
         let add = match source {
             Source::Magnet { .. } => {
                 let Some(bytes) = guard(&self.resolved).get(infohash).cloned() else {
                     return Err(EngineError::NotReady(infohash.to_owned()));
                 };
+                web_seeds = crate::create::read_url_list(&bytes);
                 librqbit::AddTorrent::from_bytes(bytes::Bytes::from(bytes))
             }
             Source::TorrentBytes { bytes } => {
+                web_seeds = crate::create::read_url_list(bytes);
                 librqbit::AddTorrent::from_bytes(bytes::Bytes::from(bytes.clone()))
             }
         };
@@ -548,7 +568,12 @@ impl PeerSession {
             Ok(res) => res.map_err(backend_err)?,
         };
         match resp.into_handle() {
-            Some(handle) => Ok(Some(handle)),
+            Some(handle) => {
+                if !web_seeds.is_empty() {
+                    self.session.set_web_seeds(handle.info_hash(), web_seeds);
+                }
+                Ok(Some(handle))
+            }
             None => Err(EngineError::Backend(format!(
                 "session returned no handle for {infohash}"
             ))),

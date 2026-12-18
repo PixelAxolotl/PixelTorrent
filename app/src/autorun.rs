@@ -94,7 +94,11 @@ pub fn scan_watch_folder<B: Backend + RememberSource>(
             });
             continue;
         }
-        out.push(WatchOutcome { file: name, added, error });
+        out.push(WatchOutcome {
+            file: name,
+            added,
+            error,
+        });
     }
     out
 }
@@ -103,10 +107,7 @@ pub fn scan_watch_folder<B: Backend + RememberSource>(
 /// finished: first move the files (the torrent keeps seeding from the new
 /// place), then run the script against the final location. Returns one
 /// human-readable line per problem or action worth showing.
-pub fn handle_completions<B: Backend>(
-    engine: &Mutex<Engine<B>>,
-    auto: &Automation,
-) -> Vec<String> {
+pub fn handle_completions<B: Backend>(engine: &Mutex<Engine<B>>, auto: &Automation) -> Vec<String> {
     let done = lock(engine).take_completions();
     let mut notes = Vec::new();
     for job in done {
@@ -115,10 +116,9 @@ pub fn handle_completions<B: Backend>(
             let began = lock(engine).relocate_begin(&job.id, auto.move_dir.trim());
             match began {
                 Ok(plan) => {
-                    let moved =
-                        automation::move_files(&plan.old_base, &plan.new_base, &plan.files)
-                            .map(|_| ())
-                            .map_err(|e| e.to_string());
+                    let moved = automation::move_files(&plan.old_base, &plan.new_base, &plan.files)
+                        .map(|_| ())
+                        .map_err(|e| e.to_string());
                     let ok = moved.is_ok();
                     let failure = lock(engine).relocate_finish(&plan, moved);
                     match failure {
@@ -143,8 +143,7 @@ pub fn handle_completions<B: Backend>(
                 infohash: &job.id,
                 size_bytes: job.size_bytes,
             };
-            if let Err(e) =
-                automation::spawn_script(&auto.script_cmd, &vars, Some(Path::new(&dir)))
+            if let Err(e) = automation::spawn_script(&auto.script_cmd, &vars, Some(Path::new(&dir)))
             {
                 notes.push(format!("script for {} failed to start: {e}", job.name));
             }

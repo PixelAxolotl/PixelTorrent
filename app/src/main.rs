@@ -2885,6 +2885,8 @@ fn main() {
         let auto = automation_ui::current(&shared);
         shared.backend.set_sequential(auto.sequential);
         shared.backend.set_super_seed(auto.super_seed);
+        shared.backend.set_encryption(auto.encryption);
+        shared.backend.set_web_seeds(auto.web_seeds);
     }
     let window = Main::new().expect("slint window failed");
     window.set_dark_theme(settings.ui.dark_theme);
@@ -4258,8 +4260,9 @@ fn main() {
                         if let Ok(settings) = settings {
                             if auto.schedule_enabled {
                                 let (weekday, minute) = automation::local_time_now();
-                                let want =
-                                    automation::effective_caps_at(&settings, &auto, weekday, minute);
+                                let want = automation::effective_caps_at(
+                                    &settings, &auto, weekday, minute,
+                                );
                                 // Re-assert now and then: a manual speed change
                                 // in between would otherwise stick.
                                 if sched_applied != Some(want) || tick.is_multiple_of(10) {
@@ -4282,14 +4285,16 @@ fn main() {
                     problems.extend(autorun::handle_completions(&shared.engine, &auto));
                     if auto.watch_enabled && tick.is_multiple_of(5) {
                         let dir = PathBuf::from(auto.watch_dir.trim());
-                        for outcome in autorun::scan_watch_folder(&shared.engine, &shared.store, &dir)
+                        for outcome in
+                            autorun::scan_watch_folder(&shared.engine, &shared.store, &dir)
                         {
                             match (&outcome.added, &outcome.error) {
                                 (Some(_), None) => {
                                     problems.push(format!("watch folder: added {}", outcome.file))
                                 }
-                                (_, Some(e)) => problems
-                                    .push(format!("watch folder: {}: {e}", outcome.file)),
+                                (_, Some(e)) => {
+                                    problems.push(format!("watch folder: {}: {e}", outcome.file))
+                                }
                                 _ => {}
                             }
                         }

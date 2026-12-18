@@ -28,7 +28,10 @@ fn auto_piece_grows_with_size() {
 
 #[test]
 fn trackers_and_seeds_are_validated() {
-    let t = parse_trackers("udp://a.example:6969/announce\n\n  http://b.example/ann \nudp://a.example:6969/announce").unwrap();
+    let t = parse_trackers(
+        "udp://a.example:6969/announce\n\n  http://b.example/ann \nudp://a.example:6969/announce",
+    )
+    .unwrap();
     assert_eq!(t.len(), 2);
     assert!(parse_trackers("ftp://x").is_err());
     assert!(parse_trackers("not a url").is_err());
@@ -81,7 +84,13 @@ fn creates_a_valid_torrent_for_a_folder() {
     .unwrap();
     assert_eq!(again.path, d.join("Show (2).torrent"));
     let raw2 = std::fs::read(&again.path).unwrap();
-    assert!(!librqbit::torrent_from_bytes(&raw2).unwrap().info.data.private);
+    assert!(
+        !librqbit::torrent_from_bytes(&raw2)
+            .unwrap()
+            .info
+            .data
+            .private
+    );
 }
 
 #[test]
@@ -99,10 +108,23 @@ fn creates_a_single_file_torrent_and_rejects_bad_input() {
     assert_eq!(meta.info.data.length, Some(40_000));
 
     assert!(create(&CreateInput::default()).is_err());
-    assert!(create(&CreateInput { source: d.join("nope").to_string_lossy().into_owned(), ..Default::default() }).is_err());
+    assert!(create(&CreateInput {
+        source: d.join("nope").to_string_lossy().into_owned(),
+        ..Default::default()
+    })
+    .is_err());
     let empty = d.join("empty");
     std::fs::create_dir_all(&empty).unwrap();
-    assert!(create(&CreateInput { source: empty.to_string_lossy().into_owned(), ..Default::default() }).is_err());
-    let err = create(&CreateInput { source: f.to_string_lossy().into_owned(), private: true, ..Default::default() }).unwrap_err();
+    assert!(create(&CreateInput {
+        source: empty.to_string_lossy().into_owned(),
+        ..Default::default()
+    })
+    .is_err());
+    let err = create(&CreateInput {
+        source: f.to_string_lossy().into_owned(),
+        private: true,
+        ..Default::default()
+    })
+    .unwrap_err();
     assert!(err.message.contains("tracker"), "{}", err.message);
 }

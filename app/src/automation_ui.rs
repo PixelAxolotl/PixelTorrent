@@ -35,6 +35,8 @@ fn commit(shared: &Arc<Shared>, next: Automation) -> Result<(), String> {
     *lock_auto(shared) = next.clone();
     shared.backend.set_sequential(next.sequential);
     shared.backend.set_super_seed(next.super_seed);
+    shared.backend.set_encryption(next.encryption);
+    shared.backend.set_web_seeds(next.web_seeds);
     if let Some(settings) = settings {
         let (weekday, minute) = automation::local_time_now();
         let (down, up) = automation::effective_caps_at(&settings, &next, weekday, minute);
@@ -80,7 +82,11 @@ fn set_group_rows(w: &Main, auto: &Automation, jobs: &[Job]) {
             .collect(),
     ));
     let mut choices: Vec<SharedString> = vec![NO_GROUP.into()];
-    choices.extend(auto.groups.iter().map(|g| SharedString::from(g.name.as_str())));
+    choices.extend(
+        auto.groups
+            .iter()
+            .map(|g| SharedString::from(g.name.as_str())),
+    );
     w.set_group_choices(rows(choices));
     w.set_group_assign_rows(rows(
         jobs.iter()
@@ -143,6 +149,8 @@ pub fn refresh(w: &Main, shared: &Arc<Shared>, store: &Store, jobs: &[Job]) {
     w.set_auto_script_cmd(auto.script_cmd.clone().into());
     w.set_xfer_sequential(auto.sequential);
     w.set_xfer_superseed(auto.super_seed);
+    w.set_xfer_webseeds(auto.web_seeds);
+    w.set_xfer_encryption(auto.encryption.label().into());
     set_schedule_rows(w, &auto);
     set_group_rows(w, &auto, jobs);
     set_profile(w, store);
@@ -205,6 +213,9 @@ pub fn wire(window: &Main, shared: &Arc<Shared>) {
             let mut next = current(&shared);
             next.sequential = w.get_xfer_sequential();
             next.super_seed = w.get_xfer_superseed();
+            next.web_seeds = w.get_xfer_webseeds();
+            next.encryption =
+                automation::EncryptionMode::from_key(w.get_xfer_encryption().as_str());
             match commit(&shared, next) {
                 Ok(()) => w.set_xfer_status("Saved.".into()),
                 Err(e) => w.set_xfer_status(format!("Not saved: {e}").into()),
@@ -367,14 +378,15 @@ pub fn wire(window: &Main, shared: &Arc<Shared>) {
             // Lock order: engine, then store.
             let mut engine = lock_engine(&shared);
             let store = lock_store(&shared);
-            let applied = store
-                .load_settings()
-                .map_err(|e| e.to_string())
-                .and_then(|mut settings| {
-                    automation::apply_profile(&mut settings, profile);
-                    commands::save_settings(&store, &settings).map_err(|e| e.message)?;
-                    Ok(settings)
-                });
+            let applied =
+                store
+                    .load_settings()
+                    .map_err(|e| e.to_string())
+                    .and_then(|mut settings| {
+                        automation::apply_profile(&mut settings, profile);
+                        commands::save_settings(&store, &settings).map_err(|e| e.message)?;
+                        Ok(settings)
+                    });
             match applied {
                 Ok(settings) => {
                     engine.set_caps(EngineCaps {
@@ -384,8 +396,11 @@ pub fn wire(window: &Main, shared: &Arc<Shared>) {
                     });
                     set_profile(&w, &store);
                     w.set_status(
-                        format!("{} profile applied; discovery changes need a restart", profile.label)
-                            .into(),
+                        format!(
+                            "{} profile applied; discovery changes need a restart",
+                            profile.label
+                        )
+                        .into(),
                     );
                 }
                 Err(e) => w.set_status(format!("profile not applied: {e}").into()),

@@ -402,7 +402,12 @@ pub trait Backend {
     fn set_peer_limit(&mut self, handle: &Self::Handle, limit: u32);
     /// Per-torrent speed caps in KiB/s (0 = unlimited). Returns false when
     /// the torrent cannot take them yet, so the caller retries later.
-    fn set_torrent_limits(&mut self, _handle: &Self::Handle, _down_kbps: u32, _up_kbps: u32) -> bool {
+    fn set_torrent_limits(
+        &mut self,
+        _handle: &Self::Handle,
+        _down_kbps: u32,
+        _up_kbps: u32,
+    ) -> bool {
         true
     }
     fn set_output_dir(&mut self, infohash: &str, dir: String);
@@ -1983,7 +1988,10 @@ impl<B: Backend> Engine<B> {
     /// Push per-torrent speed caps (KiB/s, 0 = unlimited) to running jobs.
     /// Jobs missing from `limits` go back to unlimited. Only changes reach
     /// the backend.
-    pub fn apply_torrent_limits(&mut self, limits: &std::collections::BTreeMap<String, (u32, u32)>) {
+    pub fn apply_torrent_limits(
+        &mut self,
+        limits: &std::collections::BTreeMap<String, (u32, u32)>,
+    ) {
         for id in self.running_ids() {
             let want = limits.get(&id).copied().unwrap_or((0, 0));
             let have = self.applied_limits.get(&id).copied().unwrap_or((0, 0));
@@ -1997,18 +2005,15 @@ impl<B: Backend> Engine<B> {
                 self.applied_limits.insert(id, want);
             }
         }
-        self.applied_limits.retain(|id, _| self.jobs.contains_key(id));
+        self.applied_limits
+            .retain(|id, _| self.jobs.contains_key(id));
     }
 
     /// First half of moving a job's files to `new_dir`: take it out of the
     /// backend (keeping its data) and describe the move. The caller moves
     /// the files without holding the engine lock and then calls
     /// [`Engine::relocate_finish`], whatever the outcome.
-    pub fn relocate_begin(
-        &mut self,
-        id: &str,
-        new_dir: &str,
-    ) -> Result<RelocatePlan, EngineError> {
+    pub fn relocate_begin(&mut self, id: &str, new_dir: &str) -> Result<RelocatePlan, EngineError> {
         let (handle, folder) = {
             let job = self
                 .jobs
@@ -2060,7 +2065,11 @@ impl<B: Backend> Engine<B> {
     /// on failure it goes back to the old one. Either way it is re-admitted
     /// (files are checked, then seeding continues) and a failure message is
     /// returned.
-    pub fn relocate_finish(&mut self, plan: &RelocatePlan, moved: Result<(), String>) -> Option<String> {
+    pub fn relocate_finish(
+        &mut self,
+        plan: &RelocatePlan,
+        moved: Result<(), String>,
+    ) -> Option<String> {
         self.moving.remove(&plan.id);
         let failure = moved.err();
         if let Some(job) = self.jobs.get_mut(&plan.id) {

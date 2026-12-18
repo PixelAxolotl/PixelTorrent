@@ -110,6 +110,95 @@ pub fn append_url_list(mut torrent: Vec<u8>, urls: &[String]) -> Vec<u8> {
     torrent
 }
 
+/// The `url-list` (BEP 19 web seeds) of a metainfo: a single string or a list
+/// of strings. Anything unreadable yields no seeds rather than an error, since
+/// web seeds are optional.
+pub fn read_url_list(torrent: &[u8]) -> Vec<String> {
+    fn int(b: &[u8], i: &mut usize) -> Option<usize> {
+        let start = *i;
+        while *i < b.len() && b[*i].is_ascii_digit() {
+            *i += 1;
+        }
+        std::str::from_utf8(&b[start..*i]).ok()?.parse().ok()
+    }
+    fn string<'a>(b: &'a [u8], i: &mut usize) -> Option<&'a [u8]> {
+        let n = int(b, i)?;
+        if b.get(*i) != Some(&b':') {
+            return None;
+        }
+        *i += 1;
+        let s = b.get(*i..i.checked_add(n)?)?;
+        *i += n;
+        Some(s)
+    }
+    fn skip(b: &[u8], i: &mut usize, depth: u32) -> Option<()> {
+        if depth > 64 {
+            return None;
+        }
+        match *b.get(*i)? {
+            b'i' => {
+                *i += 1;
+                while *b.get(*i)? != b'e' {
+                    *i += 1;
+                }
+                *i += 1;
+            }
+            b'l' => {
+                *i += 1;
+                while *b.get(*i)? != b'e' {
+                    skip(b, i, depth + 1)?;
+                }
+                *i += 1;
+            }
+            b'd' => {
+                *i += 1;
+                while *b.get(*i)? != b'e' {
+                    string(b, i)?;
+                    skip(b, i, depth + 1)?;
+                }
+                *i += 1;
+            }
+            b'0'..=b'9' => {
+                string(b, i)?;
+            }
+            _ => return None,
+        }
+        Some(())
+    }
+    fn scan(b: &[u8]) -> Option<Vec<String>> {
+        let mut i = 0;
+        if b.first() != Some(&b'd') {
+            return None;
+        }
+        i += 1;
+        let text = |s: &[u8]| String::from_utf8(s.to_vec()).ok();
+        while *b.get(i)? != b'e' {
+            let key = string(b, &mut i)?;
+            if key != b"url-list" {
+                skip(b, &mut i, 0)?;
+                continue;
+            }
+            return match *b.get(i)? {
+                b'l' => {
+                    i += 1;
+                    let mut out = Vec::new();
+                    while *b.get(i)? != b'e' {
+                        out.extend(text(string(b, &mut i)?));
+                    }
+                    Some(out)
+                }
+                _ => Some(text(string(b, &mut i)?).into_iter().collect()),
+            };
+        }
+        Some(Vec::new())
+    }
+    scan(torrent)
+        .unwrap_or_default()
+        .into_iter()
+        .filter(|u| u.starts_with("http://") || u.starts_with("https://"))
+        .collect()
+}
+
 fn dir_size(path: &Path) -> u64 {
     match std::fs::metadata(path) {
         Ok(m) if m.is_file() => m.len(),
@@ -149,7 +238,9 @@ pub fn create(input: &CreateInput) -> Result<Created, CmdError> {
     }
     let total_bytes = dir_size(&source);
     if total_bytes == 0 {
-        return Err(bad("there is nothing to share: the file or folder is empty"));
+        return Err(bad(
+            "there is nothing to share: the file or folder is empty",
+        ));
     }
     let trackers = parse_trackers(&input.trackers)?;
     let web_seeds = parse_web_seeds(&input.web_seeds)?;
@@ -192,7 +283,8 @@ pub fn create(input: &CreateInput) -> Result<Created, CmdError> {
     let bytes = made.as_bytes().map_err(|e| bad(format!("{e:#}")))?.to_vec();
     let bytes = append_url_list(bytes, &web_seeds);
     let out = output_path(&PathBuf::from(input.source.trim()));
-    std::fs::write(&out, &bytes).map_err(|e| bad(format!("could not write {}: {e}", out.display())))?;
+    std::fs::write(&out, &bytes)
+        .map_err(|e| bad(format!("could not write {}: {e}", out.display())))?;
     Ok(Created {
         path: out,
         info_hash: made.info_hash().as_string(),

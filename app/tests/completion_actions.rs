@@ -151,7 +151,11 @@ fn completion_fires_once_with_content_dir() {
     };
     let mut engine = engine_with(&dir, backend);
     engine
-        .add("aa".into(), "Show".into(), save.to_string_lossy().into_owned())
+        .add(
+            "aa".into(),
+            "Show".into(),
+            save.to_string_lossy().into_owned(),
+        )
         .unwrap();
     assert!(engine.take_completions().is_empty());
     engine.tick_elapsed(1);
@@ -159,7 +163,9 @@ fn completion_fires_once_with_content_dir() {
     assert_eq!(done.len(), 1);
     assert_eq!(done[0].id, "aa");
     assert_eq!(done[0].size_bytes, 100);
-    assert!(done[0].dir.starts_with(&save.to_string_lossy().into_owned()));
+    assert!(done[0]
+        .dir
+        .starts_with(&save.to_string_lossy().into_owned()));
     engine.tick_elapsed(1);
     assert!(engine.take_completions().is_empty(), "fires only once");
 }
@@ -177,8 +183,12 @@ fn move_on_complete_relocates_and_keeps_seeding() {
     let engine = Mutex::new(engine_with(&dir, backend));
     {
         let mut e = engine.lock().unwrap();
-        e.add("aa".into(), "Show".into(), save.to_string_lossy().into_owned())
-            .unwrap();
+        e.add(
+            "aa".into(),
+            "Show".into(),
+            save.to_string_lossy().into_owned(),
+        )
+        .unwrap();
         e.tick_elapsed(1);
         let content = e.content_dir("aa");
         std::fs::create_dir_all(content.join("sub")).unwrap();
@@ -200,7 +210,10 @@ fn move_on_complete_relocates_and_keeps_seeding() {
     assert_eq!(e.backend().removed.len(), 1);
     let (_, spec) = e.backend().specs.last().unwrap();
     assert_eq!(spec.output_dir, dest.to_string_lossy());
-    assert_eq!(e.backend().overwrite.last().unwrap(), &("aa".to_owned(), true));
+    assert_eq!(
+        e.backend().overwrite.last().unwrap(),
+        &("aa".to_owned(), true)
+    );
     let job = e.jobs().into_iter().find(|j| j.id == "aa").unwrap();
     assert_eq!(job.state, JobState::Active);
 }
@@ -218,8 +231,12 @@ fn failed_move_goes_back_to_the_old_folder() {
     let engine = Mutex::new(engine_with(&dir, backend));
     {
         let mut e = engine.lock().unwrap();
-        e.add("aa".into(), "Show".into(), save.to_string_lossy().into_owned())
-            .unwrap();
+        e.add(
+            "aa".into(),
+            "Show".into(),
+            save.to_string_lossy().into_owned(),
+        )
+        .unwrap();
         e.tick_elapsed(1);
         let content = e.content_dir("aa");
         std::fs::create_dir_all(&content).unwrap();
@@ -235,8 +252,14 @@ fn failed_move_goes_back_to_the_old_folder() {
     let notes = autorun::handle_completions(&engine, &auto);
     assert!(notes.iter().any(|n| n.contains("failed")), "{notes:?}");
     let e = engine.lock().unwrap();
-    assert!(e.content_dir("aa").starts_with(&save), "still in the old folder");
-    assert_eq!(std::fs::read(e.content_dir("aa").join("a.bin")).unwrap(), b"A");
+    assert!(
+        e.content_dir("aa").starts_with(&save),
+        "still in the old folder"
+    );
+    assert_eq!(
+        std::fs::read(e.content_dir("aa").join("a.bin")).unwrap(),
+        b"A"
+    );
     let spec = &e.backend().specs.last().unwrap().1;
     assert_eq!(spec.output_dir, save.to_string_lossy());
     assert_eq!(
@@ -256,8 +279,12 @@ fn script_gets_the_final_path() {
     let engine = Mutex::new(engine_with(&dir, backend));
     {
         let mut e = engine.lock().unwrap();
-        e.add("aa".into(), "Show".into(), dir.to_string_lossy().into_owned())
-            .unwrap();
+        e.add(
+            "aa".into(),
+            "Show".into(),
+            dir.to_string_lossy().into_owned(),
+        )
+        .unwrap();
         e.tick_elapsed(1);
     }
     let mut auto = Automation::default();
@@ -265,7 +292,10 @@ fn script_gets_the_final_path() {
     auto.script_cmd = format!("echo %N %I > \"{}\"", out.display());
     assert!(autorun::handle_completions(&engine, &auto).is_empty());
     for _ in 0..50 {
-        if std::fs::read_to_string(&out).map(|t| !t.is_empty()).unwrap_or(false) {
+        if std::fs::read_to_string(&out)
+            .map(|t| !t.is_empty())
+            .unwrap_or(false)
+        {
             break;
         }
         std::thread::sleep(std::time::Duration::from_millis(100));
@@ -291,10 +321,18 @@ fn torrent_limits_apply_only_on_change_and_retry_when_not_live() {
     want.insert("aa".to_owned(), (300, 20));
     engine.apply_torrent_limits(&want);
     engine.apply_torrent_limits(&want);
-    assert_eq!(engine.backend().limit_calls.len(), 1, "unchanged: not re-applied");
+    assert_eq!(
+        engine.backend().limit_calls.len(),
+        1,
+        "unchanged: not re-applied"
+    );
     want.clear();
     engine.apply_torrent_limits(&want);
-    assert_eq!(engine.backend().limit_calls.last().unwrap().1, 0, "back to unlimited");
+    assert_eq!(
+        engine.backend().limit_calls.last().unwrap().1,
+        0,
+        "back to unlimited"
+    );
 
     let mut engine = engine_with(
         &fresh_dir("limits2"),
@@ -328,7 +366,12 @@ fn watch_folder_adds_and_marks_files() {
     std::fs::write(&bad, b"not a torrent").unwrap();
     for f in [&good, &bad] {
         let old = std::time::SystemTime::now() - std::time::Duration::from_secs(60);
-        std::fs::File::options().write(true).open(f).unwrap().set_modified(old).unwrap();
+        std::fs::File::options()
+            .write(true)
+            .open(f)
+            .unwrap()
+            .set_modified(old)
+            .unwrap();
     }
     let remembered = Arc::new(Mutex::new(Vec::new()));
     let backend = Fake {

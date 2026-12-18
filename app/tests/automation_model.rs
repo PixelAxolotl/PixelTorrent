@@ -26,7 +26,11 @@ fn store_roundtrip_and_missing_file() {
     a.script_enabled = true;
     a.script_cmd = "echo %N".into();
     a.encryption = EncryptionMode::Require;
-    a.groups.push(ThrottleGroup { name: "Night".into(), down_kbps: 500, up_kbps: 100 });
+    a.groups.push(ThrottleGroup {
+        name: "Night".into(),
+        down_kbps: 500,
+        up_kbps: 100,
+    });
     a.group_of.insert("abc".into(), "Night".into());
     store.save_automation(&a).unwrap();
     assert_eq!(store.load_automation().unwrap(), a);
@@ -35,7 +39,11 @@ fn store_roundtrip_and_missing_file() {
 #[test]
 fn unknown_and_missing_fields_load() {
     let d = dir("fields");
-    std::fs::write(d.join("automation.json"), br#"{"super_seed":true,"future":1}"#).unwrap();
+    std::fs::write(
+        d.join("automation.json"),
+        br#"{"super_seed":true,"future":1}"#,
+    )
+    .unwrap();
     let a = Store::open(&d).unwrap().load_automation().unwrap();
     assert!(a.super_seed && a.sequential);
 }
@@ -54,13 +62,25 @@ fn corrupt_file_falls_back_to_backup() {
 
 #[test]
 fn schedule_same_day_and_overnight() {
-    let day = ScheduleRule { days: 0b0000001, start_min: 9 * 60, end_min: 17 * 60, down_kbps: 100, up_kbps: 10 };
+    let day = ScheduleRule {
+        days: 0b0000001,
+        start_min: 9 * 60,
+        end_min: 17 * 60,
+        down_kbps: 100,
+        up_kbps: 10,
+    };
     assert!(day.is_active(0, 9 * 60));
     assert!(day.is_active(0, 17 * 60 - 1));
     assert!(!day.is_active(0, 17 * 60));
     assert!(!day.is_active(1, 12 * 60));
     // Friday 22:00 -> 06:00 runs into Saturday morning, not Friday morning.
-    let night = ScheduleRule { days: 1 << 4, start_min: 22 * 60, end_min: 6 * 60, down_kbps: 0, up_kbps: 0 };
+    let night = ScheduleRule {
+        days: 1 << 4,
+        start_min: 22 * 60,
+        end_min: 6 * 60,
+        down_kbps: 0,
+        up_kbps: 0,
+    };
     assert!(night.is_active(4, 23 * 60));
     assert!(night.is_active(5, 5 * 60));
     assert!(!night.is_active(4, 5 * 60));
@@ -71,8 +91,20 @@ fn schedule_same_day_and_overnight() {
 #[test]
 fn schedule_caps_pick_first_match_and_manual_reduced_wins() {
     let rules = vec![
-        ScheduleRule { days: ALL_DAYS, start_min: 0, end_min: 600, down_kbps: 50, up_kbps: 5 },
-        ScheduleRule { days: ALL_DAYS, start_min: 0, end_min: 1200, down_kbps: 99, up_kbps: 9 },
+        ScheduleRule {
+            days: ALL_DAYS,
+            start_min: 0,
+            end_min: 600,
+            down_kbps: 50,
+            up_kbps: 5,
+        },
+        ScheduleRule {
+            days: ALL_DAYS,
+            start_min: 0,
+            end_min: 1200,
+            down_kbps: 99,
+            up_kbps: 9,
+        },
     ];
     assert_eq!(schedule_caps(&rules, 2, 100), Some((50, 5)));
     assert_eq!(schedule_caps(&rules, 2, 700), Some((99, 9)));
@@ -109,7 +141,13 @@ fn validation_rejects_unworkable_settings() {
     a.script_cmd = "  ".into();
     assert_eq!(a.validate().unwrap_err().field, "script_cmd");
     a.script_enabled = false;
-    a.schedule.push(ScheduleRule { days: 0, start_min: 1, end_min: 2, down_kbps: 0, up_kbps: 0 });
+    a.schedule.push(ScheduleRule {
+        days: 0,
+        start_min: 1,
+        end_min: 2,
+        down_kbps: 0,
+        up_kbps: 0,
+    });
     assert_eq!(a.validate().unwrap_err().field, "schedule");
     a.schedule[0].days = 1;
     a.schedule[0].end_min = 1;
@@ -117,22 +155,48 @@ fn validation_rejects_unworkable_settings() {
     a.schedule[0].end_min = 1500;
     assert!(a.validate().is_err());
     a.schedule.clear();
-    a.groups.push(ThrottleGroup { name: " ".into(), down_kbps: 0, up_kbps: 0 });
+    a.groups.push(ThrottleGroup {
+        name: " ".into(),
+        down_kbps: 0,
+        up_kbps: 0,
+    });
     assert_eq!(a.validate().unwrap_err().field, "groups");
     a.groups[0].name = "A".into();
-    a.groups.push(ThrottleGroup { name: "a".into(), down_kbps: 0, up_kbps: 0 });
+    a.groups.push(ThrottleGroup {
+        name: "a".into(),
+        down_kbps: 0,
+        up_kbps: 0,
+    });
     assert!(a.validate().is_err());
 }
 
 #[test]
 fn group_limits_split_among_running_members() {
     let mut a = Automation::default();
-    a.groups.push(ThrottleGroup { name: "G".into(), down_kbps: 900, up_kbps: 0 });
-    a.groups.push(ThrottleGroup { name: "H".into(), down_kbps: 2, up_kbps: 60 });
-    for (id, g) in [("a", "G"), ("b", "G"), ("c", "G"), ("d", "H"), ("e", "H"), ("f", "H")] {
+    a.groups.push(ThrottleGroup {
+        name: "G".into(),
+        down_kbps: 900,
+        up_kbps: 0,
+    });
+    a.groups.push(ThrottleGroup {
+        name: "H".into(),
+        down_kbps: 2,
+        up_kbps: 60,
+    });
+    for (id, g) in [
+        ("a", "G"),
+        ("b", "G"),
+        ("c", "G"),
+        ("d", "H"),
+        ("e", "H"),
+        ("f", "H"),
+    ] {
         a.group_of.insert(id.into(), g.into());
     }
-    let ids: Vec<String> = ["a", "b", "c", "d", "e", "f", "zz"].iter().map(|s| s.to_string()).collect();
+    let ids: Vec<String> = ["a", "b", "c", "d", "e", "f", "zz"]
+        .iter()
+        .map(|s| s.to_string())
+        .collect();
     let lim = a.group_limits(&ids);
     assert_eq!(lim["a"], (300, 0));
     // 2 split three ways never rounds to 0 (which would mean unlimited).
@@ -175,7 +239,10 @@ fn watch_scan_and_mark() {
     std::fs::write(d.join("d.torrent.added"), b"x").unwrap();
     std::fs::create_dir(d.join("sub.torrent")).unwrap();
     let found = scan_watch_dir(&d);
-    let names: Vec<_> = found.iter().map(|p| p.file_name().unwrap().to_string_lossy().into_owned()).collect();
+    let names: Vec<_> = found
+        .iter()
+        .map(|p| p.file_name().unwrap().to_string_lossy().into_owned())
+        .collect();
     assert_eq!(names, ["a.TORRENT", "b.torrent"]);
     let marked = mark_watch_file(&found[1], true).unwrap();
     assert!(marked.ends_with("b.torrent.added") && marked.exists());
@@ -185,7 +252,12 @@ fn watch_scan_and_mark() {
 
 #[test]
 fn script_expansion() {
-    let v = ScriptVars { name: "My \"Show\"", path: "D:\\dl\\My Show", infohash: "abc", size_bytes: 42 };
+    let v = ScriptVars {
+        name: "My \"Show\"",
+        path: "D:\\dl\\My Show",
+        infohash: "abc",
+        size_bytes: 42,
+    };
     assert_eq!(
         expand_script("copy %F x_%I %Z 100%% %N %q %", &v),
         "copy \"D:\\dl\\My Show\" x_\"abc\" 42 100% \"My Show\" %q %"
@@ -200,7 +272,11 @@ fn move_files_keeps_layout_and_never_overwrites() {
     std::fs::create_dir_all(old.join("t/sub")).unwrap();
     std::fs::write(old.join("t/a.bin"), b"1").unwrap();
     std::fs::write(old.join("t/sub/b.bin"), b"22").unwrap();
-    let files = vec!["t/a.bin".to_string(), "t/sub/b.bin".to_string(), "t/missing.bin".to_string()];
+    let files = vec![
+        "t/a.bin".to_string(),
+        "t/sub/b.bin".to_string(),
+        "t/missing.bin".to_string(),
+    ];
     assert_eq!(move_files(&old, &new, &files).unwrap(), 2);
     assert_eq!(std::fs::read(new.join("t/sub/b.bin")).unwrap(), b"22");
     assert!(!old.join("t/sub").exists(), "emptied folders are removed");
@@ -221,11 +297,20 @@ fn move_files_keeps_layout_and_never_overwrites() {
 fn script_runs_with_env() {
     let d = dir("script");
     let out = d.join("out.txt");
-    let v = ScriptVars { name: "n1", path: &d.to_string_lossy(), infohash: "h1", size_bytes: 7 };
+    let v = ScriptVars {
+        name: "n1",
+        path: &d.to_string_lossy(),
+        infohash: "h1",
+        size_bytes: 7,
+    };
     let cmd = format!("echo %N %Z > \"{}\"", out.display());
     spawn_script(&cmd, &v, Some(&d)).unwrap();
     for _ in 0..50 {
-        if out.exists() && std::fs::metadata(&out).map(|m| m.len() > 0).unwrap_or(false) {
+        if out.exists()
+            && std::fs::metadata(&out)
+                .map(|m| m.len() > 0)
+                .unwrap_or(false)
+        {
             break;
         }
         std::thread::sleep(std::time::Duration::from_millis(100));
@@ -236,7 +321,10 @@ fn script_runs_with_env() {
 
 #[test]
 fn day_and_time_text() {
-    assert_eq!(days_mask(&[true, true, true, true, true, false, false]), 0b0011111);
+    assert_eq!(
+        days_mask(&[true, true, true, true, true, false, false]),
+        0b0011111
+    );
     assert_eq!(days_label(0b0011111), "Mon-Fri");
     assert_eq!(days_label(ALL_DAYS), "Every day");
     assert_eq!(days_label(0b1100000), "Sat, Sun");
@@ -248,7 +336,13 @@ fn day_and_time_text() {
         assert_eq!(parse_hhmm(bad), None, "{bad}");
     }
     assert_eq!(fmt_hhmm(365), "06:05");
-    let rule = ScheduleRule { days: 0b0011111, start_min: 1320, end_min: 360, down_kbps: 0, up_kbps: 50 };
+    let rule = ScheduleRule {
+        days: 0b0011111,
+        start_min: 1320,
+        end_min: 360,
+        down_kbps: 0,
+        up_kbps: 50,
+    };
     assert_eq!(describe_window(&rule), "Mon-Fri 22:00-06:00");
     assert_eq!(describe_caps(0, 50), "Down unlimited · Up 50 KiB/s");
 }

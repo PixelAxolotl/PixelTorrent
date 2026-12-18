@@ -91,6 +91,19 @@ This replaces the matching parts of the UI description above. Light (default) an
 - **Tags**: the Torrents sidebar filters by tag. Shows can be tagged too; their downloads get the same tags, and Search can narrow to a tag.
 - **Search**: results are grouped by show and episode with a recommended release; filters are chips.
 - **Chunks**: a square per piece (or group of pieces) showing downloaded, partly downloaded and still needed.
+### Automation and transfer options (rustorrent parity)
+
+Settings gains four sections. Their values live in `automation.json` (struct `Automation`, kept apart from `Settings` so existing settings files are untouched); logic is in `automation.rs`, `autorun.rs` and `create.rs`, UI wiring in `automation_ui.rs`.
+
+- **Automation**: a watch folder (new `.torrent` files older than two seconds are added with the default save path and renamed `.added`, or `.failed`), move-on-complete (finished content is moved to a folder, never overwriting, then the torrent keeps seeding from there), and run-a-command-on-completion (`%N` name, `%F` path, `%I` info hash, `%Z` size; also `PT_*` environment variables; runs hidden through `cmd /C`).
+- **Schedule**: speed windows by day and time (overnight windows allowed) that replace the base caps while live; the manual Reduced mode still wins. Named speed groups cap a set of torrents together, splitting the group cap across its running members.
+- **Transfers**: sequential download on or off (off starts each peer at a random point in the queue), super-seeding (BEP 16; per peer one piece offered at a time, the next only once it shows up elsewhere), web seeds (BEP 19), connection encryption (Disabled, Allow, Prefer, Require) and peer-profile presets (Balanced, Light, Fast, Private; Custom once the numbers no longer match).
+- **Create torrent**: builds a `.torrent` from a file or folder with trackers, piece size, comment, private flag and optional web seeds (`url-list`).
+
+Library side (`third-party/rqbit` fork): `mse.rs` implements message stream encryption (768-bit DH, RC4 with the first 1024 bytes dropped, hand-rolled big-int, no new crate). The connecting side offers RC4 (and plaintext unless Require); the listening side sniffs the first byte, so plain and encrypted peers share one port. It is tested against itself only, so interop with other clients is unverified. Web seeds are registered on the session per info hash (the app reads `url-list` from the torrent bytes); each URL gets a fetcher that reserves pieces like a peer, pulls them with HTTP range requests (single-file, multi-file and padding files handled) and feeds the normal write and hash-check path. Up to two URLs per torrent; a URL that fails four times in a row rests ten minutes. Magnet `ws=` links and `httpseeds` (BEP 17) are not read.
+
+Not built: BitTorrent v2 / hybrid torrents (BEP 52). The fork has no SHA-256 merkle tree hashing, hash requests or v2 info-hash handling, which is a rewrite of the piece layer rather than a feature. The web UI, terminal UI and remote CLI were left out on purpose.
+
 ## Alternatives Considered
 
 Kept: managed Rust torrent core for direct peer-cap and queue control with no C++ toolchain.
