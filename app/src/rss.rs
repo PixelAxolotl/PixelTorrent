@@ -218,69 +218,149 @@ pub fn parse_episode_spec(s: &str) -> Result<EpisodeSpec, String> {
     })
 }
 
-/// Episode pairs from a release title: (season, episode), season None for
-/// bare E-numbers. Scans SnnEnn(..Enn)?, Enn and Snn tokens case-insensitively.
-/// Date tokens (YYYY-MM-DD) are ignored: in v1 they never satisfy a spec,
-/// so dated titles only match an empty spec.
-pub(crate) fn extract_episodes(title: &str) -> Vec<(Option<u32>, u32)> {
+/// Episode value marking a season-only token ("S02" with no episode).
+pub(crate) const SEASON_ONLY: u32 = u32::MAX;
+
+/// Longest "E01-E04" range expanded; longer ones are almost surely not ranges.
+const MAX_RANGE: u32 = 100;
+
+/// Alphanumeric tokens (ASCII-uppercased) paired with the separator text
+/// that precedes each one.
+fn alnum_tokens(title: &str) -> Vec<(String, String)> {
     let mut out = Vec::new();
-    for token in title
-        .to_uppercase()
-        .split(|c: char| !c.is_ascii_alphanumeric())
-    {
-        if token.is_empty() {
-            continue;
-        }
-        if let Some(after_s) = token.strip_prefix('S') {
-            let mut parts = after_s.split('E');
-            let Some(season_part) = parts.next() else {
-                continue;
-            };
-            if season_part.is_empty() || !season_part.bytes().all(|b| b.is_ascii_digit()) {
-                continue;
+    let mut tok = String::new();
+    let mut cur_sep = String::new();
+    let mut pending = String::new();
+    for c in title.chars() {
+        if c.is_ascii_alphanumeric() {
+            if tok.is_empty() {
+                cur_sep = std::mem::take(&mut pending);
             }
-            let Ok(season) = season_part.parse::<u32>() else {
-                continue;
-            };
-            let mut any = false;
-            for ep in parts {
-                if !ep.is_empty() && ep.bytes().all(|b| b.is_ascii_digit()) {
-                    if let Ok(e) = ep.parse::<u32>() {
-                        out.push((Some(season), e));
-                        any = true;
-                    }
-                }
+            tok.push(c.to_ascii_uppercase());
+        } else {
+            if !tok.is_empty() {
+                out.push((std::mem::take(&mut tok), std::mem::take(&mut cur_sep)));
             }
-            if !any {
-                out.push((Some(season), u32::MAX));
-            }
-            continue;
-        }
-        if let Some(after_e) = token.strip_prefix('E') {
-            for ep in after_e.split('E') {
-                if !ep.is_empty() && ep.bytes().all(|b| b.is_ascii_digit()) {
-                    if let Ok(e) = ep.parse::<u32>() {
-                        out.push((None, e));
-                    }
-                }
-            }
+            pending.push(c);
         }
     }
+    if !tok.is_empty() {
+        out.push((tok, cur_sep));
+    }
+    out
+}
+
+/// Digits with an optional release-version suffix ("07v2"), at most four
+/// long so a CRC like "E1234567" is not an episode.
+pub(crate) fn episode_digits(part: &str) -> Option<u32> {
+    let digits = match part.rfind(['v', 'V']) {
+        Some(pos)
+            if pos > 0
+                && part.len() > pos + 1
+                && part[pos + 1..].bytes().all(|b| b.is_ascii_digit()) =>
+        {
+            &part[..pos]
+        }
+        _ => part,
+    };
+    if digits.is_empty() || digits.len() > 4 || !digits.bytes().all(|b| b.is_ascii_digit()) {
+        return None;
+    }
+    digits.parse().ok()
+}
+
+/// Plausible absolute episode number written after a spaced dash.
+fn plausible_dash_episode(digits: &str) -> Option<u32> {
+    let n = episode_digits(digits)?;
+    let year_like = digits.len() == 4 && (1950..=2100).contains(&n);
+    (n > 0 && n <= 1500 && !year_like).then_some(n)
+}
+
+/// Episodes closing a range that starts at `from` ("-E04" or "-04" after
+/// the previous token), when the next token is such a close.
+fn range_end(toks: &[(String, String)], i: usize, from: u32) -> Option<u32> {
+    let (next, sep) = toks.get(i + 1)?;
+    if sep != "-" {
+        return None;
+    }
+    let digits = next.strip_prefix('E').unwrap_or(next);
+    let to = episode_digits(digits)?;
+    (to > from && to - from <= MAX_RANGE).then_some(to)
+}
+
+/// "E07.5": a half-episode marker, not episode 7.
+fn fractional_next(toks: &[(String, String)], i: usize) -> bool {
+    toks.get(i + 1)
+        .is_some_and(|(t, sep)| sep == "." && t.len() == 1 && t.bytes().all(|b| b.is_ascii_digit()))
+}
+
+/// Episode pairs from a release title: (season, episode), season None for
+/// bare E-numbers. Scans SnnEnn(..Enn)?, Enn and Snn tokens case-insensitively,
+/// expanding "E01-E04" and "E01-04" ranges. A season-only token is
+/// `(Some(season), SEASON_ONLY)`, and stays only when no episode number
+/// follows it as " - 11" (SubsPlease "S2 - 11"). Date tokens (YYYY-MM-DD)
+/// are ignored: in v1 they never satisfy a spec, so dated titles only
+/// match an empty spec.
+pub(crate) fn extract_episodes(title: &str) -> Vec<(Option<u32>, u32)> {
+    let mut out: Vec<(Option<u32>, u32)> = Vec::new();
+    let toks = alnum_tokens(title);
+    let mut skip = false;
+    for (i, (token, _)) in toks.iter().enumerate() {
+        if skip {
+            skip = false;
+            continue;
+        }
+        let (season, mut eps): (Option<u32>, Vec<u32>) =
+            if let Some(after_s) = token.strip_prefix('S') {
+                let mut parts = after_s.split('E');
+                let season_part = parts.next().unwrap_or("");
+                if season_part.is_empty() || !season_part.bytes().all(|b| b.is_ascii_digit()) {
+                    continue;
+                }
+                let Ok(season) = season_part.parse::<u32>() else {
+                    continue;
+                };
+                let eps: Vec<u32> = parts.filter_map(episode_digits).collect();
+                if eps.is_empty() {
+                    out.push((Some(season), SEASON_ONLY));
+                    continue;
+                }
+                (Some(season), eps)
+            } else if let Some(after_e) = token.strip_prefix('E') {
+                // Every part must be a number: "ECD14E09" is a CRC, not E09.
+                let parsed: Option<Vec<u32>> = after_e.split('E').map(episode_digits).collect();
+                let Some(eps) = parsed else { continue };
+                (None, eps)
+            } else {
+                continue;
+            };
+        if fractional_next(&toks, i) {
+            continue;
+        }
+        let last = eps.last().copied().unwrap_or(0);
+        if let Some(to) = range_end(&toks, i, last) {
+            eps.extend(last + 1..=to);
+            skip = true;
+        }
+        out.extend(eps.into_iter().map(|e| (season, e)));
+    }
     // Absolute numbering: "Show - 01 [1080p]" uses a spaced dash, which the
-    // alphanumeric token split above drops.
-    if out.is_empty() {
+    // alphanumeric token split above drops. Season-only tokens do not block
+    // it: "Show S2 - 11" is season 2, episode 11.
+    if out.iter().all(|&(_, e)| e == SEASON_ONLY) {
+        let season = out.first().and_then(|&(s, _)| s);
         let parts: Vec<&str> = title.split_whitespace().collect();
+        let mut dash: Vec<(Option<u32>, u32)> = Vec::new();
         for pair in parts.windows(2) {
             if pair[0] == "-" {
                 let ep = pair[1].trim_matches(|c: char| !c.is_ascii_alphanumeric());
-                if (1..=3).contains(&ep.len()) && ep.bytes().all(|b| b.is_ascii_digit()) {
-                    if let Ok(e) = ep.parse::<u32>() {
-                        if e > 0 {
-                            out.push((None, e));
-                        }
-                    }
+                if let Some(e) = plausible_dash_episode(ep) {
+                    dash.push((season, e));
                 }
             }
+        }
+        if !dash.is_empty() {
+            out = dash;
         }
     }
     out

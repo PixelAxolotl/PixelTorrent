@@ -3,6 +3,10 @@ use pixeltorrent::stats::{self, LifetimeStats, StatsTracker};
 use pixeltorrent::store::Store;
 
 fn job(id: &str, state: JobState, down: u64, up: u64) -> Job {
+    job_with_fetched(id, state, down, up, down)
+}
+
+fn job_with_fetched(id: &str, state: JobState, down: u64, up: u64, fetched: u64) -> Job {
     Job {
         id: id.to_owned(),
         name: id.to_owned(),
@@ -16,6 +20,7 @@ fn job(id: &str, state: JobState, down: u64, up: u64) -> Job {
         error: None,
         uploaded_total: up,
         downloaded_bytes: down,
+        fetched_bytes: fetched,
         ratio: 0.0,
         added_at: 0,
     }
@@ -38,8 +43,9 @@ fn first_snapshot_is_baseline_and_later_growth_counts() {
 fn new_torrent_counts_from_zero_and_completion_once() {
     let mut t = StatsTracker::new(LifetimeStats::default(), 1);
     t.observe(&[], 1);
-    t.observe(&[job("b", JobState::Active, 300, 0)], 1);
+    t.observe(&[job("b", JobState::Active, 0, 0)], 1);
     assert_eq!(t.stats().torrents_added, 1);
+    t.observe(&[job("b", JobState::Active, 300, 0)], 1);
     assert_eq!(t.stats().downloaded_bytes, 300);
     t.observe(&[job("b", JobState::Done, 1_000, 40)], 1);
     t.observe(&[job("b", JobState::Done, 1_000, 40)], 1);
@@ -55,9 +61,9 @@ fn removed_torrent_keeps_its_totals_and_counters_never_go_backwards() {
     t.observe(&[job("a", JobState::Active, 200, 300)], 1);
     t.observe(&[], 1);
     assert_eq!(t.stats().uploaded_bytes, 200);
-    // A recheck that lowers progress must not subtract.
-    t.observe(&[job("a", JobState::Active, 50, 0)], 1);
-    assert_eq!(t.stats().downloaded_bytes, 150);
+    // Re-added after removal: its 50 bytes already on disk came from earlier.
+    t.observe(&[job_with_fetched("a", JobState::Active, 50, 0, 0)], 1);
+    assert_eq!(t.stats().downloaded_bytes, 100);
     assert_eq!(t.stats().torrents_added, 1);
 }
 
@@ -86,8 +92,9 @@ fn launch_count_and_first_run_survive_a_roundtrip() {
 #[test]
 fn formatting_helpers() {
     assert_eq!(stats::fmt_bytes(0), "0 B");
-    assert_eq!(stats::fmt_bytes(1_536), "1.5 kB");
-    assert_eq!(stats::fmt_bytes(5 * 1_073_741_824), "5.0 GB");
+    assert_eq!(stats::fmt_bytes(1_536), "1.5 KiB");
+    assert_eq!(stats::fmt_bytes(1_048_576), "1.0 MiB");
+    assert_eq!(stats::fmt_bytes(5 * 1_073_741_824), "5.0 GiB");
     assert_eq!(stats::fmt_duration(59), "59s");
     assert_eq!(stats::fmt_duration(3_900), "1h 05m");
     assert_eq!(stats::fmt_duration(90_000), "1d 1h");

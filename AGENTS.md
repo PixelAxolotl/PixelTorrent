@@ -41,6 +41,11 @@ Build profiles (`app/Cargo.toml`): `release` is the everyday build, tuned for co
 
 Cargo lives at `%USERPROFILE%\.cargo\bin\cargo.exe` and may not be on `PATH`; call it by full path if `cargo` is not found. Rust 1.100.1 is the current toolchain here. `app/target/` is build output and is gitignored.
 
+### Agent efficiency
+
+- `.codegraph/` is already indexed here. Ask `codegraph explore "<symbol or question>"` (MCP: `codegraph_codegraph_explore`) before grep or file reads, and treat its returned source as already read — don't re-open those files or line ranges. Never run `codegraph init` in this repo.
+- Shell calls are rewritten by RTK only when POSIX-style: use `rg -n "pattern" path`, `cat <file>`, `ls`, `git status --short`, `git diff --stat`, `git diff <file>`, and `cargo test` directly. PowerShell cmdlets/pipelines (`Get-Content`, `Select-String`, `Select-Object`, `foreach`) and `sed`/`head`/`tail` (not on PATH in PowerShell) pass through untrimmed, so avoid them. For large files use `rtk read --level aggressive --max-lines 80 <file>` or `rtk read --head-lines 40 <file>`. `cargo` is on PATH here — call `cargo test` directly, and set the shell tool `workdir` to `app/` instead of prefixing `cd`.
+
 ## Standards
 
 - Keep logic in the lib modules and `main.rs` as glue. New behavior gets a command in `commands.rs` (or the owning module), not in a UI callback.

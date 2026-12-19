@@ -191,11 +191,13 @@ fn force_start_survives_a_restart_even_with_no_free_slots() {
         engine.force_start("bb").unwrap();
         engine.save_all().unwrap();
     }
-    let (mut engine, _fake) = engine_in(&dir, 0);
+    // The engine clamps the active limit to at least one, so the free slot
+    // goes to "aa" (first in queue) and the forced job runs beside it.
+    let (mut engine, _fake) = engine_in(&dir, 1);
     engine.load_resumes().unwrap();
     assert!(engine.is_forced("bb"));
     assert_eq!(state(&engine, "bb"), JobState::Active);
-    assert_eq!(state(&engine, "aa"), JobState::Queued);
+    assert_eq!(state(&engine, "aa"), JobState::Active);
 }
 
 #[test]

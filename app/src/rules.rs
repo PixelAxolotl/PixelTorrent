@@ -144,7 +144,12 @@ impl DownloadRule {
             && !has_smart_rule_fields(self)
     }
 
+    /// A filter-less rule is never applicable, so it cannot shadow a feed's
+    /// legacy filter or claim the feed for nothing.
     pub fn applies_to(&self, feed_id: &str) -> bool {
+        if self.is_empty_filter() {
+            return false;
+        }
         self.feed_ids.is_empty() || self.feed_ids.iter().any(|id| id == feed_id)
     }
 }
@@ -440,6 +445,41 @@ pub fn matching_rule_due<'a>(
     rules.iter().find(|r| {
         r.enabled && r.applies_to(feed_id) && rule_due(r, now) && title_matches_rule(r, title)
     })
+}
+
+pub fn has_applicable_rule(rules: &[DownloadRule], feed_id: &str) -> bool {
+    rules.iter().any(|r| r.enabled && r.applies_to(feed_id))
+}
+
+/// Same as `matching_rule_due`, skipping rules that already fired this poll
+/// (`fired` holds ids of rules cooled by a match in the current tick).
+pub fn matching_rule_available<'a>(
+    rules: &'a [DownloadRule],
+    feed_id: &str,
+    title: &str,
+    now: u64,
+    fired: &std::collections::HashSet<String>,
+) -> Option<&'a DownloadRule> {
+    matching_rule_due(rules, feed_id, title, now).filter(|r| !fired.contains(&r.id))
+}
+
+/// Record a match for `ignore_days`: updates the working rule list and
+/// marks it fired for the rest of this poll. Returns true when cooled.
+pub fn mark_rule_fired(
+    rules: &mut [DownloadRule],
+    fired: &mut std::collections::HashSet<String>,
+    rule_id: &str,
+    now: u64,
+) -> bool {
+    let Some(rule) = rules.iter_mut().find(|r| r.id == rule_id) else {
+        return false;
+    };
+    if rule.ignore_days == 0 {
+        return false;
+    }
+    rule.last_matched_at = Some(now);
+    fired.insert(rule_id.to_owned());
+    true
 }
 
 /// Rule-aware match with cooldown: no applicable rule falls back to

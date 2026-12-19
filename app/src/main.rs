@@ -26,7 +26,7 @@ use pixeltorrent::rules::{self, DownloadRule, FacetFilter, SimpleFacets};
 use pixeltorrent::series::{record_episode, JobAction};
 use pixeltorrent::series_poll;
 use pixeltorrent::stats;
-use pixeltorrent::store::{CachedEntry, ContentLayout, Feed, Store, UiPrefs};
+use pixeltorrent::store::{CachedEntry, ContentLayout, Feed, Settings, Store, UiPrefs};
 use pixeltorrent::tags::Tags;
 use pixeltorrent::trackers;
 use pixeltorrent::tray;
@@ -775,7 +775,7 @@ fn fmt_limit_kbps(kbps: u32) -> String {
     if kbps == 0 {
         "∞".to_owned()
     } else {
-        format!("{}/s", fmt_size(kbps as u64 * 1000))
+        format!("{}/s", fmt_size(kbps as u64 * 1024))
     }
 }
 
@@ -1266,7 +1266,7 @@ fn stage_magnet(shared: &Arc<Shared>, w: &Main, store: &Store, id: &str, source:
     // priorities are all chosen on this one page first.
     let (dir, paused) = store
         .load_settings()
-        .map(|s| (commands::resolve_save_dir(&s, None), s.start_paused))
+        .map(|s| (commands::dialog_start_dir(&s), s.start_paused))
         .unwrap_or_default();
     *lock_files(shared) = Some(FileDialogState {
         kind: FileDialogKind::NewMagnet {
@@ -1434,7 +1434,7 @@ fn open_add_window_with(shared: &Arc<Shared>, layout: Option<ContentLayout>) {
         .load_settings()
         .map(|s| {
             (
-                commands::resolve_save_dir(&s, None),
+                commands::dialog_start_dir(&s),
                 layout.unwrap_or_else(|| s.ui.layout()),
                 s.start_paused,
             )
@@ -2153,18 +2153,59 @@ fn facet_option_pairs(options: &rules::FacetOptions) -> Vec<(String, String)> {
     out
 }
 
+/// Rebuild facet rows seeded from `ticks` (rule fields), ignoring old UI state.
+fn facet_rows_with_ticks(
+    options: &rules::FacetOptions,
+    ticks: &[(String, String)],
+) -> Vec<FacetRow> {
+    let mut pairs = facet_option_pairs(options);
+    for (category, value) in ticks {
+        if !pairs
+            .iter()
+            .any(|(c, v)| c == category && v.eq_ignore_ascii_case(value))
+        {
+            pairs.push((category.clone(), value.clone()));
+        }
+    }
+    pairs
+        .into_iter()
+        .enumerate()
+        .map(|(index, (category, value))| {
+            let checked = ticks
+                .iter()
+                .any(|(c, v)| c == &category && v.eq_ignore_ascii_case(&value));
+            FacetRow {
+                index: index as i32,
+                category: category.into(),
+                value: value.into(),
+                checked,
+            }
+        })
+        .collect()
+}
+
 /// Rebuild facet rows, keeping ticks for options that still exist.
 fn facet_rows_with_checks(
     options: &rules::FacetOptions,
     prev: &[(String, String, bool)],
 ) -> Vec<FacetRow> {
-    facet_option_pairs(options)
+    let mut pairs = facet_option_pairs(options);
+    for (category, value, on) in prev {
+        if *on
+            && !pairs
+                .iter()
+                .any(|(c, v)| c == category && v.eq_ignore_ascii_case(value))
+        {
+            pairs.push((category.clone(), value.clone()));
+        }
+    }
+    pairs
         .into_iter()
         .enumerate()
         .map(|(index, (category, value))| {
             let checked = prev
                 .iter()
-                .any(|(c, v, on)| *on && c == &category && v == &value);
+                .any(|(c, v, on)| *on && c == &category && v.eq_ignore_ascii_case(&value));
             FacetRow {
                 index: index as i32,
                 category: category.into(),
@@ -2313,8 +2354,13 @@ fn refresh_dl_preview(window: &Main, store: &Store) -> Result<(), String> {
     Ok(())
 }
 
-/// Facet options from the titles in the rule's feed scope, keeping ticks.
-fn rebuild_dl_facets(window: &Main, store: &Store) -> Result<(), String> {
+/// Facet options from the titles in the rule's feed scope. `seed` replaces
+/// the previous ticks (rule load); None keeps them for the same rule.
+fn rebuild_dl_facets_with(
+    window: &Main,
+    store: &Store,
+    seed: Option<&[(String, String)]>,
+) -> Result<(), String> {
     let checked = checked_dl_feed_ids(window);
     let in_scope = |id: &str| checked.is_empty() || checked.iter().any(|c| c == id);
     let titles: Vec<String> = store
@@ -2325,15 +2371,24 @@ fn rebuild_dl_facets(window: &Main, store: &Store) -> Result<(), String> {
         .flat_map(|(_, list)| list.into_iter().map(|e| e.title))
         .collect();
     let refs: Vec<&str> = titles.iter().map(String::as_str).collect();
-    let prev: Vec<(String, String, bool)> = window
-        .get_dl_facets()
-        .iter()
-        .map(|r| (r.category.to_string(), r.value.to_string(), r.checked))
-        .collect();
-    window.set_dl_facets(ModelRc::new(Rc::new(VecModel::from(
-        facet_rows_with_checks(&rules::facets_from_titles(&refs), &prev),
-    ))));
+    let options = rules::facets_from_titles(&refs);
+    let rows = match seed {
+        Some(ticks) => facet_rows_with_ticks(&options, ticks),
+        None => {
+            let prev: Vec<(String, String, bool)> = window
+                .get_dl_facets()
+                .iter()
+                .map(|r| (r.category.to_string(), r.value.to_string(), r.checked))
+                .collect();
+            facet_rows_with_checks(&options, &prev)
+        }
+    };
+    window.set_dl_facets(ModelRc::new(Rc::new(VecModel::from(rows))));
     Ok(())
+}
+
+fn rebuild_dl_facets(window: &Main, store: &Store) -> Result<(), String> {
+    rebuild_dl_facets_with(window, store, None)
 }
 
 /// Load a stored rule into the editor, then rebuild scope UI + preview.
@@ -2370,7 +2425,44 @@ fn load_dl_editor(window: &Main, store: &Store, id: &str) -> Result<(), String> 
         })
         .collect();
     window.set_dl_feeds(ModelRc::new(Rc::new(VecModel::from(feed_rows))));
-    rebuild_dl_facets(window, store)?;
+    let ticks = commands::rule_facet_ticks(rule);
+    rebuild_dl_facets_with(window, store, Some(&ticks))?;
+    refresh_dl_preview(window, store)
+}
+
+const DL_NEW_RULE_ID: &str = "__new_rule__";
+
+/// Open a blank rule draft without writing it to rules.json.
+fn load_new_dl_editor(window: &Main, store: &Store) -> Result<(), String> {
+    let feeds = store.load_feeds().map_err(|e| e.to_string())?;
+    window.set_dl_selected_id(DL_NEW_RULE_ID.into());
+    window.set_dl_name("New rule".into());
+    window.set_dl_show("".into());
+    window.set_dl_episodes("".into());
+    window.set_dl_must("".into());
+    window.set_dl_must_not("".into());
+    window.set_dl_dir("".into());
+    window.set_dl_min_quality("Any".into());
+    window.set_dl_resolution("Any".into());
+    window.set_dl_source("Any".into());
+    window.set_dl_video("Any".into());
+    window.set_dl_audio("Any".into());
+    window.set_dl_version("Any".into());
+    window.set_dl_group("".into());
+    window.set_dl_use_regex(false);
+    window.set_dl_ignore_days("0".into());
+    window.set_dl_layout("default".into());
+    window.set_dl_error("".into());
+    let feed_rows: Vec<DlFeedRow> = feeds
+        .iter()
+        .map(|f| DlFeedRow {
+            id: f.id.clone().into(),
+            name: feed_display_title(f).into(),
+            checked: true,
+        })
+        .collect();
+    window.set_dl_feeds(ModelRc::new(Rc::new(VecModel::from(feed_rows))));
+    rebuild_dl_facets_with(window, store, Some(&[]))?;
     refresh_dl_preview(window, store)
 }
 
@@ -2378,7 +2470,8 @@ fn load_dl_editor(window: &Main, store: &Store, id: &str) -> Result<(), String> 
 fn refresh_dl_rules(window: &Main, store: &Store) -> Result<(), String> {
     let rules = commands::list_rules(store).map_err(|e| e.message)?;
     let selected = window.get_dl_selected_id().to_string();
-    if !selected.is_empty() && !rules.iter().any(|r| r.id == selected) {
+    if !selected.is_empty() && selected != DL_NEW_RULE_ID && !rules.iter().any(|r| r.id == selected)
+    {
         window.set_dl_selected_id("".into());
     }
     let rows: Vec<DlRuleRow> = rules
@@ -2395,6 +2488,13 @@ fn refresh_dl_rules(window: &Main, store: &Store) -> Result<(), String> {
 
 /// Persist the editor as the selected rule (or a new one when none is).
 fn save_dl_editor(window: &Main, store: &Store) -> Result<String, commands::CmdError> {
+    let all_ids: Vec<String> = window
+        .get_dl_feeds()
+        .iter()
+        .map(|r| r.id.to_string())
+        .collect();
+    let checked = checked_dl_feed_ids(window);
+    let feed_ids = commands::rule_feed_scope(&all_ids, &checked)?;
     let input = commands::RuleInput {
         name: window.get_dl_name().to_string(),
         show: window.get_dl_show().to_string(),
@@ -2420,10 +2520,10 @@ fn save_dl_editor(window: &Main, store: &Store) -> Result<String, commands::CmdE
                     .is_none_or(|r| r.enabled)
             })
             .unwrap_or(true),
-        feed_ids: checked_dl_feed_ids(window),
+        feed_ids,
     };
     let selected = window.get_dl_selected_id().to_string();
-    if selected.is_empty() {
+    if selected == DL_NEW_RULE_ID {
         commands::add_rule(store, &input)
     } else {
         commands::update_rule(store, &selected, &input).map(|()| selected)
@@ -2491,75 +2591,80 @@ fn refresh(window: &Main, shared: &Arc<Shared>, engine: &Engine<PeerSession>, st
     if let Err(e) = update_feed_panel(window, store) {
         problems.push(format!("feeds unreadable: {e}"));
     }
-    match store.load_settings() {
-        Ok(settings) => {
-            window.set_save_path(settings.save_path.clone().into());
-            window.set_poll_secs(settings.poll_secs.to_string().into());
-            window.set_down_cap(settings.down_cap_kbps.to_string().into());
-            window.set_up_cap(settings.up_cap_kbps.to_string().into());
-            window.set_alt_down_cap(settings.alt_down_cap_kbps.to_string().into());
-            window.set_alt_up_cap(settings.alt_up_cap_kbps.to_string().into());
-            window.set_speed_reduced(settings.speed_reduced);
-            window.set_per_torrent_cap(settings.per_torrent_cap.to_string().into());
-            window.set_total_cap(settings.total_cap.to_string().into());
-            window.set_max_active(settings.max_active.to_string().into());
-            window.set_share_ratio(settings.share_ratio.to_string().into());
-            window.set_seed_time(settings.seed_time_mins.to_string().into());
-            window.set_seed_remove(settings.seed_remove);
-            window.set_listen_enabled(settings.enable_incoming);
-            window.set_listen_port(settings.listen_port.to_string().into());
-            window.set_upnp_enabled(settings.upnp);
-            window.set_ipv4_only(settings.ipv4_only);
-            window.set_utp_enabled(settings.utp_enabled);
-            window.set_dht_enabled(settings.dht_enabled);
-            window.set_lsd_enabled(settings.lsd_enabled);
-            window.set_disable_trackers(settings.disable_trackers);
-            window.set_tracker_interval(settings.tracker_interval_secs.to_string().into());
-            window.set_blocklist_url(settings.blocklist_url.clone().into());
-            window.set_start_paused(settings.start_paused);
-            window.set_tracker_url(settings.tracker_list_url.clone().into());
-            window.set_content_layout_default(settings.ui.layout().as_key().into());
-            window.set_natpmp_enabled(settings.natpmp_enabled);
-            window.set_proxy_url(settings.proxy_url.clone().into());
-            window.set_proxy_all(settings.proxy_all);
-            window.set_blocklist_enabled(settings.blocklist_enabled);
-            window.set_blocklist_path(settings.blocklist_path.clone().into());
-            window.set_geoip_enabled(settings.geoip_enabled);
-            window.set_geoip_db_path(settings.geoip_db_path.clone().into());
-            let q = &settings.quiet;
-            window.set_q_notify_complete(q.notify_complete);
-            window.set_q_notify_errors(q.notify_errors);
-            window.set_q_to_tray(q.minimize_to_tray);
-            window.set_q_autostart(q.start_with_windows);
-            window.set_q_disk_guard(q.disk_guard);
-            window.set_q_disk_min_mb(q.disk_min_mb.to_string().into());
-            window.set_q_warn_suspicious(q.warn_suspicious);
-            window.set_q_update_check(q.update_check);
-            window.set_q_blocklist_auto(q.blocklist_auto_update);
-            window.set_q_blocklist_days(q.blocklist_update_days.to_string().into());
-            let mode = if settings.speed_reduced {
-                "Reduced"
-            } else {
-                "Normal"
-            };
-            window.set_listen_port(settings.listen_port.to_string().into());
-            window.set_caps_text(
-                format!(
-                    "{mode} · per-torrent {} · total {} · max active {}",
-                    settings.per_torrent_cap, settings.total_cap, settings.max_active
-                )
-                .into(),
-            );
-        }
-        Err(e) => problems.push(format!("settings unreadable: {e}")),
-    }
     automation_ui::refresh(window, shared, store, &jobs);
     if !problems.is_empty() {
         window.set_status(problems.join(" | ").into());
     }
 }
 
+fn caps_text(settings: &Settings) -> String {
+    let mode = if settings.speed_reduced {
+        "Reduced"
+    } else {
+        "Normal"
+    };
+    format!(
+        "{mode} · per-torrent {} · total {} · max active {}",
+        settings.per_torrent_cap, settings.total_cap, settings.max_active
+    )
+}
+
+fn push_caps_to_ui(window: &Main, settings: &Settings) {
+    window.set_speed_reduced(settings.speed_reduced);
+    window.set_caps_text(caps_text(settings).into());
+}
+
+/// Push stored Settings into the form fields. Called at startup and after
+/// a successful save, never from periodic refresh, so unsaved edits stay.
+fn push_settings_to_ui(window: &Main, settings: &Settings) {
+    window.set_save_path(settings.save_path.clone().into());
+    window.set_poll_secs(settings.poll_secs.to_string().into());
+    window.set_down_cap(settings.down_cap_kbps.to_string().into());
+    window.set_up_cap(settings.up_cap_kbps.to_string().into());
+    window.set_alt_down_cap(settings.alt_down_cap_kbps.to_string().into());
+    window.set_alt_up_cap(settings.alt_up_cap_kbps.to_string().into());
+    window.set_per_torrent_cap(settings.per_torrent_cap.to_string().into());
+    window.set_total_cap(settings.total_cap.to_string().into());
+    window.set_max_active(settings.max_active.to_string().into());
+    window.set_share_ratio(settings.share_ratio.to_string().into());
+    window.set_seed_time(settings.seed_time_mins.to_string().into());
+    window.set_seed_remove(settings.seed_remove);
+    window.set_listen_enabled(settings.enable_incoming);
+    window.set_listen_port(settings.listen_port.to_string().into());
+    window.set_upnp_enabled(settings.upnp);
+    window.set_ipv4_only(settings.ipv4_only);
+    window.set_utp_enabled(settings.utp_enabled);
+    window.set_dht_enabled(settings.dht_enabled);
+    window.set_lsd_enabled(settings.lsd_enabled);
+    window.set_disable_trackers(settings.disable_trackers);
+    window.set_tracker_interval(settings.tracker_interval_secs.to_string().into());
+    window.set_blocklist_url(settings.blocklist_url.clone().into());
+    window.set_start_paused(settings.start_paused);
+    window.set_tracker_url(settings.tracker_list_url.clone().into());
+    window.set_content_layout_default(settings.ui.layout().as_key().into());
+    window.set_natpmp_enabled(settings.natpmp_enabled);
+    window.set_proxy_url(settings.proxy_url.clone().into());
+    window.set_proxy_all(settings.proxy_all);
+    window.set_blocklist_enabled(settings.blocklist_enabled);
+    window.set_blocklist_path(settings.blocklist_path.clone().into());
+    window.set_geoip_enabled(settings.geoip_enabled);
+    window.set_geoip_db_path(settings.geoip_db_path.clone().into());
+    let q = &settings.quiet;
+    window.set_q_notify_complete(q.notify_complete);
+    window.set_q_notify_errors(q.notify_errors);
+    window.set_q_to_tray(q.minimize_to_tray);
+    window.set_q_autostart(q.start_with_windows);
+    window.set_q_disk_guard(q.disk_guard);
+    window.set_q_disk_min_mb(q.disk_min_mb.to_string().into());
+    window.set_q_warn_suspicious(q.warn_suspicious);
+    window.set_q_update_check(q.update_check);
+    window.set_q_blocklist_auto(q.blocklist_auto_update);
+    window.set_q_blocklist_days(q.blocklist_update_days.to_string().into());
+    push_caps_to_ui(window, settings);
+}
+
 fn remove_job_from_ui(window: &Main, shared: &Arc<Shared>, id: &str, delete_data: bool) {
+    window.set_confirm_delete_data(false);
     let mut engine = lock_engine(shared);
     let store = lock_store(shared);
     match commands::remove_job(&mut engine, id, delete_data) {
@@ -2640,11 +2745,12 @@ fn clear_qb_scan(window: &Main, scan: &QbScan) {
 
 fn scan_qb_dir(window: &Main, shared: &Arc<Shared>, scan: &QbScan, dir: String) {
     clear_qb_scan(window, scan);
-    let rows = {
+    // The scan reads every .torrent in the folder, so it runs without the locks.
+    let store = lock_store(shared).clone();
+    let rows = commands::qb_scan(&store, &dir).map(|entries| {
         let engine = lock_engine(shared);
-        let store = lock_store(shared);
-        commands::qb_import_preview(&engine, &store, &dir)
-    };
+        commands::qb_preview_rows(&engine, entries)
+    });
     let rows = match rows {
         Ok(rows) => rows,
         Err(e) => {
@@ -2727,15 +2833,22 @@ fn wire_qb_import(window: &Main, shared: &Arc<Shared>) {
             let Some((dir, rows)) = scan.borrow().clone() else {
                 return;
             };
-            let selected = commands::qb_selection(&rows, w.get_qb_include_incomplete());
-            let result = {
+            let include_incomplete = w.get_qb_include_incomplete();
+            let selected = commands::qb_selection(&rows, include_incomplete);
+            // Re-scan outside the locks; only the adds need the engine and store.
+            let store = lock_store(&shared).clone();
+            let result = commands::qb_scan(&store, &dir).map(|entries| {
                 let mut engine = lock_engine(&shared);
                 let store = lock_store(&shared);
-                let result =
-                    commands::qb_import_execute(&mut engine, &store, &dir, Some(&selected));
+                let done = commands::qb_add_entries(
+                    &mut engine,
+                    entries,
+                    Some(&selected),
+                    include_incomplete,
+                );
                 refresh(&w, &shared, &engine, &store);
-                result
-            };
+                done
+            });
             clear_qb_scan(&w, &scan);
             let message = match result {
                 Ok(done) => {
@@ -3400,10 +3513,8 @@ fn main() {
         Err(e) => fatal(format!("cannot start http client: {e}")),
     });
     let mut startup_network_problems: Vec<String> = Vec::new();
-    // The blocklist applies when enabled, or when a legacy URL is set
-    // (older settings had no enable switch). The prepared normalized copy
-    // is handed to the session; failures block everything (fail closed).
-    let blocklist_active = settings.blocklist_enabled || !settings.blocklist_url.trim().is_empty();
+    // Enabled is the only switch; old URL-only settings stay off.
+    let blocklist_active = settings.blocklist_enabled;
     let blocklist_path = if blocklist_active {
         let out = dir.join("blocklist.normalized.txt");
         let fetch = |url: &str| http.fetch_bytes_limit(url, 64 * 1024 * 1024);
@@ -3594,6 +3705,7 @@ fn main() {
         panic!("slint window failed: {e}");
     });
     window.set_dark_theme(settings.ui.dark_theme);
+    push_settings_to_ui(&window, &settings);
     *lock_main(&shared) = Some(window.as_weak());
     {
         let engine = lock_engine(&shared);
@@ -3804,7 +3916,9 @@ fn main() {
             let saved = if id.is_empty() {
                 commands::add_feed_subscription(&store, url.as_ref(), name.as_ref()).map(Some)
             } else {
-                commands::rename_feed(&store, id.as_ref(), name.as_ref()).map(|()| None)
+                commands::set_feed_url(&store, id.as_ref(), url.as_ref())
+                    .and_then(|()| commands::rename_feed(&store, id.as_ref(), name.as_ref()))
+                    .map(|()| None)
             };
             let saved = saved.and_then(|new_id| {
                 let target = new_id.clone().unwrap_or_else(|| id.to_string());
@@ -3967,7 +4081,8 @@ fn main() {
                 return;
             }
             // Keep the previous selection when it still exists.
-            if w.get_dl_selected_id().is_empty() {
+            if w.get_dl_selected_id().is_empty() || w.get_dl_selected_id() == DL_NEW_RULE_ID {
+                w.set_dl_selected_id("".into());
                 if let Ok(rules) = commands::list_rules(&store) {
                     if let Some(first) = rules.first() {
                         w.set_dl_selected_id(first.id.clone().into());
@@ -4000,21 +4115,8 @@ fn main() {
         window.on_dl_add_rule(move || {
             let Some(w) = weak.upgrade() else { return };
             let store = lock_store(&shared);
-            let input = commands::RuleInput {
-                name: "New rule".to_owned(),
-                enabled: true,
-                ..commands::RuleInput::default()
-            };
-            match commands::add_rule(&store, &input) {
-                Ok(id) => {
-                    w.set_dl_selected_id(id.clone().into());
-                    if let Err(e) =
-                        refresh_dl_rules(&w, &store).and_then(|()| load_dl_editor(&w, &store, &id))
-                    {
-                        report_error(&w, "rules unreadable", e);
-                    }
-                }
-                Err(e) => report_cmd_error(&w, "command failed", &e),
+            if let Err(e) = load_new_dl_editor(&w, &store) {
+                w.set_status(format!("rule draft failed: {e}").into());
             }
         });
     }
@@ -4058,7 +4160,7 @@ fn main() {
         let shared = shared.clone();
         window.on_dl_delete_rule(move |id| {
             let Some(w) = weak.upgrade() else { return };
-            if id.is_empty() {
+            if id.is_empty() || id == DL_NEW_RULE_ID {
                 return;
             }
             let store = lock_store(&shared);
@@ -4089,7 +4191,7 @@ fn main() {
         let shared = shared.clone();
         window.on_dl_duplicate_rule(move |id| {
             let Some(w) = weak.upgrade() else { return };
-            if id.is_empty() {
+            if id.is_empty() || id == DL_NEW_RULE_ID {
                 return;
             }
             let store = lock_store(&shared);
@@ -4208,6 +4310,7 @@ fn main() {
         let shared = shared.clone();
         window.on_select_job(move |id| {
             let Some(w) = weak.upgrade() else { return };
+            w.set_confirm_delete_data(false);
             {
                 let engine = lock_engine(&shared);
                 push_details(&w, &shared, &engine, id.as_ref());
@@ -4466,6 +4569,7 @@ fn main() {
             };
             match commands::apply_settings(&mut engine, &store, &input) {
                 Ok(saved) => {
+                    push_settings_to_ui(&w, &saved);
                     lock_view(&shared).prefs = saved.ui;
                     w.set_status("".into());
                     refresh(&w, &shared, &engine, &store);
@@ -4514,7 +4618,7 @@ fn main() {
                     let (down, up) = commands::effective_caps(&settings);
                     let engine = lock_engine(&shared);
                     engine.backend().apply_caps(down, up);
-                    w.set_speed_reduced(settings.speed_reduced);
+                    push_caps_to_ui(&w, &settings);
                     let store = lock_store(&shared);
                     refresh(&w, &shared, &engine, &store);
                 }
@@ -4551,7 +4655,7 @@ fn main() {
                     let (down, up) = commands::effective_caps(&settings);
                     let engine = lock_engine(&shared);
                     engine.backend().apply_caps(down, up);
-                    w.set_speed_reduced(reduced);
+                    push_caps_to_ui(&w, &settings);
                     let store = lock_store(&shared);
                     refresh(&w, &shared, &engine, &store);
                 }
@@ -4581,8 +4685,10 @@ fn main() {
     {
         let weak = window.as_weak();
         let shared = shared.clone();
-        window.on_save_speed_preset(move || {
-            let Some(w) = weak.upgrade() else { return };
+        window.on_save_speed_preset(move || -> bool {
+            let Some(w) = weak.upgrade() else {
+                return false;
+            };
             let saved = {
                 let store = lock_store(&shared);
                 commands::save_speed_presets(
@@ -4598,10 +4704,19 @@ fn main() {
                     let (down, up) = commands::effective_caps(&settings);
                     let engine = lock_engine(&shared);
                     engine.backend().apply_caps(down, up);
+                    w.set_down_cap(settings.down_cap_kbps.to_string().into());
+                    w.set_up_cap(settings.up_cap_kbps.to_string().into());
+                    w.set_alt_down_cap(settings.alt_down_cap_kbps.to_string().into());
+                    w.set_alt_up_cap(settings.alt_up_cap_kbps.to_string().into());
+                    push_caps_to_ui(&w, &settings);
                     let store = lock_store(&shared);
                     refresh(&w, &shared, &engine, &store);
+                    true
                 }
-                Err(e) => report_cmd_error(&w, "command failed", &e),
+                Err(e) => {
+                    w.set_status(e.message.into());
+                    false
+                }
             }
         });
     }
@@ -4816,7 +4931,9 @@ fn main() {
 
                 // UI requests: download search-hit .torrent bytes off the UI thread,
                 // or run a feed poll right away.
-                let mut poll_now = false;
+                // Poll once shortly after launch instead of waiting a full interval,
+                // so a new feed or a short session still gets fetched.
+                let mut poll_now = tick == 3;
                 while let Ok(request) = request_rx.try_recv() {
                     match request {
                         WorkerRequest::FetchHit { link, layout } => {
@@ -5051,25 +5168,38 @@ fn main() {
                             {
                                 let store = lock_store(&shared);
                                 match fetched {
-                                    Ok(raw) => match trackers::apply_fetch(&store, &raw, now) {
-                                        Ok(n) => {
-                                            shared
-                                                .backend
-                                                .set_trackers(trackers::parse_tracker_list(&raw));
-                                            refreshed = Some(n);
-                                        }
-                                        Err(e) => {
-                                            if let Err(se) = trackers::record_failure(&store, now) {
-                                                problems.push(format!("trackers: save: {se}"));
+                                    Ok(raw) => {
+                                        match trackers::apply_fetch_if_url(&store, &url, &raw, now)
+                                        {
+                                            Ok(Some(n)) => {
+                                                shared.backend.set_trackers(
+                                                    trackers::parse_tracker_list(&raw),
+                                                );
+                                                refreshed = Some(n);
                                             }
-                                            problems.push(format!("trackers: {e}"));
+                                            Ok(None) => {}
+                                            Err(e) => {
+                                                match trackers::record_failure_if_url(
+                                                    &store, &url, now,
+                                                ) {
+                                                    Ok(Some(_)) => {
+                                                        problems.push(format!("trackers: {e}"))
+                                                    }
+                                                    Ok(None) => {}
+                                                    Err(se) => problems
+                                                        .push(format!("trackers: save: {se}")),
+                                                }
+                                            }
                                         }
-                                    },
+                                    }
                                     Err(e) => {
-                                        if let Err(se) = trackers::record_failure(&store, now) {
-                                            problems.push(format!("trackers: save: {se}"));
+                                        match trackers::record_failure_if_url(&store, &url, now) {
+                                            Ok(Some(_)) => problems.push(format!("trackers: {e}")),
+                                            Ok(None) => {}
+                                            Err(se) => {
+                                                problems.push(format!("trackers: save: {se}"))
+                                            }
                                         }
-                                        problems.push(format!("trackers: {e}"));
                                     }
                                 }
                             }
@@ -5149,7 +5279,7 @@ fn main() {
                     let now = rss::now_unix();
                     // Migrate legacy per-feed fields before matching, so the
                     // legacy fallback only ever sees converted feeds.
-                    let (feeds, rules, rules_ok): (
+                    let (feeds, mut rules, rules_ok): (
                         Vec<Feed>,
                         Vec<pixeltorrent::rules::DownloadRule>,
                         bool,
@@ -5230,20 +5360,65 @@ fn main() {
                         let settings = store.load_settings().unwrap_or_default();
                         let default_layout = settings.ui.layout();
                         let start_paused = settings.start_paused;
-                        let rule_for = |feed_id: &str, title: &str| {
-                            pixeltorrent::rules::matching_rule_due(&rules, feed_id, title, now)
-                        };
+                        let fire_rule =
+                            |rules: &mut Vec<DownloadRule>,
+                             fired: &mut HashSet<String>,
+                             matched: Option<&DownloadRule>,
+                             problems: &mut Vec<String>| {
+                                let Some(r) = matched else { return };
+                                if !pixeltorrent::rules::mark_rule_fired(rules, fired, &r.id, now) {
+                                    return;
+                                }
+                                match store.load_rules() {
+                                    Ok(mut all) => {
+                                        if let Some(rr) = all.iter_mut().find(|x| x.id == r.id) {
+                                            rr.last_matched_at = Some(now);
+                                            if let Err(e) = store.upsert_rule(rr) {
+                                                problems.push(format!("rule save: {e}"));
+                                            }
+                                        }
+                                    }
+                                    Err(e) => problems.push(format!("rule save: {e}")),
+                                }
+                            };
                         let mut working = series_list;
                         let mut dirty: HashSet<usize> = HashSet::new();
+                        let mut fired_rules: HashSet<String> = HashSet::new();
                         for (item, bytes) in &ready {
+                            let matched = pixeltorrent::rules::matching_rule_available(
+                                &rules,
+                                &item.feed_id,
+                                &item.title,
+                                now,
+                                &fired_rules,
+                            )
+                            .cloned();
                             let Some(plan) =
                                 series_poll::plan_for_item(&working, &feeds, item, now)
                             else {
                                 // No owning series: rule-filtered path. The
                                 // matched rule's dir/layout wins over global.
-                                let matched = rule_for(&item.feed_id, &item.title);
-                                let dir = commands::rule_save_dir(&settings, matched);
+                                if matched.is_none()
+                                    && pixeltorrent::rules::has_applicable_rule(
+                                        &rules,
+                                        &item.feed_id,
+                                    )
+                                {
+                                    // The matching rule cooled earlier this
+                                    // poll; unstage so a later poll can take it.
+                                    if let Err(e) = pixeltorrent::rss::unstage_key(
+                                        &store,
+                                        &item.feed_id,
+                                        &item.key,
+                                    ) {
+                                        problems
+                                            .push(format!("feed {}: unstage: {e}", item.feed_id));
+                                    }
+                                    continue;
+                                }
+                                let dir = commands::rule_save_dir(&settings, matched.as_ref());
                                 let layout = matched
+                                    .as_ref()
                                     .map(|r| r.layout.resolve(default_layout))
                                     .unwrap_or(default_layout);
                                 let out = match bytes {
@@ -5264,23 +5439,14 @@ fn main() {
                                 };
                                 match out {
                                     Ok(_) => {
-                                        // Cooldown bookkeeping: the next poll
-                                        // skips this rule for `ignore_days`.
-                                        if let Some(r) = matched {
-                                            if r.ignore_days > 0 {
-                                                if let Ok(mut all) = store.load_rules() {
-                                                    if let Some(rr) =
-                                                        all.iter_mut().find(|x| x.id == r.id)
-                                                    {
-                                                        rr.last_matched_at = Some(now);
-                                                        if let Err(e) = store.upsert_rule(rr) {
-                                                            problems
-                                                                .push(format!("rule save: {e}"));
-                                                        }
-                                                    }
-                                                }
-                                            }
-                                        }
+                                        // Cooldown bookkeeping: later items
+                                        // this poll and the next poll skip it.
+                                        fire_rule(
+                                            &mut rules,
+                                            &mut fired_rules,
+                                            matched.as_ref(),
+                                            &mut problems,
+                                        );
                                     }
                                     Err(e) => {
                                         problems.push(format!("feed {}: {}", item.feed_id, e));
@@ -5310,8 +5476,7 @@ fn main() {
                                     // Series folder wins over the matched
                                     // rule's dir; empty falls back as usual.
                                     let folder = if plan.folder.trim().is_empty() {
-                                        rule_for(&item.feed_id, &item.title)
-                                            .map(|r| r.rule_dir.clone())
+                                        matched.as_ref().map(|r| r.rule_dir.clone())
                                     } else {
                                         Some(plan.folder.clone())
                                     };
@@ -5344,6 +5509,12 @@ fn main() {
                                                 now,
                                             );
                                             dirty.insert(idx);
+                                            fire_rule(
+                                                &mut rules,
+                                                &mut fired_rules,
+                                                matched.as_ref(),
+                                                &mut problems,
+                                            );
                                             if let Err(e) = commands::copy_show_tags(
                                                 &store,
                                                 &plan.series_title,
@@ -5600,4 +5771,72 @@ fn main() {
         window.show().expect("window failed to open");
     }
     slint::run_event_loop_until_quit().expect("slint event loop failed");
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn limit_conversion_uses_1024() {
+        assert_eq!(fmt_limit_kbps(0), "∞");
+        assert_eq!(fmt_limit_kbps(1), "1 kB/s");
+        assert_eq!(fmt_limit_kbps(1024), "1.0 MB/s");
+    }
+
+    #[test]
+    fn caps_text_shows_mode_and_caps() {
+        let mut settings = Settings {
+            per_torrent_cap: 50,
+            total_cap: 200,
+            max_active: 3,
+            ..Default::default()
+        };
+        assert_eq!(
+            caps_text(&settings),
+            "Normal · per-torrent 50 · total 200 · max active 3"
+        );
+        settings.speed_reduced = true;
+        assert!(caps_text(&settings).starts_with("Reduced · "));
+    }
+
+    #[test]
+    fn facet_rows_seed_ticks_case_insensitively() {
+        let options = rules::FacetOptions {
+            resolutions: vec!["1080p".to_owned(), "720p".to_owned()],
+            ..Default::default()
+        };
+        let ticks = vec![("Resolution".to_owned(), "1080P".to_owned())];
+        let rows = facet_rows_with_ticks(&options, &ticks);
+        assert_eq!(rows.len(), 2);
+        assert!(rows.iter().any(|r| r.value == "1080p" && r.checked));
+        assert!(rows.iter().any(|r| r.value == "720p" && !r.checked));
+    }
+
+    #[test]
+    fn facet_rows_keep_selected_values_missing_from_cache() {
+        let options = rules::FacetOptions {
+            resolutions: vec!["1080p".to_owned()],
+            ..Default::default()
+        };
+        let ticks = vec![("Resolution".to_owned(), "2160p".to_owned())];
+        let rows = facet_rows_with_ticks(&options, &ticks);
+        assert!(rows
+            .iter()
+            .any(|r| r.category == "Resolution" && r.value == "2160p" && r.checked));
+        assert!(rows
+            .iter()
+            .any(|r| r.category == "Resolution" && r.value == "1080p" && !r.checked));
+
+        let prev: Vec<(String, String, bool)> = rows
+            .iter()
+            .map(|r| (r.category.to_string(), r.value.to_string(), r.checked))
+            .collect();
+        let rebuilt = facet_rows_with_checks(&options, &prev);
+        assert!(rebuilt
+            .iter()
+            .any(|r| r.category == "Resolution" && r.value == "2160p" && r.checked));
+        let filter = facet_filter_from_rows(&rebuilt);
+        assert_eq!(filter.resolutions, vec!["2160p".to_owned()]);
+    }
 }

@@ -1,4 +1,4 @@
-use pixeltorrent::commands::resolve_save_dir;
+use pixeltorrent::commands::{dialog_start_dir, resolve_save_dir};
 use pixeltorrent::engine::{AddOptions, Backend, Engine, EngineCaps, EngineError, TorrentStats};
 use pixeltorrent::store::ContentLayout;
 use pixeltorrent::store::{Settings, Store};
@@ -100,30 +100,32 @@ fn caps() -> EngineCaps {
     }
 }
 
-fn caps0() -> EngineCaps {
+fn caps_one_active() -> EngineCaps {
     EngineCaps {
         per_torrent: 50,
         total: 200,
-        max_active: 0,
+        max_active: 1,
     }
 }
 
 const ID: &str = "0123456789abcdef0123456789abcdef01234567";
 
 #[test]
-fn resolve_prefers_override_then_last_used_then_global() {
+fn resolve_uses_override_then_save_path_and_dialog_starts_at_last_used() {
     let s = Settings {
         save_path: "g".into(),
         last_used_dir: "l".into(),
         ..Default::default()
     };
     assert_eq!(resolve_save_dir(&s, Some("o")), "o");
-    assert_eq!(resolve_save_dir(&s, None), "l");
+    assert_eq!(resolve_save_dir(&s, None), "g");
+    assert_eq!(dialog_start_dir(&s), "l");
     let s2 = Settings {
         save_path: "g".into(),
         ..Default::default()
     };
     assert_eq!(resolve_save_dir(&s2, None), "g");
+    assert_eq!(dialog_start_dir(&s2), "g");
 }
 
 #[test]
@@ -176,10 +178,18 @@ fn save_all_persists_queued_jobs_for_restart() {
             link: "magnet:?xt=urn:btih:0123456789abcdef0123456789abcdef01234567".to_owned(),
         }),
     );
-    let mut engine = Engine::new(backend, store, caps0());
+    let mut engine = Engine::new(backend, store, caps_one_active());
+    let blocker = "1111111111111111111111111111111111111111";
+    engine
+        .add(blocker.to_owned(), "blocker".to_owned(), String::new())
+        .unwrap();
     engine
         .add(ID.to_owned(), "jobname".to_owned(), String::new())
         .unwrap();
+    assert_eq!(
+        engine.jobs().iter().find(|j| j.id == ID).unwrap().state,
+        pixeltorrent::engine::JobState::Queued
+    );
     engine.save_all().unwrap();
     let bytes = std::fs::read(
         base.join("store")
@@ -198,7 +208,7 @@ fn flat_add_uses_dot_folder_and_persists_it() {
     let store = Store::open(base.join("store")).unwrap();
     let mut backend = DirBackend::default();
     backend.sources.insert(ID.to_owned(), b"null".to_vec());
-    let mut engine = Engine::new(backend, store, caps0());
+    let mut engine = Engine::new(backend, store, caps_one_active());
     engine
         .add_with_options(
             ID.to_owned(),

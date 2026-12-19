@@ -4,7 +4,7 @@
 
 use crate::commands::CmdError;
 use crate::release::{self, ParsedRelease};
-use crate::series::{episode_key, resolution_rank, EpisodeState, QualityProfile, Series};
+use crate::series::{episode_key, pack_key, resolution_rank, EpisodeState, QualityProfile, Series};
 use crate::store::{series_id_for, CachedEntry, Settings, Store};
 use std::collections::{BTreeMap, BTreeSet};
 
@@ -101,9 +101,7 @@ pub fn group_shows(
         });
         group.items += 1;
         let set = episodes.entry(key).or_default();
-        for &e in &parsed.episodes {
-            set.insert((parsed.season, e));
-        }
+        set.extend(parsed.season_episodes.iter().copied());
     }
     for s in series.iter().filter(|s| s.monitored) {
         let key = show_key(&s.title);
@@ -234,10 +232,24 @@ fn mark_already_out(series: &mut Series, entries: &[CachedEntry], picks: &Picks,
         if show != key && !series.aliases.iter().any(|a| show_key(a) == show) {
             continue;
         }
-        for &e in &parsed.episodes {
+        for &s in &parsed.pack_seasons {
             series
                 .episodes
-                .entry(episode_key(parsed.season, e))
+                .entry(pack_key(s))
+                .or_insert_with(|| EpisodeState {
+                    job_id: ALREADY_OUT.to_owned(),
+                    title: entry.title.clone(),
+                    link: entry.link.clone(),
+                    group: parsed.group.clone().unwrap_or_default(),
+                    added_at: now,
+                    upgraded: true,
+                    ..Default::default()
+                });
+        }
+        for &(season, e) in &parsed.season_episodes {
+            series
+                .episodes
+                .entry(episode_key(season, e))
                 .or_insert_with(|| EpisodeState {
                     job_id: ALREADY_OUT.to_owned(),
                     title: entry.title.clone(),
@@ -249,12 +261,12 @@ fn mark_already_out(series: &mut Series, entries: &[CachedEntry], picks: &Picks,
                     upgraded: true,
                     ..Default::default()
                 });
-            let rank = (parsed.season.unwrap_or(0), e);
+            let rank = (season.unwrap_or(0), e);
             if series
                 .last_episode
                 .is_none_or(|(s, last)| rank > (s.unwrap_or(0), last))
             {
-                series.last_episode = Some((parsed.season, e));
+                series.last_episode = Some((season, e));
             }
         }
     }

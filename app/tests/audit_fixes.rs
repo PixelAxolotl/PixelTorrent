@@ -308,19 +308,27 @@ fn flat_remove_skips_paths_claimed_by_another_job() {
         max_active: 2,
     };
     let mut engine = Engine::new(backend, store, caps);
-    for id in [A, B] {
-        engine
-            .add_with_options(
-                id.to_owned(),
-                id.to_owned(),
-                save.to_string_lossy().into_owned(),
-                AddOptions {
-                    layout: ContentLayout::NoSubfolder,
-                    ..Default::default()
-                },
-            )
-            .unwrap();
-    }
+    engine
+        .add_with_options(
+            A.to_owned(),
+            A.to_owned(),
+            save.to_string_lossy().into_owned(),
+            AddOptions {
+                layout: ContentLayout::NoSubfolder,
+                ..Default::default()
+            },
+        )
+        .unwrap();
+    engine
+        .add_import(
+            B.to_owned(),
+            B.to_owned(),
+            save.to_string_lossy().into_owned(),
+            Some(".".into()),
+            true,
+            false,
+        )
+        .unwrap();
     engine.remove(A, true).unwrap();
     assert!(
         save.join("shared.mkv").exists(),

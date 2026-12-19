@@ -105,6 +105,7 @@ fn job(id: &str, state: JobState, error: Option<&str>) -> Job {
         error: error.map(str::to_owned),
         uploaded_total: 0,
         downloaded_bytes: 0,
+        fetched_bytes: 0,
         ratio: 0.0,
         added_at: 0,
     }

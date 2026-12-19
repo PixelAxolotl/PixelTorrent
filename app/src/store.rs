@@ -618,6 +618,29 @@ impl Store {
         }
     }
 
+    /// Parse a JSON file, falling back to its `.bak` and healing the main file.
+    /// `None` when the main file is missing; `Corrupt` when neither copy parses.
+    fn read_json_with_backup<T: serde::de::DeserializeOwned>(
+        path: &Path,
+    ) -> Result<Option<T>, StoreError> {
+        let Some(bytes) = Self::read_optional(path)? else {
+            return Ok(None);
+        };
+        if let Ok(value) = serde_json::from_slice(&bytes) {
+            return Ok(Some(value));
+        }
+        let bak = Self::backup_path(path);
+        if let Some(bak_bytes) = Self::read_optional(&bak)? {
+            if let Ok(value) = serde_json::from_slice(&bak_bytes) {
+                let _ = Self::write_synced(path, &bak_bytes);
+                return Ok(Some(value));
+            }
+        }
+        Err(StoreError::Corrupt {
+            path: path.to_path_buf(),
+        })
+    }
+
     pub fn save_settings(&self, settings: &Settings) -> Result<(), StoreError> {
         if !settings.save_path.is_empty() {
             fs::create_dir_all(&settings.save_path)?;
@@ -756,12 +779,8 @@ impl Store {
     /// `queue_order` inside settings.json; that value is read once when
     /// queue.json is absent.
     pub fn load_queue(&self) -> Result<Vec<String>, StoreError> {
-        let path = self.queue_path();
-        match Self::read_optional(&path)? {
-            Some(bytes) => serde_json::from_slice(&bytes).map_err(|e| {
-                log::error!("store: queue file {} is corrupt: {e}", path.display());
-                StoreError::Corrupt { path: path.clone() }
-            }),
+        match Self::read_json_with_backup(&self.queue_path())? {
+            Some(order) => Ok(order),
             None => self.load_legacy_queue(),
         }
     }
@@ -811,14 +830,7 @@ impl Store {
     }
 
     fn load_cache_map(&self) -> Result<BTreeMap<String, Vec<CachedEntry>>, StoreError> {
-        let path = self.cache_path();
-        match Self::read_optional(&path)? {
-            None => Ok(BTreeMap::new()),
-            Some(bytes) => serde_json::from_slice(&bytes).map_err(|e| {
-                log::error!("store: search cache {} is corrupt: {e}", path.display());
-                StoreError::Corrupt { path: path.clone() }
-            }),
-        }
+        Ok(Self::read_json_with_backup(&self.cache_path())?.unwrap_or_default())
     }
 
     /// Merge entries into a feed's search cache keyed by entry key, capping
@@ -1016,14 +1028,7 @@ impl Store {
 
     /// Remembered show choices for items the parser could not place.
     pub fn load_picks(&self) -> Result<crate::following::Picks, StoreError> {
-        let path = self.picks_path();
-        match Self::read_optional(&path)? {
-            None => Ok(Default::default()),
-            Some(bytes) => serde_json::from_slice(&bytes).map_err(|e| {
-                log::error!("store: picks file {} is corrupt: {e}", path.display());
-                StoreError::Corrupt { path: path.clone() }
-            }),
-        }
+        Ok(Self::read_json_with_backup(&self.picks_path())?.unwrap_or_default())
     }
 
     pub fn save_picks(&self, picks: &crate::following::Picks) -> Result<(), StoreError> {

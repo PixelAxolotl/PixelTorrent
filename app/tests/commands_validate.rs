@@ -254,7 +254,11 @@ fn rejects_out_of_range_settings() {
     };
     let err = save_settings(&store, &bad).unwrap_err();
     assert_eq!(err.code, "bad_settings");
-    assert!(err.message.contains("per_torrent_cap"), "{}", err.message);
+    assert!(
+        err.message.contains("Peer connections per torrent"),
+        "{}",
+        err.message
+    );
 
     let bad = Settings {
         total_cap: 10,
@@ -262,7 +266,11 @@ fn rejects_out_of_range_settings() {
     };
     let err = save_settings(&store, &bad).unwrap_err();
     assert_eq!(err.code, "bad_settings");
-    assert!(err.message.contains("total_cap"), "{}", err.message);
+    assert!(
+        err.message.contains("Total peer connections"),
+        "{}",
+        err.message
+    );
 
     let bad = Settings {
         max_active: 51,
@@ -270,7 +278,7 @@ fn rejects_out_of_range_settings() {
     };
     let err = save_settings(&store, &bad).unwrap_err();
     assert_eq!(err.code, "bad_settings");
-    assert!(err.message.contains("max_active"), "{}", err.message);
+    assert!(err.message.contains("Active downloads"), "{}", err.message);
 
     let bad = Settings {
         save_path: String::new(),
@@ -278,7 +286,7 @@ fn rejects_out_of_range_settings() {
     };
     let err = save_settings(&store, &bad).unwrap_err();
     assert_eq!(err.code, "bad_settings");
-    assert!(err.message.contains("save_path"), "{}", err.message);
+    assert!(err.message.contains("Default save path"), "{}", err.message);
 
     let bad = Settings {
         save_path: "x".into(),
@@ -287,7 +295,7 @@ fn rejects_out_of_range_settings() {
     };
     let err = save_settings(&store, &bad).unwrap_err();
     assert_eq!(err.code, "bad_settings");
-    assert!(err.message.contains("poll_secs"), "{}", err.message);
+    assert!(err.message.contains("Check feeds every"), "{}", err.message);
 
     let good = Settings {
         save_path: fresh_dir().to_string_lossy().into_owned(),

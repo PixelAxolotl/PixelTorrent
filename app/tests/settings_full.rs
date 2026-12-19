@@ -134,35 +134,36 @@ fn validation_boundaries() {
                 alt_down_cap_kbps: 1_000_001,
                 ..good.clone()
             },
-            "alt_down_cap_kbps",
+            "Slow mode download limit",
         ),
         (
             Settings {
                 alt_up_cap_kbps: 1_000_001,
                 ..good.clone()
             },
-            "alt_up_cap_kbps",
+            "Slow mode upload limit",
         ),
         (
             Settings {
                 seed_time_mins: 525_601,
                 ..good.clone()
             },
-            "seed_time_mins",
+            "Seed time goal",
         ),
         (
             Settings {
                 tracker_interval_secs: 30,
                 ..good.clone()
             },
-            "tracker_interval_secs",
+            "Tracker interval",
         ),
         (
             Settings {
+                blocklist_enabled: true,
                 blocklist_url: "not a url".into(),
                 ..good.clone()
             },
-            "blocklist_url",
+            "Blocklist URL",
         ),
     ];
     for (bad, field) in cases {
@@ -181,6 +182,7 @@ fn validation_boundaries() {
     ok.alt_up_cap_kbps = 1_000_000;
     ok.seed_time_mins = 525_600;
     ok.tracker_interval_secs = 60;
+    ok.blocklist_enabled = true;
     ok.blocklist_url = "https://example.com/block.txt".into();
     save_settings(&store, &ok).unwrap();
 }
