@@ -398,15 +398,18 @@ fn destinations_collide(a: &Destination, b: &Destination) -> bool {
             (Some(left), Some(right)) => left
                 .iter()
                 .any(|x| right.iter().any(|y| paths_overlap(x, y))),
-            _ => a.dir == b.dir,
+            // Unknown flat file lists cannot prove a collision: distinct
+            // flat jobs mostly hold different files in the same save root.
+            // Admission re-checks fresh jobs once metadata lists the files.
+            _ => false,
         },
         (true, false) => match &a.files {
             Some(list) => list.iter().any(|path| paths_overlap(path, &b.dir)),
-            None => a.dir == b.dir,
+            None => false,
         },
         (false, true) => match &b.files {
             Some(list) => list.iter().any(|path| paths_overlap(&a.dir, path)),
-            None => a.dir == b.dir,
+            None => false,
         },
         (false, false) => paths_overlap(&a.dir, &b.dir),
     }
@@ -637,6 +640,9 @@ struct JobEntry<H> {
     layout: crate::store::ContentLayout,
     /// Import adds pass overwrite so existing files are reused and checked.
     overwrite: bool,
+    /// Loaded from a saved resume; keeps its stored destination instead of
+    /// running the add-time collision guard again.
+    restored: bool,
     state: JobState,
     error: Option<String>,
     handle: Option<H>,
@@ -860,13 +866,16 @@ impl<B: Backend> Engine<B> {
             None => self.resume_for(id)?,
         };
         // Resolve the real destination right before opening. Magnets gain
-        // their file list here, and legacy resumes/repairs may collide with
-        // jobs added after they were saved.
+        // their file list here, and fresh jobs may collide with jobs added
+        // earlier. Restored jobs keep the destination saved in their resume:
+        // renaming them at startup would point the backend at an empty
+        // folder and redownload data already on disk.
         if let Some(job) = self.jobs.get(id).filter(|job| !job.overwrite) {
             let name = job.name.clone();
             let output_dir = job.output_dir.clone();
             let mut folder = job.folder.clone();
             let layout = job.layout;
+            let restored = job.restored;
             let files = self.listed_files_for(id, job);
             if layout == crate::store::ContentLayout::Original
                 && folder.is_empty()
@@ -874,8 +883,11 @@ impl<B: Backend> Engine<B> {
             {
                 folder = data_folder_name(&name, id);
             }
-            let (folder, layout) =
-                self.choose_destination(id, &name, &output_dir, &folder, layout, files.as_deref());
+            let (folder, layout) = if restored {
+                (folder, layout)
+            } else {
+                self.choose_destination(id, &name, &output_dir, &folder, layout, files.as_deref())
+            };
             if let Some(job) = self.jobs.get_mut(id) {
                 job.folder = folder;
                 job.layout = layout;
@@ -1081,6 +1093,7 @@ impl<B: Backend> Engine<B> {
                 folder,
                 layout,
                 overwrite: false,
+                restored: false,
                 state,
                 error: None,
                 handle: None,
@@ -1149,6 +1162,7 @@ impl<B: Backend> Engine<B> {
                 folder,
                 layout,
                 overwrite,
+                restored: false,
                 state,
                 error: None,
                 handle: None,
@@ -1970,6 +1984,7 @@ impl<B: Backend> Engine<B> {
                     folder,
                     layout,
                     overwrite: false,
+                    restored: true,
                     state,
                     error: None,
                     handle: None,
@@ -2015,6 +2030,7 @@ impl<B: Backend> Engine<B> {
                     folder,
                     layout: crate::store::ContentLayout::Subfolder,
                     overwrite: false,
+                    restored: true,
                     state: JobState::Error,
                     error: Some(error),
                     handle: None,

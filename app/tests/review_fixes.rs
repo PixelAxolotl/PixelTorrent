@@ -626,6 +626,80 @@ fn original_layout_survives_save_restart_resolve() {
 }
 
 #[test]
+fn restored_flat_jobs_keep_destination_when_sources_unknown() {
+    let dir = fresh_dir();
+    {
+        let mut backend = SrcBackend::default();
+        backend.remember(&id_for(70), single_named_bytes("Alpha.mkv"));
+        backend.remember(&id_for(71), single_named_bytes("Beta.mkv"));
+        let store = Store::open(&dir).unwrap();
+        store
+            .save_settings(&Settings {
+                save_path: dir.join("save").to_string_lossy().into_owned(),
+                ..Default::default()
+            })
+            .unwrap();
+        let mut engine = Engine::new(backend, store, caps10());
+        for (n, name) in [(70u8, "Alpha"), (71u8, "Beta")] {
+            engine
+                .add_with_options(
+                    id_for(n),
+                    name.to_owned(),
+                    String::new(),
+                    AddOptions {
+                        layout: ContentLayout::Original,
+                        ..Default::default()
+                    },
+                )
+                .unwrap();
+        }
+        engine.save_all().unwrap();
+    }
+    // Restart with no remembered sources: restore_torrent only fills them as
+    // jobs are admitted, so the guard runs while file lists are still unknown.
+    let mut engine = Engine::new(SrcBackend::default(), Store::open(&dir).unwrap(), caps10());
+    let warnings = engine.load_resumes().unwrap();
+    assert!(warnings.is_empty(), "{warnings:?}");
+    let specs = &engine.backend().specs;
+    assert_eq!(specs.len(), 2, "{specs:?}");
+    for (id, spec) in specs {
+        assert_eq!(spec.folder, "", "{id} was renamed on restore");
+    }
+    for id in [id_for(70), id_for(71)] {
+        let raw = std::fs::read(dir.join("resumes").join(format!("{id}.json"))).unwrap();
+        let value: serde_json::Value = serde_json::from_slice(&raw).unwrap();
+        assert_eq!(value["folder"].as_str(), Some(""));
+        assert_eq!(value["layout"].as_str(), Some("original"));
+    }
+}
+
+#[test]
+fn unknown_flat_file_lists_do_not_collide_on_save_root() {
+    let dir = fresh_dir();
+    let mut engine = Engine::new(SrcBackend::default(), Store::open(&dir).unwrap(), caps10());
+    for (n, name) in [(80u8, "alpha.mkv"), (81u8, "beta.mkv")] {
+        engine
+            .add_with_options(
+                id_for(n),
+                name.to_owned(),
+                String::new(),
+                AddOptions {
+                    layout: ContentLayout::NoSubfolder,
+                    ..Default::default()
+                },
+            )
+            .unwrap();
+    }
+    let folders: Vec<String> = engine
+        .backend()
+        .specs
+        .iter()
+        .map(|(_, spec)| spec.folder.clone())
+        .collect();
+    assert_eq!(folders, vec![".".to_owned(), ".".to_owned()]);
+}
+
+#[test]
 fn normalized_collisions_and_disjoint_flat_files() {
     let dir = fresh_dir();
     let mut backend = SrcBackend::default();
