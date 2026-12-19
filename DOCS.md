@@ -124,11 +124,13 @@ The layout is recorded per job. Delete data uses it to know which files and fold
 
 - **Pause / Resume** acts on the selected torrent and is available from the toolbar and context menu.
 - **Remove from list** takes the job off the list and leaves downloaded files in place.
-- **Delete data** removes the job and its downloaded content. PixelTorrent only removes the content it can attribute to that job; it will not delete the shared save folder or follow an unsafe folder path.
+- **Delete data** removes the job and its downloaded content. It asks for confirmation first: the toolbar button changes to **Confirm delete data**, and Cancel backs out. PixelTorrent only removes the content it can attribute to that job; it will not delete the shared save folder or follow an unsafe folder path.
+- Files already in the target folder are adopted: PixelTorrent hash-checks them and reuses matching pieces instead of failing. A failed add removes empty partial files it created, and a job whose folder name collides with another job in the same save folder gets an infohash suffix.
+- Pause state of queued jobs is saved and restored across restarts.
 
 ### Speed Modes and Limits
 
-- Normal and Reduced modes each have a download cap and upload cap in KiB/s; 0 means unlimited.
+- Normal and Reduced modes each have a download cap and upload cap in KiB/s (1024 bytes per second); 0 means unlimited.
 - The speed pill in the top-right corner shows the current mode and live speeds. Left-click toggles between Normal and Reduced. Right-click opens the speed preset popup, where all four caps can be edited. `Speed settings.` jumps to the Speed section of Settings; `Save presets` persists the edits.
 - Speed changes apply to running torrents immediately.
 - Settings > Speed keeps separate Normal and Reduced caps. The status text confirms whether Slow mode is on or off.
@@ -331,9 +333,9 @@ The qBittorrent import controls. See [1.11 Importing from qBittorrent](#111-impo
 
 ### Speed
 
-- **Download limit / Upload limit:** live caps in KiB/s for the active Normal mode. 0 means no limit.
+- **Download limit / Upload limit:** live caps in KiB/s for the active Normal mode (1024 bytes per second). 0 means no limit.
 - **Slow mode status:** shows whether reduced speed mode is on now or off now.
-- **Download limit in slow mode / Upload limit in slow mode:** caps for Reduced mode in KiB/s.
+- **Download limit in slow mode / Upload limit in slow mode:** caps for Reduced mode in KiB/s (1024 bytes per second).
 - The speed pill at the top right switches between the two modes.
 
 ### Seeding
@@ -375,7 +377,7 @@ The note at the top reads: `You can ignore everything here. The defaults work fo
 | `Find peers on your own network *` | On | Local peer discovery (LSD). Restart required. |
 | `Ignore trackers on new downloads` | Off | Affects newly added torrents; no restart. |
 | `Ask trackers again every (seconds, 0 = automatic)` | 0 | Announce interval for new downloads; 0 uses the engine automatic value. |
-| `Extra tracker list (web address)` | Empty | Added to new downloads. |
+| `Extra tracker list (web address)` | `https://raw.githubusercontent.com/ngosang/trackerslist/master/trackers_best.txt` | Added to new downloads. Changing it refetches on the next poll. |
 
 **Blocking and countries**
 
@@ -417,6 +419,8 @@ How the import works:
 - Torrents already present in PixelTorrent are skipped.
 - If the scan finds no torrents in the usual location, use Choose a folder. to point at your qBittorrent profile.
 - The import is planned as a dry run before changes are applied, and it never writes to qBittorrent's own files.
+- Before adding each planned torrent, the execute pass rescans its data folder. Files that went missing or incomplete after the preview are skipped unless `Also import the ones with missing files` was ticked; a selected file set is honored as shown.
+- The scan runs without holding the engine lock, so background polling can continue during a large scan.
 
 ## 1.12 Network, Proxies, Blocklists, and GeoIP
 
@@ -429,7 +433,7 @@ How the import works:
 
 ### Trackers
 
-- Tracker lists are downloaded from a public best-trackers list, cached in `trackers.txt`, and refreshed about once a day. Failed downloads back off from 300 seconds up to an hour.
+- Tracker lists are downloaded from a public best-trackers list, cached in `trackers.txt`, and refreshed about once a day. Failed downloads back off from 300 seconds up to an hour. Changing the tracker list URL resets the refresh schedule so the new list is fetched on the next poll; the field must be an `http(s)://` URL with a host.
 - `Extra tracker list (web address)` adds custom trackers to newly added downloads.
 - `Ignore trackers on new downloads` skips tracker URLs for newly added jobs.
 - `Ask trackers again every (seconds, 0 = automatic)` overrides the announce interval for new downloads; 0 leaves the engine default.
@@ -464,11 +468,10 @@ Because strict proxy mode disables DHT, trackers, LSD, and incoming connections,
 
 ### Blocklist
 
-- Enable with `Block addresses from a blocklist *`.
-- Configure a source with `Blocklist web address *` or the `Blocklist file (optional)` path. If a web address is filled in, it wins; otherwise the path is used. The path field can itself hold an `http://` or `https://` address. With blocking enabled but no source, no blocklist is loaded.
+- `Block addresses from a blocklist *` is the only switch. Turning it on requires a source: `Blocklist web address` or a local `Blocklist file (optional)` path. If a web address is filled in, it wins; otherwise the path is used. The path field can itself hold an `http://` or `https://` address. Saving with the switch on and both fields empty is rejected.
 - At startup, the selected source is fetched or read and normalized into `%APPDATA%\pixeltorrent\blocklist.normalized.txt`. Supported inputs include PeerGuardian `.p2p`, eMule `.dat`, plain IP and CIDR lists (IPv4 and IPv6), and gzip-compressed versions.
-- **Fail closed:** if a source is configured and blocking is active but the source cannot be fetched or parsed, or contains no usable ranges, PixelTorrent writes a deny-all list for the session and reports `blocklist failed (...); all peers blocked`. Fix or clear the blocklist source and restart.
-- Changing blocklist settings requires a restart to take effect. Older saved settings that only kept a blocklist URL still activate blocking.
+- **Fail closed:** if blocking is on and the selected source cannot be fetched or parsed, or contains no usable ranges, PixelTorrent writes a deny-all list for the session and reports `blocklist failed (...); all peers blocked`. Fix or clear the blocklist source and restart.
+- Changing blocklist settings requires a restart to take effect. Saved blocklist fields have no effect while the switch is off; older settings that only kept a blocklist URL are not auto-enabled.
 
 ### GeoIP Peer Countries
 
@@ -533,6 +536,7 @@ JSON files are written through temporary files and renamed into place. Settings 
 | `Only .torrent files can be dropped here` | You dropped something other than a `.torrent` file. Use the file picker for magnets or open the `.torrent` itself. |
 | A drop or add does nothing because an Add window is already open. | Only one Add window can be open. Finish or cancel it (`Finish the open Add window, then drop the next file`), then try again. |
 | Following shows nothing after pressing Follow. | Only episodes newer than the follow trigger automatic downloads; already-listed episodes are marked out. Use Download on a specific All items release for an older one. If the feed had no items yet, click Update all. |
+| A show with `S2 - 11` titles still gets skipped after upgrading. | The fix applies to newly fetched items. Releases marked seen by an older build stay skipped; download one manually from All items, or remove and re-add the feed to clear its seen items. |
 | Search is empty or misses a recent release. | Search only reads cached feed releases. Click Update all, then search again. Check that no facet chip or tag filter is active. |
 | A rule does not match an item you expected. | Check the rule's enabled checkbox, its Save path/match fields, and its `Apply rule to feeds` ticks (no ticks means all feeds). Look at MATCHING ARTICLES after Update all. Remember Resolution is exact while Min quality is a floor. |
 | A newly followed show's old episode downloads anyway. | It should not if it was listed at follow time. Clear the feed cache state by checking the episode in All items, or remove and re-add the follow only if you intentionally want a fresh baseline. Downloading manually is always available. |

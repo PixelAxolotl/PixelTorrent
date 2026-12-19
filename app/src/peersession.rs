@@ -2,7 +2,7 @@ use crate::engine::{AddSpec, Backend, EngineError, TorrentStats as EngineStats};
 use crate::geoip::GeoIp;
 use crate::net::{NatPmpHandle, ProxyPlan};
 use std::collections::{HashMap, HashSet};
-use std::path::PathBuf;
+use std::path::{Path, PathBuf};
 use std::sync::{Arc, Mutex, MutexGuard};
 use std::time::Duration;
 
@@ -79,10 +79,13 @@ impl SessionConfig {
             disable_trackers: settings.disable_trackers,
             tracker_interval_secs: settings.tracker_interval_secs,
             per_torrent_cap: settings.per_torrent_cap,
-            blocklist_path: if settings.blocklist_path.trim().is_empty() {
-                None
-            } else {
+            blocklist_path: if settings.blocklist_enabled
+                && settings.blocklist_url.trim().is_empty()
+                && !settings.blocklist_path.trim().is_empty()
+            {
                 Some(PathBuf::from(settings.blocklist_path.trim()))
+            } else {
+                None
             },
             proxy: crate::net::proxy_plan(&settings.proxy_url, settings.proxy_all)
                 .unwrap_or_default(),
@@ -285,6 +288,7 @@ fn build_options(config: &SessionConfig) -> librqbit::SessionOptions {
     if config.proxy.is_active() {
         opts.connect = Some(librqbit::ConnectionOptions {
             proxy_url: config.proxy.peer_proxy_url().map(str::to_owned),
+            http_proxy_url: config.proxy.http_proxy_url().map(str::to_owned),
             ..Default::default()
         });
     }
@@ -302,10 +306,87 @@ fn build_options(config: &SessionConfig) -> librqbit::SessionOptions {
 /// path is used as stored — startup prepares the normalized copy first).
 pub fn session_options_from(settings: &crate::store::Settings) -> librqbit::SessionOptions {
     let mut opts = build_options(&SessionConfig::from_settings(settings));
-    if opts.blocklist_url.is_none() && !settings.blocklist_url.trim().is_empty() {
+    if settings.blocklist_enabled
+        && opts.blocklist_url.is_none()
+        && !settings.blocklist_url.trim().is_empty()
+    {
         opts.blocklist_url = Some(settings.blocklist_url.trim().to_owned());
     }
     opts
+}
+
+#[derive(Default)]
+struct PreparedTargets {
+    files: Vec<PathBuf>,
+    dirs: Vec<PathBuf>,
+}
+
+fn create_dir_chain(dir: &Path, created: &mut Vec<PathBuf>) -> std::io::Result<()> {
+    if dir.as_os_str().is_empty() || dir.exists() {
+        return Ok(());
+    }
+    if let Some(parent) = dir.parent() {
+        create_dir_chain(parent, created)?;
+    }
+    match std::fs::create_dir(dir) {
+        Ok(()) => {
+            created.push(dir.to_path_buf());
+            Ok(())
+        }
+        Err(e) if e.kind() == std::io::ErrorKind::AlreadyExists => Ok(()),
+        Err(e) => Err(e),
+    }
+}
+
+/// Remove only files and directories this add created. Non-empty partial
+/// files stay so a later adopt can resume; other processes' files are never
+/// touched.
+fn rollback_targets(targets: &PreparedTargets) {
+    for path in &targets.files {
+        if let Ok(meta) = std::fs::symlink_metadata(path) {
+            if meta.is_file() && meta.len() == 0 {
+                let _ = std::fs::remove_file(path);
+            }
+        }
+    }
+    for dir in targets.dirs.iter().rev() {
+        let _ = std::fs::remove_dir(dir);
+    }
+}
+
+/// Create missing target files with `create_new`, recording ownership so a
+/// failed add can roll back without deleting files another process created.
+/// Existing files are left for librqbit to hash-check/adopt.
+fn prepare_targets(root: &Path, bytes: &[u8]) -> Result<PreparedTargets, String> {
+    let meta = librqbit::torrent_from_bytes(bytes).map_err(|e| e.to_string())?;
+    let validated = meta.info.data.validate().map_err(|e| e.to_string())?;
+    let mut prepared = PreparedTargets::default();
+    for fd in validated.iter_file_details() {
+        if fd.attrs().padding {
+            continue;
+        }
+        let relative = fd.filename.to_pathbuf();
+        let full = root.join(&relative);
+        if let Some(parent) = full.parent() {
+            if let Err(e) = create_dir_chain(parent, &mut prepared.dirs) {
+                rollback_targets(&prepared);
+                return Err(format!("error preparing {full:?}: {e}"));
+            }
+        }
+        match std::fs::OpenOptions::new()
+            .write(true)
+            .create_new(true)
+            .open(&full)
+        {
+            Ok(_) => prepared.files.push(full),
+            Err(e) if e.kind() == std::io::ErrorKind::AlreadyExists => {}
+            Err(e) => {
+                rollback_targets(&prepared);
+                return Err(format!("error preparing {full:?}: {e}"));
+            }
+        }
+    }
+    Ok(prepared)
 }
 
 impl PeerSession {
@@ -494,20 +575,22 @@ impl PeerSession {
         // Imports reuse the files qBittorrent already downloaded: an
         // earlier `set_import_overwrite` upgrades this add to overwrite.
         let overwrite = overwrite || guard(&self.pending_overwrite).remove(infohash);
-        // A magnet is only added once its metadata is known: librqbit's
-        // add_torrent waits for metadata without a timeout, and that wait
-        // must never happen while the engine lock is held.
-        let add = match source {
-            Source::Magnet { .. } => {
-                let Some(bytes) = guard(&self.resolved).get(infohash).cloned() else {
-                    return Err(EngineError::NotReady(infohash.to_owned()));
-                };
-                librqbit::AddTorrent::from_bytes(bytes::Bytes::from(bytes))
-            }
-            Source::TorrentBytes { bytes } => {
-                librqbit::AddTorrent::from_bytes(bytes::Bytes::from(bytes.clone()))
-            }
+        let root = output_folder
+            .as_deref()
+            .map(PathBuf::from)
+            .unwrap_or_else(|| (*self.default_output).clone());
+        let torrent_bytes = match source {
+            Source::Magnet { .. } => match guard(&self.resolved).get(infohash).cloned() {
+                Some(bytes) => bytes,
+                None => return Err(EngineError::NotReady(infohash.to_owned())),
+            },
+            Source::TorrentBytes { bytes } => bytes.clone(),
         };
+        let prepared = match prepare_targets(&root, &torrent_bytes) {
+            Ok(prepared) => prepared,
+            Err(e) => return Err(EngineError::Backend(format!("add {infohash}: {e}"))),
+        };
+        let add = librqbit::AddTorrent::from_bytes(bytes::Bytes::from(torrent_bytes));
         let opts = librqbit::AddTorrentOptions {
             peer_limit: limit,
             overwrite,
@@ -533,15 +616,23 @@ impl PeerSession {
         };
         let resp = match self.block(fut) {
             Err(_) => {
+                rollback_targets(&prepared);
                 return Err(EngineError::Backend(format!("add {infohash}: timed out")));
             }
-            Ok(res) => res.map_err(backend_err)?,
+            Ok(Err(e)) => {
+                rollback_targets(&prepared);
+                return Err(backend_err(e));
+            }
+            Ok(Ok(res)) => res,
         };
         match resp.into_handle() {
             Some(handle) => Ok(Some(handle)),
-            None => Err(EngineError::Backend(format!(
-                "session returned no handle for {infohash}"
-            ))),
+            None => {
+                rollback_targets(&prepared);
+                Err(EngineError::Backend(format!(
+                    "session returned no handle for {infohash}"
+                )))
+            }
         }
     }
 }
@@ -580,10 +671,10 @@ impl Backend for PeerSession {
         use std::num::NonZeroU32;
         self.session
             .ratelimits
-            .set_download_bps(NonZeroU32::new(down_kbps.saturating_mul(1000)));
+            .set_download_bps(NonZeroU32::new(down_kbps.saturating_mul(1024)));
         self.session
             .ratelimits
-            .set_upload_bps(NonZeroU32::new(up_kbps.saturating_mul(1000)));
+            .set_upload_bps(NonZeroU32::new(up_kbps.saturating_mul(1024)));
     }
 
     fn add_torrent(&mut self, infohash: &str) -> Result<Self::Handle, EngineError> {
@@ -592,8 +683,8 @@ impl Backend for PeerSession {
                 "no remembered source for {infohash}"
             )));
         };
-        // New adds never overwrite files that already exist on disk.
-        self.add_with_source(infohash, &source, false)
+        // Existing files are hash-checked and matching pieces adopted.
+        self.add_with_source(infohash, &source, true)
     }
 
     fn restore_torrent(
@@ -639,6 +730,7 @@ impl Backend for PeerSession {
     fn set_peer_limit(&mut self, handle: &Self::Handle, limit: u32) {
         if let Some(h) = handle {
             guard(&self.limits).insert(h.info_hash().as_string(), limit);
+            h.set_peer_limit(limit as usize);
         }
     }
 
@@ -651,24 +743,27 @@ impl Backend for PeerSession {
             return EngineStats::default();
         };
         let s = h.stats();
-        let (down_speed, up_speed, peers, seeds, peers_seen, wasted_bytes) = match s.live {
-            Some(live) => (
-                live.download_speed.as_bytes(),
-                live.upload_speed.as_bytes(),
-                live.snapshot.peer_stats.live,
-                live.snapshot.peer_stats.live_seeders,
-                live.snapshot.peer_stats.seen,
-                // Fetched minus hash-checked: discarded bytes (upper bound,
-                // includes in-flight chunks).
-                live.snapshot
-                    .fetched_bytes
-                    .saturating_sub(live.snapshot.downloaded_and_checked_bytes),
-            ),
-            None => (0, 0, 0, 0, 0, 0),
-        };
+        let (down_speed, up_speed, peers, seeds, peers_seen, wasted_bytes, fetched_bytes) =
+            match s.live {
+                Some(live) => (
+                    live.download_speed.as_bytes(),
+                    live.upload_speed.as_bytes(),
+                    live.snapshot.peer_stats.live,
+                    live.snapshot.peer_stats.live_seeders,
+                    live.snapshot.peer_stats.seen,
+                    // Fetched minus hash-checked: discarded bytes (upper bound,
+                    // includes in-flight chunks).
+                    live.snapshot
+                        .fetched_bytes
+                        .saturating_sub(live.snapshot.downloaded_and_checked_bytes),
+                    live.snapshot.fetched_bytes,
+                ),
+                None => (0, 0, 0, 0, 0, 0, 0),
+            };
         EngineStats {
             size_bytes: s.total_bytes,
             downloaded_bytes: s.progress_bytes,
+            fetched_bytes,
             down_speed,
             up_speed,
             peers,
@@ -953,5 +1048,91 @@ impl Backend for PeerSession {
                 "expected list-only response".to_owned(),
             )),
         }
+    }
+}
+
+#[cfg(test)]
+mod partial_add_tests {
+    use super::*;
+
+    fn temp(name: &str) -> PathBuf {
+        let dir = std::env::temp_dir().join(format!(
+            "pixeltorrent-partial-{name}-{}",
+            std::process::id()
+        ));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+        dir
+    }
+
+    #[test]
+    fn rollback_removes_only_files_this_add_created() {
+        let root = temp("cleanup");
+        let owned = root.join("Show").join("owned.bin");
+        std::fs::create_dir_all(root.join("Show")).unwrap();
+        let prepared = PreparedTargets {
+            files: vec![owned.clone()],
+            dirs: Vec::new(),
+        };
+        std::fs::write(&owned, b"").unwrap();
+        std::fs::write(root.join("Show").join("other.bin"), b"").unwrap();
+        std::fs::write(root.join("Show").join("keep.bin"), b"data").unwrap();
+        rollback_targets(&prepared);
+        assert!(!owned.exists());
+        assert!(root.join("Show").join("other.bin").exists());
+        assert_eq!(
+            std::fs::read(root.join("Show").join("keep.bin")).unwrap(),
+            b"data"
+        );
+    }
+
+    #[test]
+    fn rollback_keeps_nonempty_owned_data_and_removes_only_new_dirs() {
+        let root = temp("dirs");
+        let dir = root.join("NewDir").join("Sub");
+        let file = dir.join("partial.bin");
+        let mut dirs = Vec::new();
+        create_dir_chain(&dir, &mut dirs).unwrap();
+        std::fs::write(&file, b"partial").unwrap();
+        let prepared = PreparedTargets {
+            files: vec![file.clone()],
+            dirs,
+        };
+        rollback_targets(&prepared);
+        assert!(file.exists());
+        assert!(root.join("NewDir").exists());
+        std::fs::write(root.join("unrelated"), b"x").unwrap();
+        let dir2 = root.join("Another").join("Sub");
+        let mut dirs2 = Vec::new();
+        create_dir_chain(&dir2, &mut dirs2).unwrap();
+        let prepared2 = PreparedTargets {
+            files: vec![dir2.join("empty.bin")],
+            dirs: dirs2,
+        };
+        std::fs::write(dir2.join("empty.bin"), b"").unwrap();
+        rollback_targets(&prepared2);
+        assert!(!dir2.exists());
+        assert!(root.join("unrelated").exists());
+    }
+
+    #[test]
+    fn prepare_targets_rolls_back_only_created_paths() {
+        let root = temp("prepare");
+        let existing = root.join("existing.bin");
+        std::fs::write(&existing, b"abc").unwrap();
+        let mut torrent = b"d8:announce0:4:infod5:filesld6:lengthi20e4:pathl5:a.txteed6:lengthi30e4:pathl5:b.txteee4:name4:Show12:piece lengthi16384e6:pieces20:".to_vec();
+        torrent.extend_from_slice(&[0u8; 20]);
+        torrent.extend_from_slice(b"ee");
+        let prepared = prepare_targets(&root, &torrent).unwrap();
+        assert!(root.join("a.txt").exists());
+        assert!(root.join("b.txt").exists());
+        assert_eq!(prepared.files, vec![root.join("a.txt"), root.join("b.txt")]);
+        std::fs::write(root.join("other-empty.bin"), b"").unwrap();
+        std::fs::write(root.join("a.txt"), b"partial").unwrap();
+        rollback_targets(&prepared);
+        assert!(root.join("a.txt").exists());
+        assert!(!root.join("b.txt").exists());
+        assert!(root.join("other-empty.bin").exists());
+        assert_eq!(std::fs::read(&existing).unwrap(), b"abc");
     }
 }

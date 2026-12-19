@@ -283,22 +283,29 @@ pub fn evaluate_candidate(series: &Series, title: &str, now: u64) -> CandidateMa
     if !title_matches_series(series, title) {
         return mk(JobAction::Ignore, "title-mismatch", Vec::new(), Vec::new());
     }
-    if parsed.episodes.is_empty() {
-        return mk(JobAction::Ignore, "no-episode", Vec::new(), Vec::new());
+    if parsed.season_episodes.is_empty() {
+        if parsed.pack_seasons.is_empty() {
+            return mk(JobAction::Ignore, "no-episode", Vec::new(), Vec::new());
+        }
+        if let Some(reason) = profile_allows(&series.profile, &parsed) {
+            return mk(JobAction::Ignore, &reason, Vec::new(), Vec::new());
+        }
+        return evaluate_season_pack(series, &parsed, mk);
     }
     if let Some(reason) = profile_allows(&series.profile, &parsed) {
         return mk(JobAction::Ignore, &reason, Vec::new(), Vec::new());
     }
-    // Assign seasons: explicit season wins; absolute numbers inherit the
-    // last-known season only for the direct next episode ("Show - 13" after
-    // S02E12). Anything else stays season-less (E<n>) instead of guessing.
+    // Each episode keeps the season written next to it; absolute numbers
+    // inherit the last-known season only for the direct next episode
+    // ("Show - 13" after S02E12). Anything else stays season-less (E<n>)
+    // instead of guessing.
     let last = series.last_episode;
     let mut episodes: Vec<(Option<u32>, u32)> = parsed
-        .episodes
+        .season_episodes
         .iter()
-        .map(|&e| {
-            if parsed.season.is_some() {
-                (parsed.season, e)
+        .map(|&(season, e)| {
+            if season.is_some() {
+                (season, e)
             } else {
                 let hint = match last {
                     Some((s, last_ep)) if e == last_ep + 1 => s,
@@ -311,6 +318,19 @@ pub fn evaluate_candidate(series: &Series, title: &str, now: u64) -> CandidateMa
     episodes.sort();
     episodes.dedup();
     let keys: Vec<String> = episodes.iter().map(|&(s, e)| episode_key(s, e)).collect();
+    // A season pack on record covers the rest of its season; drop those
+    // covered keys individually before deciding what the release adds.
+    let mut kept: Vec<(String, (Option<u32>, u32))> = Vec::new();
+    for (k, e) in keys.iter().cloned().zip(episodes.iter().copied()) {
+        if !series.episodes.contains_key(&k) && pack_recorded(series, e.0) {
+            continue;
+        }
+        kept.push((k, e));
+    }
+    if kept.is_empty() {
+        return mk(JobAction::Ignore, "covered-by-pack", keys, episodes);
+    }
+    let (keys, episodes): (Vec<String>, Vec<(Option<u32>, u32)>) = kept.into_iter().unzip();
 
     if keys.iter().any(|k| series.episodes.contains_key(k)) {
         // Batch split: unseen keys are decided on their own so one seen
@@ -414,6 +434,54 @@ pub fn evaluate_candidate(series: &Series, title: &str, now: u64) -> CandidateMa
     mk(JobAction::Ignore, "duplicate", keys, episodes)
 }
 
+/// Key of a whole-season pack, apart from the `S02E05` episode keys.
+pub fn pack_key(season: u32) -> String {
+    format!("S{season:02}PACK")
+}
+
+fn pack_recorded(series: &Series, season: Option<u32>) -> bool {
+    season.is_some_and(|s| series.episodes.contains_key(&pack_key(s)))
+}
+
+/// True when an episode of `season` was really downloaded (not held, and
+/// not just listed in the feed when the show was followed).
+fn season_downloaded(series: &Series, season: u32) -> bool {
+    let prefix = format!("S{season:02}E");
+    series.episodes.iter().any(|(k, st)| {
+        k.starts_with(&prefix)
+            && !st.job_id.is_empty()
+            && st.job_id != crate::following::ALREADY_OUT
+    })
+}
+
+/// A release naming whole seasons without episodes. `BatchPolicy` already
+/// let it through `profile_allows`: it downloads once per season, and only
+/// while that season has neither a pack nor downloaded episodes, so a pack
+/// never duplicates data and later single episodes of its season are skipped.
+fn evaluate_season_pack(
+    series: &Series,
+    parsed: &crate::release::ParsedRelease,
+    mk: impl Fn(JobAction, &str, Vec<String>, Vec<(Option<u32>, u32)>) -> CandidateMatch,
+) -> CandidateMatch {
+    let episodes: Vec<(Option<u32>, u32)> = parsed
+        .pack_seasons
+        .iter()
+        .map(|&s| (Some(s), crate::rss::SEASON_ONLY))
+        .collect();
+    let keys: Vec<String> = parsed.pack_seasons.iter().map(|&s| pack_key(s)).collect();
+    if keys.iter().any(|k| series.episodes.contains_key(k)) {
+        return mk(JobAction::Ignore, "duplicate", keys, episodes);
+    }
+    if parsed
+        .pack_seasons
+        .iter()
+        .any(|&s| season_downloaded(series, s))
+    {
+        return mk(JobAction::Ignore, "season-covered", keys, episodes);
+    }
+    mk(JobAction::Add, "season-pack", keys, episodes)
+}
+
 /// Persist a decision into `series.episodes`. `Add` inserts one state per key,
 /// `Hold` inserts a provisional entry carrying the held title/link, `Upgrade`
 /// replaces and caps at one upgrade (`upgraded = true`).
@@ -496,6 +564,9 @@ pub fn record_episode(
 }
 
 fn bump_last(series: &mut Series, season: Option<u32>, ep: u32) {
+    if ep == crate::rss::SEASON_ONLY {
+        return;
+    }
     let rank = (season.unwrap_or(0), ep);
     let cur = series.last_episode.map(|(s, e)| (s.unwrap_or(0), e));
     if cur.is_none_or(|c| rank > c) {

@@ -1,5 +1,5 @@
 use pixeltorrent::commands::{
-    qb_folder_override, qb_import_execute, qb_import_preview, resolve_qb_backup_dir,
+    qb_folder_override, qb_import_execute, qb_import_preview, qb_selection, resolve_qb_backup_dir,
 };
 use pixeltorrent::engine::{
     AddSpec, Backend, Engine, EngineCaps, EngineError, JobState, RememberSource, TorrentStats,
@@ -129,7 +129,15 @@ impl Backend for FakeBackend {
     }
 
     fn source_data(&self, infohash: &str) -> Option<Vec<u8>> {
-        self.sources.lock().unwrap().get(infohash).cloned()
+        self.sources
+            .lock()
+            .unwrap()
+            .get(infohash)
+            .cloned()
+            .map(|bytes| {
+                serde_json::to_vec(&pixeltorrent::peersession::Source::TorrentBytes { bytes })
+                    .unwrap()
+            })
     }
 
     fn file_list(&self, _handle: &usize) -> Option<Vec<ListedFile>> {
@@ -393,7 +401,8 @@ fn execute_adds_with_overwrite_and_engine_layout() {
     std::fs::write(data.join("pack").join("b.bin"), b"abcd").unwrap();
 
     let mut engine = engine_in(g.store());
-    let summary = qb_import_execute(&mut engine, &store, &backup.to_string_lossy(), None).unwrap();
+    let summary =
+        qb_import_execute(&mut engine, &store, &backup.to_string_lossy(), None, true).unwrap();
     assert_eq!(summary.added, 1);
     assert_eq!((summary.skipped, summary.failed), (0, 0));
     assert!(summary.problems.is_empty());
@@ -433,7 +442,8 @@ fn execute_flat_layout_uses_dot_folder() {
     std::fs::write(data.join("hello.txt"), b"12345").unwrap();
 
     let mut engine = engine_in(g.store());
-    let summary = qb_import_execute(&mut engine, &store, &backup.to_string_lossy(), None).unwrap();
+    let summary =
+        qb_import_execute(&mut engine, &store, &backup.to_string_lossy(), None, true).unwrap();
     assert_eq!(summary.added, 1);
 
     let specs = engine.backend().specs.lock().unwrap();
@@ -465,7 +475,8 @@ fn execute_name_mismatch_folder_override() {
     std::fs::write(data.join(&long_name).join("vid.mkv"), b"ab").unwrap();
 
     let mut engine = engine_in(g.store());
-    let summary = qb_import_execute(&mut engine, &store, &backup.to_string_lossy(), None).unwrap();
+    let summary =
+        qb_import_execute(&mut engine, &store, &backup.to_string_lossy(), None, true).unwrap();
     assert_eq!(summary.added, 1);
 
     let specs = engine.backend().specs.lock().unwrap();
@@ -501,7 +512,8 @@ fn execute_skips_existing_and_intrascan_duplicates() {
         .unwrap();
     assert_eq!(engine.backend().specs.lock().unwrap().len(), 1);
 
-    let summary = qb_import_execute(&mut engine, &store, &backup.to_string_lossy(), None).unwrap();
+    let summary =
+        qb_import_execute(&mut engine, &store, &backup.to_string_lossy(), None, true).unwrap();
     assert_eq!(summary.added, 1, "only the fresh torrent is added");
     assert_eq!(summary.skipped, 2, "engine dup + in-scan dup skipped");
     assert_eq!(summary.failed, 0);
@@ -521,7 +533,8 @@ fn execute_counts_corrupt_torrent_as_failed() {
     write_torrent(&backup, &hash, &good);
 
     let mut engine = engine_in(g.store());
-    let summary = qb_import_execute(&mut engine, &store, &backup.to_string_lossy(), None).unwrap();
+    let summary =
+        qb_import_execute(&mut engine, &store, &backup.to_string_lossy(), None, true).unwrap();
     assert_eq!((summary.added, summary.failed), (1, 1));
     assert_eq!(summary.skipped, 0);
     assert_eq!(summary.problems.len(), 1);
@@ -547,6 +560,7 @@ fn execute_selected_filters_plans() {
         &store,
         &backup.to_string_lossy(),
         Some(std::slice::from_ref(&first_hash)),
+        true,
     )
     .unwrap();
     assert_eq!((summary.added, summary.skipped, summary.failed), (1, 0, 0));
@@ -560,6 +574,7 @@ fn execute_selected_filters_plans() {
         &store,
         &backup.to_string_lossy(),
         Some(&["0".repeat(40)]),
+        true,
     )
     .unwrap();
     assert_eq!((summary.added, summary.skipped, summary.failed), (0, 0, 0));
@@ -583,7 +598,8 @@ fn execute_paused_import_keeps_overwrite_on_resume() {
     .unwrap();
 
     let mut engine = engine_in(g.store());
-    let summary = qb_import_execute(&mut engine, &store, &backup.to_string_lossy(), None).unwrap();
+    let summary =
+        qb_import_execute(&mut engine, &store, &backup.to_string_lossy(), None, true).unwrap();
     assert_eq!(summary.added, 1);
     assert_eq!(job_state(&engine, &hash), JobState::Paused);
     // Paused adds never touch the backend before admission.
@@ -598,6 +614,66 @@ fn execute_paused_import_keeps_overwrite_on_resume() {
         engine.backend().overwrite.lock().unwrap().contains(&hash),
         "overwrite survives paused admission"
     );
+}
+
+// One-file torrent whose data is complete, so its preview row is clean.
+fn clean_import(g: &Guard, save: &str) -> String {
+    let torrent = torrent_bytes(single_info("gone.bin", 3));
+    let hash = infohash_of(&torrent);
+    write_torrent(&g.backup(), &hash, &torrent);
+    std::fs::write(
+        g.backup().join(format!("{hash}.fastresume")),
+        fastresume_bytes(save, false),
+    )
+    .unwrap();
+    std::fs::write(g.data().join("gone.bin"), b"abc").unwrap();
+    hash
+}
+
+#[test]
+fn execute_skips_plan_that_went_incomplete_after_preview() {
+    let g = Guard::new();
+    let save = g.data().to_string_lossy().into_owned();
+    let store = g.store_with_save(&save);
+    let backup = g.backup().to_string_lossy().into_owned();
+    let hash = clean_import(&g, &save);
+
+    let rows = qb_import_preview(&engine_in(g.store()), &store, &backup).unwrap();
+    let selected = qb_selection(&rows, false);
+    assert_eq!(
+        selected,
+        vec![hash.clone()],
+        "clean plan is selected at preview"
+    );
+
+    std::fs::remove_file(g.data().join("gone.bin")).unwrap();
+    let mut engine = engine_in(g.store());
+    let summary = qb_import_execute(&mut engine, &store, &backup, Some(&selected), false).unwrap();
+    assert_eq!((summary.added, summary.skipped, summary.failed), (0, 1, 0));
+    assert_eq!(
+        summary.problems,
+        [format!("{hash}: skipped, files changed since preview")]
+    );
+    assert!(engine.jobs().is_empty());
+    assert!(engine.backend().specs.lock().unwrap().is_empty());
+}
+
+#[test]
+fn execute_imports_incomplete_plan_when_included() {
+    let g = Guard::new();
+    let save = g.data().to_string_lossy().into_owned();
+    let store = g.store_with_save(&save);
+    let backup = g.backup().to_string_lossy().into_owned();
+    let hash = clean_import(&g, &save);
+
+    let rows = qb_import_preview(&engine_in(g.store()), &store, &backup).unwrap();
+    let selected = qb_selection(&rows, true);
+
+    std::fs::write(g.data().join("gone.bin"), b"a").unwrap();
+    let mut engine = engine_in(g.store());
+    let summary = qb_import_execute(&mut engine, &store, &backup, Some(&selected), true).unwrap();
+    assert_eq!((summary.added, summary.skipped, summary.failed), (1, 0, 0));
+    assert!(engine.jobs().iter().any(|j| j.id == hash));
 }
 
 #[test]
@@ -619,7 +695,7 @@ fn folder_override_persists_through_resume_files() {
     std::fs::write(data.join("flat.bin"), b"abc").unwrap();
 
     let mut engine = engine_in(g.store());
-    qb_import_execute(&mut engine, &store, &backup.to_string_lossy(), None).unwrap();
+    qb_import_execute(&mut engine, &store, &backup.to_string_lossy(), None, true).unwrap();
     engine.save_all().unwrap();
 
     // The resume file carries the "." folder override.

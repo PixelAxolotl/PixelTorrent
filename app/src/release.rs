@@ -51,6 +51,11 @@ pub struct ParsedRelease {
     pub container: Option<String>,
     pub season: Option<u32>,
     pub episodes: Vec<u32>,
+    /// Each episode with its own season ("S01E12 S02E01" keeps both);
+    /// `season` is only the first one. Season None = absolute numbering.
+    pub season_episodes: Vec<(Option<u32>, u32)>,
+    /// Seasons named without any episode ("Show S02 Complete"): season packs.
+    pub pack_seasons: Vec<u32>,
     pub batch: bool,
     pub year: Option<u32>,
     /// Show name with group, tags, episode markers and suffixes stripped.
@@ -296,6 +301,17 @@ fn is_season_token(token: &str) -> bool {
         && token.len() <= 5
         && token.starts_with('S')
         && token[1..].bytes().all(|b| b.is_ascii_digit())
+}
+
+/// Re-release episode number: 07V2.
+fn is_versioned_episode(token: &str) -> bool {
+    token.split_once('V').is_some_and(|(n, v)| {
+        (1..=4).contains(&n.len())
+            && n.bytes().all(|b| b.is_ascii_digit())
+            && !v.is_empty()
+            && v.len() <= 2
+            && v.bytes().all(|b| b.is_ascii_digit())
+    })
 }
 
 /// CRC/hash-style hex strings like ABCD1234.
@@ -702,12 +718,24 @@ pub fn parse(title: &str) -> ParsedRelease {
     if let Some((season, _)) = eps.iter().find(|(s, _)| s.is_some()) {
         out.season = *season;
     }
-    for (_, e) in eps {
-        if e != u32::MAX && !out.episodes.contains(&e) {
+    for (s, e) in eps {
+        if e == crate::rss::SEASON_ONLY {
+            if let Some(s) = s.filter(|s| !out.pack_seasons.contains(s)) {
+                out.pack_seasons.push(s);
+            }
+            continue;
+        }
+        if !out.episodes.contains(&e) {
             out.episodes.push(e);
         }
+        if !out.season_episodes.contains(&(s, e)) {
+            out.season_episodes.push((s, e));
+        }
     }
-    if out.episodes.len() > 1 || (out.season.is_some() && out.episodes.is_empty()) {
+    if !out.season_episodes.is_empty() {
+        out.pack_seasons.clear();
+    }
+    if out.season_episodes.len() > 1 || (out.season.is_some() && out.season_episodes.is_empty()) {
         out.batch = true;
     }
     if out.season.is_none() && out.episodes.len() == 1 {
@@ -745,6 +773,9 @@ fn metadata_token(token: &str, next_number: bool, has_ep: bool) -> bool {
     // Bare numbers only strip next to episode evidence ("Naruto 107"):
     // sequel and place numbers ("Toy Story 4", "Area 51") are show name.
     if !up.is_empty() && up.bytes().all(|b| b.is_ascii_digit()) {
+        return has_ep;
+    }
+    if is_versioned_episode(&up) {
         return has_ep;
     }
     if matches!(
@@ -889,10 +920,27 @@ fn extract_title(raw: &str, group: Option<&str>, has_ep: bool) -> Option<String>
     let mut toks: Vec<&str> = s.split_whitespace().collect();
     let group_suffix = group.map(|g| format!("-{}", g.to_ascii_uppercase()));
     let mut next_number = false;
+    // Set once an episode/season marker was stripped: whatever sits left of
+    // it belongs to the show name ("Yowaki Max - 11", "The 100 S01E01").
+    let mut past_marker = false;
     while let Some(last) = toks.last() {
         let up = last.to_ascii_uppercase();
         let bare = !up.is_empty() && up.bytes().all(|b| b.is_ascii_digit());
+        let is_marker =
+            parse_episode_token(&up).is_some() || is_season_token(&up) || is_versioned_episode(&up);
+        if past_marker {
+            let year_like = bare
+                && up.len() == 4
+                && up.parse::<u32>().is_ok_and(|n| (1950..=2100).contains(&n));
+            // Only service names that are also words; "CR"/"NF" stay tags.
+            if (bare && !year_like) || matches!(up.as_str(), "MAX" | "HULU") {
+                break;
+            }
+        }
         if metadata_token(last, next_number, has_ep) {
+            if is_marker || (bare && !past_marker) {
+                past_marker = true;
+            }
             // Number-like when bare digits, or digit prefix on a group suffix.
             next_number = bare
                 || up.rsplit_once('-').is_some_and(|(pre, suf)| {
@@ -963,6 +1011,33 @@ fn trailing_absolute(title: &str) -> Option<u32> {
 
 /// Compact episode text for badges and the detail view.
 pub fn episode_label(parsed: &ParsedRelease) -> Option<String> {
+    if !parsed.season_episodes.is_empty() {
+        let mut pairs = parsed.season_episodes.clone();
+        pairs.sort();
+        pairs.dedup();
+        let first_season = pairs[0].0;
+        if pairs.iter().all(|(s, _)| *s == first_season) {
+            let list = pairs
+                .iter()
+                .map(|(_, e)| format!("E{e:02}"))
+                .collect::<Vec<_>>()
+                .join(", ");
+            return Some(match first_season {
+                Some(s) => format!("S{s:02} {list}"),
+                None => list,
+            });
+        }
+        return Some(
+            pairs
+                .iter()
+                .map(|(s, e)| match s {
+                    Some(s) => format!("S{s:02}E{e:02}"),
+                    None => format!("E{e:02}"),
+                })
+                .collect::<Vec<_>>()
+                .join(", "),
+        );
+    }
     if parsed.episodes.is_empty() {
         if let Some(season) = parsed.season {
             return Some(if parsed.batch {

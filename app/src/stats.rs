@@ -36,14 +36,17 @@ impl LifetimeStats {
 
 #[derive(Debug, Clone, Copy)]
 struct Seen {
-    downloaded: u64,
+    fetched: u64,
     uploaded: u64,
-    done: bool,
+    state: JobState,
+    /// True once a job has received data from peers this session.
+    network: bool,
 }
 
-/// Folds successive job snapshots into [`LifetimeStats`]. The first snapshot
-/// of a process only sets baselines (those bytes were counted by an earlier
-/// run); torrents that show up later count from zero.
+/// Folds successive job snapshots into [`LifetimeStats`]. Downloaded bytes
+/// come from the backend's per-session fetched counter, which excludes data
+/// already on disk; a job's first snapshot only sets its baseline. Imports and
+/// rechecks fetch nothing, so their on-disk bytes never enter the totals.
 #[derive(Debug)]
 pub struct StatsTracker {
     stats: LifetimeStats,
@@ -112,35 +115,50 @@ impl StatsTracker {
             down_speed += job.down_speed;
             up_speed += job.up_speed;
             let now = Seen {
-                downloaded: job.downloaded_bytes,
+                fetched: job.fetched_bytes,
                 uploaded: job.uploaded_total,
-                done: job.state == JobState::Done,
+                state: job.state,
+                network: job.fetched_bytes > 0,
             };
-            match self.seen.get(&job.id).copied() {
+            let network = match self.seen.get(&job.id).copied() {
                 Some(prev) => {
-                    let d = now.downloaded.saturating_sub(prev.downloaded);
-                    let u = now.uploaded.saturating_sub(prev.uploaded);
+                    let d = now.fetched.saturating_sub(prev.fetched);
+                    let network = prev.network || now.network;
+                    let prev_live = matches!(prev.state, JobState::Active | JobState::Done);
+                    // Without any fetched data the job may be an on-disk import
+                    // or restored seed; its first upload total is a baseline.
+                    let u = if network || prev_live {
+                        now.uploaded.saturating_sub(prev.uploaded)
+                    } else {
+                        0
+                    };
                     self.stats.downloaded_bytes += d;
                     self.stats.uploaded_bytes += u;
                     self.session_down += d;
                     self.session_up += u;
-                    if now.done && !prev.done {
+                    if now.state == JobState::Done && prev.state != JobState::Done && network {
                         self.stats.torrents_completed += 1;
                     }
+                    network
                 }
-                None if baseline => {}
+                // The first snapshot of the session is only a baseline:
+                // restored jobs may already hold uploaded totals and disk data.
+                None if baseline => now.network,
                 None => {
                     self.stats.torrents_added += 1;
-                    self.stats.downloaded_bytes += now.downloaded;
-                    self.stats.uploaded_bytes += now.uploaded;
-                    self.session_down += now.downloaded;
-                    self.session_up += now.uploaded;
-                    if now.done {
-                        self.stats.torrents_completed += 1;
+                    if now.network {
+                        self.stats.downloaded_bytes += now.fetched;
+                        self.stats.uploaded_bytes += now.uploaded;
+                        self.session_down += now.fetched;
+                        self.session_up += now.uploaded;
+                        if now.state == JobState::Done {
+                            self.stats.torrents_completed += 1;
+                        }
                     }
+                    now.network
                 }
-            }
-            self.seen.insert(job.id.clone(), now);
+            };
+            self.seen.insert(job.id.clone(), Seen { network, ..now });
         }
         self.seen.retain(|id, _| live_ids.contains(&id.as_str()));
         self.stats.peak_down_speed = self.stats.peak_down_speed.max(down_speed);
@@ -172,7 +190,7 @@ pub fn disk_space(_path: &Path) -> Option<(u64, u64)> {
 }
 
 pub fn fmt_bytes(bytes: u64) -> String {
-    const UNITS: [&str; 5] = ["B", "kB", "MB", "GB", "TB"];
+    const UNITS: [&str; 5] = ["B", "KiB", "MiB", "GiB", "TiB"];
     let mut value = bytes as f64;
     let mut unit = 0;
     while value >= 1024.0 && unit < UNITS.len() - 1 {
@@ -308,4 +326,18 @@ pub fn detail_lines(
         line("Tracking since", fmt_date(s.first_run_at)),
     ]);
     lines
+}
+
+#[cfg(test)]
+mod fmt_bytes_tests {
+    use super::fmt_bytes;
+
+    #[test]
+    fn fmt_bytes_uses_binary_units() {
+        assert_eq!(fmt_bytes(0), "0 B");
+        assert_eq!(fmt_bytes(1023), "1023 B");
+        assert_eq!(fmt_bytes(1024), "1.0 KiB");
+        assert_eq!(fmt_bytes(1024 * 1024), "1.0 MiB");
+        assert_eq!(fmt_bytes(1024 * 1024 * 1024), "1.0 GiB");
+    }
 }

@@ -271,7 +271,7 @@ fn apply_settings_parses_applies_and_rejects_bad_input() {
     bad.poll_secs = "abc".to_owned();
     let err = apply_settings(&mut engine, &store, &bad).unwrap_err();
     assert_eq!(err.code, "bad_settings");
-    assert!(err.message.contains("poll-secs"));
+    assert!(err.message.contains("Check feeds every"));
     let mut range = valid_input();
     range.poll_secs = "10".to_owned();
     assert_eq!(
@@ -367,6 +367,34 @@ fn tracker_stale_gate_backoff_and_reset() {
     );
 }
 
+#[test]
+fn tracker_fetch_discards_result_when_url_changed() {
+    let dir = fresh_dir();
+    let store = Store::open(&dir).unwrap();
+    store.save_settings(&settings(0)).unwrap();
+    let old_url = trackers::DEFAULT_TRACKER_LIST_URL;
+    let mut changed = store.load_settings().unwrap();
+    changed.tracker_list_url = "https://example.test/new-trackers.txt".to_owned();
+    store.save_settings(&changed).unwrap();
+
+    let raw = b"udp://tracker.test:80/announce\n";
+    assert_eq!(
+        trackers::apply_fetch_if_url(&store, old_url, raw, 50_000).unwrap(),
+        None
+    );
+    let saved = store.load_settings().unwrap();
+    assert_eq!(saved.trackers_updated_at, 0);
+    assert!(store.load_trackers().unwrap().is_none());
+
+    assert_eq!(
+        trackers::record_failure_if_url(&store, old_url, 50_000).unwrap(),
+        None
+    );
+    let saved = store.load_settings().unwrap();
+    assert_eq!(saved.trackers_failures, 0);
+    assert_eq!(saved.trackers_retry_at, 0);
+}
+
 // --- RSS/layout review fixes: smallest regression net for findings 1-11. ---
 
 use pixeltorrent::commands::{self, RuleInput};
@@ -374,14 +402,21 @@ use pixeltorrent::peersession::Source;
 use pixeltorrent::rules::{self, DownloadRule};
 use pixeltorrent::store::Feed;
 
-fn single_bytes() -> Vec<u8> {
+fn single_named_bytes(name: &str) -> Vec<u8> {
     // Single-piece torrent: pieces field is 20 zero bytes, then the dict
     // and outer-dict ends (same shape as the peersession fixtures).
-    let mut v =
-        b"d8:announce0:4:infod6:lengthi1e4:name5:x.txt12:piece lengthi16384e6:pieces20:".to_vec();
+    let mut v = format!(
+        "d8:announce0:4:infod6:lengthi1e4:name{}:{name}12:piece lengthi16384e6:pieces20:",
+        name.len()
+    )
+    .into_bytes();
     v.extend_from_slice(&[0u8; 20]);
     v.extend_from_slice(b"ee");
     v
+}
+
+fn single_bytes() -> Vec<u8> {
+    single_named_bytes("x.txt")
 }
 
 fn multi_bytes() -> Vec<u8> {
@@ -565,7 +600,12 @@ fn original_layout_survives_save_restart_resolve() {
         .map(|(id, s)| (id.clone(), s.folder.clone()))
         .collect();
     assert_eq!(specs[&id_for(10)], "");
-    assert_eq!(specs[&id_for(13)], ".");
+    // A second flat job sharing the save root moves into a suffixed folder.
+    assert!(
+        specs[&id_for(13)].starts_with("flat1 ["),
+        "{:?}",
+        specs[&id_for(13)]
+    );
     assert_eq!(
         specs[&id_for(20)],
         data_folder_name("Some Show", &id_for(20))
@@ -582,6 +622,59 @@ fn original_layout_survives_save_restart_resolve() {
     assert_eq!(
         pixeltorrent::engine::content_dir("/save", &specs[&id_for(20)]),
         expected
+    );
+}
+
+#[test]
+fn normalized_collisions_and_disjoint_flat_files() {
+    let dir = fresh_dir();
+    let mut backend = SrcBackend::default();
+    backend.remember(&id_for(50), single_bytes());
+    backend.remember(&id_for(51), single_named_bytes("X.TXT"));
+    backend.remember(&id_for(52), single_named_bytes("notes.txt"));
+    let mut engine = Engine::new(backend, Store::open(&dir).unwrap(), caps10());
+    for (n, name) in [
+        (50u8, "first"),
+        (51u8, "second"),
+        (52u8, "third"),
+        (60u8, "Show"),
+        (61u8, "show"),
+    ] {
+        let layout = if n >= 60 {
+            ContentLayout::Subfolder
+        } else {
+            ContentLayout::NoSubfolder
+        };
+        engine
+            .add_with_options(
+                id_for(n),
+                name.to_owned(),
+                String::new(),
+                AddOptions {
+                    layout,
+                    ..Default::default()
+                },
+            )
+            .unwrap();
+    }
+    let specs: HashMap<_, _> = engine
+        .backend()
+        .specs
+        .iter()
+        .map(|(id, spec)| (id.clone(), spec.folder.clone()))
+        .collect();
+    assert_eq!(specs[&id_for(50)], ".");
+    assert_eq!(specs[&id_for(52)], ".");
+    assert!(
+        specs[&id_for(51)].starts_with("second ["),
+        "{:?}",
+        specs[&id_for(51)]
+    );
+    assert_eq!(specs[&id_for(60)], "Show");
+    assert!(
+        specs[&id_for(61)].starts_with("show ["),
+        "{:?}",
+        specs[&id_for(61)]
     );
 }
 
@@ -733,7 +826,7 @@ fn settings_reject_bad_proxy_blocklist_and_geoip() {
     )
     .unwrap_err();
     assert_eq!(err.code, "bad_settings");
-    assert!(err.message.contains("proxy_url"), "{}", err.message);
+    assert!(err.message.contains("Proxy"), "{}", err.message);
 
     // An HTTP proxy cannot carry peer traffic, so route-all is rejected.
     let err = save_settings(
@@ -746,7 +839,7 @@ fn settings_reject_bad_proxy_blocklist_and_geoip() {
     )
     .unwrap_err();
     assert_eq!(err.code, "bad_settings");
-    assert!(err.message.contains("proxy_url"), "{}", err.message);
+    assert!(err.message.contains("Proxy"), "{}", err.message);
     // ...but HTTP-only proxying of trackers/feeds is allowed without route-all.
     save_settings(
         &store,
@@ -779,7 +872,7 @@ fn settings_reject_bad_proxy_blocklist_and_geoip() {
     )
     .unwrap_err();
     assert_eq!(err.code, "bad_settings");
-    assert!(err.message.contains("blocklist_url"), "{}", err.message);
+    assert!(err.message.contains("Blocklist URL"), "{}", err.message);
 
     let err = save_settings(
         &store,
@@ -791,7 +884,11 @@ fn settings_reject_bad_proxy_blocklist_and_geoip() {
     )
     .unwrap_err();
     assert_eq!(err.code, "bad_settings");
-    assert!(err.message.contains("blocklist_path"), "{}", err.message);
+    assert!(
+        err.message.contains("Blocklist file or URL"),
+        "{}",
+        err.message
+    );
 
     let err = save_settings(
         &store,
@@ -802,7 +899,11 @@ fn settings_reject_bad_proxy_blocklist_and_geoip() {
     )
     .unwrap_err();
     assert_eq!(err.code, "bad_settings");
-    assert!(err.message.contains("geoip_db_path"), "{}", err.message);
+    assert!(
+        err.message.contains("GeoIP database path"),
+        "{}",
+        err.message
+    );
 
     let err = save_settings(
         &store,
@@ -814,7 +915,11 @@ fn settings_reject_bad_proxy_blocklist_and_geoip() {
     )
     .unwrap_err();
     assert_eq!(err.code, "bad_settings");
-    assert!(err.message.contains("geoip_db_path"), "{}", err.message);
+    assert!(
+        err.message.contains("GeoIP database path"),
+        "{}",
+        err.message
+    );
 
     // Local blocklist and GeoIP files that exist pass validation.
     let bl = dir.join("block.txt");
@@ -869,7 +974,7 @@ fn apply_settings_roundtrips_networking_fields() {
     bad.listen_port = "70000".into();
     let err = apply_settings(&mut engine, &store, &bad).unwrap_err();
     assert_eq!(err.code, "bad_settings");
-    assert!(err.message.contains("listen_port"));
+    assert!(err.message.contains("Listen port"));
     // Failed apply leaves the previously saved proxy/port intact.
     let after = store.load_settings().unwrap();
     assert_eq!(after.listen_port, 51413);

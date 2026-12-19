@@ -264,6 +264,7 @@ component PtButton inherits Rectangle {
 component PtInput inherits Rectangle {
     in-out property <string> text <=> input.text;
     in property <string> placeholder-text;
+    in property <string> tip: "";
     in property <bool> enabled: true;
     out property <bool> has-focus: input.has-focus;
     callback edited(string);
@@ -308,6 +309,12 @@ component PtInput inherits Rectangle {
         vertical-alignment: center;
         edited => { root.edited(self.text); }
         accepted => { root.accepted(self.text); }
+    }
+
+    accessible-role: AccessibleRole.text;
+    accessible-description: root.tip;
+    if root.tip != "": Tooltip {
+        text: @markdown("\{root.tip}");
     }
 }
 
@@ -355,6 +362,7 @@ component PtBox inherits Rectangle {
 
 component PtCheck inherits Rectangle {
     in property <string> text;
+    in property <string> tip: "";
     in-out property <bool> checked: false;
     callback toggled(bool);
 
@@ -393,6 +401,12 @@ component PtCheck inherits Rectangle {
             root.checked = !root.checked;
             root.toggled(root.checked);
         }
+    }
+
+    accessible-role: AccessibleRole.text;
+    accessible-description: root.tip;
+    if root.tip != "": Tooltip {
+        text: @markdown("\{root.tip}");
     }
 }
 
@@ -782,8 +796,7 @@ component SectionCard inherits Rectangle {
 component FeedBadge inherits Rectangle {
     in property <string> text;
     in property <string> kind: "other";
-    // Plain-language tag explanation: screen-reader description, since
-    // Slint has no hover tooltip widget.
+    // Screen-reader explanation for the tag; the badge row is dense, so no hover tooltip here.
     in property <string> tip: "";
     accessible-role: AccessibleRole.text;
     accessible-description: root.tip;
@@ -1308,6 +1321,7 @@ export component Main inherits Window {
     in-out property <int> count-finished: 0;
     in-out property <int> count-attention: 0;
     in-out property <bool> selected-paused: false;
+    in-out property <bool> confirm-delete-data: false;
 
     property <int> active-tab: 0;
     property <int> detail-tab: 0;
@@ -1404,7 +1418,7 @@ export component Main inherits Window {
     callback toggle-speed-mode();
     callback set-speed-mode(bool);
     callback prepare-speed-menu();
-    callback save-speed-preset();
+    callback save-speed-preset() -> bool;
     callback mark-items-read();
     callback open-downloader();
     callback close-downloader();
@@ -1678,12 +1692,24 @@ export component Main inherits Window {
                                 enabled: root.selected-id != "";
                                 clicked => { root.remove-job(root.selected-id); }
                             }
+                            if root.confirm-delete-data: PtButton {
+                                text: "Cancel";
+                                compact: true;
+                                clicked => { root.confirm-delete-data = false; }
+                            }
                             PtButton {
-                                text: "Delete data";
+                                text: root.confirm-delete-data ? "Confirm delete data" : "Delete data";
                                 compact: true;
                                 variant: "danger";
                                 enabled: root.selected-id != "";
-                                clicked => { root.remove-job-data(root.selected-id); }
+                                clicked => {
+                                    if root.confirm-delete-data {
+                                        root.confirm-delete-data = false;
+                                        root.remove-job-data(root.selected-id);
+                                    } else {
+                                        root.confirm-delete-data = true;
+                                    }
+                                }
                             }
                             Rectangle { horizontal-stretch: 1; background: transparent; }
                             PtButton {
@@ -4263,6 +4289,7 @@ export component Main inherits Window {
                                 PtInput {
                                     text <=> root.save-path;
                                     horizontal-stretch: 1;
+                                    tip: "Where new downloads go unless you pick another folder when adding a torrent.";
                                 }
                                 PtButton {
                                     text: "Browse…";
@@ -4297,6 +4324,7 @@ export component Main inherits Window {
                             PtCheck {
                                 text: "Start new downloads paused";
                                 checked <=> root.start-paused;
+                                tip: "New torrents wait paused until you press Resume.";
                             }
                             HorizontalLayout {
                                 spacing: 10px;
@@ -4311,6 +4339,7 @@ export component Main inherits Window {
                                 PtInput {
                                     text <=> root.max-active;
                                     horizontal-stretch: 1;
+                                    tip: "How many torrents download at once (1-50). Others wait in line.";
                                 }
                             }
                             Text {
@@ -4397,6 +4426,7 @@ export component Main inherits Window {
                                 PtInput {
                                     text <=> root.poll-secs;
                                     horizontal-stretch: 1;
+                                    tip: "How often feeds are checked for new items (60-86400 seconds).";
                                 }
                             }
                             Text {
@@ -4418,7 +4448,7 @@ export component Main inherits Window {
                         if root.settings-section == 2: SectionCard {
                             title: "Speed";
                             Text {
-                                text: "0 means no limit. Changes apply as soon as you save.";
+                                text: "0 means no limit. Saved limits apply to running downloads right away; slow-mode limits apply while slow mode is on.";
                                 font-size: 11px;
                                 color: Theme.text-dim;
                                 wrap: word-wrap;
@@ -4436,6 +4466,7 @@ export component Main inherits Window {
                                 PtInput {
                                     text <=> root.down-cap;
                                     horizontal-stretch: 1;
+                                    tip: "Maximum download speed in KiB/s (1 KiB = 1024 bytes). 0 = no limit. Range 0-1000000.";
                                 }
                             }
                             HorizontalLayout {
@@ -4451,6 +4482,7 @@ export component Main inherits Window {
                                 PtInput {
                                     text <=> root.up-cap;
                                     horizontal-stretch: 1;
+                                    tip: "Maximum upload speed in KiB/s (1 KiB = 1024 bytes). 0 = no limit. Range 0-1000000.";
                                 }
                             }
                             Text {
@@ -4478,6 +4510,7 @@ export component Main inherits Window {
                                 PtInput {
                                     text <=> root.alt-down-cap;
                                     horizontal-stretch: 1;
+                                    tip: "Download limit while slow mode is on, in KiB/s (1 KiB = 1024 bytes). 0 = no limit. Range 0-1000000.";
                                 }
                             }
                             HorizontalLayout {
@@ -4493,6 +4526,7 @@ export component Main inherits Window {
                                 PtInput {
                                     text <=> root.alt-up-cap;
                                     horizontal-stretch: 1;
+                                    tip: "Upload limit while slow mode is on, in KiB/s (1 KiB = 1024 bytes). 0 = no limit. Range 0-1000000.";
                                 }
                             }
                             Text {
@@ -4517,6 +4551,7 @@ export component Main inherits Window {
                                 PtInput {
                                     text <=> root.share-ratio;
                                     horizontal-stretch: 1;
+                                    tip: "Stop seeding once uploaded divided by downloaded reaches this ratio. 0 = no goal. Range 0-100.";
                                 }
                             }
                             Text {
@@ -4538,6 +4573,7 @@ export component Main inherits Window {
                                 PtInput {
                                     text <=> root.seed-time;
                                     horizontal-stretch: 1;
+                                    tip: "Stop seeding after this many minutes. 0 = no goal. Range 0-525600 (one year).";
                                 }
                             }
                             Text {
@@ -4549,6 +4585,7 @@ export component Main inherits Window {
                             PtCheck {
                                 text: "Remove the torrent when a goal is met, instead of pausing it (files are kept)";
                                 checked <=> root.seed-remove;
+                                tip: "When a seeding goal is reached, remove the torrent from the list instead of pausing it. Downloaded files stay on disk.";
                             }
                         }
 
@@ -4593,6 +4630,7 @@ export component Main inherits Window {
                             PtCheck {
                                 text: "Let other people connect to you *";
                                 checked <=> root.listen-enabled;
+                                tip: "Accept incoming connections from other peers. A reachable port lets you connect to more peers. Needs a restart.";
                             }
                             HorizontalLayout {
                                 spacing: 10px;
@@ -4607,23 +4645,28 @@ export component Main inherits Window {
                                 PtInput {
                                     text <=> root.listen-port;
                                     horizontal-stretch: 1;
+                                    tip: "Port for incoming connections (1-65535). 0 picks a random port. Needs a restart.";
                                 }
                             }
                             PtCheck {
                                 text: "Open the port on your router automatically (UPnP) *";
                                 checked <=> root.upnp-enabled;
+                                tip: "Ask your router to open the listening port automatically with UPnP. Needs a restart.";
                             }
                             PtCheck {
                                 text: "Open the port with NAT-PMP *";
                                 checked <=> root.natpmp-enabled;
+                                tip: "Ask your router to open the listening port automatically with NAT-PMP. Needs a restart.";
                             }
                             PtCheck {
                                 text: "Use IPv4 only *";
                                 checked <=> root.ipv4-only;
+                                tip: "Skip IPv6 connections. Useful when your network has broken IPv6. Needs a restart.";
                             }
                             PtCheck {
                                 text: "Use the uTP protocol *";
                                 checked <=> root.utp-enabled;
+                                tip: "Allow uTP connections, which can get through routers that drop plain TCP. Needs a restart.";
                             }
                             HorizontalLayout {
                                 spacing: 10px;
@@ -4638,11 +4681,13 @@ export component Main inherits Window {
                                 PtInput {
                                     text <=> root.proxy-url;
                                     horizontal-stretch: 1;
+                                    tip: "Proxy address for peers and trackers, such as socks5://127.0.0.1:1080 or http://127.0.0.1:8080. Needs a restart.";
                                 }
                             }
                             PtCheck {
                                 text: "Send all traffic through the proxy, and stop if it fails *";
                                 checked <=> root.proxy-all;
+                                tip: "Block traffic instead of going direct if the proxy fails. Needs a restart.";
                             }
                             Text {
                                 text: "Finding peers";
@@ -4663,6 +4708,7 @@ export component Main inherits Window {
                                 PtInput {
                                     text <=> root.per-torrent-cap;
                                     horizontal-stretch: 1;
+                                    tip: "Most peer connections one torrent can make (1-1000). Applies to running torrents when you save.";
                                 }
                             }
                             HorizontalLayout {
@@ -4678,19 +4724,23 @@ export component Main inherits Window {
                                 PtInput {
                                     text <=> root.total-cap;
                                     horizontal-stretch: 1;
+                                    tip: "Most peer connections across all torrents (1-1000). Must be at least the per-torrent limit. Applies to running torrents when you save.";
                                 }
                             }
                             PtCheck {
                                 text: "Find peers without a tracker (DHT) *";
                                 checked <=> root.dht-enabled;
+                                tip: "Find peers without a tracker using the DHT network. Needs a restart.";
                             }
                             PtCheck {
                                 text: "Find peers on your own network *";
                                 checked <=> root.lsd-enabled;
+                                tip: "Find peers on your local network. Needs a restart.";
                             }
                             PtCheck {
                                 text: "Ignore trackers on new downloads";
                                 checked <=> root.disable-trackers;
+                                tip: "Ignore tracker lists for new downloads and rely on DHT and peer exchange instead.";
                             }
                             HorizontalLayout {
                                 spacing: 10px;
@@ -4705,6 +4755,7 @@ export component Main inherits Window {
                                 PtInput {
                                     text <=> root.tracker-interval;
                                     horizontal-stretch: 1;
+                                    tip: "Seconds between tracker asks (60-86400). 0 = automatic. Applies to new downloads only; running torrents keep their interval.";
                                 }
                             }
                             HorizontalLayout {
@@ -4720,6 +4771,7 @@ export component Main inherits Window {
                                 PtInput {
                                     text <=> root.tracker-url;
                                     horizontal-stretch: 1;
+                                    tip: "An http(s) link to an extra tracker list added to new downloads.";
                                 }
                             }
                             Text {
@@ -4737,11 +4789,12 @@ export component Main inherits Window {
                             PtCheck {
                                 text: "Block addresses from a blocklist *";
                                 checked <=> root.blocklist-enabled;
+                                tip: "Refuse connections to addresses in the blocklist. The blocklist applies only while this is on. Needs a restart.";
                             }
                             HorizontalLayout {
                                 spacing: 10px;
                                 Text {
-                                    text: "Blocklist file (optional)";
+                                    text: "Blocklist file (optional) *";
                                     width: 240px;
                                     font-size: 12px;
                                     color: Theme.text-muted;
@@ -4751,6 +4804,7 @@ export component Main inherits Window {
                                 PtInput {
                                     text <=> root.blocklist-path;
                                     horizontal-stretch: 1;
+                                    tip: "A local blocklist file (.p2p, .dat, plain IPs or CIDR) or an http(s) link. A link here is used only when the web address field below is empty. Needs a restart.";
                                 }
                             }
                             HorizontalLayout {
@@ -4766,11 +4820,13 @@ export component Main inherits Window {
                                 PtInput {
                                     text <=> root.blocklist-url;
                                     horizontal-stretch: 1;
+                                    tip: "An http(s) link to a blocklist. Used instead of the blocklist file field when both are set. Needs a restart.";
                                 }
                             }
                             PtCheck {
                                 text: "Show which country peers are in *";
                                 checked <=> root.geoip-enabled;
+                                tip: "Show each peer's country from a local GeoIP database. Needs a restart.";
                             }
                             HorizontalLayout {
                                 spacing: 10px;
@@ -4785,6 +4841,7 @@ export component Main inherits Window {
                                 PtInput {
                                     text <=> root.geoip-db-path;
                                     horizontal-stretch: 1;
+                                    tip: "Path to a MaxMind .mmdb GeoIP database file on this computer. Needs a restart.";
                                 }
                             }
                         }
@@ -4972,11 +5029,16 @@ export component Main inherits Window {
                     }
                 }
                 MenuEntry {
-                    label: "Delete data";
+                    label: root.confirm-delete-data ? "Confirm delete data" : "Delete data";
                     danger: true;
                     clicked => {
-                        root.remove-job-data(root.menu-job-id);
-                        context-menu.close();
+                        if root.confirm-delete-data {
+                            root.confirm-delete-data = false;
+                            root.remove-job-data(root.menu-job-id);
+                            context-menu.close();
+                        } else {
+                            root.confirm-delete-data = true;
+                        }
                     }
                 }
             }
@@ -5193,6 +5255,12 @@ export component Main inherits Window {
         }
     }
 
+    Timer {
+        interval: 5s;
+        running: root.confirm-delete-data;
+        triggered => { root.confirm-delete-data = false; }
+    }
+
     // Speed preset menu: pick the live mode and edit both presets.
     speed-menu := PopupWindow {
         x: root.width - 340px;
@@ -5323,8 +5391,9 @@ export component Main inherits Window {
                         variant: "primary";
                         compact: true;
                         clicked => {
-                            root.save-speed-preset();
-                            speed-menu.close();
+                            if root.save-speed-preset() {
+                                speed-menu.close();
+                            }
                         }
                     }
                 }

@@ -1,5 +1,5 @@
 use crate::engine::{AddOptions, Engine, EngineError, Job, JobDetails, JobState, RememberSource};
-use crate::qbimport::{scan_backup_dir, ImportPlan, Severity};
+use crate::qbimport::{scan_backup_dir, ImportEntry, ImportPlan, Severity};
 use crate::rules::{DownloadRule, FacetFilter, FacetOptions, SimpleFacets};
 use crate::series::{BatchPolicy, QualityProfile, Series};
 use crate::store::{
@@ -57,8 +57,42 @@ fn bad_url(msg: impl Into<String>) -> CmdError {
     CmdError::new("bad_url", msg)
 }
 
+/// Human label for a Settings field in validation errors.
+fn field_label(field: &str) -> &str {
+    match field {
+        "poll-secs" | "poll_secs" => "Check feeds every",
+        "save_path" => "Default save path",
+        "down-cap" | "down_cap_kbps" => "Download limit",
+        "up-cap" | "up_cap_kbps" => "Upload limit",
+        "alt-down-cap" | "alt_down_cap_kbps" => "Slow mode download limit",
+        "alt-up-cap" | "alt_up_cap_kbps" => "Slow mode upload limit",
+        "per-torrent-cap" | "per_torrent_cap" => "Peer connections per torrent",
+        "total-cap" | "total_cap" => "Total peer connections",
+        "max-active" | "max_active" => "Active downloads",
+        "share-ratio" | "share_ratio" => "Seed ratio goal",
+        "seed-time" | "seed_time_mins" => "Seed time goal",
+        "listen_port" => "Listen port",
+        "tracker-interval" | "tracker_interval_secs" => "Tracker interval",
+        "blocklist_url" => "Blocklist URL",
+        "blocklist_path" => "Blocklist file or URL",
+        "blocklist" => "Blocklist",
+        "proxy_url" => "Proxy",
+        "geoip_db_path" => "GeoIP database path",
+        "tracker_list_url" => "Tracker list URL",
+        other => other,
+    }
+}
+
 fn bad_settings(field: &str, msg: &str) -> CmdError {
-    CmdError::new("bad_settings", format!("{field}: {msg}"))
+    CmdError::new("bad_settings", format!("{}: {msg}", field_label(field)))
+}
+
+/// http(s) URL with a non-empty host.
+fn http_url_ok(s: &str) -> bool {
+    let Ok(url) = url::Url::parse(s.trim()) else {
+        return false;
+    };
+    matches!(url.scheme(), "http" | "https") && url.host_str().is_some_and(|host| !host.is_empty())
 }
 
 fn decode_magnet(link: &str) -> Result<(String, Option<String>), CmdError> {
@@ -95,13 +129,22 @@ fn intake_name(raw: Option<String>, fallback: &str) -> Result<String, String> {
     Ok(cleaned)
 }
 
+/// Automated and manual download target: explicit override, else the
+/// Settings default. `last_used_dir` is only a dialog convenience.
 pub fn resolve_save_dir(settings: &Settings, override_dir: Option<&str>) -> String {
-    for cand in [override_dir.unwrap_or(""), &settings.last_used_dir] {
-        if !cand.trim().is_empty() {
-            return cand.to_owned();
-        }
+    match override_dir {
+        Some(dir) if !dir.trim().is_empty() => dir.to_owned(),
+        _ => settings.save_path.clone(),
     }
-    settings.save_path.clone()
+}
+
+/// Folder the Add dialog opens in: the last folder used there, else default.
+pub fn dialog_start_dir(settings: &Settings) -> String {
+    if settings.last_used_dir.trim().is_empty() {
+        settings.save_path.clone()
+    } else {
+        settings.last_used_dir.clone()
+    }
 }
 
 fn hex_val(b: u8) -> Option<u8> {
@@ -344,7 +387,13 @@ pub fn apply_settings<B: crate::engine::Backend>(
     settings.geoip_enabled = input.geoip_enabled;
     settings.geoip_db_path = input.geoip_db_path.trim().to_owned();
     settings.start_paused = input.start_paused;
-    settings.tracker_list_url = input.tracker_url.clone();
+    let tracker_url = input.tracker_url.trim().to_owned();
+    if settings.tracker_list_url != tracker_url {
+        settings.trackers_updated_at = 0;
+        settings.trackers_retry_at = 0;
+        settings.trackers_failures = 0;
+    }
+    settings.tracker_list_url = tracker_url;
     settings
         .ui
         .set_layout(ContentLayout::from_key(&input.content_layout));
@@ -1249,25 +1298,91 @@ fn apply_rule_input(
             input.min_quality.trim()
         )));
     }
-    rule.name = name.to_owned();
-    rule.enabled = input.enabled;
-    rule.show = input.show.trim().to_owned();
-    rule.episodes = input.episodes.trim().to_owned();
-    rule.must = input.must.trim().to_owned();
-    rule.must_not = input.must_not.trim().to_owned();
-    rule.rule_dir = input.rule_dir.trim().to_owned();
-    rule.min_quality = input.min_quality.trim().to_owned();
-    rule.resolution = input.resolution.trim().to_owned();
-    rule.source = input.source.trim().to_owned();
-    rule.video_codec = input.video_codec.trim().to_owned();
-    rule.audio_codec = input.audio_codec.trim().to_owned();
-    rule.version = input.version.trim().to_owned();
-    rule.group = input.group.trim().to_owned();
-    rule.use_regex = input.use_regex;
-    rule.ignore_days = ignore_days;
-    rule.layout = crate::rules::RuleLayout::from_key(&input.layout);
-    rule.feed_ids = input.feed_ids.clone();
+    // Feed scope: empty means All feeds. Callers canonicalize an all-checked
+    // list to empty; a partial list is kept explicit.
+    let feeds = if input.feed_ids.is_empty() {
+        Vec::new()
+    } else {
+        store.load_feeds().map_err(CmdError::from)?
+    };
+    let mut feed_ids = input.feed_ids.clone();
+    feed_ids.sort();
+    feed_ids.dedup();
+    let all_checked = !feeds.is_empty()
+        && feed_ids.len() == feeds.len()
+        && feeds.iter().all(|f| feed_ids.iter().any(|id| id == &f.id));
+    if all_checked {
+        feed_ids.clear();
+    }
+    let mut next = rule.clone();
+    next.name = name.to_owned();
+    next.enabled = input.enabled;
+    next.show = input.show.trim().to_owned();
+    next.episodes = input.episodes.trim().to_owned();
+    next.must = input.must.trim().to_owned();
+    next.must_not = input.must_not.trim().to_owned();
+    next.rule_dir = input.rule_dir.trim().to_owned();
+    next.min_quality = input.min_quality.trim().to_owned();
+    next.resolution = input.resolution.trim().to_owned();
+    next.source = input.source.trim().to_owned();
+    next.video_codec = input.video_codec.trim().to_owned();
+    next.audio_codec = input.audio_codec.trim().to_owned();
+    next.version = input.version.trim().to_owned();
+    next.group = input.group.trim().to_owned();
+    next.use_regex = input.use_regex;
+    next.ignore_days = ignore_days;
+    next.layout = crate::rules::RuleLayout::from_key(&input.layout);
+    next.feed_ids = feed_ids;
+    if next.is_empty_filter() {
+        return Err(bad_rule(
+            "add a show, episode, or at least one filter field",
+        ));
+    }
+    *rule = next;
     Ok(())
+}
+
+/// Feed checklist for a rule: zero checked is rejected; every feed checked
+/// canonicalizes to empty ("All feeds"), a subset stays explicit.
+pub fn rule_feed_scope(
+    all_feeds: &[String],
+    checked_feeds: &[String],
+) -> Result<Vec<String>, CmdError> {
+    if checked_feeds.is_empty() {
+        return Err(bad_rule("select at least one feed, or use All feeds"));
+    }
+    if !all_feeds.is_empty()
+        && all_feeds
+            .iter()
+            .all(|id| checked_feeds.iter().any(|c| c == id))
+    {
+        return Ok(Vec::new());
+    }
+    Ok(checked_feeds.to_vec())
+}
+
+/// Tick boxes that are checked for a loaded rule's simple filter fields.
+pub fn rule_facet_ticks(rule: &DownloadRule) -> Vec<(String, String)> {
+    let split = |field: &str| -> Vec<String> {
+        field
+            .split(',')
+            .map(|v| v.trim().to_owned())
+            .filter(|v| !v.is_empty())
+            .collect()
+    };
+    let mut out = Vec::new();
+    for (category, field) in [
+        ("Resolution", &rule.resolution),
+        ("Video", &rule.video_codec),
+        ("Audio", &rule.audio_codec),
+        ("Source", &rule.source),
+        ("Group", &rule.group),
+    ] {
+        for value in split(field) {
+            out.push((category.to_owned(), value));
+        }
+    }
+    out
 }
 
 pub fn list_rules(store: &Store) -> Result<Vec<DownloadRule>, CmdError> {
@@ -1475,7 +1590,7 @@ pub fn save_settings(store: &Store, settings: &Settings) -> Result<(), CmdError>
     if settings.total_cap < settings.per_torrent_cap {
         return Err(bad_settings(
             "total_cap",
-            "must be at least per_torrent_cap",
+            "must be at least the per-torrent limit",
         ));
     }
     if !(1..=50).contains(&settings.max_active) {
@@ -1513,20 +1628,12 @@ pub fn save_settings(store: &Store, settings: &Settings) -> Result<(), CmdError>
             "must be 0 or 60-86400",
         ));
     }
-    if !settings.blocklist_url.trim().is_empty() {
-        let rest = settings
-            .blocklist_url
-            .trim()
-            .strip_prefix("http://")
-            .or_else(|| settings.blocklist_url.trim().strip_prefix("https://"));
-        let host_ok =
-            rest.is_some_and(|r| !r.split(['/', '?', '#']).next().unwrap_or("").is_empty());
-        if !host_ok {
-            return Err(bad_settings(
-                "blocklist_url",
-                "must be an http(s) url with a host",
-            ));
-        }
+    let tracker_url = settings.tracker_list_url.trim();
+    if !http_url_ok(tracker_url) {
+        return Err(bad_settings(
+            "tracker_list_url",
+            "must be an http(s) url with a host",
+        ));
     }
     crate::net::proxy_plan(&settings.proxy_url, settings.proxy_all)
         .map_err(|e| bad_settings("proxy_url", &e))?;
@@ -1539,7 +1646,21 @@ pub fn save_settings(store: &Store, settings: &Settings) -> Result<(), CmdError>
                 "set a blocklist file or URL, or turn blocklists off",
             ));
         }
-        if url.is_empty() {
+        if !url.is_empty() {
+            if !http_url_ok(url) {
+                return Err(bad_settings(
+                    "blocklist_url",
+                    "must be an http(s) url with a host",
+                ));
+            }
+        } else if path.starts_with("http://") || path.starts_with("https://") {
+            if !http_url_ok(path) {
+                return Err(bad_settings(
+                    "blocklist_path",
+                    "must be an http(s) url with a host",
+                ));
+            }
+        } else {
             let meta = std::fs::metadata(path)
                 .map_err(|_| bad_settings("blocklist_path", "file not found"))?;
             if !meta.is_file() {
@@ -1863,16 +1984,20 @@ pub fn qb_folder_override(plan: &ImportPlan) -> Option<String> {
     Some(out.to_string_lossy().into_owned())
 }
 
-pub fn qb_import_preview<B: crate::engine::Backend>(
-    engine: &Engine<B>,
-    store: &Store,
-    backup_dir: &str,
-) -> Result<Vec<QbPreviewRow>, CmdError> {
+/// Scan `backup_dir` without touching the engine, so callers can run it
+/// outside their locks.
+pub fn qb_scan(store: &Store, backup_dir: &str) -> Result<Vec<ImportEntry>, CmdError> {
     let fallback = store.load_settings().map_err(CmdError::from)?.save_path;
     let dir = resolve_qb_backup_dir(backup_dir);
-    let entries = scan_backup_dir(&dir, &fallback).map_err(|e| bad_qbimport(e.to_string()))?;
+    scan_backup_dir(&dir, &fallback).map_err(|e| bad_qbimport(e.to_string()))
+}
+
+pub fn qb_preview_rows<B: crate::engine::Backend>(
+    engine: &Engine<B>,
+    entries: Vec<ImportEntry>,
+) -> Vec<QbPreviewRow> {
     let known: HashSet<String> = engine.jobs().iter().map(|job| job.id.clone()).collect();
-    Ok(entries
+    entries
         .into_iter()
         .map(|entry| match entry.result {
             Ok(plan) => {
@@ -1885,23 +2010,45 @@ pub fn qb_import_preview<B: crate::engine::Backend>(
                 ..Default::default()
             },
         })
-        .collect())
+        .collect()
 }
 
-/// Re-scan `backup_dir` and add every plan (or only `selected` info hashes
-/// when given). Entries already in the engine or duplicated inside the scan
-/// are skipped; corrupt `.torrent` rows and per-add failures are reported
-/// and do not stop the rest. Missing/short data never blocks an add:
-/// librqbit hash-checks the existing files on start.
+pub fn qb_import_preview<B: crate::engine::Backend>(
+    engine: &Engine<B>,
+    store: &Store,
+    backup_dir: &str,
+) -> Result<Vec<QbPreviewRow>, CmdError> {
+    Ok(qb_preview_rows(engine, qb_scan(store, backup_dir)?))
+}
+
+/// Re-scan `backup_dir` and add its plans; see `qb_add_entries`.
 pub fn qb_import_execute<B: crate::engine::Backend + RememberSource>(
     engine: &mut Engine<B>,
     store: &Store,
     backup_dir: &str,
     selected: Option<&[String]>,
+    include_incomplete: bool,
 ) -> Result<QbImportSummary, CmdError> {
-    let fallback = store.load_settings().map_err(CmdError::from)?.save_path;
-    let dir = resolve_qb_backup_dir(backup_dir);
-    let entries = scan_backup_dir(&dir, &fallback).map_err(|e| bad_qbimport(e.to_string()))?;
+    let entries = qb_scan(store, backup_dir)?;
+    Ok(qb_add_entries(
+        engine,
+        entries,
+        selected,
+        include_incomplete,
+    ))
+}
+
+/// Add scanned plans (only `selected` info hashes when given). Entries already
+/// in the engine or duplicated inside the scan are skipped; corrupt `.torrent`
+/// rows and per-add failures are reported and do not stop the rest. Plans whose
+/// files went missing or short since the preview are skipped unless
+/// `include_incomplete`. Needs only the engine, so callers scan outside locks.
+pub fn qb_add_entries<B: crate::engine::Backend + RememberSource>(
+    engine: &mut Engine<B>,
+    entries: Vec<ImportEntry>,
+    selected: Option<&[String]>,
+    include_incomplete: bool,
+) -> QbImportSummary {
     let mut summary = QbImportSummary::default();
     let known: HashSet<String> = engine.jobs().iter().map(|job| job.id.clone()).collect();
     let mut seen: HashSet<String> = HashSet::new();
@@ -1924,6 +2071,14 @@ pub fn qb_import_execute<B: crate::engine::Backend + RememberSource>(
             summary
                 .problems
                 .push(format!("{}: already in list", plan.info_hash));
+            continue;
+        }
+        if !include_incomplete && qb_incomplete(&preview_row(&plan, false)) {
+            summary.skipped += 1;
+            summary.problems.push(format!(
+                "{}: skipped, files changed since preview",
+                plan.info_hash
+            ));
             continue;
         }
         let output_dir = plan.save_path.clone();
@@ -1949,7 +2104,7 @@ pub fn qb_import_execute<B: crate::engine::Backend + RememberSource>(
             }
         }
     }
-    Ok(summary)
+    summary
 }
 
 /// The path to add for a file dropped on the window, if it is a torrent file.

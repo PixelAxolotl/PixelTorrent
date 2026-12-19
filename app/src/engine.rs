@@ -78,6 +78,9 @@ pub struct Job {
     pub uploaded_total: u64,
     /// Bytes of this torrent already on disk (verified pieces).
     pub downloaded_bytes: u64,
+    /// Raw bytes received from peers this backend session (excludes data
+    /// already present on disk before the handle started).
+    pub fetched_bytes: u64,
     pub ratio: f32,
     pub added_at: u64,
 }
@@ -167,13 +170,30 @@ pub struct EngineCaps {
     pub max_active: u32,
 }
 
+impl EngineCaps {
+    pub const MAX_PEERS: u32 = 1000;
+    pub const MAX_ACTIVE: u32 = 50;
+
+    pub fn clamped(self) -> Self {
+        let per_torrent = self.per_torrent.clamp(1, Self::MAX_PEERS);
+        Self {
+            per_torrent,
+            total: self.total.clamp(per_torrent, Self::MAX_PEERS),
+            max_active: self.max_active.clamp(1, Self::MAX_ACTIVE),
+        }
+    }
+}
+
 impl From<&Settings> for EngineCaps {
     fn from(s: &Settings) -> Self {
+        // Hand-edited settings.json must not stall admission or exceed one
+        // UI slot / the per-torrent allowance.
         Self {
             per_torrent: s.per_torrent_cap,
             total: s.total_cap,
             max_active: s.max_active,
         }
+        .clamped()
     }
 }
 
@@ -181,6 +201,8 @@ impl From<&Settings> for EngineCaps {
 pub struct TorrentStats {
     pub size_bytes: u64,
     pub downloaded_bytes: u64,
+    /// Raw bytes fetched from peers by the current live handle.
+    pub fetched_bytes: u64,
     pub down_speed: u64,
     pub up_speed: u64,
     pub peers: u32,
@@ -284,6 +306,110 @@ pub fn content_dir(output_dir: &str, folder: &str) -> String {
         .join(folder)
         .to_string_lossy()
         .into_owned()
+}
+
+/// Target folder normalized for cross-job comparison: absolute,
+/// case-insensitive, with separators, "." and trailing dots/spaces folded the
+/// way Windows resolves paths.
+fn target_key(output_dir: &str, folder: &str) -> String {
+    let joined = if folder.is_empty() || folder == "." {
+        if output_dir.is_empty() {
+            "."
+        } else {
+            output_dir
+        }
+    } else {
+        return target_key_raw(&content_dir(output_dir, folder));
+    };
+    target_key_raw(joined)
+}
+
+fn target_key_raw(raw: &str) -> String {
+    let path = std::path::Path::new(raw);
+    let absolute = if path.is_absolute() {
+        path.to_path_buf()
+    } else {
+        std::env::current_dir().unwrap_or_default().join(path)
+    };
+    let mut out = std::path::PathBuf::new();
+    for component in absolute.components() {
+        use std::path::Component;
+        match component {
+            Component::CurDir => {}
+            Component::ParentDir => {
+                out.pop();
+            }
+            Component::Normal(part) => {
+                let cleaned = part
+                    .to_string_lossy()
+                    .trim_end_matches(['.', ' '])
+                    .to_lowercase();
+                out.push(cleaned);
+            }
+            other => out.push(other.as_os_str()),
+        }
+    }
+    out.to_string_lossy().replace('/', "\\")
+}
+
+struct Destination {
+    dir: String,
+    flat: bool,
+    files: Option<Vec<String>>,
+}
+
+fn destination_for(
+    output_dir: &str,
+    folder: &str,
+    layout: crate::store::ContentLayout,
+    files: Option<&[ListedFile]>,
+) -> Destination {
+    let flat = is_flat_layout(layout, folder, files.map(|list| list.len()));
+    let dir = target_key(output_dir, folder);
+    let files = if flat {
+        files.map(|list| {
+            let root = content_dir(output_dir, folder);
+            list.iter()
+                .map(|file| {
+                    let joined = if root.is_empty() {
+                        std::path::PathBuf::from(&file.path)
+                    } else {
+                        std::path::Path::new(&root).join(&file.path)
+                    };
+                    target_key_raw(&joined.to_string_lossy())
+                })
+                .collect()
+        })
+    } else {
+        None
+    };
+    Destination { dir, flat, files }
+}
+
+fn paths_overlap(a: &str, b: &str) -> bool {
+    a == b
+        || a.strip_prefix(b).is_some_and(|rest| rest.starts_with('\\'))
+        || b.strip_prefix(a).is_some_and(|rest| rest.starts_with('\\'))
+}
+
+fn destinations_collide(a: &Destination, b: &Destination) -> bool {
+    match (a.flat, b.flat) {
+        (true, true) => match (&a.files, &b.files) {
+            (Some(left), Some(right)) => left
+                .iter()
+                .any(|x| right.iter().any(|y| paths_overlap(x, y))),
+            _ => a.dir == b.dir,
+        },
+        (true, false) => match &a.files {
+            Some(list) => list.iter().any(|path| paths_overlap(path, &b.dir)),
+            None => a.dir == b.dir,
+        },
+        (false, true) => match &b.files {
+            Some(list) => list.iter().any(|path| paths_overlap(&a.dir, path)),
+            None => a.dir == b.dir,
+        },
+        (false, false) => paths_overlap(&a.dir, &b.dir),
+    }
 }
 
 /// Folder name for one torrent inside the save folder: the torrent name
@@ -517,6 +643,9 @@ struct JobEntry<H> {
     stats: TorrentStats,
     uploaded_total: u64,
     last_uploaded: u64,
+    /// Raw bytes fetched from peers, accumulated across handle resets.
+    fetched_total: u64,
+    last_fetched: u64,
     added_at: u64,
     /// Seconds admitted with a backend handle (Time Active).
     active_secs: u64,
@@ -559,7 +688,7 @@ impl<B: Backend> Engine<B> {
         Self {
             backend,
             store,
-            caps,
+            caps: caps.clamped(),
             jobs: HashMap::new(),
             pending_only: HashMap::new(),
             pending_priorities: HashMap::new(),
@@ -573,7 +702,7 @@ impl<B: Backend> Engine<B> {
 
     /// Live connection caps. Raising `max_active` admits waiting jobs.
     pub fn set_caps(&mut self, caps: EngineCaps) {
-        self.caps = caps;
+        self.caps = caps.clamped();
         self.rebalance();
         self.admit();
     }
@@ -620,9 +749,9 @@ impl<B: Backend> Engine<B> {
         }
     }
 
-    /// File count for one job from remembered or resolved torrent bytes.
-    /// Magnets without metadata yet (and unknown sources) return `None`.
-    fn torrent_file_count(&self, id: &str) -> Option<usize> {
+    /// File list from remembered or resolved torrent bytes, without needing
+    /// a backend handle. Magnets without metadata yet return `None`.
+    fn incoming_files(&self, id: &str) -> Option<Vec<ListedFile>> {
         let mut bytes = match self.backend.source_data(id) {
             Some(raw) => match crate::peersession::decode_source(&raw) {
                 Ok(crate::peersession::Source::TorrentBytes { bytes }) => Some(bytes),
@@ -634,20 +763,88 @@ impl<B: Backend> Engine<B> {
             bytes = self.backend.resolved_torrent_bytes(id);
         }
         let bytes = bytes?;
-        crate::peersession::list_files_from_bytes(&bytes)
-            .ok()
-            .map(|v| v.len())
+        crate::peersession::list_files_from_bytes(&bytes).ok()
     }
 
-    /// Folder for an `Original` job: single-file stays flat at the save
-    /// root, multi-file gets the torrent-named folder (qB "original"
-    /// layout). Unknown counts stay flat until metadata arrives;
-    /// `admit_one` repairs them once the bytes are known.
-    fn original_folder_for(&self, name: &str, infohash: &str) -> String {
-        match self.torrent_file_count(infohash) {
-            Some(n) if n > 1 => data_folder_name(name, infohash),
-            _ => String::new(),
+    fn listed_files_for(&self, id: &str, job: &JobEntry<B::Handle>) -> Option<Vec<ListedFile>> {
+        if let Some(handle) = job.handle.as_ref() {
+            if let Some(files) = self.backend.file_list(handle) {
+                return Some(files);
+            }
         }
+        self.incoming_files(id)
+    }
+
+    fn effective_output_dir(&self, output_dir: &str) -> String {
+        if !output_dir.is_empty() {
+            return output_dir.to_owned();
+        }
+        self.store
+            .load_settings()
+            .map(|settings| settings.save_path)
+            .unwrap_or_default()
+    }
+
+    fn choose_destination(
+        &self,
+        id: &str,
+        name: &str,
+        output_dir: &str,
+        folder: &str,
+        layout: crate::store::ContentLayout,
+        files: Option<&[ListedFile]>,
+    ) -> (String, crate::store::ContentLayout) {
+        let output_dir = self.effective_output_dir(output_dir);
+        let existing: Vec<Destination> = self
+            .jobs
+            .iter()
+            .filter(|(other, _)| other.as_str() != id)
+            .map(|(other, job)| {
+                let held = self.listed_files_for(other, job);
+                destination_for(
+                    &self.effective_output_dir(&job.output_dir),
+                    &job.folder,
+                    job.layout,
+                    held.as_deref(),
+                )
+            })
+            .collect();
+        let was_flat = is_flat_layout(layout, folder, files.map(|list| list.len()));
+        let current = destination_for(&output_dir, folder, layout, files);
+        if !existing
+            .iter()
+            .any(|held| destinations_collide(&current, held))
+        {
+            return (folder.to_owned(), layout);
+        }
+        // Moving a flat job into a folder changes its layout; otherwise keep
+        // the user's layout choice and only suffix the folder name.
+        let moved_layout = if was_flat {
+            crate::store::ContentLayout::Subfolder
+        } else {
+            layout
+        };
+        let base = if folder.is_empty() || folder == "." {
+            data_folder_name(name, id)
+        } else {
+            folder.to_owned()
+        };
+        let short: String = id.chars().take(8).collect();
+        for attempt in 0..1000 {
+            let candidate = if attempt == 0 {
+                format!("{base} [{short}]")
+            } else {
+                format!("{base} [{short}-{}]", attempt + 1)
+            };
+            let dest = destination_for(&output_dir, &candidate, moved_layout, files);
+            if !existing
+                .iter()
+                .any(|held| destinations_collide(&dest, held))
+            {
+                return (candidate, moved_layout);
+            }
+        }
+        (format!("{base} [{id}]"), moved_layout)
     }
 
     fn admit_one(&mut self, id: &str, cached: Option<ResumeFile>) -> Result<(), EngineError> {
@@ -662,18 +859,26 @@ impl<B: Backend> Engine<B> {
             Some(r) => Some(r),
             None => self.resume_for(id)?,
         };
-        // Original jobs added before metadata was known (magnets, legacy
-        // resumes) keep the flat marker until the byte count is known;
-        // repair them now so the backend and the stored folder agree.
-        if self.jobs.get(id).is_some_and(|j| {
-            j.layout == crate::store::ContentLayout::Original && j.folder.is_empty()
-        }) {
-            let count = self.torrent_file_count(id);
-            if count.is_some_and(|n| n > 1) {
-                if let Some(job) = self.jobs.get_mut(id) {
-                    let name = job.name.clone();
-                    job.folder = data_folder_name(&name, id);
-                }
+        // Resolve the real destination right before opening. Magnets gain
+        // their file list here, and legacy resumes/repairs may collide with
+        // jobs added after they were saved.
+        if let Some(job) = self.jobs.get(id).filter(|job| !job.overwrite) {
+            let name = job.name.clone();
+            let output_dir = job.output_dir.clone();
+            let mut folder = job.folder.clone();
+            let layout = job.layout;
+            let files = self.listed_files_for(id, job);
+            if layout == crate::store::ContentLayout::Original
+                && folder.is_empty()
+                && files.as_ref().is_some_and(|list| list.len() > 1)
+            {
+                folder = data_folder_name(&name, id);
+            }
+            let (folder, layout) =
+                self.choose_destination(id, &name, &output_dir, &folder, layout, files.as_deref());
+            if let Some(job) = self.jobs.get_mut(id) {
+                job.folder = folder;
+                job.layout = layout;
             }
         }
         if let Some(dir) = resume.as_ref().and_then(|r| r.output_dir.clone()) {
@@ -765,20 +970,50 @@ impl<B: Backend> Engine<B> {
     }
 
     fn rebalance(&mut self) {
-        let actives: Vec<String> = self
-            .order
-            .iter()
-            .filter(|id| {
-                self.jobs
-                    .get(*id)
-                    .is_some_and(|j| j.state == JobState::Active)
-            })
-            .cloned()
-            .collect();
-        let n = actives.len().max(1) as u32;
-        let limit = self.caps.per_torrent.min(self.caps.total / n);
-        for id in actives {
-            if let Some(handle) = self.jobs.get(&id).and_then(|j| j.handle.clone()) {
+        let mut active = Vec::new();
+        let mut done = Vec::new();
+        for id in &self.order {
+            let Some(job) = self.jobs.get(id) else {
+                continue;
+            };
+            if job.handle.is_none() {
+                continue;
+            }
+            match job.state {
+                JobState::Active => active.push(id.clone()),
+                JobState::Done => done.push(id.clone()),
+                _ => {}
+            }
+        }
+        let peers: Vec<String> = active.into_iter().chain(done).collect();
+        let n = peers.len() as u32;
+        if n == 0 {
+            return;
+        }
+        // Distribute the total permit budget across every peer-bearing handle
+        // (downloaders first, then seeders). With fewer permits than jobs the
+        // tail gets 0, not an over-budget 1.
+        let share = (self.caps.total / n).min(self.caps.per_torrent);
+        let mut limits = vec![share; peers.len()];
+        let mut left = self.caps.total.saturating_sub(share.saturating_mul(n));
+        while left > 0 {
+            let mut progressed = false;
+            for limit in &mut limits {
+                if left == 0 {
+                    break;
+                }
+                if *limit < self.caps.per_torrent {
+                    *limit += 1;
+                    left -= 1;
+                    progressed = true;
+                }
+            }
+            if !progressed {
+                break;
+            }
+        }
+        for (id, limit) in peers.iter().zip(limits) {
+            if let Some(handle) = self.jobs.get(id).and_then(|j| j.handle.clone()) {
                 self.backend.set_peer_limit(&handle, limit);
             }
         }
@@ -815,11 +1050,23 @@ impl<B: Backend> Engine<B> {
         if let Some(order) = opts.priorities {
             self.pending_priorities.insert(infohash.clone(), order);
         }
+        let files = self.incoming_files(&infohash);
         let folder = if opts.layout == crate::store::ContentLayout::Original {
-            self.original_folder_for(&name, &infohash)
+            match files.as_ref() {
+                Some(list) if list.len() > 1 => data_folder_name(&name, &infohash),
+                _ => String::new(),
+            }
         } else {
             folder_for_layout(opts.layout, &name, &infohash)
         };
+        let (folder, layout) = self.choose_destination(
+            &infohash,
+            &name,
+            &output_dir,
+            &folder,
+            opts.layout,
+            files.as_deref(),
+        );
         let state = if opts.paused {
             JobState::Paused
         } else {
@@ -832,7 +1079,7 @@ impl<B: Backend> Engine<B> {
                 name,
                 output_dir,
                 folder,
-                layout: opts.layout,
+                layout,
                 overwrite: false,
                 state,
                 error: None,
@@ -840,6 +1087,8 @@ impl<B: Backend> Engine<B> {
                 stats: TorrentStats::default(),
                 uploaded_total: 0,
                 last_uploaded: 0,
+                fetched_total: 0,
+                last_fetched: 0,
                 active_secs: 0,
                 seeded_secs: 0,
                 downloaded_session: 0,
@@ -906,6 +1155,8 @@ impl<B: Backend> Engine<B> {
                 stats: TorrentStats::default(),
                 uploaded_total: 0,
                 last_uploaded: 0,
+                fetched_total: 0,
+                last_fetched: 0,
                 active_secs: 0,
                 seeded_secs: 0,
                 downloaded_session: 0,
@@ -986,12 +1237,12 @@ impl<B: Backend> Engine<B> {
     }
 
     pub fn pause(&mut self, id: &str) -> Result<(), EngineError> {
-        let (state, has_handle, handle) = {
+        let (state, handle) = {
             let job = self
                 .jobs
                 .get(id)
                 .ok_or_else(|| EngineError::UnknownId(id.to_owned()))?;
-            (job.state, job.handle.is_some(), job.handle.clone())
+            (job.state, job.handle.clone())
         };
         match state {
             JobState::Active => {
@@ -1012,12 +1263,8 @@ impl<B: Backend> Engine<B> {
             }
             JobState::Queued => {
                 self.jobs.get_mut(id).expect("checked above").state = JobState::Paused;
-                // Only a job that has been admitted has resume data; a queued
-                // job's paused flag is persisted by save_all on close.
-                if has_handle {
-                    if let Some(job) = self.jobs.get(id) {
-                        self.save_job_resume(id, job)?;
-                    }
+                if let Some(job) = self.jobs.get(id) {
+                    self.save_job_resume(id, job)?;
                 }
                 Ok(())
             }
@@ -1039,12 +1286,8 @@ impl<B: Backend> Engine<B> {
             let job = self.jobs.get_mut(id).expect("checked above");
             job.state = JobState::Queued;
             job.error = None;
-            // A paused job with no handle yet has no live resume data to
-            // save; admission writes its first resume file.
-            if job.handle.is_some() {
-                if let Some(job) = self.jobs.get(id) {
-                    self.save_job_resume(id, job)?;
-                }
+            if let Some(job) = self.jobs.get(id) {
+                self.save_job_resume(id, job)?;
             }
             self.admit();
         }
@@ -1733,6 +1976,8 @@ impl<B: Backend> Engine<B> {
                     stats: TorrentStats::default(),
                     uploaded_total: file.uploaded_total,
                     last_uploaded: 0,
+                    fetched_total: 0,
+                    last_fetched: 0,
                     active_secs: file.active_secs,
                     seeded_secs: file.seeded_secs,
                     downloaded_session: 0,
@@ -1776,6 +2021,8 @@ impl<B: Backend> Engine<B> {
                     stats: TorrentStats::default(),
                     uploaded_total: 0,
                     last_uploaded: 0,
+                    fetched_total: 0,
+                    last_fetched: 0,
                     active_secs: 0,
                     seeded_secs: 0,
                     downloaded_session: 0,
@@ -1819,6 +2066,10 @@ impl<B: Backend> Engine<B> {
                 if let Some(job) = self.jobs.get_mut(&id) {
                     job.uploaded_total += session_up.saturating_sub(job.last_uploaded);
                     job.last_uploaded = session_up;
+                    // Raw fetched counters reset when a handle pauses/resumes;
+                    // accumulate the deltas so stats stay monotonic.
+                    job.fetched_total += stats.fetched_bytes.saturating_sub(job.last_fetched);
+                    job.last_fetched = stats.fetched_bytes;
                     // Speeds are bytes/sec: scale by the measured gap.
                     let gained = stats.down_speed.saturating_mul(elapsed);
                     job.downloaded_session += gained;
@@ -1935,6 +2186,7 @@ impl<B: Backend> Engine<B> {
                     error: job.error.clone(),
                     uploaded_total: job.uploaded_total,
                     downloaded_bytes: stats.downloaded_bytes,
+                    fetched_bytes: job.fetched_total,
                     ratio,
                     added_at: job.added_at,
                 })

@@ -81,6 +81,34 @@ pub fn record_failure(store: &crate::store::Store, now: u64) -> Result<u64, Stri
     Ok(delay)
 }
 
+/// Apply a fetch only if `expected_url` is still the configured list URL.
+/// Returns `Ok(None)` when the setting changed during the network call.
+pub fn apply_fetch_if_url(
+    store: &crate::store::Store,
+    expected_url: &str,
+    raw: &[u8],
+    now: u64,
+) -> Result<Option<usize>, String> {
+    let settings = store.load_settings().map_err(|e| e.to_string())?;
+    if settings.tracker_list_url != expected_url {
+        return Ok(None);
+    }
+    apply_fetch(store, raw, now).map(Some)
+}
+
+/// Record a fetch failure only if `expected_url` is still configured.
+pub fn record_failure_if_url(
+    store: &crate::store::Store,
+    expected_url: &str,
+    now: u64,
+) -> Result<Option<u64>, String> {
+    let settings = store.load_settings().map_err(|e| e.to_string())?;
+    if settings.tracker_list_url != expected_url {
+        return Ok(None);
+    }
+    record_failure(store, now).map(Some)
+}
+
 /// Fetch the tracker list when it is stale (24h), persist the raw bytes and
 /// the fetch time, and return the parsed count. `Ok(None)` means still fresh
 /// (or in failure backoff) and nothing was fetched. Any failure leaves the
