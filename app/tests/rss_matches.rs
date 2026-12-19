@@ -226,9 +226,10 @@ fn unsupported_links_skipped() {
         pages: HashMap::from([(
             url.to_owned(),
             channel(&format!(
-                "{}{}{}",
+                "{}{}{}{}",
                 item("Show page", "https://example.com/page"),
                 item("Show file", "https://example.com/f.torrent"),
+                item("Show route", "https://nyaa.si/view/2198990/torrent"),
                 item(
                     "Show magnet",
                     "magnet:?xt=urn:btih:0123456789abcdef0123456789abcdef01234567"
@@ -239,8 +240,11 @@ fn unsupported_links_skipped() {
     };
     let mut added = Vec::new();
     let _report = poll_feeds(&store, &http, NOW, &mut ok_sink(&mut added)).unwrap();
-    assert_eq!(added.len(), 2);
+    assert_eq!(added.len(), 3);
     assert!(added.iter().all(|l| l != "https://example.com/page"));
+    assert!(added
+        .iter()
+        .any(|l| l == "https://nyaa.si/view/2198990/torrent"));
 }
 
 #[test]
