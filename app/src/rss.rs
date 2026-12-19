@@ -140,7 +140,8 @@ fn supported_link(link: &str) -> bool {
     }
     let lower = link.to_lowercase();
     let path = lower.split(['?', '#']).next().unwrap_or("");
-    (link.starts_with("http://") || link.starts_with("https://")) && path.ends_with(".torrent")
+    (link.starts_with("http://") || link.starts_with("https://"))
+        && (path.ends_with(".torrent") || path.ends_with("/torrent"))
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
