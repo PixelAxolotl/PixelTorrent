@@ -65,7 +65,7 @@ pub struct FeedShows {
     pub unrecognised: Vec<CachedEntry>,
 }
 
-fn series_for<'a>(series: &'a [Series], feed_url: &str, key: &str) -> Option<&'a Series> {
+pub fn series_for<'a>(series: &'a [Series], feed_url: &str, key: &str) -> Option<&'a Series> {
     series.iter().find(|s| {
         (s.feed_urls.is_empty() || s.feed_urls.iter().any(|u| u == feed_url))
             && (show_key(&s.title) == key || s.aliases.iter().any(|a| show_key(a) == key))
@@ -429,4 +429,72 @@ pub fn search_groups(hits: &[CachedEntry], picks: &Picks) -> Vec<SearchGroup> {
             g
         })
         .collect()
+}
+
+/// What the app will do with one feed item, in words the item panel shows.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct ItemStatus {
+    /// The show the item belongs to, when it could be placed.
+    pub show: Option<String>,
+    /// The followed series covering the item, when there is one.
+    pub series_id: Option<String>,
+    pub followed: bool,
+    pub will_download: bool,
+    pub text: String,
+}
+
+/// Explain an item: followed shows are judged by the series rules, anything
+/// else by `rule_hit` (the name of the download rule or feed filter that
+/// matched it, if any).
+pub fn item_status(
+    series: &[Series],
+    feed_url: &str,
+    picks: &Picks,
+    title: &str,
+    rule_hit: Option<&str>,
+    now: u64,
+) -> ItemStatus {
+    let show = show_of(title, picks).map(|(s, _)| s);
+    let owner = show
+        .as_deref()
+        .and_then(|s| series_for(series, feed_url, &show_key(s)))
+        .filter(|s| s.monitored);
+    if let (Some(owner), Some(name)) = (owner, show.as_deref()) {
+        let will = matches!(
+            crate::series::evaluate_candidate(owner, title, now).action,
+            crate::series::JobAction::Add | crate::series::JobAction::Upgrade
+        );
+        let text = if will {
+            format!("Will download automatically. You follow {}.", owner.title)
+        } else {
+            format!(
+                "You follow {name}, but this one will not download: you already have it, it is older than where you started, or it is outside your quality limit."
+            )
+        };
+        return ItemStatus {
+            show,
+            series_id: Some(owner.id.clone()),
+            followed: true,
+            will_download: will,
+            text,
+        };
+    }
+    let (will_download, text) = match (rule_hit, show.as_deref()) {
+        (Some(rule), _) => (true, format!("Will download automatically. Matches {rule}.")),
+        (None, Some(name)) => (
+            false,
+            format!("Not followed, so it will not download. Follow {name} to get new episodes."),
+        ),
+        (None, None) => (
+            false,
+            "Not followed and no rule matches, so it will not download.".to_owned(),
+        ),
+    };
+    ItemStatus {
+        show,
+        series_id: None,
+        followed: false,
+        will_download,
+        text,
+    }
 }

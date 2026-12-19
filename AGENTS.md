@@ -41,6 +41,12 @@ Build profiles (`app/Cargo.toml`): `release` is the everyday build, tuned for co
 
 Cargo lives at `%USERPROFILE%\.cargo\bin\cargo.exe` and may not be on `PATH`; call it by full path if `cargo` is not found. Rust 1.100.1 is the current toolchain here. `app/target/` is build output and is gitignored.
 
+### Working rules
+
+- Make changes in the root checkout, not a new git worktree, unless the user says "worktree".
+- Test with debug builds (`cargo build`, `cargo test`); they compile much faster. Use a release build only for a final check or when shipping. Debug builds are slow at piece hashing, so don't judge download speed from one.
+- Never close the running `PixelTorrent.exe` without telling the user; debug builds go to `app/target` and leave it alone.
+
 ### Agent efficiency
 
 - `.codegraph/` is already indexed here. Ask `codegraph explore "<symbol or question>"` (MCP: `codegraph_codegraph_explore`) before grep or file reads, and treat its returned source as already read — don't re-open those files or line ranges. Never run `codegraph init` in this repo.

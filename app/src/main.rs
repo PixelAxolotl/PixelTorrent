@@ -1795,6 +1795,20 @@ fn badge_line(title: &str) -> String {
         .join(" · ")
 }
 
+/// Every tag bubble for a feed row; the row clips whatever does not fit.
+fn row_chips(title: &str) -> (Vec<FeedBadgeRow>, String) {
+    let all: Vec<FeedBadgeRow> = release::badges(&release::parse(title))
+        .into_iter()
+        .filter(|(_, kind)| *kind != "service")
+        .map(|(text, kind)| FeedBadgeRow {
+            text: text.into(),
+            kind: kind.into(),
+            tip: release::badge_tip(kind).into(),
+        })
+        .collect();
+    (all, String::new())
+}
+
 fn clear_feed_detail(window: &Main) {
     window.set_feed_detail_has_item(false);
     window.set_feed_detail_feed_id("".into());
@@ -1803,37 +1817,23 @@ fn clear_feed_detail(window: &Main) {
     window.set_feed_detail_meta("".into());
     window.set_feed_detail_match("".into());
     window.set_feed_detail_matches(false);
-    window.set_feed_detail_badges(ModelRc::new(Rc::new(VecModel::from(
-        Vec::<FeedBadgeRow>::new(),
-    ))));
-    window.set_feed_detail_badges_extra(ModelRc::new(Rc::new(VecModel::from(
-        Vec::<FeedBadgeRow>::new(),
+    window.set_feed_detail_chip_rows(ModelRc::new(Rc::new(VecModel::from(
+        Vec::<ChipRow>::new(),
     ))));
     window.set_feed_detail_fields(ModelRc::new(Rc::new(VecModel::from(
         Vec::<FeedDetailRow>::new(),
     ))));
 }
 
-fn set_feed_detail(window: &Main, feed: &Feed, entry: &CachedEntry, matches: bool) {
-    let parsed = release::parse(&entry.title);
-    window.set_feed_detail_has_item(true);
-    window.set_feed_detail_feed_id(feed.id.clone().into());
-    window.set_feed_detail_title(entry.title.clone().into());
-    window.set_feed_detail_link(entry.link.clone().into());
-    window.set_feed_detail_meta(
-        format!("{} · {}", date_short(entry.time), feed_host(&feed.url)).into(),
-    );
-    window.set_feed_detail_matches(matches);
-    window.set_feed_detail_match(
-        if matches {
-            "Matches auto-download rule"
-        } else {
-            "Does not match auto-download rule"
-        }
-        .into(),
-    );
-    let mut badges = Vec::new();
-    let mut badges_extra = Vec::new();
+/// Lay the item's tag bubbles out in rows that fit the details panel, so a
+/// wider panel shows more per row and nothing is hidden behind a "+N".
+fn set_detail_chips(window: &Main, title: &str) {
+    let parsed = release::parse(title);
+    let budget = (window.get_feed_detail_w().max(0.0) as usize)
+        .saturating_sub(32)
+        .max(120);
+    let mut primary = Vec::new();
+    let mut extra = Vec::new();
     for (text, kind) in release::badges(&parsed) {
         if kind == "service" {
             continue;
@@ -1844,40 +1844,52 @@ fn set_feed_detail(window: &Main, feed: &Feed, entry: &CachedEntry, matches: boo
             tip: release::badge_tip(kind).into(),
         };
         if kind == "quality" || kind == "resolution" || kind == "episode" {
-            badges.push(badge);
+            primary.push(badge);
         } else {
-            badges_extra.push(badge);
+            extra.push(badge);
         }
     }
-    // Keep the extra badge row inside the 290px detail panel: estimate
-    // chip width and fold whatever does not fit into a "+N" overflow chip.
-    if !badges_extra.is_empty() {
-        let texts: Vec<String> = badges_extra.iter().map(|b| b.text.to_string()).collect();
-        let total = texts.len();
-        let mut kept = Vec::new();
+    let mut rows = Vec::new();
+    for group in [primary, extra] {
+        let mut row: Vec<FeedBadgeRow> = Vec::new();
         let mut used = 0usize;
-        for (i, badge) in badges_extra.into_iter().enumerate() {
-            let est = texts[i].chars().count() * 6 + 16 + usize::from(!kept.is_empty()) * 4;
-            let remaining = total - i - 1;
-            let reserve = if remaining > 0 { 36 } else { 0 };
-            if used + est + reserve <= 282 {
-                used += est;
-                kept.push(badge);
-            } else {
-                let hidden = total - kept.len();
-                let hidden_names = texts[i..].join(", ");
-                kept.push(FeedBadgeRow {
-                    text: format!("+{hidden}").into(),
-                    kind: "other".into(),
-                    tip: format!("More tags: {hidden_names}").into(),
+        for badge in group {
+            let width = badge.text.chars().count() * 13 / 2 + 18;
+            if !row.is_empty() && used + 4 + width > budget {
+                rows.push(ChipRow {
+                    chips: ModelRc::new(Rc::new(VecModel::from(std::mem::take(&mut row)))),
                 });
-                break;
+                used = 0;
             }
+            used += width + if row.is_empty() { 0 } else { 4 };
+            row.push(badge);
         }
-        badges_extra = kept;
+        if !row.is_empty() {
+            rows.push(ChipRow {
+                chips: ModelRc::new(Rc::new(VecModel::from(row))),
+            });
+        }
     }
-    window.set_feed_detail_badges(ModelRc::new(Rc::new(VecModel::from(badges))));
-    window.set_feed_detail_badges_extra(ModelRc::new(Rc::new(VecModel::from(badges_extra))));
+    window.set_feed_detail_chip_rows(ModelRc::new(Rc::new(VecModel::from(rows))));
+}
+
+fn set_feed_detail(
+    window: &Main,
+    feed: &Feed,
+    entry: &CachedEntry,
+    status: &following::ItemStatus,
+) {
+    let parsed = release::parse(&entry.title);
+    window.set_feed_detail_has_item(true);
+    window.set_feed_detail_feed_id(feed.id.clone().into());
+    window.set_feed_detail_title(entry.title.clone().into());
+    window.set_feed_detail_link(entry.link.clone().into());
+    window.set_feed_detail_meta(
+        format!("{} · {}", date_short(entry.time), feed_host(&feed.url)).into(),
+    );
+    window.set_feed_detail_matches(status.will_download);
+    window.set_feed_detail_match(status.text.clone().into());
+    set_detail_chips(window, &entry.title);
 
     let mut fields: Vec<FeedDetailRow> = Vec::new();
     let mut push = |label: &str, value: String| {
@@ -1988,6 +2000,7 @@ fn update_feed_panel(window: &Main, store: &Store) -> Result<(), String> {
     if window.get_selected_feed_id().as_str() != selected_id {
         window.set_selected_feed_id(selected_id.clone().into());
     }
+    window.set_unread_count(unread_total as i32);
     refresh_shows(window, store);
     set_search_tag_options(window, store);
     let mut providers = vec![
@@ -1996,12 +2009,6 @@ fn update_feed_panel(window: &Main, store: &Store) -> Result<(), String> {
             title: "All".into(),
             subtitle: format!("{} feeds", feeds.len()).into(),
             count: counts.values().sum::<usize>().to_string().into(),
-        },
-        FeedProviderRow {
-            id: "unread".into(),
-            title: format!("Unread ({unread_total})").into(),
-            subtitle: "across all feeds".into(),
-            count: unread_total.to_string().into(),
         },
     ];
     providers.extend(feeds.iter().map(|f| FeedProviderRow {
@@ -2014,6 +2021,10 @@ fn update_feed_panel(window: &Main, store: &Store) -> Result<(), String> {
 
     // Gather (feed, entry) pairs for the current view, newest first.
     let query = window.get_feed_item_query().to_string();
+    let unread_only = window.get_feed_view() == 4 || selected_id == "unread";
+    let series = store.load_series().map_err(|e| e.to_string())?;
+    let picks = store.load_picks().map_err(|e| e.to_string())?;
+    let now = rss::now_unix();
     let mut scoped: Vec<(&Feed, &CachedEntry)> = Vec::new();
     for (feed_id, list) in &caches {
         let Some(feed) = feeds.iter().find(|f| &f.id == feed_id) else {
@@ -2026,7 +2037,7 @@ fn update_feed_panel(window: &Main, store: &Store) -> Result<(), String> {
             if !rules::all_words_hit(&entry.title, &query) {
                 continue;
             }
-            if selected_id == "unread"
+            if unread_only
                 && read
                     .get(feed_id)
                     .is_some_and(|v| v.iter().any(|k| k == &entry.key))
@@ -2080,10 +2091,16 @@ fn update_feed_panel(window: &Main, store: &Store) -> Result<(), String> {
     }
     window.set_feed_current_title(view_title.into());
     window.set_feed_current_subtitle(view_subtitle.into());
+    let status_of = |feed: &Feed, entry: &CachedEntry| {
+        let hit = rules::matching_rule_name(&rules, feed, &entry.title);
+        following::item_status(&series, &feed.url, &picks, &entry.title, hit.as_deref(), now)
+    };
     let rows: Vec<FeedItemRow> = scoped
         .iter()
         .map(|(f, e)| {
             let badges = badge_line(&e.title);
+            let status = status_of(f, e);
+            let (chips, more) = row_chips(&e.title);
             let is_read = read
                 .get(&f.id)
                 .is_some_and(|v| v.iter().any(|k| k == &e.key));
@@ -2099,20 +2116,20 @@ fn update_feed_panel(window: &Main, store: &Store) -> Result<(), String> {
                 },
                 meta: date_short(e.time).into(),
                 unread: !is_read,
+                chips: ModelRc::new(Rc::new(VecModel::from(chips))),
+                more: more.into(),
+                show: status.show.unwrap_or_default().into(),
+                series_id: status.series_id.unwrap_or_default().into(),
+                followed: status.followed,
             }
         })
         .collect();
     window.set_feed_items(ModelRc::new(Rc::new(VecModel::from(rows))));
-    let matches = |feed: &Feed, entry: &CachedEntry| {
-        pixeltorrent::rules::any_rule_matches(&rules, &feed.id, &entry.title, || {
-            rss::title_matches(feed, &entry.title)
-        })
-    };
     match scoped
         .iter()
         .find(|(f, e)| feed_row_key(&f.id, &e.key) == selected_key)
     {
-        Some((feed, entry)) => set_feed_detail(window, feed, entry, matches(feed, entry)),
+        Some((feed, entry)) => set_feed_detail(window, feed, entry, &status_of(feed, entry)),
         None => clear_feed_detail(window),
     }
     refresh_search_facets(window, store);
@@ -3989,6 +4006,17 @@ fn main() {
 
     {
         let weak = window.as_weak();
+        window.on_relayout_detail(move || {
+            let Some(w) = weak.upgrade() else { return };
+            if w.get_feed_detail_has_item() {
+                let title = w.get_feed_detail_title().to_string();
+                set_detail_chips(&w, &title);
+            }
+        });
+    }
+
+    {
+        let weak = window.as_weak();
         let shared = shared.clone();
         window.on_select_feed_entry(move |key| {
             let Some(w) = weak.upgrade() else { return };
@@ -4808,7 +4836,9 @@ fn main() {
                 Ok(_) => w.set_status("".into()),
                 Err(e) => report_cmd_error(&w, "command failed", &e),
             }
-            refresh_shows(&w, &store);
+            if let Err(e) = update_feed_panel(&w, &store) {
+                report_error(&w, "feeds unreadable", e);
+            }
         });
     }
 
@@ -4822,7 +4852,9 @@ fn main() {
                 Ok(()) => w.set_status("".into()),
                 Err(e) => report_cmd_error(&w, "command failed", &e),
             }
-            refresh_shows(&w, &store);
+            if let Err(e) = update_feed_panel(&w, &store) {
+                report_error(&w, "feeds unreadable", e);
+            }
         });
     }
 

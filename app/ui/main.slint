@@ -90,6 +90,16 @@ struct FeedProviderRow {
     count: string,
 }
 
+struct FeedBadgeRow {
+    text: string,
+    kind: string,
+    tip: string,
+}
+
+struct ChipRow {
+    chips: [FeedBadgeRow],
+}
+
 struct FeedItemRow {
     key: string,
     feed-id: string,
@@ -98,6 +108,11 @@ struct FeedItemRow {
     badges: string,
     meta: string,
     unread: bool,
+    chips: [FeedBadgeRow],
+    more: string,
+    show: string,
+    series-id: string,
+    followed: bool,
 }
 
 struct FacetRow {
@@ -122,12 +137,6 @@ struct DlFeedRow {
 struct DlPreviewRow {
     header: bool,
     text: string,
-}
-
-struct FeedBadgeRow {
-    text: string,
-    kind: string,
-    tip: string,
 }
 
 struct FeedDetailRow {
@@ -810,6 +819,48 @@ component SectionCard inherits Rectangle {
     }
 }
 
+// Drag handle on the inner edge of a resizable side panel. Place it last inside the panel;
+// `size` is the panel's width, so bind the panel's `width` to the same property.
+component PtSplitter inherits Rectangle {
+    in-out property <length> size;
+    in property <length> min-size: 150px;
+    in property <length> max-size: 560px;
+    // True when the panel sits right of its handle (dragging left grows it).
+    in property <bool> on-left-edge: false;
+    width: 7px;
+    background: ta.pressed ? Theme.accent.with-alpha(0.55) : ta.has-hover ? Theme.accent.with-alpha(0.3) : transparent;
+    ta := TouchArea {
+        mouse-cursor: MouseCursor.col-resize;
+        moved => {
+            let d = self.mouse-x - self.pressed-x;
+            root.size = clamp(root.size + (root.on-left-edge ? -d : d), root.min-size, root.max-size);
+        }
+    }
+}
+
+// Shared look for every list on the Feeds tab: same height rhythm, divider and selection colour.
+component FeedRowShell inherits Rectangle {
+    in property <bool> selected: false;
+    background: root.selected ? Theme.surface-selected : transparent;
+    Rectangle { y: parent.height - 1px; height: 1px; width: parent.width; background: Theme.border-subtle; }
+}
+
+// One tab strip for the Feeds tab, used by both the show views and the item view.
+component FeedViewTabs inherits HorizontalLayout {
+    in property <int> view;
+    in property <int> following;
+    in property <int> shows;
+    in property <int> loose;
+    in property <int> unread;
+    callback pick(int);
+    spacing: 4px;
+    PtButton { y: (parent.height - self.height) / 2; text: "All items"; compact: true; selected: root.view == 3; clicked => { root.pick(3); } }
+    PtButton { y: (parent.height - self.height) / 2; text: "Following " + root.following; compact: true; selected: root.view == 0; clicked => { root.pick(0); } }
+    PtButton { y: (parent.height - self.height) / 2; text: "All shows " + root.shows; compact: true; selected: root.view == 1; clicked => { root.pick(1); } }
+    PtButton { y: (parent.height - self.height) / 2; text: "Not recognised " + root.loose; compact: true; selected: root.view == 2; clicked => { root.pick(2); } }
+    PtButton { y: (parent.height - self.height) / 2; text: "Unread " + root.unread; compact: true; selected: root.view == 4; clicked => { root.pick(4); } }
+}
+
 component FeedBadge inherits Rectangle {
     in property <string> text;
     in property <string> kind: "other";
@@ -1262,8 +1313,9 @@ export component Main inherits Window {
     in-out property <string> feed-detail-meta;
     in-out property <string> feed-detail-match;
     in-out property <bool> feed-detail-matches;
-    in-out property <[FeedBadgeRow]> feed-detail-badges;
-    in-out property <[FeedBadgeRow]> feed-detail-badges-extra;
+    in-out property <[ChipRow]> feed-detail-chip-rows;
+    callback relayout-detail();
+    changed feed-detail-w => { root.relayout-detail(); }
     in-out property <[FeedDetailRow]> feed-detail-fields;
     in-out property <bool> feed-form-open;
     in-out property <string> feed-form-mode: "add";
@@ -1502,7 +1554,14 @@ export component Main inherits Window {
     callback tag-filter-changed(string);
 
     // Following: shows sorted out of the selected feed
-    in-out property <int> feed-view: 0;
+    in-out property <int> feed-view: 3;
+    property <bool> items-mode: root.feed-view == 3 || root.feed-view == 4;
+    in-out property <length> nav-w: 180px;
+    in-out property <length> feeds-w: 224px;
+    in-out property <length> feed-detail-w: 318px;
+    in-out property <length> rules-w: 208px;
+    in-out property <length> preview-w: 300px;
+    in property <int> unread-count;
     in property <[ShowCard]> show-cards;
     in property <[LooseItem]> loose-items;
     in property <[string]> show-names;
@@ -1867,7 +1926,7 @@ export component Main inherits Window {
 
                     // Left sidebar: status library, sort presets, visible columns
                     Rectangle {
-                        width: 180px;
+                        width: root.nav-w;
                         background: Theme.surface;
                         border-width: 1px;
                         border-color: Theme.border;
@@ -1955,6 +2014,7 @@ export component Main inherits Window {
                                 }
                             }
                         }
+                        PtSplitter { size <=> root.nav-w; height: parent.height; x: parent.width - self.width; }
                     }
 
                     // Right column: table + details
@@ -2789,12 +2849,6 @@ export component Main inherits Window {
                                 y: (parent.height - self.height) / 2;
                                 clicked => { root.mark-items-read(); }
                             }
-                            if root.feed-view == 3: PtButton {
-                                text: "Back to shows";
-                                compact: true;
-                                y: (parent.height - self.height) / 2;
-                                clicked => { root.feed-view = 0; root.refresh-shows(); }
-                            }
                             PtButton {
                                 text: "RSS Downloader…";
                                 compact: true;
@@ -2802,7 +2856,7 @@ export component Main inherits Window {
                                 clicked => { root.open-downloader(); }
                             }
                             Text {
-                                text: "Follow a show and new episodes download on their own.";
+                                text: "Press Follow series on any item and new episodes download on their own.";
                                 font-size: 11px;
                                 color: Theme.text-dim;
                                 vertical-alignment: center;
@@ -2812,7 +2866,7 @@ export component Main inherits Window {
                             PtInput {
                                 width: 270px;
                                 placeholder-text: "Filter items in selected feed...";
-                                visible: root.feed-view == 3;
+                                visible: root.items-mode;
                                 text <=> root.feed-item-query;
                                 y: (parent.height - self.height) / 2;
                                 edited(text) => { root.filter-feed-entries(text); }
@@ -2835,7 +2889,7 @@ export component Main inherits Window {
 
                         // LEFT: feed providers
                         Rectangle {
-                            width: 224px;
+                            width: root.feeds-w;
                             background: Theme.surface-alt;
                             border-width: 1px;
                             border-color: Theme.border;
@@ -2936,9 +2990,10 @@ export component Main inherits Window {
                                     }
                                 }
                             }
+                            PtSplitter { size <=> root.feeds-w; height: parent.height; x: parent.width - self.width; }
                         }
 
-                        if root.feed-view != 3: Rectangle {
+                        if !root.items-mode: Rectangle {
                             horizontal-stretch: 1;
                             background: Theme.surface;
                             border-width: 1px;
@@ -2952,10 +3007,14 @@ export component Main inherits Window {
 
                                 HorizontalLayout {
                                     spacing: 4px;
-                                    PtButton { text: "Following " + root.following-count; compact: true; selected: root.feed-view == 0; clicked => { root.feed-view = 0; root.refresh-shows(); } }
-                                    PtButton { text: "All shows " + root.all-shows-count; compact: true; selected: root.feed-view == 1; clicked => { root.feed-view = 1; root.refresh-shows(); } }
-                                    PtButton { text: "Not recognised " + root.loose-count; compact: true; selected: root.feed-view == 2; clicked => { root.feed-view = 2; root.refresh-shows(); } }
-                                    PtButton { text: "All items"; compact: true; clicked => { root.feed-view = 3; } }
+                                    FeedViewTabs {
+                                        view: root.feed-view;
+                                        following: root.following-count;
+                                        shows: root.all-shows-count;
+                                        loose: root.loose-count;
+                                        unread: root.unread-count;
+                                        pick(v) => { root.feed-view = v; root.filter-feed-entries(root.feed-item-query); }
+                                    }
                                     Rectangle { horizontal-stretch: 1; }
                                     PtInput {
                                         width: 220px;
@@ -2971,8 +3030,8 @@ export component Main inherits Window {
                                     subtitle: root.feed-view == 0 ? "Open All shows and press Follow." : "Press Update all to fetch the feed.";
                                 }
                                 if root.feed-view != 2 && root.show-cards.length > 0: ListView {
-                                    for card in root.show-cards: Rectangle {
-                                        height: 58px;
+                                    for card in root.show-cards: FeedRowShell {
+                                        height: 62px;
                                         HorizontalLayout {
                                             padding-left: 6px;
                                             padding-right: 14px;
@@ -3012,7 +3071,6 @@ export component Main inherits Window {
                                                 }
                                             }
                                         }
-                                        Rectangle { y: parent.height - 1px; height: 1px; width: parent.width; background: Theme.border-subtle; }
                                     }
                                 }
 
@@ -3022,13 +3080,13 @@ export component Main inherits Window {
                                     subtitle: "Items without a show or episode number appear here.";
                                 }
                                 if root.feed-view == 2 && root.loose-items.length > 0: ListView {
-                                    for item in root.loose-items: Rectangle {
-                                        height: 44px;
+                                    for item in root.loose-items: FeedRowShell {
+                                        height: 52px;
                                         HorizontalLayout {
                                             padding-left: 6px;
                                             padding-right: 14px;
                                             spacing: 8px;
-                                            Text { text: item.title; font-size: 12px; color: Theme.text; vertical-alignment: center; overflow: elide; horizontal-stretch: 1; }
+                                            Text { text: item.title; font-size: 13px; font-weight: 600; color: Theme.text; vertical-alignment: center; overflow: elide; horizontal-stretch: 1; }
                                             PtButton {
                                                 text: "Choose show";
                                                 compact: true;
@@ -3043,13 +3101,12 @@ export component Main inherits Window {
                                                 clicked => { root.download-hit(item.link, item.feed-id, item.title); }
                                             }
                                         }
-                                        Rectangle { y: parent.height - 1px; height: 1px; width: parent.width; background: Theme.border-subtle; }
                                     }
                                 }
                             }
                         }
                         // MIDDLE: cached releases for selected provider
-                        if root.feed-view == 3: Rectangle {
+                        if root.items-mode: Rectangle {
                             horizontal-stretch: 1;
                             background: Theme.surface-alt;
                             border-width: 1px;
@@ -3069,26 +3126,17 @@ export component Main inherits Window {
                                         padding-right: 12px;
                                         spacing: 8px;
 
-                                        VerticalLayout {
-                                            horizontal-stretch: 1;
-                                            alignment: center;
-                                            spacing: 2px;
-                                            Text {
-                                                text: root.feed-current-title == "" ? "Releases" : root.feed-current-title;
-                                                font-size: 13px;
-                                                font-weight: 600;
-                                                color: Theme.text;
-                                                overflow: elide;
-                                            }
-                                            Text {
-                                                text: root.feed-current-subtitle;
-                                                font-size: 10px;
-                                                color: Theme.text-dim;
-                                                overflow: elide;
-                                            }
+                                        FeedViewTabs {
+                                            view: root.feed-view;
+                                            following: root.following-count;
+                                            shows: root.all-shows-count;
+                                            loose: root.loose-count;
+                                            unread: root.unread-count;
+                                            pick(v) => { root.feed-view = v; root.filter-feed-entries(root.feed-item-query); }
                                         }
+                                        Rectangle { horizontal-stretch: 1; }
                                         Text {
-                                            text: root.feed-items.length == 0 ? "" : "\{root.feed-items.length} cached";
+                                            text: root.feed-items.length == 0 ? "" : "\{root.feed-items.length} items";
                                             font-size: 10px;
                                             color: Theme.text-muted;
                                             vertical-alignment: center;
@@ -3122,9 +3170,9 @@ export component Main inherits Window {
                                 }
 
                                 if root.selected-feed-id != "" && root.feed-items.length > 0: ListView {
-                                    for item in root.feed-items: Rectangle {
-                                        height: 64px;
-                                        background: item.key == root.selected-feed-entry ? Theme.surface-selected : transparent;
+                                    for item in root.feed-items: FeedRowShell {
+                                        height: 72px;
+                                        selected: item.key == root.selected-feed-entry;
 
                                         TouchArea {
                                             mouse-cursor: pointer;
@@ -3132,42 +3180,58 @@ export component Main inherits Window {
                                             double-clicked => { root.download-hit(item.link, item.feed-id, item.title); }
                                         }
 
-                                        VerticalLayout {
+                                        HorizontalLayout {
                                             padding-left: 14px;
                                             padding-right: 12px;
-                                            padding-top: 8px;
-                                            spacing: 4px;
-                                            alignment: center;
+                                            spacing: 10px;
 
-                                            Text {
-                                                text: (item.unread ? "● " : "") + item.title;
-                                                font-size: 12px;
-                                                color: item.key == root.selected-feed-entry ? Theme.text : Theme.text;
-                                                overflow: elide;
-                                            }
-                                            HorizontalLayout {
-                                                spacing: 8px;
+                                            VerticalLayout {
+                                                horizontal-stretch: 1;
+                                                alignment: center;
+                                                spacing: 6px;
                                                 Text {
-                                                    text: item.badges;
-                                                    font-size: 11px;
-                                                    font-weight: 600;
-                                                    color: Theme.accent-text;
-                                                    horizontal-stretch: 1;
+                                                    text: (item.unread ? "● " : "") + item.title;
+                                                    font-size: 13px;
+                                                    font-weight: item.unread ? 600 : 400;
+                                                    color: Theme.text;
                                                     overflow: elide;
                                                 }
-                                                Text {
-                                                    text: item.meta;
-                                                    font-size: 10px;
-                                                    color: Theme.text-dim;
+                                                Rectangle {
+                                                    height: 22px;
+                                                    clip: true;
+                                                HorizontalLayout {
+                                                    spacing: 4px;
+                                                    for chip in item.chips: FeedBadge {
+                                                        text: chip.text;
+                                                        kind: chip.kind;
+                                                        tip: chip.tip;
+                                                    }
+                                                    if item.more != "": FeedBadge { text: item.more; kind: "other"; }
+                                                    Text {
+                                                        text: item.meta;
+                                                        font-size: 11px;
+                                                        color: Theme.text-dim;
+                                                        vertical-alignment: center;
+                                                    }
+                                                    Rectangle { horizontal-stretch: 1; }
+                                                }
                                                 }
                                             }
-                                        }
-
-                                        Rectangle {
-                                            y: parent.height - 1px;
-                                            height: 1px;
-                                            width: parent.width;
-                                            background: Theme.border-subtle;
+                                            if item.show != "": PtButton {
+                                                width: 104px;
+                                                text: item.followed ? "Following" : "Follow series";
+                                                variant: item.followed ? "secondary" : "primary";
+                                                selected: item.followed;
+                                                compact: true;
+                                                y: (parent.height - self.height) / 2;
+                                                clicked => {
+                                                    if item.followed {
+                                                        root.unfollow-show(item.series-id);
+                                                    } else {
+                                                        root.follow-show(item.feed-id, item.show);
+                                                    }
+                                                }
+                                            }
                                         }
                                     }
                                 }
@@ -3175,8 +3239,8 @@ export component Main inherits Window {
                         }
 
                         // RIGHT: selected release details and rule match
-                        if root.feed-view == 3: Rectangle {
-                            width: 318px;
+                        if root.items-mode: Rectangle {
+                            width: root.feed-detail-w;
                             background: Theme.surface-alt;
                             border-width: 1px;
                             border-color: Theme.border;
@@ -3231,17 +3295,9 @@ export component Main inherits Window {
                                             wrap: word-wrap;
                                         }
 
-                                        HorizontalLayout {
+                                        for row in root.feed-detail-chip-rows: HorizontalLayout {
                                             spacing: 4px;
-                                            for badge in root.feed-detail-badges: FeedBadge {
-                                                text: badge.text;
-                                                kind: badge.kind;
-                                                tip: badge.tip;
-                                            }
-                                        }
-                                        if root.feed-detail-badges-extra.length > 0: HorizontalLayout {
-                                            spacing: 4px;
-                                            for badge in root.feed-detail-badges-extra: FeedBadge {
+                                            for badge in row.chips: FeedBadge {
                                                 text: badge.text;
                                                 kind: badge.kind;
                                                 tip: badge.tip;
@@ -3338,6 +3394,7 @@ export component Main inherits Window {
                                     }
                                 }
                             }
+                            PtSplitter { size <=> root.feed-detail-w; on-left-edge: true; height: parent.height; x: 0px; }
                         }
                     }
                 }
@@ -3650,7 +3707,7 @@ export component Main inherits Window {
 
                                 // LEFT: rules
                                 Rectangle {
-                                    width: 208px;
+                                    width: root.rules-w;
                                     background: Theme.surface-alt;
                                     border-width: 1px;
                                     border-color: Theme.border;
@@ -3723,6 +3780,7 @@ export component Main inherits Window {
                                             }
                                         }
                                     }
+                                    PtSplitter { size <=> root.rules-w; height: parent.height; x: parent.width - self.width; }
                                 }
 
                                 // MIDDLE: rule editor
@@ -4031,7 +4089,7 @@ export component Main inherits Window {
 
                                 // RIGHT: live preview
                                 Rectangle {
-                                    width: 300px;
+                                    width: root.preview-w;
                                     background: Theme.surface-alt;
                                     border-width: 1px;
                                     border-color: Theme.border;
@@ -4090,6 +4148,7 @@ export component Main inherits Window {
                                             }
                                         }
                                     }
+                                    PtSplitter { size <=> root.preview-w; on-left-edge: true; height: parent.height; x: 0px; }
                                 }
                             }
                         }

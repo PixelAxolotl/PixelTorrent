@@ -421,6 +421,33 @@ pub fn any_rule_matches(
     applicable.iter().any(|r| title_matches_rule(r, title))
 }
 
+/// Name of what would auto-download `title` from `feed`: the first enabled
+/// rule that applies and matches, else the feed's own filter when no rule
+/// covers the feed and that filter is set. `None` when nothing matches.
+pub fn matching_rule_name(
+    rules: &[DownloadRule],
+    feed: &crate::store::Feed,
+    title: &str,
+) -> Option<String> {
+    let applicable: Vec<&DownloadRule> = rules
+        .iter()
+        .filter(|r| r.enabled && r.applies_to(&feed.id))
+        .collect();
+    if applicable.is_empty() {
+        let has_filter = !(feed.filter.trim().is_empty()
+            && feed.episodes.trim().is_empty()
+            && feed.must.trim().is_empty()
+            && feed.must_not.trim().is_empty())
+            || crate::release::has_smart_rule(feed);
+        return (has_filter && crate::rss::title_matches(feed, title))
+            .then(|| "this feed's filter".to_owned());
+    }
+    applicable
+        .iter()
+        .find(|r| title_matches_rule(r, title))
+        .map(|r| format!("rule \"{}\"", r.name))
+}
+
 /// True when `rule` may match at `now`: outside its `ignore_days` cooldown
 /// since the last recorded match (0 disables the cooldown).
 pub fn rule_due(rule: &DownloadRule, now: u64) -> bool {
