@@ -663,6 +663,8 @@ impl Store {
         let (settings, restored) =
             Self::load_json_backup(&self.settings_path(), Settings::default())?;
         let notice = restored.then(|| "settings.json was corrupt; restored from backup".to_owned());
+        let mut settings = settings;
+        settings.quiet.apply_opt_in();
         Ok((settings, notice))
     }
 

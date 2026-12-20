@@ -850,7 +850,7 @@ pub fn details_job<B: crate::engine::Backend>(
     engine.details(id).map_err(CmdError::from)
 }
 
-fn is_video_path(path: &Path) -> bool {
+pub fn is_video_path(path: &Path) -> bool {
     let ext = path
         .extension()
         .and_then(|e| e.to_str())
@@ -2175,6 +2175,7 @@ pub fn apply_quiet(store: &Store, input: &QuietInput) -> Result<Settings, CmdErr
     let mut settings = store.load_settings().map_err(CmdError::from)?;
     let q = &mut settings.quiet;
     q.notify_complete = input.notify_complete;
+    q.notify_choice_made = true;
     q.notify_errors = input.notify_errors;
     q.minimize_to_tray = input.minimize_to_tray;
     q.start_with_windows = input.start_with_windows;

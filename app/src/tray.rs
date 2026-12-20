@@ -235,7 +235,13 @@ impl Tray {
         }
         let mut nid = base_data(hwnd);
         nid.uFlags = NIF_INFO;
-        nid.dwInfoFlags = if warning { 2 } else { 1 };
+        if warning {
+            nid.dwInfoFlags = 2; // NIIF_WARNING
+        } else {
+            // NIIF_USER | NIIF_LARGE_ICON: show the PixelTorrent logo, not the blue "i".
+            nid.dwInfoFlags = 0x4 | 0x20;
+            nid.hBalloonIcon = load_icon();
+        }
         copy_into(&mut nid.szInfoTitle, title);
         copy_into(&mut nid.szInfo, body);
         // SAFETY: `nid` is fully initialised.

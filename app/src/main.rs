@@ -1147,6 +1147,70 @@ fn open_or_reveal_job(window: &Main, shared: &Arc<Shared>, id: &str, reveal: boo
     }
 }
 
+/// Double-click on a torrent: a finished one opens its file (a chooser when it
+/// has several); anything unfinished does nothing.
+fn open_job_smart(window: &Main, shared: &Arc<Shared>, id: &str) {
+    let details = {
+        let engine = lock_engine(shared);
+        commands::details_job(&engine, id)
+    };
+    let details = match details {
+        Ok(d) => d,
+        Err(e) => {
+            report_cmd_error(window, "command failed", &e);
+            return;
+        }
+    };
+    if !matches!(details.job.state, JobState::Done) {
+        return;
+    }
+    let base = PathBuf::from(&details.content_dir);
+    let mut found: Vec<(String, PathBuf, u64)> = Vec::new();
+    if base.is_file() {
+        let name = base
+            .file_name()
+            .map(|n| n.to_string_lossy().into_owned())
+            .unwrap_or_default();
+        found.push((name, base.clone(), details.job.size_bytes));
+    } else {
+        for f in details.files.iter().filter(|f| f.included) {
+            let path = base.join(&f.name);
+            if path.is_file() {
+                found.push((f.name.clone(), path, f.size));
+            }
+        }
+    }
+    match found.len() {
+        0 => window.set_status("The files are not on disk".into()),
+        1 => open_in_explorer(window, &found[0].1),
+        _ => {
+            // Videos first, then the rest, each alphabetical.
+            found.sort_by(|a, b| {
+                commands::is_video_path(&b.1)
+                    .cmp(&commands::is_video_path(&a.1))
+                    .then_with(|| a.0.to_lowercase().cmp(&b.0.to_lowercase()))
+            });
+            let rows: Vec<OpenFileRow> = found
+                .into_iter()
+                .map(|(name, path, size)| OpenFileRow {
+                    name: name.into(),
+                    path: path.to_string_lossy().into_owned().into(),
+                    size: stats::fmt_bytes(size).into(),
+                })
+                .collect();
+            window.set_open_pick_files(ModelRc::new(Rc::new(VecModel::from(rows))));
+            window.set_open_pick_title(details.job.name.clone().into());
+        }
+    }
+}
+
+fn open_in_explorer(window: &Main, path: &Path) {
+    match std::process::Command::new("explorer.exe").arg(path).spawn() {
+        Ok(_) => window.set_status("".into()),
+        Err(e) => report_error(window, "cannot open the file", e),
+    }
+}
+
 fn lock_add_window(shared: &Arc<Shared>) -> MutexGuard<'_, Option<slint::Weak<AddWindow>>> {
     shared.add_window.lock().unwrap_or_else(|e| e.into_inner())
 }
@@ -4658,6 +4722,28 @@ fn main() {
                 push_details(&w, &shared, &engine, id.as_ref());
             }
             refresh_tag_menu(&w, &shared, id.as_ref());
+        });
+    }
+
+    {
+        let weak = window.as_weak();
+        let shared = shared.clone();
+        window.on_open_job_smart(move |id| {
+            let Some(w) = weak.upgrade() else { return };
+            open_job_smart(&w, &shared, id.as_ref());
+        });
+    }
+
+    {
+        let weak = window.as_weak();
+        window.on_open_file_path(move |path| {
+            let Some(w) = weak.upgrade() else { return };
+            let path = PathBuf::from(path.as_str());
+            if path.is_file() {
+                open_in_explorer(&w, &path);
+            } else {
+                w.set_status("The file is no longer there".into());
+            }
         });
     }
 

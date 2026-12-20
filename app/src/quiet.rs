@@ -15,8 +15,11 @@ use std::path::Path;
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 #[serde(default)]
 pub struct QuietPrefs {
-    /// Desktop notice when a download finishes.
+    /// Desktop notice when a download finishes. Off until the user turns it on.
     pub notify_complete: bool,
+    /// Set once the user has saved this form. Settings saved before the
+    /// completion notice became opt-in read as "off" until then.
+    pub notify_choice_made: bool,
     /// Desktop notice when a download fails.
     pub notify_errors: bool,
     /// Closing/minimizing the window hides it to the tray instead.
@@ -41,10 +44,21 @@ pub struct QuietPrefs {
     pub blocklist_updated_at: u64,
 }
 
+impl QuietPrefs {
+    /// Completion notices are opt-in: an old file that never recorded a
+    /// choice must not keep the earlier default of "on".
+    pub fn apply_opt_in(&mut self) {
+        if !self.notify_choice_made {
+            self.notify_complete = false;
+        }
+    }
+}
+
 impl Default for QuietPrefs {
     fn default() -> Self {
         Self {
-            notify_complete: true,
+            notify_complete: false,
+            notify_choice_made: false,
             notify_errors: true,
             minimize_to_tray: false,
             start_with_windows: false,

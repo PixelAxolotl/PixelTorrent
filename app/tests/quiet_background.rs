@@ -113,7 +113,10 @@ fn job(id: &str, state: JobState, error: Option<&str>) -> Job {
 
 #[test]
 fn notices_fire_on_transitions_but_not_on_first_sight() {
-    let prefs = QuietPrefs::default();
+    let prefs = QuietPrefs {
+        notify_complete: true,
+        ..QuietPrefs::default()
+    };
     let none = |_: &str| Vec::new();
     let mut t = NoticeTracker::default();
     // Already finished when the app opens: silent.
@@ -144,7 +147,10 @@ fn notices_fire_on_transitions_but_not_on_first_sight() {
 fn error_notices_carry_the_message_and_respect_the_switches() {
     let none = |_: &str| Vec::new();
     let mut t = NoticeTracker::default();
-    let prefs = QuietPrefs::default();
+    let prefs = QuietPrefs {
+        notify_complete: true,
+        ..QuietPrefs::default()
+    };
     t.observe(&[job("a", JobState::Active, None)], &prefs, &none);
     let out = t.observe(
         &[job("a", JobState::Error, Some("disk full"))],
@@ -183,7 +189,10 @@ fn error_notices_carry_the_message_and_respect_the_switches() {
 
 #[test]
 fn completion_notice_warns_about_risky_files() {
-    let prefs = QuietPrefs::default();
+    let prefs = QuietPrefs {
+        notify_complete: true,
+        ..QuietPrefs::default()
+    };
     let risky = |id: &str| {
         if id == "a" {
             vec!["Pack/setup.exe".to_owned()]
@@ -216,6 +225,7 @@ fn completion_notice_warns_about_risky_files() {
 
     // With the warning off the closure is not consulted.
     let off = QuietPrefs {
+        notify_complete: true,
         warn_suspicious: false,
         ..QuietPrefs::default()
     };
@@ -258,7 +268,7 @@ fn old_settings_files_get_quiet_defaults() {
     std::fs::write(&path, serde_json::to_vec(&v).unwrap()).unwrap();
     let loaded = store.load_settings().unwrap();
     assert_eq!(loaded.quiet, QuietPrefs::default());
-    assert!(loaded.quiet.notify_complete && !loaded.quiet.minimize_to_tray);
+    assert!(!loaded.quiet.notify_complete && !loaded.quiet.minimize_to_tray);
     // A partial section keeps unspecified fields at their defaults.
     v.as_object_mut().unwrap().insert(
         "quiet".into(),
@@ -365,4 +375,21 @@ fn registry_command_lines_quote_the_exe_path() {
         winreg::open_command(exe),
         r#""C:\Program Files\PixelTorrent\PixelTorrent.exe" "%1""#
     );
+}
+
+#[test]
+fn completion_notices_are_opt_in_even_for_files_that_saved_the_old_default() {
+    let dir = fresh_dir();
+    let store = Store::open(&dir).unwrap();
+    let mut settings = Settings::default();
+    // What an older build wrote: notices on, no record of a choice.
+    settings.quiet.notify_complete = true;
+    settings.quiet.notify_choice_made = false;
+    store.save_settings(&settings).unwrap();
+    assert!(!store.load_settings().unwrap().quiet.notify_complete);
+    // Once the user has saved the form, their choice is kept.
+    settings.quiet.notify_choice_made = true;
+    store.save_settings(&settings).unwrap();
+    assert!(store.load_settings().unwrap().quiet.notify_complete);
+    assert!(!QuietPrefs::default().notify_complete);
 }

@@ -4,7 +4,7 @@ use std::path::PathBuf;
 /// Turns `assets/icon.ico` into a Windows `.res` (icon group id 1) so the exe
 /// shows the logo in Explorer and the taskbar, and the tray can load it by id.
 /// Hand-rolled so no resource-compiler crate is needed.
-fn icon_res(icos: &[(u16, &[u8])]) -> Vec<u8> {
+fn icon_res(icos: &[(u16, &[u8])], version_info: &[u8]) -> Vec<u8> {
     fn u16at(b: &[u8], o: usize) -> u16 {
         u16::from_le_bytes([b[o], b[o + 1]])
     }
@@ -50,7 +50,69 @@ fn icon_res(icos: &[(u16, &[u8])]) -> Vec<u8> {
         }
         entry(&mut res, 14, group_id, &group);
     }
+    // RT_VERSION: Windows names notifications and the Task Manager row after
+    // the file description instead of "PixelTorrent.exe".
+    entry(&mut res, 16, 1, version_info);
     res
+}
+
+fn utf16z(s: &str) -> Vec<u8> {
+    s.encode_utf16().chain([0]).flat_map(u16::to_le_bytes).collect()
+}
+
+/// One VS_VERSIONINFO node: header, key, value, then children (each aligned
+/// to 4 bytes; the node length leaves out the padding after its last child).
+fn version_block(key: &str, value: &[u8], value_len: u16, text: bool, children: &[Vec<u8>]) -> Vec<u8> {
+    let mut b = vec![0, 0];
+    b.extend(value_len.to_le_bytes());
+    b.extend(u16::from(text).to_le_bytes());
+    b.extend(utf16z(key));
+    while b.len() % 4 != 0 {
+        b.push(0);
+    }
+    b.extend(value);
+    for (i, child) in children.iter().enumerate() {
+        while b.len() % 4 != 0 {
+            b.push(0);
+        }
+        let _ = i;
+        b.extend(child);
+    }
+    let len = b.len() as u16;
+    b[0..2].copy_from_slice(&len.to_le_bytes());
+    b
+}
+
+fn version_info(version: &str) -> Vec<u8> {
+    let mut n = version.split('.').map(|p| p.parse::<u32>().unwrap_or(0));
+    let (a, b, c) = (n.next().unwrap_or(0), n.next().unwrap_or(0), n.next().unwrap_or(0));
+    let ms = (a << 16) | b;
+    let ls = c << 16;
+    let mut fixed = Vec::new();
+    for v in [0xFEEF_04BDu32, 0x0001_0000, ms, ls, ms, ls, 0x3F, 0, 0x0004_0004, 1, 0, 0, 0] {
+        fixed.extend(v.to_le_bytes());
+    }
+    let full = format!("{a}.{b}.{c}.0");
+    let strings: Vec<Vec<u8>> = [
+        ("CompanyName", "PixelAxolotl"),
+        ("FileDescription", "PixelTorrent"),
+        ("FileVersion", full.as_str()),
+        ("InternalName", "PixelTorrent"),
+        ("OriginalFilename", "PixelTorrent.exe"),
+        ("ProductName", "PixelTorrent"),
+        ("ProductVersion", full.as_str()),
+    ]
+    .iter()
+    .map(|(k, v)| {
+        let value = utf16z(v);
+        version_block(k, &value, (value.len() / 2) as u16, true, &[])
+    })
+    .collect();
+    let table = version_block("040904B0", &[], 0, true, &strings);
+    let string_info = version_block("StringFileInfo", &[], 0, true, &[table]);
+    let translation = version_block("Translation", &[0x09, 0x04, 0xB0, 0x04], 4, false, &[]);
+    let var_info = version_block("VarFileInfo", &[], 0, true, &[translation]);
+    version_block("VS_VERSION_INFO", &fixed, 52, false, &[string_info, var_info])
 }
 
 fn main() {
@@ -65,7 +127,10 @@ fn main() {
         let dark = std::fs::read("assets/icon.ico").expect("assets/icon.ico missing");
         let light = std::fs::read("assets/icon-light.ico").expect("assets/icon-light.ico missing");
         let out = PathBuf::from(std::env::var("OUT_DIR").expect("OUT_DIR")).join("icon.res");
-        std::fs::write(&out, icon_res(&[(1, &dark), (2, &light)])).expect("write icon.res");
+        std::fs::write(&out, icon_res(
+                &[(1, &dark), (2, &light)],
+                &version_info(&std::env::var("CARGO_PKG_VERSION").unwrap_or_default()),
+            )).expect("write icon.res");
         println!("cargo:rustc-link-arg-bins={}", out.display());
     }
 }
