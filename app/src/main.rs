@@ -3339,7 +3339,11 @@ fn capture_screens(shared: &Arc<Shared>) {
             w.invoke_filter_feed_entries(w.get_feed_item_query());
         }
         if let Some(sec) = screen.settings_section {
-            w.set_settings_section(sec);
+            // The page must exist before it can scroll: render it once, then
+            // let the jump's change handler run.
+            let _ = w.window().take_snapshot();
+            w.set_settings_jump(sec);
+            slint::platform::update_timers_and_animations();
         }
         if screen.downloader {
             w.invoke_open_downloader();
@@ -3361,7 +3365,7 @@ fn capture_screens(shared: &Arc<Shared>) {
     w.set_active_tab(tab);
     w.set_detail_tab(detail);
     w.set_feed_view(view);
-    w.set_settings_section(section);
+    w.set_settings_jump(section);
     w.set_dl_open(dl_open);
     w.invoke_filter_feed_entries(w.get_feed_item_query());
     let _ = std::fs::write(
@@ -3557,7 +3561,7 @@ fn wire_quiet(window: &Main, shared: &Arc<Shared>) {
         let weak = window.as_weak();
         let shared = shared.clone();
         window.on_save_quiet(move || {
-            let Some(w) = weak.upgrade() else { return };
+            let Some(w) = weak.upgrade() else { return false };
             let input = commands::QuietInput {
                 notify_complete: w.get_q_notify_complete(),
                 notify_errors: w.get_q_notify_errors(),
@@ -3591,8 +3595,14 @@ fn wire_quiet(window: &Main, shared: &Arc<Shared>) {
                         Err(e) => message = format!("Saved, but the program path is unknown: {e}"),
                     }
                     w.set_q_message(message.into());
+                    true
                 }
-                Err(e) => w.set_q_message(e.message.into()),
+                Err(e) => {
+                    // The Save button is far from this section, so use the status bar too.
+                    report_cmd_error(&w, "command failed", &e);
+                    w.set_q_message(e.message.into());
+                    false
+                }
             }
         });
     }

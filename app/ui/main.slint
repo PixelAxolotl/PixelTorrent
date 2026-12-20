@@ -841,6 +841,16 @@ component SectionCard inherits Rectangle {
     }
 }
 
+// Heading above each part of the Settings page.
+component SettingsHeader inherits Text {
+    in property <string> title;
+    text: root.title;
+    font-size: 18px;
+    font-weight: 700;
+    color: Theme.text;
+    accessible-role: AccessibleRole.text;
+}
+
 // Drag handle on the inner edge of a resizable side panel. Place it last inside the panel;
 // `size` is the panel's width, so bind the panel's `width` to the same property.
 component PtSplitter inherits Rectangle {
@@ -1483,7 +1493,9 @@ export component Main inherits Window {
     in-out property <string> preset-up;
     in-out property <string> preset-alt-down;
     in-out property <string> preset-alt-up;
+    // Settings section in view (0 = Downloads), and the one to scroll to (-1 = none).
     in-out property <int> settings-section: 0;
+    in-out property <int> settings-jump: -1;
 
     // Torrent table view preferences (persisted on the Rust side)
     in-out property <bool> compact-view: true;
@@ -1548,7 +1560,7 @@ export component Main inherits Window {
     in-out property <bool> auto-script-enabled;
     in-out property <string> auto-script-cmd;
     in-out property <string> auto-status;
-    callback auto-save();
+    callback auto-save() -> bool;
     callback auto-browse-watch();
     callback auto-browse-move();
     in-out property <bool> sched-enabled;
@@ -1680,7 +1692,7 @@ export component Main inherits Window {
     callback filter-feed-entries(string);
     callback refresh-feeds();
     callback save-settings();
-    callback save-quiet();
+    callback save-quiet() -> bool;
     callback set-default-handler();
     callback use-recommended-blocklist();
     callback backup-settings();
@@ -4616,7 +4628,7 @@ export component Main inherits Window {
                         }
                     }
                 }
-                // TAB 3: SETTINGS (sectioned)
+                // TAB 3: SETTINGS (one scrolling page, side list jumps to a section)
                 if root.active-tab == 3: HorizontalLayout {
                     spacing: 0px;
 
@@ -4630,1297 +4642,1393 @@ export component Main inherits Window {
                             NavTab {
                                 label: "Downloads";
                                 active: root.settings-section == 0;
-                                clicked => { root.settings-section = 0; }
+                                clicked => { root.settings-jump = 0; }
                             }
                             NavTab {
                                 label: "Import";
                                 active: root.settings-section == 7;
-                                clicked => { root.settings-section = 7; }
+                                clicked => { root.settings-jump = 7; }
                             }
                             NavTab {
                                 label: "Feeds";
                                 active: root.settings-section == 4;
-                                clicked => { root.settings-section = 4; }
+                                clicked => { root.settings-jump = 4; }
                             }
                             NavTab {
                                 label: "Speed";
                                 active: root.settings-section == 2;
-                                clicked => { root.settings-section = 2; }
+                                clicked => { root.settings-jump = 2; }
                             }
                             NavTab {
                                 label: "Seeding";
                                 active: root.settings-section == 5;
-                                clicked => { root.settings-section = 5; }
+                                clicked => { root.settings-jump = 5; }
                             }
                             NavTab {
                                 label: "Appearance";
                                 active: root.settings-section == 6;
-                                clicked => { root.settings-section = 6; }
+                                clicked => { root.settings-jump = 6; }
                             }
                             NavTab {
                                 label: "Background";
                                 active: root.settings-section == 13;
-                                clicked => { root.settings-section = 13; }
+                                clicked => { root.settings-jump = 13; }
                             }
                             NavTab {
                                 label: "Statistics";
                                 active: root.settings-section == 8;
-                                clicked => { root.settings-section = 8; }
+                                clicked => { root.settings-jump = 8; }
                             }
                             NavTab {
                                 label: "Automation";
                                 active: root.settings-section == 9;
-                                clicked => { root.settings-section = 9; }
+                                clicked => { root.settings-jump = 9; }
                             }
                             NavTab {
                                 label: "Schedule";
                                 active: root.settings-section == 10;
-                                clicked => { root.settings-section = 10; }
+                                clicked => { root.settings-jump = 10; }
                             }
                             NavTab {
                                 label: "Transfers";
                                 active: root.settings-section == 11;
-                                clicked => { root.settings-section = 11; }
+                                clicked => { root.settings-jump = 11; }
                             }
                             NavTab {
                                 label: "Create torrent";
                                 active: root.settings-section == 12;
-                                clicked => { root.settings-section = 12; }
+                                clicked => { root.settings-jump = 12; }
                             }
                             NavTab {
                                 label: "Advanced";
                                 active: root.settings-section == 1;
-                                clicked => { root.settings-section = 1; }
+                                clicked => { root.settings-jump = 1; }
                             }
                         }
                     }
 
-                    ScrollView {
+                    VerticalLayout {
                         horizontal-stretch: 1;
-                        VerticalLayout {
-                            padding: 16px;
-                            spacing: 12px;
-                            alignment: start;
 
-                            if root.settings-section == 8: VerticalLayout {
-                                spacing: 12px;
+                        // One long page. `settings-jump` asks it to scroll to a section;
+                        // `settings-section` follows the scroll position for the side list.
+                        settings-scroll := ScrollView {
+                            vertical-stretch: 1;
+                            property <int> jump: root.settings-jump;
+                            property <length> jumped-to: 1px;
 
-                        HorizontalLayout {
-                            spacing: 12px;
-                            for tile[i] in root.stats-headline: Rectangle {
-                                horizontal-stretch: 1;
-                                height: 92px;
-                                background: Theme.surface;
-                                border-width: 1px;
-                                border-color: Theme.border;
-                                border-radius: Theme.radius-lg;
-                                if i == 2: Rectangle {
-                                    x: 0px;
-                                    y: 14px;
-                                    width: 3px;
-                                    height: parent.height - 28px;
-                                    background: Theme.accent;
-                                }
-                                VerticalLayout {
-                                    padding: 16px;
-                                    spacing: 6px;
-                                    alignment: center;
-                                    Text {
-                                        text: tile.label;
-                                        font-size: 12px;
-                                        color: Theme.text-muted;
-                                    }
-                                    Text {
-                                        text: tile.value;
-                                        font-size: 24px;
-                                        font-weight: 700;
-                                        color: i == 2 ? Theme.accent-text : Theme.text;
-                                        overflow: elide;
-                                    }
+                            pure function section-y(n: int) -> length {
+                                return
+                            n == 0 ? sec-0.y
+                            : n == 7 ? sec-7.y
+                            : n == 4 ? sec-4.y
+                            : n == 2 ? sec-2.y
+                            : n == 5 ? sec-5.y
+                            : n == 6 ? sec-6.y
+                            : n == 13 ? sec-13.y
+                            : n == 8 ? sec-8.y
+                            : n == 9 ? sec-9.y
+                            : n == 10 ? sec-10.y
+                            : n == 11 ? sec-11.y
+                            : n == 12 ? sec-12.y
+                            : sec-1.y;
+                            }
+                            pure function section-at(line: length) -> int {
+                                return
+                            line >= sec-1.y ? 1
+                            : line >= sec-12.y ? 12
+                            : line >= sec-11.y ? 11
+                            : line >= sec-10.y ? 10
+                            : line >= sec-9.y ? 9
+                            : line >= sec-8.y ? 8
+                            : line >= sec-13.y ? 13
+                            : line >= sec-6.y ? 6
+                            : line >= sec-5.y ? 5
+                            : line >= sec-2.y ? 2
+                            : line >= sec-4.y ? 4
+                            : line >= sec-7.y ? 7
+                            : 0;
+                            }
+                            function go() {
+                                if root.settings-jump >= 0 {
+                                    let n = root.settings-jump;
+                                    root.settings-jump = -1;
+                                    self.jumped-to = -clamp(self.section-y(n) - 16px, 0px, max(0px, self.content-height - self.visible-height));
+                                    self.content-y = self.jumped-to;
+                                    root.settings-section = n;
                                 }
                             }
-                        }
-
-                        SectionCard {
-                            title: "Lifetime and session";
-                            for row[i] in root.stats-rows: Rectangle {
-                                height: 28px;
-                                if i > 0: Rectangle {
-                                    y: 0px;
-                                    height: 1px;
-                                    width: parent.width;
-                                    background: Theme.border;
-                                }
-                                HorizontalLayout {
-                                    spacing: 10px;
-                                    Text {
-                                        text: row.label;
-                                        font-size: 13px;
-                                        color: Theme.text-muted;
-                                        vertical-alignment: center;
-                                        horizontal-stretch: 1;
-                                    }
-                                    Text {
-                                        text: row.value;
-                                        font-size: 13px;
-                                        font-weight: 600;
-                                        color: Theme.text;
-                                        vertical-alignment: center;
-                                        horizontal-alignment: right;
-                                    }
-                                }
-                            }
-                        }
-                        Text {
-                            text: "Totals are kept across restarts. Ratio is uploaded divided by downloaded over the app's whole lifetime; free disk is for the default save folder.";
-                            font-size: 11px;
-                            color: Theme.text-dim;
-                            wrap: word-wrap;
-                        }
-                            }
-
-                            if root.settings-section == 0: SectionCard {
-                                title: "Downloads";
-                                HorizontalLayout {
-                                    spacing: 10px;
-                                    Text {
-                                        text: "Default save path";
-                                        width: 240px;
-                                        font-size: 12px;
-                                        color: Theme.text-muted;
-                                        vertical-alignment: center;
-                                    }
-                                    PtInput {
-                                        text <=> root.save-path;
-                                        horizontal-stretch: 1;
-                                        tip: "Where new downloads go unless you pick another folder when adding a torrent.";
-                                    }
-                                    PtButton {
-                                        text: "Browse…";
-                                        compact: true;
-                                        clicked => { root.browse-save-dir(); }
-                                    }
-                                }
-                                HorizontalLayout {
-                                    spacing: 10px;
-                                    Text {
-                                        text: "Default content layout";
-                                        width: 240px;
-                                        font-size: 12px;
-                                        color: Theme.text-muted;
-                                        vertical-alignment: center;
-                                    }
-                                    ComboBox {
-                                        horizontal-stretch: 1;
-                                        model: ["Original", "Create subfolder", "Don't create subfolder"];
-                                        current-index: root.content-layout-default == "original" ? 0 : root.content-layout-default == "no_subfolder" ? 2 : 1;
-                                        selected(text) => {
-                                            root.content-layout-default = text == "Original" ? "original" : text == "Don't create subfolder" ? "no_subfolder" : "subfolder";
-                                        }
-                                    }
-                                }
-                                Text {
-                                    text: "Original keeps the torrent's own folders; subfolder wraps content in a folder named after the torrent.";
-                                    font-size: 11px;
-                                    color: Theme.text-dim;
-                                    wrap: word-wrap;
-                                }
-                                PtCheck {
-                                    text: "Start new downloads paused";
-                                    checked <=> root.start-paused;
-                                    tip: "New torrents wait paused until you press Resume.";
-                                }
-                                HorizontalLayout {
-                                    spacing: 10px;
-                                    Text {
-                                        text: "Downloads at the same time";
-                                        width: 240px;
-                                        font-size: 12px;
-                                        color: Theme.text-muted;
-                                        vertical-alignment: center;
-                                        wrap: word-wrap;
-                                    }
-                                    PtInput {
-                                        text <=> root.max-active;
-                                        horizontal-stretch: 1;
-                                        tip: "How many torrents download at once (1-50). Others wait in line.";
-                                    }
-                                }
-                                Text {
-                                    text: "Others wait in line.";
-                                    font-size: 11px;
-                                    color: Theme.text-dim;
-                                    wrap: word-wrap;
+                            changed jump => { self.go(); }
+                            changed content-y => {
+                                // Sections near the end cannot reach the top, so keep the clicked one marked.
+                                if self.content-y != self.jumped-to {
+                                    self.jumped-to = 1px;
+                                    root.settings-section = self.section-at(60px - self.content-y);
                                 }
                             }
 
-                            if root.settings-section == 7: SectionCard {
-                                title: "Import from qBittorrent";
-                                Text {
-                                    text: "Bring your torrents over. Your files stay where they are. Close qBittorrent first, so both apps don't share the same files at once.";
-                                    font-size: 12px;
-                                    color: Theme.text-muted;
-                                    wrap: word-wrap;
-                                }
-                                HorizontalLayout {
-                                    alignment: start;
-                                    spacing: 8px;
-                                    PtButton {
-                                        text: "Find my qBittorrent torrents";
-                                        variant: "primary";
-                                        clicked => { root.qb-find(); }
-                                    }
-                                    PtButton {
-                                        text: "Choose a folder…";
-                                        clicked => { root.qb-browse(); }
-                                    }
-                                }
-                                if root.qb-message != "": Text {
-                                    text: root.qb-message;
-                                    font-size: 12px;
-                                    color: Theme.text;
-                                    wrap: word-wrap;
-                                }
-                                for row in root.qb-counts: HorizontalLayout {
-                                    spacing: 10px;
-                                    Text {
-                                        text: row.label;
-                                        width: 240px;
-                                        font-size: 12px;
-                                        color: Theme.text-muted;
-                                    }
-                                    Text {
-                                        text: row.value;
-                                        font-size: 12px;
-                                        color: Theme.text;
-                                    }
-                                }
-                                if root.qb-incomplete > 0: PtCheck {
-                                    text: "Also import the ones with missing files (the missing parts download again)";
-                                    checked <=> root.qb-include-incomplete;
-                                }
-                                if root.qb-counts.length > 0: HorizontalLayout {
-                                    alignment: start;
-                                    spacing: 8px;
-                                    PtButton {
-                                        text: "Import \{root.qb-selected}";
-                                        variant: "primary";
-                                        enabled: root.qb-selected > 0;
-                                        clicked => { root.qb-run(); }
-                                    }
-                                    PtButton {
-                                        text: "Cancel";
-                                        clicked => { root.qb-cancel(); }
-                                    }
-                                }
-                            }
+                            VerticalLayout {
+                                padding: 16px;
+                                spacing: 32px;
+                                alignment: start;
 
-                            if root.settings-section == 4: SectionCard {
-                                title: "Feeds";
-                                HorizontalLayout {
-                                    spacing: 10px;
-                                    Text {
-                                        text: "Check feeds every (seconds)";
-                                        width: 240px;
-                                        font-size: 12px;
-                                        color: Theme.text-muted;
-                                        vertical-alignment: center;
-                                        wrap: word-wrap;
-                                    }
-                                    PtInput {
-                                        text <=> root.poll-secs;
-                                        horizontal-stretch: 1;
-                                        tip: "How often feeds are checked for new items (60-86400 seconds).";
-                                    }
-                                }
-                                Text {
-                                    text: "Shorter means new episodes show up sooner.";
-                                    font-size: 11px;
-                                    color: Theme.text-dim;
-                                    wrap: word-wrap;
-                                }
-                                HorizontalLayout {
-                                    alignment: start;
-                                    PtButton {
-                                        text: "Manage your feeds";
-                                        compact: true;
-                                        clicked => { root.active-tab = 1; }
-                                    }
-                                }
-                            }
-
-                            if root.settings-section == 2: SectionCard {
-                                title: "Speed";
-                                Text {
-                                    text: "0 means no limit. Saved limits apply to running downloads right away; slow-mode limits apply while slow mode is on.";
-                                    font-size: 11px;
-                                    color: Theme.text-dim;
-                                    wrap: word-wrap;
-                                }
-                                HorizontalLayout {
-                                    spacing: 10px;
-                                    Text {
-                                        text: "Download limit (KiB/s)";
-                                        width: 240px;
-                                        font-size: 12px;
-                                        color: Theme.text-muted;
-                                        vertical-alignment: center;
-                                        wrap: word-wrap;
-                                    }
-                                    PtInput {
-                                        text <=> root.down-cap;
-                                        horizontal-stretch: 1;
-                                        tip: "Maximum download speed in KiB/s (1 KiB = 1024 bytes). 0 = no limit. Range 0-1000000.";
-                                    }
-                                }
-                                HorizontalLayout {
-                                    spacing: 10px;
-                                    Text {
-                                        text: "Upload limit (KiB/s)";
-                                        width: 240px;
-                                        font-size: 12px;
-                                        color: Theme.text-muted;
-                                        vertical-alignment: center;
-                                        wrap: word-wrap;
-                                    }
-                                    PtInput {
-                                        text <=> root.up-cap;
-                                        horizontal-stretch: 1;
-                                        tip: "Maximum upload speed in KiB/s (1 KiB = 1024 bytes). 0 = no limit. Range 0-1000000.";
-                                    }
-                                }
-                                Text {
-                                    text: "Slow mode";
-                                    font-size: 12px;
-                                    font-weight: 700;
-                                    color: Theme.text;
-                                }
-                                Text {
-                                    text: "Click the speed button at the top right to switch quickly.";
-                                    font-size: 11px;
-                                    color: Theme.text-dim;
-                                    wrap: word-wrap;
-                                }
-                                HorizontalLayout {
-                                    spacing: 10px;
-                                    Text {
-                                        text: "Download limit in slow mode (KiB/s)";
-                                        width: 240px;
-                                        font-size: 12px;
-                                        color: Theme.text-muted;
-                                        vertical-alignment: center;
-                                        wrap: word-wrap;
-                                    }
-                                    PtInput {
-                                        text <=> root.alt-down-cap;
-                                        horizontal-stretch: 1;
-                                        tip: "Download limit while slow mode is on, in KiB/s (1 KiB = 1024 bytes). 0 = no limit. Range 0-1000000.";
-                                    }
-                                }
-                                HorizontalLayout {
-                                    spacing: 10px;
-                                    Text {
-                                        text: "Upload limit in slow mode (KiB/s)";
-                                        width: 240px;
-                                        font-size: 12px;
-                                        color: Theme.text-muted;
-                                        vertical-alignment: center;
-                                        wrap: word-wrap;
-                                    }
-                                    PtInput {
-                                        text <=> root.alt-up-cap;
-                                        horizontal-stretch: 1;
-                                        tip: "Upload limit while slow mode is on, in KiB/s (1 KiB = 1024 bytes). 0 = no limit. Range 0-1000000.";
-                                    }
-                                }
-                                Text {
-                                    text: root.speed-reduced ? "Slow mode is on now." : "Slow mode is off now.";
-                                    font-size: 11px;
-                                    color: Theme.text-dim;
-                                }
-                            }
-
-                            if root.settings-section == 5: SectionCard {
-                                title: "Seeding";
-                                HorizontalLayout {
-                                    spacing: 10px;
-                                    Text {
-                                        text: "Stop seeding at ratio (0 = no goal)";
-                                        width: 240px;
-                                        font-size: 12px;
-                                        color: Theme.text-muted;
-                                        vertical-alignment: center;
-                                        wrap: word-wrap;
-                                    }
-                                    PtInput {
-                                        text <=> root.share-ratio;
-                                        horizontal-stretch: 1;
-                                        tip: "Stop seeding once uploaded divided by downloaded reaches this ratio. 0 = no goal. Range 0-100.";
-                                    }
-                                }
-                                Text {
-                                    text: "Ratio is how much you have uploaded compared to what you downloaded.";
-                                    font-size: 11px;
-                                    color: Theme.text-dim;
-                                    wrap: word-wrap;
-                                }
-                                HorizontalLayout {
-                                    spacing: 10px;
-                                    Text {
-                                        text: "Or after this many minutes (0 = no goal)";
-                                        width: 240px;
-                                        font-size: 12px;
-                                        color: Theme.text-muted;
-                                        vertical-alignment: center;
-                                        wrap: word-wrap;
-                                    }
-                                    PtInput {
-                                        text <=> root.seed-time;
-                                        horizontal-stretch: 1;
-                                        tip: "Stop seeding after this many minutes. 0 = no goal. Range 0-525600 (one year).";
-                                    }
-                                }
-                                Text {
-                                    text: "Whichever comes first.";
-                                    font-size: 11px;
-                                    color: Theme.text-dim;
-                                    wrap: word-wrap;
-                                }
-                                PtCheck {
-                                    text: "Remove the torrent when a goal is met, instead of pausing it (files are kept)";
-                                    checked <=> root.seed-remove;
-                                    tip: "When a seeding goal is reached, remove the torrent from the list instead of pausing it. Downloaded files stay on disk.";
-                                }
-                            }
-
-                            if root.settings-section == 13: SectionCard {
-                                title: "Background";
-                                Text {
-                                    text: "How PixelTorrent behaves while you are doing something else.";
-                                    font-size: 11px;
-                                    color: Theme.text-dim;
-                                    wrap: word-wrap;
-                                }
-                                Text {
-                                    text: "Notifications";
-                                    font-size: 12px;
-                                    font-weight: 700;
-                                    color: Theme.text;
-                                }
-                                PtCheck {
-                                    text: "Tell me when a download finishes";
-                                    checked <=> root.q-notify-complete;
-                                }
-                                PtCheck {
-                                    text: "Tell me when a download fails";
-                                    checked <=> root.q-notify-errors;
-                                }
-                                PtCheck {
-                                    text: "Warn me about program files (.exe, .msi, .bat, .scr, .lnk and similar): leave them unticked in the file list and flag them when the download finishes";
-                                    checked <=> root.q-warn-suspicious;
-                                }
-                                Text {
-                                    text: "Tray and startup";
-                                    font-size: 12px;
-                                    font-weight: 700;
-                                    color: Theme.text;
-                                }
-                                PtCheck {
-                                    text: "Keep running in the tray when I close or minimize the window (use Quit in the tray menu to exit)";
-                                    checked <=> root.q-to-tray;
-                                }
-                                PtCheck {
-                                    text: "Start with Windows, minimized to the tray";
-                                    checked <=> root.q-autostart;
-                                }
-                                Text {
-                                    text: "Disk space";
-                                    font-size: 12px;
-                                    font-weight: 700;
-                                    color: Theme.text;
-                                }
-                                PtCheck {
-                                    text: "Pause downloads when the drive is nearly full";
-                                    checked <=> root.q-disk-guard;
-                                }
-                                HorizontalLayout {
-                                    spacing: 10px;
-                                    Text {
-                                        text: "Pause below this much free space (MB)";
-                                        width: 240px;
-                                        font-size: 12px;
-                                        color: Theme.text-muted;
-                                        vertical-alignment: center;
-                                        wrap: word-wrap;
-                                    }
-                                    PtInput {
-                                        text <=> root.q-disk-min-mb;
-                                        horizontal-stretch: 1;
-                                    }
-                                }
-                                Text {
-                                    text: "Blocklist";
-                                    font-size: 12px;
-                                    font-weight: 700;
-                                    color: Theme.text;
-                                }
-                                Text {
-                                    text: "A blocklist stops known bad addresses from connecting to you. One click turns on a recommended list (takes effect after a restart).";
-                                    font-size: 11px;
-                                    color: Theme.text-dim;
-                                    wrap: word-wrap;
-                                }
-                                HorizontalLayout {
-                                    alignment: start;
-                                    PtButton {
-                                        text: "Use the recommended blocklist";
-                                        clicked => { root.use-recommended-blocklist(); }
-                                    }
-                                }
-                                PtCheck {
-                                    text: "Refresh the blocklist automatically";
-                                    checked <=> root.q-blocklist-auto;
-                                }
-                                HorizontalLayout {
-                                    spacing: 10px;
-                                    Text {
-                                        text: "Days between refreshes";
-                                        width: 240px;
-                                        font-size: 12px;
-                                        color: Theme.text-muted;
-                                        vertical-alignment: center;
-                                    }
-                                    PtInput {
-                                        text <=> root.q-blocklist-days;
-                                        horizontal-stretch: 1;
-                                    }
-                                }
-                                Text {
-                                    text: "Opening links and files";
-                                    font-size: 12px;
-                                    font-weight: 700;
-                                    color: Theme.text;
-                                }
-                                Text {
-                                    text: "Register PixelTorrent for magnet links and .torrent files. Windows keeps the final say, so it opens its Default apps page where you pick PixelTorrent.";
-                                    font-size: 11px;
-                                    color: Theme.text-dim;
-                                    wrap: word-wrap;
-                                }
-                                HorizontalLayout {
-                                    alignment: start;
-                                    PtButton {
-                                        text: "Make PixelTorrent the default";
-                                        clicked => { root.set-default-handler(); }
-                                    }
-                                }
-                                Text {
-                                    text: "Updates";
-                                    font-size: 12px;
-                                    font-weight: 700;
-                                    color: Theme.text;
-                                }
-                                PtCheck {
-                                    text: "Check for a newer version once a day (contacts GitHub; nothing is installed for you)";
-                                    checked <=> root.q-update-check;
-                                }
-                                HorizontalLayout {
-                                    alignment: start;
-                                    PtButton {
-                                        text: "Check now";
-                                        clicked => { root.check-updates(); }
-                                    }
-                                }
-                                Text {
-                                    text: "Backup";
-                                    font-size: 12px;
-                                    font-weight: 700;
-                                    color: Theme.text;
-                                }
-                                Text {
-                                    text: "Save your settings, feeds, rules and followed shows to one file, or restore them from one. The file contains your feed addresses, so keep it private.";
-                                    font-size: 11px;
-                                    color: Theme.text-dim;
-                                    wrap: word-wrap;
-                                }
-                                HorizontalLayout {
-                                    alignment: start;
-                                    spacing: 8px;
-                                    PtButton {
-                                        text: "Back up…";
-                                        clicked => { root.backup-settings(); }
-                                    }
-                                    PtButton {
-                                        text: "Restore…";
-                                        clicked => { root.restore-settings(); }
-                                    }
-                                }
-                                if root.q-message != "": Text {
-                                    text: root.q-message;
-                                    font-size: 12px;
-                                    color: Theme.text;
-                                    wrap: word-wrap;
-                                }
-                                HorizontalLayout {
-                                    alignment: end;
-                                    PtButton {
-                                        text: "Save";
-                                        variant: "primary";
-                                        clicked => { root.save-quiet(); }
-                                    }
-                                }
-                            }
-
-                            if root.settings-section == 6: SectionCard {
-                                title: "Appearance";
-                                Text {
-                                    text: "Choose how PixelTorrent looks. The change is saved straight away.";
-                                    font-size: 12px;
-                                    color: Theme.text-muted;
-                                    wrap: word-wrap;
-                                }
-                                HorizontalLayout {
-                                    alignment: start;
-                                    spacing: 8px;
-                                    PtButton {
-                                        text: "Light";
-                                        selected: !root.dark-theme;
-                                        clicked => { root.set-theme(false); }
-                                    }
-                                    PtButton {
-                                        text: "Dark";
-                                        selected: root.dark-theme;
-                                        clicked => { root.set-theme(true); }
-                                    }
-                                }
-                            }
-
-                            if root.settings-section == 1: SectionCard {
-                                title: "Advanced";
-                                Text {
-                                    text: "You can ignore everything here. The defaults work for most people. Items marked * need a restart.";
-                                    font-size: 11px;
-                                    color: Theme.text-dim;
-                                    wrap: word-wrap;
-                                }
-                                Text {
-                                    text: "Connection";
-                                    font-size: 12px;
-                                    font-weight: 700;
-                                    color: Theme.text;
-                                }
-                                PtCheck {
-                                    text: "Let other people connect to you *";
-                                    checked <=> root.listen-enabled;
-                                    tip: "Accept incoming connections from other peers. A reachable port lets you connect to more peers. Needs a restart.";
-                                }
-                                HorizontalLayout {
-                                    spacing: 10px;
-                                    Text {
-                                        text: "Port for incoming connections (0 = random) *";
-                                        width: 240px;
-                                        font-size: 12px;
-                                        color: Theme.text-muted;
-                                        vertical-alignment: center;
-                                        wrap: word-wrap;
-                                    }
-                                    PtInput {
-                                        text <=> root.listen-port;
-                                        horizontal-stretch: 1;
-                                        tip: "Port for incoming connections (1-65535). 0 picks a random port. Needs a restart.";
-                                    }
-                                }
-                                PtCheck {
-                                    text: "Open the port on your router automatically (UPnP) *";
-                                    checked <=> root.upnp-enabled;
-                                    tip: "Ask your router to open the listening port automatically with UPnP. Needs a restart.";
-                                }
-                                PtCheck {
-                                    text: "Open the port with NAT-PMP *";
-                                    checked <=> root.natpmp-enabled;
-                                    tip: "Ask your router to open the listening port automatically with NAT-PMP. Needs a restart.";
-                                }
-                                PtCheck {
-                                    text: "Use IPv4 only *";
-                                    checked <=> root.ipv4-only;
-                                    tip: "Skip IPv6 connections. Useful when your network has broken IPv6. Needs a restart.";
-                                }
-                                PtCheck {
-                                    text: "Use the uTP protocol *";
-                                    checked <=> root.utp-enabled;
-                                    tip: "Allow uTP connections, which can get through routers that drop plain TCP. Needs a restart.";
-                                }
-                                HorizontalLayout {
-                                    spacing: 10px;
-                                    Text {
-                                        text: "Proxy (socks5:// or http://) *";
-                                        width: 240px;
-                                        font-size: 12px;
-                                        color: Theme.text-muted;
-                                        vertical-alignment: center;
-                                        wrap: word-wrap;
-                                    }
-                                    PtInput {
-                                        text <=> root.proxy-url;
-                                        horizontal-stretch: 1;
-                                        tip: "Proxy address for peers and trackers, such as socks5://127.0.0.1:1080 or http://127.0.0.1:8080. Needs a restart.";
-                                    }
-                                }
-                                PtCheck {
-                                    text: "Send all traffic through the proxy, and stop if it fails *";
-                                    checked <=> root.proxy-all;
-                                    tip: "Block traffic instead of going direct if the proxy fails. Needs a restart.";
-                                }
-                                Text {
-                                    text: "Finding peers";
-                                    font-size: 12px;
-                                    font-weight: 700;
-                                    color: Theme.text;
-                                }
-                                HorizontalLayout {
-                                    spacing: 10px;
-                                    Text {
-                                        text: "Connections per torrent";
-                                        width: 240px;
-                                        font-size: 12px;
-                                        color: Theme.text-muted;
-                                        vertical-alignment: center;
-                                        wrap: word-wrap;
-                                    }
-                                    PtInput {
-                                        text <=> root.per-torrent-cap;
-                                        horizontal-stretch: 1;
-                                        tip: "Most peer connections one torrent can make (1-1000). Applies to running torrents when you save.";
-                                    }
-                                }
-                                HorizontalLayout {
-                                    spacing: 10px;
-                                    Text {
-                                        text: "Connections in total";
-                                        width: 240px;
-                                        font-size: 12px;
-                                        color: Theme.text-muted;
-                                        vertical-alignment: center;
-                                        wrap: word-wrap;
-                                    }
-                                    PtInput {
-                                        text <=> root.total-cap;
-                                        horizontal-stretch: 1;
-                                        tip: "Most peer connections across all torrents (1-1000). Must be at least the per-torrent limit. Applies to running torrents when you save.";
-                                    }
-                                }
-                                PtCheck {
-                                    text: "Find peers without a tracker (DHT) *";
-                                    checked <=> root.dht-enabled;
-                                    tip: "Find peers without a tracker using the DHT network. Needs a restart.";
-                                }
-                                PtCheck {
-                                    text: "Find peers on your own network *";
-                                    checked <=> root.lsd-enabled;
-                                    tip: "Find peers on your local network. Needs a restart.";
-                                }
-                                PtCheck {
-                                    text: "Ignore trackers on new downloads";
-                                    checked <=> root.disable-trackers;
-                                    tip: "Ignore tracker lists for new downloads and rely on DHT and peer exchange instead.";
-                                }
-                                HorizontalLayout {
-                                    spacing: 10px;
-                                    Text {
-                                        text: "Ask trackers again every (seconds, 0 = automatic)";
-                                        width: 240px;
-                                        font-size: 12px;
-                                        color: Theme.text-muted;
-                                        vertical-alignment: center;
-                                        wrap: word-wrap;
-                                    }
-                                    PtInput {
-                                        text <=> root.tracker-interval;
-                                        horizontal-stretch: 1;
-                                        tip: "Seconds between tracker asks (60-86400). 0 = automatic. Applies to new downloads only; running torrents keep their interval.";
-                                    }
-                                }
-                                HorizontalLayout {
-                                    spacing: 10px;
-                                    Text {
-                                        text: "Extra tracker list (web address)";
-                                        width: 240px;
-                                        font-size: 12px;
-                                        color: Theme.text-muted;
-                                        vertical-alignment: center;
-                                        wrap: word-wrap;
-                                    }
-                                    PtInput {
-                                        text <=> root.tracker-url;
-                                        horizontal-stretch: 1;
-                                        tip: "An http(s) link to an extra tracker list added to new downloads.";
-                                    }
-                                }
-                                Text {
-                                    text: "Added to new downloads.";
-                                    font-size: 11px;
-                                    color: Theme.text-dim;
-                                    wrap: word-wrap;
-                                }
-                                Text {
-                                    text: "Blocking and countries";
-                                    font-size: 12px;
-                                    font-weight: 700;
-                                    color: Theme.text;
-                                }
-                                PtCheck {
-                                    text: "Block addresses from a blocklist *";
-                                    checked <=> root.blocklist-enabled;
-                                    tip: "Refuse connections to addresses in the blocklist. The blocklist applies only while this is on. Needs a restart.";
-                                }
-                                HorizontalLayout {
-                                    spacing: 10px;
-                                    Text {
-                                        text: "Blocklist file (optional) *";
-                                        width: 240px;
-                                        font-size: 12px;
-                                        color: Theme.text-muted;
-                                        vertical-alignment: center;
-                                        wrap: word-wrap;
-                                    }
-                                    PtInput {
-                                        text <=> root.blocklist-path;
-                                        horizontal-stretch: 1;
-                                        tip: "A local blocklist file (.p2p, .dat, plain IPs or CIDR) or an http(s) link. A link here is used only when the web address field below is empty. Needs a restart.";
-                                    }
-                                }
-                                HorizontalLayout {
-                                    spacing: 10px;
-                                    Text {
-                                        text: "Blocklist web address *";
-                                        width: 240px;
-                                        font-size: 12px;
-                                        color: Theme.text-muted;
-                                        vertical-alignment: center;
-                                        wrap: word-wrap;
-                                    }
-                                    PtInput {
-                                        text <=> root.blocklist-url;
-                                        horizontal-stretch: 1;
-                                        tip: "An http(s) link to a blocklist. Used instead of the blocklist file field when both are set. Needs a restart.";
-                                    }
-                                }
-                                PtCheck {
-                                    text: "Show which country peers are in *";
-                                    checked <=> root.geoip-enabled;
-                                    tip: "Show each peer's country from a local GeoIP database. Needs a restart.";
-                                }
-                                HorizontalLayout {
-                                    spacing: 10px;
-                                    Text {
-                                        text: "Country database file (.mmdb) *";
-                                        width: 240px;
-                                        font-size: 12px;
-                                        color: Theme.text-muted;
-                                        vertical-alignment: center;
-                                        wrap: word-wrap;
-                                    }
-                                    PtInput {
-                                        text <=> root.geoip-db-path;
-                                        horizontal-stretch: 1;
-                                        tip: "Path to a MaxMind .mmdb GeoIP database file on this computer. Needs a restart.";
-                                    }
-                                }
-                            }
-
-                            if root.settings-section == 9: VerticalLayout {
-                                spacing: 12px;
-                                SectionCard {
-                                    title: "Watch folder";
-                                    PtCheck {
-                                        text: "Add .torrent files dropped into a folder";
-                                        checked <=> root.auto-watch-enabled;
-                                    }
-                                    PathRow {
-                                        label: "Folder to watch";
-                                        value <=> root.auto-watch-dir;
-                                        browse-clicked => { root.auto-browse-watch(); }
-                                    }
-                                    Hint { text: "New files are added with your default save folder and layout. Each one is renamed to .added once handled, or .failed if it is not a valid torrent."; }
-                                }
-                                SectionCard {
-                                    title: "When a download finishes";
-                                    PtCheck {
-                                        text: "Move finished downloads to another folder";
-                                        checked <=> root.auto-move-enabled;
-                                    }
-                                    PathRow {
-                                        label: "Move to";
-                                        value <=> root.auto-move-dir;
-                                        browse-clicked => { root.auto-browse-move(); }
-                                    }
-                                    Hint { text: "The torrent keeps seeding from the new folder. If the move fails, it keeps seeding from the old one."; }
-                                    PtCheck {
-                                        text: "Run a command";
-                                        checked <=> root.auto-script-enabled;
-                                    }
-                                    PathRow {
-                                        label: "Command";
-                                        value <=> root.auto-script-cmd;
-                                        browse: false;
-                                        placeholder: "e.g. notify.cmd %N";
-                                    }
-                                    Hint { text: "%N is the name, %F the folder holding the files, %I the info hash and %Z the size in bytes. %N, %F and %I are quoted for you. The same values are also set as PT_NAME, PT_PATH, PT_INFOHASH and PT_SIZE."; }
-                                }
-                                HorizontalLayout {
+                                sec-0 := VerticalLayout {
                                     spacing: 12px;
-                                    alignment: space-between;
-                                    Text {
-                                        text: root.auto-status;
-                                        font-size: 12px;
-                                        color: Theme.text-dim;
-                                        vertical-alignment: center;
-                                        wrap: word-wrap;
-                                        horizontal-stretch: 1;
-                                    }
-                                    PtButton {
-                                        text: "Save";
-                                        variant: "primary";
-                                        clicked => { root.auto-save(); }
-                                    }
-                                }
-                            }
-
-                            if root.settings-section == 10: VerticalLayout {
-                                spacing: 12px;
-                                SectionCard {
-                                    title: "Speed schedule";
-                                    PtCheck {
-                                        text: "Use scheduled speed limits";
-                                        checked: root.sched-enabled;
-                                        toggled(v) => { root.sched-enabled = v; root.sched-toggle(v); }
-                                    }
-                                    Hint { text: "Inside a window these limits replace your Normal limits. The Reduced mode, when switched on, always wins. 0 means unlimited. The first matching window applies."; }
-                                    if root.sched-rows.length == 0: Text {
-                                        text: "No windows yet.";
-                                        font-size: 12px;
-                                        color: Theme.text-dim;
-                                    }
-                                    for row[i] in root.sched-rows: Rectangle {
-                                        height: 30px;
+                                    SettingsHeader { title: "Downloads"; }
+                                    SectionCard {
                                         HorizontalLayout {
                                             spacing: 10px;
                                             Text {
-                                                text: row.when;
-                                                font-size: 12px;
-                                                color: Theme.text;
-                                                vertical-alignment: center;
-                                                horizontal-stretch: 1;
-                                                overflow: elide;
-                                            }
-                                            Text {
-                                                text: row.caps;
+                                                text: "Default save path";
+                                                width: 240px;
                                                 font-size: 12px;
                                                 color: Theme.text-muted;
                                                 vertical-alignment: center;
                                             }
+                                            PtInput {
+                                                text <=> root.save-path;
+                                                horizontal-stretch: 1;
+                                                tip: "Where new downloads go unless you pick another folder when adding a torrent.";
+                                            }
                                             PtButton {
-                                                text: "Remove";
+                                                text: "Browse…";
                                                 compact: true;
-                                                clicked => { root.sched-remove(i); }
+                                                clicked => { root.browse-save-dir(); }
+                                            }
+                                        }
+                                        HorizontalLayout {
+                                            spacing: 10px;
+                                            Text {
+                                                text: "Default content layout";
+                                                width: 240px;
+                                                font-size: 12px;
+                                                color: Theme.text-muted;
+                                                vertical-alignment: center;
+                                            }
+                                            ComboBox {
+                                                horizontal-stretch: 1;
+                                                model: ["Original", "Create subfolder", "Don't create subfolder"];
+                                                current-index: root.content-layout-default == "original" ? 0 : root.content-layout-default == "no_subfolder" ? 2 : 1;
+                                                selected(text) => {
+                                                    root.content-layout-default = text == "Original" ? "original" : text == "Don't create subfolder" ? "no_subfolder" : "subfolder";
+                                                }
+                                            }
+                                        }
+                                        Text {
+                                            text: "Original keeps the torrent's own folders; subfolder wraps content in a folder named after the torrent.";
+                                            font-size: 11px;
+                                            color: Theme.text-dim;
+                                            wrap: word-wrap;
+                                        }
+                                        PtCheck {
+                                            text: "Start new downloads paused";
+                                            checked <=> root.start-paused;
+                                            tip: "New torrents wait paused until you press Resume.";
+                                        }
+                                        HorizontalLayout {
+                                            spacing: 10px;
+                                            Text {
+                                                text: "Downloads at the same time";
+                                                width: 240px;
+                                                font-size: 12px;
+                                                color: Theme.text-muted;
+                                                vertical-alignment: center;
+                                                wrap: word-wrap;
+                                            }
+                                            PtInput {
+                                                text <=> root.max-active;
+                                                horizontal-stretch: 1;
+                                                tip: "How many torrents download at once (1-50). Others wait in line.";
+                                            }
+                                        }
+                                        Text {
+                                            text: "Others wait in line.";
+                                            font-size: 11px;
+                                            color: Theme.text-dim;
+                                            wrap: word-wrap;
+                                        }
+                                    }
+                                }
+
+                                sec-7 := VerticalLayout {
+                                    spacing: 12px;
+                                    SettingsHeader { title: "Import"; }
+                                    SectionCard {
+                                        title: "Import from qBittorrent";
+                                        Text {
+                                            text: "Bring your torrents over. Your files stay where they are. Close qBittorrent first, so both apps don't share the same files at once.";
+                                            font-size: 12px;
+                                            color: Theme.text-muted;
+                                            wrap: word-wrap;
+                                        }
+                                        HorizontalLayout {
+                                            alignment: start;
+                                            spacing: 8px;
+                                            PtButton {
+                                                text: "Find my qBittorrent torrents";
+                                                variant: "primary";
+                                                clicked => { root.qb-find(); }
+                                            }
+                                            PtButton {
+                                                text: "Choose a folder…";
+                                                clicked => { root.qb-browse(); }
+                                            }
+                                        }
+                                        if root.qb-message != "": Text {
+                                            text: root.qb-message;
+                                            font-size: 12px;
+                                            color: Theme.text;
+                                            wrap: word-wrap;
+                                        }
+                                        for row in root.qb-counts: HorizontalLayout {
+                                            spacing: 10px;
+                                            Text {
+                                                text: row.label;
+                                                width: 240px;
+                                                font-size: 12px;
+                                                color: Theme.text-muted;
+                                            }
+                                            Text {
+                                                text: row.value;
+                                                font-size: 12px;
+                                                color: Theme.text;
+                                            }
+                                        }
+                                        if root.qb-incomplete > 0: PtCheck {
+                                            text: "Also import the ones with missing files (the missing parts download again)";
+                                            checked <=> root.qb-include-incomplete;
+                                        }
+                                        if root.qb-counts.length > 0: HorizontalLayout {
+                                            alignment: start;
+                                            spacing: 8px;
+                                            PtButton {
+                                                text: "Import \{root.qb-selected}";
+                                                variant: "primary";
+                                                enabled: root.qb-selected > 0;
+                                                clicked => { root.qb-run(); }
+                                            }
+                                            PtButton {
+                                                text: "Cancel";
+                                                clicked => { root.qb-cancel(); }
                                             }
                                         }
                                     }
-                                    Rectangle { height: 1px; background: Theme.border-subtle; }
-                                    HorizontalLayout {
-                                        spacing: 4px;
-                                        alignment: start;
-                                        for day[i] in ["Mon", "Tue", "Wed", "Thu", "Fri", "Sat", "Sun"]: PtButton {
-                                            text: day;
-                                            compact: true;
-                                            selected: root.sched-new-days[i];
-                                            clicked => { root.sched-new-days[i] = !root.sched-new-days[i]; }
+                                }
+
+                                sec-4 := VerticalLayout {
+                                    spacing: 12px;
+                                    SettingsHeader { title: "Feeds"; }
+                                    SectionCard {
+                                        HorizontalLayout {
+                                            spacing: 10px;
+                                            Text {
+                                                text: "Check feeds every (seconds)";
+                                                width: 240px;
+                                                font-size: 12px;
+                                                color: Theme.text-muted;
+                                                vertical-alignment: center;
+                                                wrap: word-wrap;
+                                            }
+                                            PtInput {
+                                                text <=> root.poll-secs;
+                                                horizontal-stretch: 1;
+                                                tip: "How often feeds are checked for new items (60-86400 seconds).";
+                                            }
+                                        }
+                                        Text {
+                                            text: "Shorter means new episodes show up sooner.";
+                                            font-size: 11px;
+                                            color: Theme.text-dim;
+                                            wrap: word-wrap;
+                                        }
+                                        HorizontalLayout {
+                                            alignment: start;
+                                            PtButton {
+                                                text: "Manage your feeds";
+                                                compact: true;
+                                                clicked => { root.active-tab = 1; }
+                                            }
                                         }
                                     }
-                                    HorizontalLayout {
-                                        spacing: 8px;
-                                        Text { text: "From"; font-size: 12px; color: Theme.text-muted; vertical-alignment: center; }
-                                        PtInput { text <=> root.sched-new-start; width: 70px; }
-                                        Text { text: "to"; font-size: 12px; color: Theme.text-muted; vertical-alignment: center; }
-                                        PtInput { text <=> root.sched-new-end; width: 70px; }
-                                        Text { text: "Down KiB/s"; font-size: 12px; color: Theme.text-muted; vertical-alignment: center; }
-                                        PtInput { text <=> root.sched-new-down; width: 80px; }
-                                        Text { text: "Up KiB/s"; font-size: 12px; color: Theme.text-muted; vertical-alignment: center; }
-                                        PtInput { text <=> root.sched-new-up; width: 80px; }
-                                        PtButton {
-                                            text: "Add window";
-                                            compact: true;
-                                            clicked => { root.sched-add(); }
+                                }
+
+                                sec-2 := VerticalLayout {
+                                    spacing: 12px;
+                                    SettingsHeader { title: "Speed"; }
+                                    SectionCard {
+                                        Text {
+                                            text: "0 means no limit. Saved limits apply to running downloads right away; slow-mode limits apply while slow mode is on.";
+                                            font-size: 11px;
+                                            color: Theme.text-dim;
+                                            wrap: word-wrap;
+                                        }
+                                        HorizontalLayout {
+                                            spacing: 10px;
+                                            Text {
+                                                text: "Download limit (KiB/s)";
+                                                width: 240px;
+                                                font-size: 12px;
+                                                color: Theme.text-muted;
+                                                vertical-alignment: center;
+                                                wrap: word-wrap;
+                                            }
+                                            PtInput {
+                                                text <=> root.down-cap;
+                                                horizontal-stretch: 1;
+                                                tip: "Maximum download speed in KiB/s (1 KiB = 1024 bytes). 0 = no limit. Range 0-1000000.";
+                                            }
+                                        }
+                                        HorizontalLayout {
+                                            spacing: 10px;
+                                            Text {
+                                                text: "Upload limit (KiB/s)";
+                                                width: 240px;
+                                                font-size: 12px;
+                                                color: Theme.text-muted;
+                                                vertical-alignment: center;
+                                                wrap: word-wrap;
+                                            }
+                                            PtInput {
+                                                text <=> root.up-cap;
+                                                horizontal-stretch: 1;
+                                                tip: "Maximum upload speed in KiB/s (1 KiB = 1024 bytes). 0 = no limit. Range 0-1000000.";
+                                            }
+                                        }
+                                        Text {
+                                            text: "Slow mode";
+                                            font-size: 12px;
+                                            font-weight: 700;
+                                            color: Theme.text;
+                                        }
+                                        Text {
+                                            text: "Click the speed button at the top right to switch quickly.";
+                                            font-size: 11px;
+                                            color: Theme.text-dim;
+                                            wrap: word-wrap;
+                                        }
+                                        HorizontalLayout {
+                                            spacing: 10px;
+                                            Text {
+                                                text: "Download limit in slow mode (KiB/s)";
+                                                width: 240px;
+                                                font-size: 12px;
+                                                color: Theme.text-muted;
+                                                vertical-alignment: center;
+                                                wrap: word-wrap;
+                                            }
+                                            PtInput {
+                                                text <=> root.alt-down-cap;
+                                                horizontal-stretch: 1;
+                                                tip: "Download limit while slow mode is on, in KiB/s (1 KiB = 1024 bytes). 0 = no limit. Range 0-1000000.";
+                                            }
+                                        }
+                                        HorizontalLayout {
+                                            spacing: 10px;
+                                            Text {
+                                                text: "Upload limit in slow mode (KiB/s)";
+                                                width: 240px;
+                                                font-size: 12px;
+                                                color: Theme.text-muted;
+                                                vertical-alignment: center;
+                                                wrap: word-wrap;
+                                            }
+                                            PtInput {
+                                                text <=> root.alt-up-cap;
+                                                horizontal-stretch: 1;
+                                                tip: "Upload limit while slow mode is on, in KiB/s (1 KiB = 1024 bytes). 0 = no limit. Range 0-1000000.";
+                                            }
+                                        }
+                                        Text {
+                                            text: root.speed-reduced ? "Slow mode is on now." : "Slow mode is off now.";
+                                            font-size: 11px;
+                                            color: Theme.text-dim;
                                         }
                                     }
-                                    Hint { text: "Times are 24-hour local time. A window that ends before it starts runs overnight into the next day."; }
-                                    if root.sched-status != "": Text {
-                                        text: root.sched-status;
-                                        font-size: 12px;
+                                }
+
+                                sec-5 := VerticalLayout {
+                                    spacing: 12px;
+                                    SettingsHeader { title: "Seeding"; }
+                                    SectionCard {
+                                        HorizontalLayout {
+                                            spacing: 10px;
+                                            Text {
+                                                text: "Stop seeding at ratio (0 = no goal)";
+                                                width: 240px;
+                                                font-size: 12px;
+                                                color: Theme.text-muted;
+                                                vertical-alignment: center;
+                                                wrap: word-wrap;
+                                            }
+                                            PtInput {
+                                                text <=> root.share-ratio;
+                                                horizontal-stretch: 1;
+                                                tip: "Stop seeding once uploaded divided by downloaded reaches this ratio. 0 = no goal. Range 0-100.";
+                                            }
+                                        }
+                                        Text {
+                                            text: "Ratio is how much you have uploaded compared to what you downloaded.";
+                                            font-size: 11px;
+                                            color: Theme.text-dim;
+                                            wrap: word-wrap;
+                                        }
+                                        HorizontalLayout {
+                                            spacing: 10px;
+                                            Text {
+                                                text: "Or after this many minutes (0 = no goal)";
+                                                width: 240px;
+                                                font-size: 12px;
+                                                color: Theme.text-muted;
+                                                vertical-alignment: center;
+                                                wrap: word-wrap;
+                                            }
+                                            PtInput {
+                                                text <=> root.seed-time;
+                                                horizontal-stretch: 1;
+                                                tip: "Stop seeding after this many minutes. 0 = no goal. Range 0-525600 (one year).";
+                                            }
+                                        }
+                                        Text {
+                                            text: "Whichever comes first.";
+                                            font-size: 11px;
+                                            color: Theme.text-dim;
+                                            wrap: word-wrap;
+                                        }
+                                        PtCheck {
+                                            text: "Remove the torrent when a goal is met, instead of pausing it (files are kept)";
+                                            checked <=> root.seed-remove;
+                                            tip: "When a seeding goal is reached, remove the torrent from the list instead of pausing it. Downloaded files stay on disk.";
+                                        }
+                                    }
+                                }
+
+                                sec-6 := VerticalLayout {
+                                    spacing: 12px;
+                                    SettingsHeader { title: "Appearance"; }
+                                    SectionCard {
+                                        Text {
+                                            text: "Choose how PixelTorrent looks. The change is saved straight away.";
+                                            font-size: 12px;
+                                            color: Theme.text-muted;
+                                            wrap: word-wrap;
+                                        }
+                                        HorizontalLayout {
+                                            alignment: start;
+                                            spacing: 8px;
+                                            PtButton {
+                                                text: "Light";
+                                                selected: !root.dark-theme;
+                                                clicked => { root.set-theme(false); }
+                                            }
+                                            PtButton {
+                                                text: "Dark";
+                                                selected: root.dark-theme;
+                                                clicked => { root.set-theme(true); }
+                                            }
+                                        }
+                                    }
+                                }
+
+                                sec-13 := VerticalLayout {
+                                    spacing: 12px;
+                                    SettingsHeader { title: "Background"; }
+                                    SectionCard {
+                                        Text {
+                                            text: "How PixelTorrent behaves while you are doing something else.";
+                                            font-size: 11px;
+                                            color: Theme.text-dim;
+                                            wrap: word-wrap;
+                                        }
+                                        Text {
+                                            text: "Notifications";
+                                            font-size: 12px;
+                                            font-weight: 700;
+                                            color: Theme.text;
+                                        }
+                                        PtCheck {
+                                            text: "Tell me when a download finishes";
+                                            checked <=> root.q-notify-complete;
+                                        }
+                                        PtCheck {
+                                            text: "Tell me when a download fails";
+                                            checked <=> root.q-notify-errors;
+                                        }
+                                        PtCheck {
+                                            text: "Warn me about program files (.exe, .msi, .bat, .scr, .lnk and similar): leave them unticked in the file list and flag them when the download finishes";
+                                            checked <=> root.q-warn-suspicious;
+                                        }
+                                        Text {
+                                            text: "Tray and startup";
+                                            font-size: 12px;
+                                            font-weight: 700;
+                                            color: Theme.text;
+                                        }
+                                        PtCheck {
+                                            text: "Keep running in the tray when I close or minimize the window (use Quit in the tray menu to exit)";
+                                            checked <=> root.q-to-tray;
+                                        }
+                                        PtCheck {
+                                            text: "Start with Windows, minimized to the tray";
+                                            checked <=> root.q-autostart;
+                                        }
+                                        Text {
+                                            text: "Disk space";
+                                            font-size: 12px;
+                                            font-weight: 700;
+                                            color: Theme.text;
+                                        }
+                                        PtCheck {
+                                            text: "Pause downloads when the drive is nearly full";
+                                            checked <=> root.q-disk-guard;
+                                        }
+                                        HorizontalLayout {
+                                            spacing: 10px;
+                                            Text {
+                                                text: "Pause below this much free space (MB)";
+                                                width: 240px;
+                                                font-size: 12px;
+                                                color: Theme.text-muted;
+                                                vertical-alignment: center;
+                                                wrap: word-wrap;
+                                            }
+                                            PtInput {
+                                                text <=> root.q-disk-min-mb;
+                                                horizontal-stretch: 1;
+                                            }
+                                        }
+                                        Text {
+                                            text: "Blocklist";
+                                            font-size: 12px;
+                                            font-weight: 700;
+                                            color: Theme.text;
+                                        }
+                                        Text {
+                                            text: "A blocklist stops known bad addresses from connecting to you. One click turns on a recommended list (takes effect after a restart).";
+                                            font-size: 11px;
+                                            color: Theme.text-dim;
+                                            wrap: word-wrap;
+                                        }
+                                        HorizontalLayout {
+                                            alignment: start;
+                                            PtButton {
+                                                text: "Use the recommended blocklist";
+                                                clicked => { root.use-recommended-blocklist(); }
+                                            }
+                                        }
+                                        PtCheck {
+                                            text: "Refresh the blocklist automatically";
+                                            checked <=> root.q-blocklist-auto;
+                                        }
+                                        HorizontalLayout {
+                                            spacing: 10px;
+                                            Text {
+                                                text: "Days between refreshes";
+                                                width: 240px;
+                                                font-size: 12px;
+                                                color: Theme.text-muted;
+                                                vertical-alignment: center;
+                                            }
+                                            PtInput {
+                                                text <=> root.q-blocklist-days;
+                                                horizontal-stretch: 1;
+                                            }
+                                        }
+                                        Text {
+                                            text: "Opening links and files";
+                                            font-size: 12px;
+                                            font-weight: 700;
+                                            color: Theme.text;
+                                        }
+                                        Text {
+                                            text: "Register PixelTorrent for magnet links and .torrent files. Windows keeps the final say, so it opens its Default apps page where you pick PixelTorrent.";
+                                            font-size: 11px;
+                                            color: Theme.text-dim;
+                                            wrap: word-wrap;
+                                        }
+                                        HorizontalLayout {
+                                            alignment: start;
+                                            PtButton {
+                                                text: "Make PixelTorrent the default";
+                                                clicked => { root.set-default-handler(); }
+                                            }
+                                        }
+                                        Text {
+                                            text: "Updates";
+                                            font-size: 12px;
+                                            font-weight: 700;
+                                            color: Theme.text;
+                                        }
+                                        PtCheck {
+                                            text: "Check for a newer version once a day (contacts GitHub; nothing is installed for you)";
+                                            checked <=> root.q-update-check;
+                                        }
+                                        HorizontalLayout {
+                                            alignment: start;
+                                            PtButton {
+                                                text: "Check now";
+                                                clicked => { root.check-updates(); }
+                                            }
+                                        }
+                                        Text {
+                                            text: "Backup";
+                                            font-size: 12px;
+                                            font-weight: 700;
+                                            color: Theme.text;
+                                        }
+                                        Text {
+                                            text: "Save your settings, feeds, rules and followed shows to one file, or restore them from one. The file contains your feed addresses, so keep it private.";
+                                            font-size: 11px;
+                                            color: Theme.text-dim;
+                                            wrap: word-wrap;
+                                        }
+                                        HorizontalLayout {
+                                            alignment: start;
+                                            spacing: 8px;
+                                            PtButton {
+                                                text: "Back up…";
+                                                clicked => { root.backup-settings(); }
+                                            }
+                                            PtButton {
+                                                text: "Restore…";
+                                                clicked => { root.restore-settings(); }
+                                            }
+                                        }
+                                        if root.q-message != "": Text {
+                                            text: root.q-message;
+                                            font-size: 12px;
+                                            color: Theme.text;
+                                            wrap: word-wrap;
+                                        }
+                                    }
+                                }
+
+                                sec-8 := VerticalLayout {
+                                    spacing: 12px;
+                                    SettingsHeader { title: "Statistics"; }
+                                    HorizontalLayout {
+                                        spacing: 12px;
+                                        for tile[i] in root.stats-headline: Rectangle {
+                                            horizontal-stretch: 1;
+                                            height: 92px;
+                                            background: Theme.surface;
+                                            border-width: 1px;
+                                            border-color: Theme.border;
+                                            border-radius: Theme.radius-lg;
+                                            if i == 2: Rectangle {
+                                                x: 0px;
+                                                y: 14px;
+                                                width: 3px;
+                                                height: parent.height - 28px;
+                                                background: Theme.accent;
+                                            }
+                                            VerticalLayout {
+                                                padding: 16px;
+                                                spacing: 6px;
+                                                alignment: center;
+                                                Text {
+                                                    text: tile.label;
+                                                    font-size: 12px;
+                                                    color: Theme.text-muted;
+                                                }
+                                                Text {
+                                                    text: tile.value;
+                                                    font-size: 24px;
+                                                    font-weight: 700;
+                                                    color: i == 2 ? Theme.accent-text : Theme.text;
+                                                    overflow: elide;
+                                                }
+                                            }
+                                        }
+                                    }
+
+                                    SectionCard {
+                                        title: "Lifetime and session";
+                                        for row[i] in root.stats-rows: Rectangle {
+                                            height: 28px;
+                                            if i > 0: Rectangle {
+                                                y: 0px;
+                                                height: 1px;
+                                                width: parent.width;
+                                                background: Theme.border;
+                                            }
+                                            HorizontalLayout {
+                                                spacing: 10px;
+                                                Text {
+                                                    text: row.label;
+                                                    font-size: 13px;
+                                                    color: Theme.text-muted;
+                                                    vertical-alignment: center;
+                                                    horizontal-stretch: 1;
+                                                }
+                                                Text {
+                                                    text: row.value;
+                                                    font-size: 13px;
+                                                    font-weight: 600;
+                                                    color: Theme.text;
+                                                    vertical-alignment: center;
+                                                    horizontal-alignment: right;
+                                                }
+                                            }
+                                        }
+                                    }
+                                    Text {
+                                        text: "Totals are kept across restarts. Ratio is uploaded divided by downloaded over the app's whole lifetime; free disk is for the default save folder.";
+                                        font-size: 11px;
                                         color: Theme.text-dim;
                                         wrap: word-wrap;
                                     }
                                 }
-                                SectionCard {
-                                    title: "Speed groups";
-                                    Hint { text: "A group is a shared speed budget. Torrents in a group split its limit between them while they run. 0 means unlimited."; }
-                                    if root.group-rows.length == 0: Text {
-                                        text: "No groups yet.";
-                                        font-size: 12px;
-                                        color: Theme.text-dim;
+
+                                sec-9 := VerticalLayout {
+                                    spacing: 12px;
+                                    SettingsHeader { title: "Automation"; }
+                                    SectionCard {
+                                        title: "Watch folder";
+                                        PtCheck {
+                                            text: "Add .torrent files dropped into a folder";
+                                            checked <=> root.auto-watch-enabled;
+                                        }
+                                        PathRow {
+                                            label: "Folder to watch";
+                                            value <=> root.auto-watch-dir;
+                                            browse-clicked => { root.auto-browse-watch(); }
+                                        }
+                                        Hint { text: "New files are added with your default save folder and layout. Each one is renamed to .added once handled, or .failed if it is not a valid torrent."; }
                                     }
-                                    for row[i] in root.group-rows: Rectangle {
-                                        height: 30px;
+                                    SectionCard {
+                                        title: "When a download finishes";
+                                        PtCheck {
+                                            text: "Move finished downloads to another folder";
+                                            checked <=> root.auto-move-enabled;
+                                        }
+                                        PathRow {
+                                            label: "Move to";
+                                            value <=> root.auto-move-dir;
+                                            browse-clicked => { root.auto-browse-move(); }
+                                        }
+                                        Hint { text: "The torrent keeps seeding from the new folder. If the move fails, it keeps seeding from the old one."; }
+                                        PtCheck {
+                                            text: "Run a command";
+                                            checked <=> root.auto-script-enabled;
+                                        }
+                                        PathRow {
+                                            label: "Command";
+                                            value <=> root.auto-script-cmd;
+                                            browse: false;
+                                            placeholder: "e.g. notify.cmd %N";
+                                        }
+                                        Hint { text: "%N is the name, %F the folder holding the files, %I the info hash and %Z the size in bytes. %N, %F and %I are quoted for you. The same values are also set as PT_NAME, PT_PATH, PT_INFOHASH and PT_SIZE."; }
+                                    }
+                                    HorizontalLayout {
+                                        spacing: 12px;
+                                        alignment: space-between;
+                                        Text {
+                                            text: root.auto-status;
+                                            font-size: 12px;
+                                            color: Theme.text-dim;
+                                            vertical-alignment: center;
+                                            wrap: word-wrap;
+                                            horizontal-stretch: 1;
+                                        }
+                                    }
+                                }
+
+                                sec-10 := VerticalLayout {
+                                    spacing: 12px;
+                                    SettingsHeader { title: "Schedule"; }
+                                    SectionCard {
+                                        title: "Speed schedule";
+                                        PtCheck {
+                                            text: "Use scheduled speed limits";
+                                            checked: root.sched-enabled;
+                                            toggled(v) => { root.sched-enabled = v; root.sched-toggle(v); }
+                                        }
+                                        Hint { text: "Inside a window these limits replace your Normal limits. The Reduced mode, when switched on, always wins. 0 means unlimited. The first matching window applies."; }
+                                        if root.sched-rows.length == 0: Text {
+                                            text: "No windows yet.";
+                                            font-size: 12px;
+                                            color: Theme.text-dim;
+                                        }
+                                        for row[i] in root.sched-rows: Rectangle {
+                                            height: 30px;
+                                            HorizontalLayout {
+                                                spacing: 10px;
+                                                Text {
+                                                    text: row.when;
+                                                    font-size: 12px;
+                                                    color: Theme.text;
+                                                    vertical-alignment: center;
+                                                    horizontal-stretch: 1;
+                                                    overflow: elide;
+                                                }
+                                                Text {
+                                                    text: row.caps;
+                                                    font-size: 12px;
+                                                    color: Theme.text-muted;
+                                                    vertical-alignment: center;
+                                                }
+                                                PtButton {
+                                                    text: "Remove";
+                                                    compact: true;
+                                                    clicked => { root.sched-remove(i); }
+                                                }
+                                            }
+                                        }
+                                        Rectangle { height: 1px; background: Theme.border-subtle; }
                                         HorizontalLayout {
-                                            spacing: 10px;
+                                            spacing: 4px;
+                                            alignment: start;
+                                            for day[i] in ["Mon", "Tue", "Wed", "Thu", "Fri", "Sat", "Sun"]: PtButton {
+                                                text: day;
+                                                compact: true;
+                                                selected: root.sched-new-days[i];
+                                                clicked => { root.sched-new-days[i] = !root.sched-new-days[i]; }
+                                            }
+                                        }
+                                        HorizontalLayout {
+                                            spacing: 8px;
+                                            Text { text: "From"; font-size: 12px; color: Theme.text-muted; vertical-alignment: center; }
+                                            PtInput { text <=> root.sched-new-start; width: 70px; }
+                                            Text { text: "to"; font-size: 12px; color: Theme.text-muted; vertical-alignment: center; }
+                                            PtInput { text <=> root.sched-new-end; width: 70px; }
+                                            Text { text: "Down KiB/s"; font-size: 12px; color: Theme.text-muted; vertical-alignment: center; }
+                                            PtInput { text <=> root.sched-new-down; width: 80px; }
+                                            Text { text: "Up KiB/s"; font-size: 12px; color: Theme.text-muted; vertical-alignment: center; }
+                                            PtInput { text <=> root.sched-new-up; width: 80px; }
+                                            PtButton {
+                                                text: "Add window";
+                                                compact: true;
+                                                clicked => { root.sched-add(); }
+                                            }
+                                        }
+                                        Hint { text: "Times are 24-hour local time. A window that ends before it starts runs overnight into the next day."; }
+                                        if root.sched-status != "": Text {
+                                            text: root.sched-status;
+                                            font-size: 12px;
+                                            color: Theme.text-dim;
+                                            wrap: word-wrap;
+                                        }
+                                    }
+                                    SectionCard {
+                                        title: "Speed groups";
+                                        Hint { text: "A group is a shared speed budget. Torrents in a group split its limit between them while they run. 0 means unlimited."; }
+                                        if root.group-rows.length == 0: Text {
+                                            text: "No groups yet.";
+                                            font-size: 12px;
+                                            color: Theme.text-dim;
+                                        }
+                                        for row[i] in root.group-rows: Rectangle {
+                                            height: 30px;
+                                            HorizontalLayout {
+                                                spacing: 10px;
+                                                Text {
+                                                    text: row.name;
+                                                    font-size: 12px;
+                                                    font-weight: 600;
+                                                    color: Theme.text;
+                                                    vertical-alignment: center;
+                                                    width: 140px;
+                                                    overflow: elide;
+                                                }
+                                                Text {
+                                                    text: row.caps;
+                                                    font-size: 12px;
+                                                    color: Theme.text-muted;
+                                                    vertical-alignment: center;
+                                                    horizontal-stretch: 1;
+                                                    overflow: elide;
+                                                }
+                                                Text {
+                                                    text: row.members;
+                                                    font-size: 12px;
+                                                    color: Theme.text-dim;
+                                                    vertical-alignment: center;
+                                                }
+                                                PtButton {
+                                                    text: "Remove";
+                                                    compact: true;
+                                                    clicked => { root.group-remove(i); }
+                                                }
+                                            }
+                                        }
+                                        Rectangle { height: 1px; background: Theme.border-subtle; }
+                                        HorizontalLayout {
+                                            spacing: 8px;
+                                            Text { text: "Name"; font-size: 12px; color: Theme.text-muted; vertical-alignment: center; }
+                                            PtInput { text <=> root.group-new-name; horizontal-stretch: 1; }
+                                            Text { text: "Down KiB/s"; font-size: 12px; color: Theme.text-muted; vertical-alignment: center; }
+                                            PtInput { text <=> root.group-new-down; width: 80px; }
+                                            Text { text: "Up KiB/s"; font-size: 12px; color: Theme.text-muted; vertical-alignment: center; }
+                                            PtInput { text <=> root.group-new-up; width: 80px; }
+                                            PtButton {
+                                                text: "Add group";
+                                                compact: true;
+                                                clicked => { root.group-add(); }
+                                            }
+                                        }
+                                        if root.group-status != "": Text {
+                                            text: root.group-status;
+                                            font-size: 12px;
+                                            color: Theme.text-dim;
+                                            wrap: word-wrap;
+                                        }
+                                    }
+                                    if root.group-rows.length > 0: SectionCard {
+                                        title: "Put torrents in a group";
+                                        if root.group-assign-rows.length == 0: Text {
+                                            text: "Add a torrent first.";
+                                            font-size: 12px;
+                                            color: Theme.text-dim;
+                                        }
+                                        for row in root.group-assign-rows: VerticalLayout {
+                                            spacing: 4px;
                                             Text {
                                                 text: row.name;
                                                 font-size: 12px;
-                                                font-weight: 600;
                                                 color: Theme.text;
-                                                vertical-alignment: center;
-                                                width: 140px;
                                                 overflow: elide;
                                             }
+                                            ChoiceChips {
+                                                options: root.group-choices;
+                                                value: row.group;
+                                                changed(v) => { root.group-assign(row.id, v); }
+                                            }
+                                        }
+                                    }
+                                }
+
+                                sec-11 := VerticalLayout {
+                                    spacing: 12px;
+                                    SettingsHeader { title: "Transfers"; }
+                                    SectionCard {
+                                        title: "Download order";
+                                        PtCheck {
+                                            text: "Download sequentially";
+                                            checked <=> root.xfer-sequential;
+                                            toggled(v) => { root.xfer-save(); }
+                                        }
+                                        Hint { text: "On (the default) fetches pieces in file order, so media can start playing early. Off starts each peer at a random point in the queue, which spreads requests across the swarm and suits plain downloads. Applies to pieces picked from now on."; }
+                                        if root.xfer-status != "": Text {
+                                            text: root.xfer-status;
+                                            font-size: 12px;
+                                            color: Theme.text-dim;
+                                            wrap: word-wrap;
+                                        }
+                                    }
+                                    SectionCard {
+                                        title: "Seeding";
+                                        PtCheck {
+                                            text: "Super-seed";
+                                            checked <=> root.xfer-superseed;
+                                            toggled(v) => { root.xfer-save(); }
+                                        }
+                                        Hint { text: "While you hold every piece, show peers nothing at first and hand each one a single piece at a time, offering another only after the last one turns up at someone else. It cuts the upload spent on copies of the same piece and suits the first seed of a new torrent. It applies to peers that connect after the change, and only while the torrent is complete."; }
+                                    }
+                                    SectionCard {
+                                        title: "Web seeds";
+                                        PtCheck {
+                                            text: "Download from web seeds";
+                                            checked <=> root.xfer-webseeds;
+                                            toggled(v) => { root.xfer-save(); }
+                                        }
+                                        Hint { text: "Some torrents list ordinary web servers that hold the files (BEP 19). When this is on, up to two of them are used alongside peers, and every piece is still checked against the torrent's hashes. Servers that ignore range requests are skipped. Counts against your speed limits."; }
+                                    }
+                                    SectionCard {
+                                        title: "Connection encryption";
+                                        ChoiceChips {
+                                            options: ["Disabled", "Allow", "Prefer", "Require"];
+                                            value: root.xfer-encryption;
+                                            changed(v) => { root.xfer-encryption = v; root.xfer-save(); }
+                                        }
+                                        Hint { text: "Disabled: plain connections only. Allow: connect plain, accept either (the default). Prefer: try encrypted first, fall back to plain. Require: encrypted only, peers that cannot do it are refused, which can shrink your swarm. This hides traffic from simple protocol filters; it is not strong secrecy. Applies to new connections."; }
+                                    }
+                                    SectionCard {
+                                        title: "Peer profile";
+                                        ChoiceChips {
+                                            options: root.profile-options;
+                                            value: root.profile-value;
+                                            changed(v) => { root.profile-apply(v); }
+                                        }
+                                        Hint { text: root.profile-blurb; }
+                                        Text {
+                                            text: root.profile-numbers;
+                                            font-size: 12px;
+                                            color: Theme.text-muted;
+                                            wrap: word-wrap;
+                                        }
+                                        Hint { text: "A profile sets the peer limits, active-torrent limit and peer discovery in one go. Discovery changes apply after a restart. Fine-tune the numbers in Advanced; the label shows Custom once they no longer match a profile."; }
+                                    }
+                                }
+
+                                sec-12 := VerticalLayout {
+                                    spacing: 12px;
+                                    SettingsHeader { title: "Create torrent"; }
+                                    SectionCard {
+                                        PathRow {
+                                            label: "File or folder to share";
+                                            value <=> root.create-source;
+                                            browse: false;
+                                        }
+                                        HorizontalLayout {
+                                            spacing: 8px;
+                                            alignment: start;
+                                            PtButton { text: "Choose file…"; compact: true; clicked => { root.create-pick-file(); } }
+                                            PtButton { text: "Choose folder…"; compact: true; clicked => { root.create-pick-folder(); } }
+                                        }
+                                        HorizontalLayout {
+                                            spacing: 10px;
                                             Text {
-                                                text: row.caps;
+                                                text: "Trackers (one per line)";
+                                                width: 240px;
+                                                font-size: 12px;
+                                                color: Theme.text-muted;
+                                            }
+                                            Rectangle {
+                                                horizontal-stretch: 1;
+                                                height: 78px;
+                                                background: Theme.input-bg;
+                                                border-width: 1px;
+                                                border-color: Theme.border;
+                                                border-radius: Theme.radius;
+                                                TextInput {
+                                                    x: 8px;
+                                                    y: 6px;
+                                                    width: parent.width - 16px;
+                                                    height: parent.height - 12px;
+                                                    text <=> root.create-trackers;
+                                                    font-size: 12px;
+                                                    color: Theme.text;
+                                                    wrap: word-wrap;
+                                                    single-line: false;
+                                                }
+                                            }
+                                        }
+                                        PathRow {
+                                            label: "Comment (optional)";
+                                            value <=> root.create-comment;
+                                            browse: false;
+                                        }
+                                        PathRow {
+                                            label: "Web seed URLs (optional, space separated)";
+                                            value <=> root.create-webseeds;
+                                            browse: false;
+                                            placeholder: "https://example.com/files/";
+                                        }
+                                        HorizontalLayout {
+                                            spacing: 10px;
+                                            Text {
+                                                text: "Piece size";
+                                                width: 240px;
                                                 font-size: 12px;
                                                 color: Theme.text-muted;
                                                 vertical-alignment: center;
-                                                horizontal-stretch: 1;
-                                                overflow: elide;
                                             }
-                                            Text {
-                                                text: row.members;
-                                                font-size: 12px;
-                                                color: Theme.text-dim;
-                                                vertical-alignment: center;
-                                            }
-                                            PtButton {
-                                                text: "Remove";
-                                                compact: true;
-                                                clicked => { root.group-remove(i); }
+                                            ChoiceChips {
+                                                options: ["Auto", "256 KiB", "512 KiB", "1 MiB", "2 MiB", "4 MiB", "8 MiB", "16 MiB"];
+                                                value: root.create-piece;
+                                                changed(v) => { root.create-piece = v; }
                                             }
                                         }
+                                        PtCheck {
+                                            text: "Private torrent (no DHT or peer exchange)";
+                                            checked <=> root.create-private;
+                                        }
+                                        Hint { text: "The .torrent is saved next to the file or folder you chose. Hashing a big folder can take a while; you can keep using the app."; }
                                     }
-                                    Rectangle { height: 1px; background: Theme.border-subtle; }
                                     HorizontalLayout {
-                                        spacing: 8px;
-                                        Text { text: "Name"; font-size: 12px; color: Theme.text-muted; vertical-alignment: center; }
-                                        PtInput { text <=> root.group-new-name; horizontal-stretch: 1; }
-                                        Text { text: "Down KiB/s"; font-size: 12px; color: Theme.text-muted; vertical-alignment: center; }
-                                        PtInput { text <=> root.group-new-down; width: 80px; }
-                                        Text { text: "Up KiB/s"; font-size: 12px; color: Theme.text-muted; vertical-alignment: center; }
-                                        PtInput { text <=> root.group-new-up; width: 80px; }
-                                        PtButton {
-                                            text: "Add group";
-                                            compact: true;
-                                            clicked => { root.group-add(); }
-                                        }
-                                    }
-                                    if root.group-status != "": Text {
-                                        text: root.group-status;
-                                        font-size: 12px;
-                                        color: Theme.text-dim;
-                                        wrap: word-wrap;
-                                    }
-                                }
-                                if root.group-rows.length > 0: SectionCard {
-                                    title: "Put torrents in a group";
-                                    if root.group-assign-rows.length == 0: Text {
-                                        text: "Add a torrent first.";
-                                        font-size: 12px;
-                                        color: Theme.text-dim;
-                                    }
-                                    for row in root.group-assign-rows: VerticalLayout {
-                                        spacing: 4px;
+                                        spacing: 12px;
+                                        alignment: space-between;
                                         Text {
-                                            text: row.name;
+                                            text: root.create-status;
                                             font-size: 12px;
-                                            color: Theme.text;
-                                            overflow: elide;
-                                        }
-                                        ChoiceChips {
-                                            options: root.group-choices;
-                                            value: row.group;
-                                            changed(v) => { root.group-assign(row.id, v); }
-                                        }
-                                    }
-                                }
-                            }
-
-                            if root.settings-section == 11: VerticalLayout {
-                                spacing: 12px;
-                                SectionCard {
-                                    title: "Download order";
-                                    PtCheck {
-                                        text: "Download sequentially";
-                                        checked <=> root.xfer-sequential;
-                                        toggled(v) => { root.xfer-save(); }
-                                    }
-                                    Hint { text: "On (the default) fetches pieces in file order, so media can start playing early. Off starts each peer at a random point in the queue, which spreads requests across the swarm and suits plain downloads. Applies to pieces picked from now on."; }
-                                    if root.xfer-status != "": Text {
-                                        text: root.xfer-status;
-                                        font-size: 12px;
-                                        color: Theme.text-dim;
-                                        wrap: word-wrap;
-                                    }
-                                }
-                                SectionCard {
-                                    title: "Seeding";
-                                    PtCheck {
-                                        text: "Super-seed";
-                                        checked <=> root.xfer-superseed;
-                                        toggled(v) => { root.xfer-save(); }
-                                    }
-                                    Hint { text: "While you hold every piece, show peers nothing at first and hand each one a single piece at a time, offering another only after the last one turns up at someone else. It cuts the upload spent on copies of the same piece and suits the first seed of a new torrent. It applies to peers that connect after the change, and only while the torrent is complete."; }
-                                }
-                                SectionCard {
-                                    title: "Web seeds";
-                                    PtCheck {
-                                        text: "Download from web seeds";
-                                        checked <=> root.xfer-webseeds;
-                                        toggled(v) => { root.xfer-save(); }
-                                    }
-                                    Hint { text: "Some torrents list ordinary web servers that hold the files (BEP 19). When this is on, up to two of them are used alongside peers, and every piece is still checked against the torrent's hashes. Servers that ignore range requests are skipped. Counts against your speed limits."; }
-                                }
-                                SectionCard {
-                                    title: "Connection encryption";
-                                    ChoiceChips {
-                                        options: ["Disabled", "Allow", "Prefer", "Require"];
-                                        value: root.xfer-encryption;
-                                        changed(v) => { root.xfer-encryption = v; root.xfer-save(); }
-                                    }
-                                    Hint { text: "Disabled: plain connections only. Allow: connect plain, accept either (the default). Prefer: try encrypted first, fall back to plain. Require: encrypted only, peers that cannot do it are refused, which can shrink your swarm. This hides traffic from simple protocol filters; it is not strong secrecy. Applies to new connections."; }
-                                }
-                                SectionCard {
-                                    title: "Peer profile";
-                                    ChoiceChips {
-                                        options: root.profile-options;
-                                        value: root.profile-value;
-                                        changed(v) => { root.profile-apply(v); }
-                                    }
-                                    Hint { text: root.profile-blurb; }
-                                    Text {
-                                        text: root.profile-numbers;
-                                        font-size: 12px;
-                                        color: Theme.text-muted;
-                                        wrap: word-wrap;
-                                    }
-                                    Hint { text: "A profile sets the peer limits, active-torrent limit and peer discovery in one go. Discovery changes apply after a restart. Fine-tune the numbers in Advanced; the label shows Custom once they no longer match a profile."; }
-                                }
-                            }
-
-                            if root.settings-section == 12: VerticalLayout {
-                                spacing: 12px;
-                                SectionCard {
-                                    title: "Create a .torrent file";
-                                    PathRow {
-                                        label: "File or folder to share";
-                                        value <=> root.create-source;
-                                        browse: false;
-                                    }
-                                    HorizontalLayout {
-                                        spacing: 8px;
-                                        alignment: start;
-                                        PtButton { text: "Choose file…"; compact: true; clicked => { root.create-pick-file(); } }
-                                        PtButton { text: "Choose folder…"; compact: true; clicked => { root.create-pick-folder(); } }
-                                    }
-                                    HorizontalLayout {
-                                        spacing: 10px;
-                                        Text {
-                                            text: "Trackers (one per line)";
-                                            width: 240px;
-                                            font-size: 12px;
-                                            color: Theme.text-muted;
-                                        }
-                                        Rectangle {
-                                            horizontal-stretch: 1;
-                                            height: 78px;
-                                            background: Theme.input-bg;
-                                            border-width: 1px;
-                                            border-color: Theme.border;
-                                            border-radius: Theme.radius;
-                                            TextInput {
-                                                x: 8px;
-                                                y: 6px;
-                                                width: parent.width - 16px;
-                                                height: parent.height - 12px;
-                                                text <=> root.create-trackers;
-                                                font-size: 12px;
-                                                color: Theme.text;
-                                                wrap: word-wrap;
-                                                single-line: false;
-                                            }
-                                        }
-                                    }
-                                    PathRow {
-                                        label: "Comment (optional)";
-                                        value <=> root.create-comment;
-                                        browse: false;
-                                    }
-                                    PathRow {
-                                        label: "Web seed URLs (optional, space separated)";
-                                        value <=> root.create-webseeds;
-                                        browse: false;
-                                        placeholder: "https://example.com/files/";
-                                    }
-                                    HorizontalLayout {
-                                        spacing: 10px;
-                                        Text {
-                                            text: "Piece size";
-                                            width: 240px;
-                                            font-size: 12px;
-                                            color: Theme.text-muted;
+                                            color: Theme.text-dim;
                                             vertical-alignment: center;
+                                            wrap: word-wrap;
+                                            horizontal-stretch: 1;
                                         }
-                                        ChoiceChips {
-                                            options: ["Auto", "256 KiB", "512 KiB", "1 MiB", "2 MiB", "4 MiB", "8 MiB", "16 MiB"];
-                                            value: root.create-piece;
-                                            changed(v) => { root.create-piece = v; }
+                                        PtButton {
+                                            text: root.create-busy ? "Hashing…" : "Create torrent";
+                                            variant: "primary";
+                                            enabled: !root.create-busy;
+                                            clicked => { root.create-run(); }
                                         }
                                     }
-                                    PtCheck {
-                                        text: "Private torrent (no DHT or peer exchange)";
-                                        checked <=> root.create-private;
-                                    }
-                                    Hint { text: "The .torrent is saved next to the file or folder you chose. Hashing a big folder can take a while; you can keep using the app."; }
                                 }
-                                HorizontalLayout {
+
+                                sec-1 := VerticalLayout {
                                     spacing: 12px;
-                                    alignment: space-between;
-                                    Text {
-                                        text: root.create-status;
-                                        font-size: 12px;
-                                        color: Theme.text-dim;
-                                        vertical-alignment: center;
-                                        wrap: word-wrap;
-                                        horizontal-stretch: 1;
-                                    }
-                                    PtButton {
-                                        text: root.create-busy ? "Hashing…" : "Create torrent";
-                                        variant: "primary";
-                                        enabled: !root.create-busy;
-                                        clicked => { root.create-run(); }
+                                    SettingsHeader { title: "Advanced"; }
+                                    SectionCard {
+                                        Text {
+                                            text: "You can ignore everything here. The defaults work for most people. Items marked * need a restart.";
+                                            font-size: 11px;
+                                            color: Theme.text-dim;
+                                            wrap: word-wrap;
+                                        }
+                                        Text {
+                                            text: "Connection";
+                                            font-size: 12px;
+                                            font-weight: 700;
+                                            color: Theme.text;
+                                        }
+                                        PtCheck {
+                                            text: "Let other people connect to you *";
+                                            checked <=> root.listen-enabled;
+                                            tip: "Accept incoming connections from other peers. A reachable port lets you connect to more peers. Needs a restart.";
+                                        }
+                                        HorizontalLayout {
+                                            spacing: 10px;
+                                            Text {
+                                                text: "Port for incoming connections (0 = random) *";
+                                                width: 240px;
+                                                font-size: 12px;
+                                                color: Theme.text-muted;
+                                                vertical-alignment: center;
+                                                wrap: word-wrap;
+                                            }
+                                            PtInput {
+                                                text <=> root.listen-port;
+                                                horizontal-stretch: 1;
+                                                tip: "Port for incoming connections (1-65535). 0 picks a random port. Needs a restart.";
+                                            }
+                                        }
+                                        PtCheck {
+                                            text: "Open the port on your router automatically (UPnP) *";
+                                            checked <=> root.upnp-enabled;
+                                            tip: "Ask your router to open the listening port automatically with UPnP. Needs a restart.";
+                                        }
+                                        PtCheck {
+                                            text: "Open the port with NAT-PMP *";
+                                            checked <=> root.natpmp-enabled;
+                                            tip: "Ask your router to open the listening port automatically with NAT-PMP. Needs a restart.";
+                                        }
+                                        PtCheck {
+                                            text: "Use IPv4 only *";
+                                            checked <=> root.ipv4-only;
+                                            tip: "Skip IPv6 connections. Useful when your network has broken IPv6. Needs a restart.";
+                                        }
+                                        PtCheck {
+                                            text: "Use the uTP protocol *";
+                                            checked <=> root.utp-enabled;
+                                            tip: "Allow uTP connections, which can get through routers that drop plain TCP. Needs a restart.";
+                                        }
+                                        HorizontalLayout {
+                                            spacing: 10px;
+                                            Text {
+                                                text: "Proxy (socks5:// or http://) *";
+                                                width: 240px;
+                                                font-size: 12px;
+                                                color: Theme.text-muted;
+                                                vertical-alignment: center;
+                                                wrap: word-wrap;
+                                            }
+                                            PtInput {
+                                                text <=> root.proxy-url;
+                                                horizontal-stretch: 1;
+                                                tip: "Proxy address for peers and trackers, such as socks5://127.0.0.1:1080 or http://127.0.0.1:8080. Needs a restart.";
+                                            }
+                                        }
+                                        PtCheck {
+                                            text: "Send all traffic through the proxy, and stop if it fails *";
+                                            checked <=> root.proxy-all;
+                                            tip: "Block traffic instead of going direct if the proxy fails. Needs a restart.";
+                                        }
+                                        Text {
+                                            text: "Finding peers";
+                                            font-size: 12px;
+                                            font-weight: 700;
+                                            color: Theme.text;
+                                        }
+                                        HorizontalLayout {
+                                            spacing: 10px;
+                                            Text {
+                                                text: "Connections per torrent";
+                                                width: 240px;
+                                                font-size: 12px;
+                                                color: Theme.text-muted;
+                                                vertical-alignment: center;
+                                                wrap: word-wrap;
+                                            }
+                                            PtInput {
+                                                text <=> root.per-torrent-cap;
+                                                horizontal-stretch: 1;
+                                                tip: "Most peer connections one torrent can make (1-1000). Applies to running torrents when you save.";
+                                            }
+                                        }
+                                        HorizontalLayout {
+                                            spacing: 10px;
+                                            Text {
+                                                text: "Connections in total";
+                                                width: 240px;
+                                                font-size: 12px;
+                                                color: Theme.text-muted;
+                                                vertical-alignment: center;
+                                                wrap: word-wrap;
+                                            }
+                                            PtInput {
+                                                text <=> root.total-cap;
+                                                horizontal-stretch: 1;
+                                                tip: "Most peer connections across all torrents (1-1000). Must be at least the per-torrent limit. Applies to running torrents when you save.";
+                                            }
+                                        }
+                                        PtCheck {
+                                            text: "Find peers without a tracker (DHT) *";
+                                            checked <=> root.dht-enabled;
+                                            tip: "Find peers without a tracker using the DHT network. Needs a restart.";
+                                        }
+                                        PtCheck {
+                                            text: "Find peers on your own network *";
+                                            checked <=> root.lsd-enabled;
+                                            tip: "Find peers on your local network. Needs a restart.";
+                                        }
+                                        PtCheck {
+                                            text: "Ignore trackers on new downloads";
+                                            checked <=> root.disable-trackers;
+                                            tip: "Ignore tracker lists for new downloads and rely on DHT and peer exchange instead.";
+                                        }
+                                        HorizontalLayout {
+                                            spacing: 10px;
+                                            Text {
+                                                text: "Ask trackers again every (seconds, 0 = automatic)";
+                                                width: 240px;
+                                                font-size: 12px;
+                                                color: Theme.text-muted;
+                                                vertical-alignment: center;
+                                                wrap: word-wrap;
+                                            }
+                                            PtInput {
+                                                text <=> root.tracker-interval;
+                                                horizontal-stretch: 1;
+                                                tip: "Seconds between tracker asks (60-86400). 0 = automatic. Applies to new downloads only; running torrents keep their interval.";
+                                            }
+                                        }
+                                        HorizontalLayout {
+                                            spacing: 10px;
+                                            Text {
+                                                text: "Extra tracker list (web address)";
+                                                width: 240px;
+                                                font-size: 12px;
+                                                color: Theme.text-muted;
+                                                vertical-alignment: center;
+                                                wrap: word-wrap;
+                                            }
+                                            PtInput {
+                                                text <=> root.tracker-url;
+                                                horizontal-stretch: 1;
+                                                tip: "An http(s) link to an extra tracker list added to new downloads.";
+                                            }
+                                        }
+                                        Text {
+                                            text: "Added to new downloads.";
+                                            font-size: 11px;
+                                            color: Theme.text-dim;
+                                            wrap: word-wrap;
+                                        }
+                                        Text {
+                                            text: "Blocking and countries";
+                                            font-size: 12px;
+                                            font-weight: 700;
+                                            color: Theme.text;
+                                        }
+                                        PtCheck {
+                                            text: "Block addresses from a blocklist *";
+                                            checked <=> root.blocklist-enabled;
+                                            tip: "Refuse connections to addresses in the blocklist. The blocklist applies only while this is on. Needs a restart.";
+                                        }
+                                        HorizontalLayout {
+                                            spacing: 10px;
+                                            Text {
+                                                text: "Blocklist file (optional) *";
+                                                width: 240px;
+                                                font-size: 12px;
+                                                color: Theme.text-muted;
+                                                vertical-alignment: center;
+                                                wrap: word-wrap;
+                                            }
+                                            PtInput {
+                                                text <=> root.blocklist-path;
+                                                horizontal-stretch: 1;
+                                                tip: "A local blocklist file (.p2p, .dat, plain IPs or CIDR) or an http(s) link. A link here is used only when the web address field below is empty. Needs a restart.";
+                                            }
+                                        }
+                                        HorizontalLayout {
+                                            spacing: 10px;
+                                            Text {
+                                                text: "Blocklist web address *";
+                                                width: 240px;
+                                                font-size: 12px;
+                                                color: Theme.text-muted;
+                                                vertical-alignment: center;
+                                                wrap: word-wrap;
+                                            }
+                                            PtInput {
+                                                text <=> root.blocklist-url;
+                                                horizontal-stretch: 1;
+                                                tip: "An http(s) link to a blocklist. Used instead of the blocklist file field when both are set. Needs a restart.";
+                                            }
+                                        }
+                                        PtCheck {
+                                            text: "Show which country peers are in *";
+                                            checked <=> root.geoip-enabled;
+                                            tip: "Show each peer's country from a local GeoIP database. Needs a restart.";
+                                        }
+                                        HorizontalLayout {
+                                            spacing: 10px;
+                                            Text {
+                                                text: "Country database file (.mmdb) *";
+                                                width: 240px;
+                                                font-size: 12px;
+                                                color: Theme.text-muted;
+                                                vertical-alignment: center;
+                                                wrap: word-wrap;
+                                            }
+                                            PtInput {
+                                                text <=> root.geoip-db-path;
+                                                horizontal-stretch: 1;
+                                                tip: "Path to a MaxMind .mmdb GeoIP database file on this computer. Needs a restart.";
+                                            }
+                                        }
                                     }
                                 }
                             }
+                        }
 
-                            if root.settings-section < 6: HorizontalLayout {
-                                alignment: space-between;
+                        Rectangle {
+                            height: 52px;
+                            background: Theme.surface-alt;
+                            Rectangle { y: 0px; height: 1px; width: parent.width; background: Theme.border; }
+                            HorizontalLayout {
+                                padding-left: 16px;
+                                padding-right: 16px;
+                                spacing: 12px;
                                 Text {
                                     text: "Engine limits: " + root.caps-text;
                                     font-size: 12px;
                                     color: Theme.text-dim;
                                     vertical-alignment: center;
+                                    horizontal-stretch: 1;
+                                    overflow: elide;
                                 }
                                 PtButton {
+                                    y: (parent.height - self.height) / 2;
                                     text: "Save settings";
                                     variant: "primary";
-                                    clicked => { root.save-settings(); }
+                                    clicked => {
+                                        // Saving the main settings refills the Background fields, so that goes last.
+                                        if root.save-quiet() && root.auto-save() {
+                                            root.save-settings();
+                                        }
+                                    }
                                 }
                             }
                         }
+                    }
+
+                    // Handles a jump requested while this page was not open yet (the speed menu).
+                    Timer {
+                        interval: 30ms;
+                        running: root.settings-jump >= 0;
+                        triggered => { settings-scroll.go(); }
                     }
                 }
             }
@@ -6467,7 +6575,7 @@ export component Main inherits Window {
                         clicked => {
                             speed-menu.close();
                             root.active-tab = 3;
-                            root.settings-section = 2;
+                            root.settings-jump = 2;
                         }
                     }
                     PtButton {

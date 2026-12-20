@@ -191,7 +191,7 @@ pub fn wire(window: &Main, shared: &Arc<Shared>) {
         let weak = window.as_weak();
         let shared = shared.clone();
         window.on_auto_save(move || {
-            let Some(w) = weak.upgrade() else { return };
+            let Some(w) = weak.upgrade() else { return false };
             let mut next = current(&shared);
             next.watch_enabled = w.get_auto_watch_enabled();
             next.watch_dir = w.get_auto_watch_dir().trim().to_owned();
@@ -200,10 +200,15 @@ pub fn wire(window: &Main, shared: &Arc<Shared>) {
             next.script_enabled = w.get_auto_script_enabled();
             next.script_cmd = w.get_auto_script_cmd().trim().to_owned();
             match commit(&shared, next) {
-                Ok(()) => w.set_auto_status("Saved.".into()),
+                Ok(()) => {
+                    w.set_auto_status("Saved.".into());
+                    true
+                }
                 Err(e) => {
                     log::error!("automation: cannot save general settings: {e}");
                     w.set_auto_status(format!("Not saved: {e}").into());
+                    w.set_status(format!("Automation settings not saved: {e}").into());
+                    false
                 }
             }
         });
