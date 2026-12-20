@@ -105,6 +105,8 @@ struct FeedItemRow {
     feed-id: string,
     link: string,
     title: string,
+    // Show name only (episode and tags live in the bubbles); falls back to the full title
+    display: string,
     badges: string,
     meta: string,
     unread: bool,
@@ -122,10 +124,18 @@ struct FacetRow {
     checked: bool,
 }
 
+struct FacetLine {
+    label: string,
+    kind: string,
+    chips: [FacetRow],
+}
+
 struct DlRuleRow {
     id: string,
     name: string,
     enabled: bool,
+    // "rule", "series" (a followed show) or "header" (a section label)
+    kind: string,
 }
 
 struct DlFeedRow {
@@ -906,20 +916,41 @@ component FeedBadge inherits Rectangle {
     }
 }
 
+// A toggleable bubble that looks like the tag bubbles on feed items: coloured by `kind`
+// when on, neutral when off.
+component PtChip inherits Rectangle {
+    in property <string> text;
+    in property <string> kind: "other";
+    in property <bool> selected;
+    callback clicked();
+    width: bubble.width;
+    height: 22px;
+    bubble := FeedBadge {
+        text: root.text;
+        kind: root.selected ? root.kind : "other";
+        opacity: root.selected ? 1.0 : 0.65;
+    }
+    TouchArea {
+        mouse-cursor: pointer;
+        clicked => { root.clicked(); }
+    }
+}
+
 component ChoiceChips inherits Rectangle {
     in property <[string]> options;
     in property <string> value;
+    in property <string> kind: "other";
     callback changed(string);
 
-    height: 28px;
+    height: 26px;
     background: transparent;
 
     HorizontalLayout {
         spacing: 4px;
         alignment: start;
-        for opt in root.options: PtButton {
+        for opt in root.options: PtChip {
             text: opt;
-            compact: true;
+            kind: root.kind;
             selected: opt == root.value;
             clicked => { root.changed(opt); }
         }
@@ -1355,6 +1386,8 @@ export component Main inherits Window {
     in-out property <string> dl-layout: "default";
     in-out property <bool> dl-simple: true;
     in-out property <[FacetRow]> dl-facets;
+    in-out property <[FacetLine]> dl-facet-lines;
+    in-out property <bool> dl-series: false;
     in-out property <[DlFeedRow]> dl-feeds;
     in-out property <[DlPreviewRow]> dl-preview;
     in-out property <string> dl-error;
@@ -1579,6 +1612,9 @@ export component Main inherits Window {
     callback refresh-shows();
     callback follow-show(string, string);
     callback unfollow-show(string);
+    callback remove-followed(string);
+    in-out property <string> unfollow-id;
+    in-out property <string> unfollow-title;
     callback open-show-tags(string);
     callback pick-show(string, string);
     callback browse-follow-folder();
@@ -3065,7 +3101,8 @@ export component Main inherits Window {
                                                 y: (parent.height - self.height) / 2;
                                                 clicked => {
                                                     if card.followed {
-                                                        root.unfollow-show(card.series-id);
+                                                        root.unfollow-title = card.title;
+                                                        root.unfollow-id = card.series-id;
                                                     } else {
                                                         root.follow-show(card.feed-id, card.title);
                                                     }
@@ -3191,7 +3228,7 @@ export component Main inherits Window {
                                                 alignment: center;
                                                 spacing: 6px;
                                                 Text {
-                                                    text: (item.unread ? "● " : "") + item.title;
+                                                    text: (item.unread ? "● " : "") + item.display;
                                                     font-size: 13px;
                                                     font-weight: item.unread ? 600 : 400;
                                                     color: Theme.text;
@@ -3227,7 +3264,8 @@ export component Main inherits Window {
                                                 y: (parent.height - self.height) / 2;
                                                 clicked => {
                                                     if item.followed {
-                                                        root.unfollow-show(item.series-id);
+                                                        root.unfollow-title = item.show;
+                                                        root.unfollow-id = item.series-id;
                                                     } else {
                                                         root.follow-show(item.feed-id, item.show);
                                                     }
@@ -3642,6 +3680,38 @@ export component Main inherits Window {
                         }
                     }
                 }
+                if root.unfollow-id != "": Rectangle {
+                    background: #b8000000;
+                    TouchArea { clicked => { root.unfollow-id = ""; } }
+                    Rectangle {
+                        width: 400px;
+                        height: 190px;
+                        background: Theme.surface;
+                        border-width: 1px;
+                        border-color: Theme.border;
+                        border-radius: Theme.radius-lg;
+                        TouchArea { clicked => {} }
+                        VerticalLayout {
+                            padding: 16px;
+                            spacing: 10px;
+                            Text { text: "Unfollow " + root.unfollow-title + "?"; font-size: 13px; font-weight: 600; color: Theme.text; wrap: word-wrap; }
+                            Text {
+                                text: "It stops downloading new episodes. Keep it in the RSS Downloader to tweak it later or follow again without losing what it has, or remove it from there too.";
+                                font-size: 11px;
+                                color: Theme.text-muted;
+                                wrap: word-wrap;
+                            }
+                            Rectangle { vertical-stretch: 1; }
+                            HorizontalLayout {
+                                spacing: 8px;
+                                alignment: end;
+                                PtButton { text: "Cancel"; compact: true; clicked => { root.unfollow-id = ""; } }
+                                PtButton { text: "Keep in RSS Downloader"; compact: true; clicked => { root.unfollow-show(root.unfollow-id); root.unfollow-id = ""; } }
+                                PtButton { text: "Remove from it too"; compact: true; variant: "danger"; clicked => { root.remove-followed(root.unfollow-id); root.unfollow-id = ""; } }
+                            }
+                        }
+                    }
+                }
                 // RSS Downloader modal: rules list, rule editor, live preview
                 if root.dl-open: Rectangle {
                     x: 0;
@@ -3745,12 +3815,23 @@ export component Main inherits Window {
                                         ListView {
                                             vertical-stretch: 1;
                                             for rule in root.dl-rules: Rectangle {
-                                                height: 40px;
+                                                height: rule.kind == "header" ? 30px : 40px;
                                                 background: rule.id == root.dl-selected-id ? Theme.surface-selected : transparent;
 
-                                                HorizontalLayout {
-                                                    padding-left: 8px;
-                                                    padding-right: 8px;
+                                                if rule.kind == "header": Text {
+                                                    x: 12px;
+                                                    width: parent.width - 24px;
+                                                    height: parent.height;
+                                                    text: rule.name;
+                                                    font-size: 10px;
+                                                    font-weight: 700;
+                                                    color: Theme.text-dim;
+                                                    vertical-alignment: center;
+                                                }
+
+                                                if rule.kind != "header": HorizontalLayout {
+                                                    padding-left: 10px;
+                                                    padding-right: 10px;
                                                     spacing: 8px;
 
                                                     PtBox {
@@ -3763,9 +3844,13 @@ export component Main inherits Window {
                                                         mouse-cursor: pointer;
                                                         clicked => { root.dl-select-rule(rule.id); }
                                                         Text {
+                                                            x: 0px;
+                                                            width: parent.width;
+                                                            height: parent.height;
                                                             text: rule.name;
                                                             font-size: 12px;
                                                             color: rule.id == root.dl-selected-id ? Theme.accent-text : Theme.text;
+                                                            horizontal-alignment: left;
                                                             vertical-alignment: center;
                                                             overflow: elide;
                                                         }
@@ -3811,7 +3896,15 @@ export component Main inherits Window {
                                                 if root.dl-selected-id != "": VerticalLayout {
                                                     spacing: 10px;
 
-                                                    VerticalLayout {
+                                                    if root.dl-series: Text {
+                                                        text: root.dl-name;
+                                                        font-size: 15px;
+                                                        font-weight: 600;
+                                                        color: Theme.text;
+                                                        wrap: word-wrap;
+                                                    }
+
+                                                    if !root.dl-series: VerticalLayout {
                                                         spacing: 4px;
                                                         Text { text: "Rule name"; font-size: 11px; color: Theme.text-muted; }
                                                         PtInput {
@@ -3824,12 +3917,12 @@ export component Main inherits Window {
                                                     if root.dl-simple: VerticalLayout {
                                                         spacing: 8px;
                                                         Text {
-                                                            text: "Tick boxes to build the rule. Multiple ticks in one group mean OR.";
+                                                            text: "Click the bubbles to build the rule. Several in one group mean OR.";
                                                             font-size: 11px;
                                                             color: Theme.text-dim;
                                                             wrap: word-wrap;
                                                         }
-                                                        VerticalLayout {
+                                                        if !root.dl-series: VerticalLayout {
                                                             spacing: 4px;
                                                             Text { text: "Show name"; font-size: 11px; color: Theme.text-muted; }
                                                             PtInput {
@@ -3839,7 +3932,7 @@ export component Main inherits Window {
                                                                 horizontal-stretch: 1;
                                                             }
                                                         }
-                                                        if root.dl-suggest.length > 0: VerticalLayout {
+                                                        if root.dl-suggest.length > 0 && !root.dl-series: VerticalLayout {
                                                             spacing: 0px;
                                                             for s in root.dl-suggest: Rectangle {
                                                                 height: 28px;
@@ -3856,26 +3949,28 @@ export component Main inherits Window {
                                                                 }
                                                             }
                                                         }
-                                                        for facet in root.dl-facets: HorizontalLayout {
-                                                            spacing: 8px;
-                                                            PtBox {
-                                                                checked: facet.checked;
-                                                                y: (parent.height - self.height) / 2;
-                                                                toggled(v) => { root.dl-toggle-facet(facet.index); }
-                                                            }
+                                                        for line in root.dl-facet-lines: HorizontalLayout {
+                                                            spacing: 6px;
                                                             Text {
-                                                                text: facet.category + ": " + facet.value;
+                                                                width: 78px;
+                                                                text: line.label;
                                                                 font-size: 11px;
-                                                                color: Theme.text;
+                                                                color: Theme.text-muted;
                                                                 vertical-alignment: center;
-                                                                overflow: elide;
                                                             }
+                                                            for chip in line.chips: PtChip {
+                                                                text: chip.value;
+                                                                kind: line.kind;
+                                                                selected: chip.checked;
+                                                                clicked => { root.dl-toggle-facet(chip.index); }
+                                                            }
+                                                            Rectangle { horizontal-stretch: 1; }
                                                         }
                                                     }
 
                                                     if !root.dl-simple: VerticalLayout {
                                                         spacing: 10px;
-                                                        HorizontalLayout {
+                                                        if !root.dl-series: HorizontalLayout {
                                                             spacing: 10px;
                                                             VerticalLayout {
                                                                 horizontal-stretch: 1;
@@ -3898,7 +3993,7 @@ export component Main inherits Window {
                                                                 }
                                                             }
                                                         }
-                                                        VerticalLayout {
+                                                        if !root.dl-series: VerticalLayout {
                                                             spacing: 4px;
                                                             Text { text: "Show name"; font-size: 11px; color: Theme.text-muted; }
                                                             PtInput {
@@ -3907,7 +4002,7 @@ export component Main inherits Window {
                                                                 horizontal-stretch: 1;
                                                             }
                                                         }
-                                                        VerticalLayout {
+                                                        if !root.dl-series: VerticalLayout {
                                                             spacing: 4px;
                                                             Text { text: "Episodes"; font-size: 11px; color: Theme.text-muted; }
                                                             PtInput {
@@ -3921,7 +4016,7 @@ export component Main inherits Window {
                                                             spacing: 8px;
                                                             FormLabel { text: "Min quality"; }
                                                             ChoiceChips {
-                                                                options: ["Any", "SD", "HD", "UHD"];
+                                                                options: ["Any", "SD", "HD", "UHD"]; kind: "quality";
                                                                 value: root.dl-min-quality;
                                                                 changed(v) => { root.dl-min-quality = v; root.dl-field-changed(); }
                                                             }
@@ -3930,7 +4025,7 @@ export component Main inherits Window {
                                                             spacing: 8px;
                                                             FormLabel { text: "Resolution"; }
                                                             ChoiceChips {
-                                                                options: ["Any", "SD", "HD", "720p", "1080p", "2160p", "4K"];
+                                                                options: ["Any", "SD", "HD", "720p", "1080p", "2160p", "4K"]; kind: "resolution";
                                                                 value: root.dl-resolution;
                                                                 changed(v) => { root.dl-resolution = v; root.dl-field-changed(); }
                                                             }
@@ -3939,7 +4034,7 @@ export component Main inherits Window {
                                                             spacing: 8px;
                                                             FormLabel { text: "Source"; }
                                                             ChoiceChips {
-                                                                options: ["Any", "WEB-DL", "WEBRip", "BluRay", "HDTV", "DVDRip"];
+                                                                options: ["Any", "WEB-DL", "WEBRip", "BluRay", "HDTV", "DVDRip"]; kind: "source";
                                                                 value: root.dl-source;
                                                                 changed(v) => { root.dl-source = v; root.dl-field-changed(); }
                                                             }
@@ -3948,7 +4043,7 @@ export component Main inherits Window {
                                                             spacing: 8px;
                                                             FormLabel { text: "Video codec"; }
                                                             ChoiceChips {
-                                                                options: ["Any", "HEVC", "H.264", "AV1"];
+                                                                options: ["Any", "HEVC", "H.264", "AV1"]; kind: "video";
                                                                 value: root.dl-video;
                                                                 changed(v) => { root.dl-video = v; root.dl-field-changed(); }
                                                             }
@@ -3957,7 +4052,7 @@ export component Main inherits Window {
                                                             spacing: 8px;
                                                             FormLabel { text: "Audio codec"; }
                                                             ChoiceChips {
-                                                                options: ["Any", "AAC", "FLAC", "EAC3", "AC3", "DTS", "Opus"];
+                                                                options: ["Any", "AAC", "FLAC", "EAC3", "AC3", "DTS", "Opus"]; kind: "audio";
                                                                 value: root.dl-audio;
                                                                 changed(v) => { root.dl-audio = v; root.dl-field-changed(); }
                                                             }
@@ -3966,7 +4061,7 @@ export component Main inherits Window {
                                                             spacing: 8px;
                                                             FormLabel { text: "Version"; }
                                                             ChoiceChips {
-                                                                options: ["Any", "OV", "DUB", "DUAL", "MULTI"];
+                                                                options: ["Any", "OV", "DUB", "DUAL", "MULTI"]; kind: "version";
                                                                 value: root.dl-version;
                                                                 changed(v) => { root.dl-version = v; root.dl-field-changed(); }
                                                             }
@@ -3992,7 +4087,7 @@ export component Main inherits Window {
                                                             horizontal-stretch: 1;
                                                         }
                                                     }
-                                                    HorizontalLayout {
+                                                    if !root.dl-series: HorizontalLayout {
                                                         spacing: 8px;
                                                         FormLabel { text: "Content layout"; }
                                                         ChoiceChips {
@@ -4001,7 +4096,7 @@ export component Main inherits Window {
                                                             changed(v) => { root.dl-layout = v; }
                                                         }
                                                     }
-                                                    HorizontalLayout {
+                                                    if !root.dl-series: HorizontalLayout {
                                                         spacing: 10px;
                                                         VerticalLayout {
                                                             horizontal-stretch: 1;

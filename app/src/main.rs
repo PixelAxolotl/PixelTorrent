@@ -2109,6 +2109,7 @@ fn update_feed_panel(window: &Main, store: &Store) -> Result<(), String> {
                 feed_id: f.id.clone().into(),
                 link: e.link.clone().into(),
                 title: e.title.clone().into(),
+                display: status.show.clone().unwrap_or_else(|| e.title.clone()).into(),
                 badges: if badges.is_empty() {
                     "unparsed".into()
                 } else {
@@ -2400,8 +2401,56 @@ fn rebuild_dl_facets_with(
             facet_rows_with_checks(&options, &prev)
         }
     };
-    window.set_dl_facets(ModelRc::new(Rc::new(VecModel::from(rows))));
+    set_dl_facet_rows(window, rows);
     Ok(())
+}
+
+/// Publish the tick state and the same options laid out as bubble rows.
+fn set_dl_facet_rows(window: &Main, rows: Vec<FacetRow>) {
+    // Chips per category wrap onto extra lines inside this budget (px).
+    const BUDGET: usize = 360;
+    let mut lines: Vec<FacetLine> = Vec::new();
+    let mut categories: Vec<String> = Vec::new();
+    for r in &rows {
+        if !categories.iter().any(|c| c.as_str() == r.category.as_str()) {
+            categories.push(r.category.to_string());
+        }
+    }
+    for category in categories {
+        let kind = match category.as_str() {
+            "Resolution" => "resolution",
+            "Video" => "video",
+            "Audio" => "audio",
+            "Source" => "source",
+            _ => "other",
+        };
+        let mut line: Vec<FacetRow> = Vec::new();
+        let mut used = 0usize;
+        let mut first = true;
+        let mut flush = |line: &mut Vec<FacetRow>, first: &mut bool| {
+            if line.is_empty() {
+                return;
+            }
+            lines.push(FacetLine {
+                label: if *first { category.clone().into() } else { "".into() },
+                kind: kind.into(),
+                chips: ModelRc::new(Rc::new(VecModel::from(std::mem::take(line)))),
+            });
+            *first = false;
+        };
+        for r in rows.iter().filter(|r| r.category.as_str() == category.as_str()) {
+            let width = r.value.chars().count() * 13 / 2 + 22;
+            if !line.is_empty() && used + width > BUDGET {
+                flush(&mut line, &mut first);
+                used = 0;
+            }
+            used += width;
+            line.push(r.clone());
+        }
+        flush(&mut line, &mut first);
+    }
+    window.set_dl_facet_lines(ModelRc::new(Rc::new(VecModel::from(lines))));
+    window.set_dl_facets(ModelRc::new(Rc::new(VecModel::from(rows))));
 }
 
 fn rebuild_dl_facets(window: &Main, store: &Store) -> Result<(), String> {
@@ -2414,6 +2463,7 @@ fn load_dl_editor(window: &Main, store: &Store, id: &str) -> Result<(), String> 
         return load_series_editor(window, store, series_id);
     }
     window.set_dl_note("".into());
+    window.set_dl_series(false);
     let rules = store.load_rules().map_err(|e| e.to_string())?;
     let feeds = store.load_feeds().map_err(|e| e.to_string())?;
     let Some(rule) = rules.iter().find(|r| r.id == id) else {
@@ -2465,6 +2515,7 @@ fn load_series_editor(window: &Main, store: &Store, series_id: &str) -> Result<(
         return Err("followed show not found".to_owned());
     };
     let p = &s.profile;
+    window.set_dl_series(true);
     window.set_dl_selected_id(format!("{DL_SERIES_PREFIX}{}", s.id).into());
     window.set_dl_name(s.title.clone().into());
     window.set_dl_show(s.title.clone().into());
@@ -2543,6 +2594,7 @@ fn save_series_editor(window: &Main, store: &Store) -> Result<String, commands::
 fn load_new_dl_editor(window: &Main, store: &Store) -> Result<(), String> {
     let feeds = store.load_feeds().map_err(|e| e.to_string())?;
     window.set_dl_note("".into());
+    window.set_dl_series(false);
     window.set_dl_selected_id(DL_NEW_RULE_ID.into());
     window.set_dl_name("New rule".into());
     window.set_dl_show("".into());
@@ -2596,12 +2648,22 @@ fn refresh_dl_rules(window: &Main, store: &Store) -> Result<(), String> {
             id: r.id.clone().into(),
             name: r.name.clone().into(),
             enabled: r.enabled,
+            kind: "rule".into(),
         })
         .collect();
+    if !series.is_empty() {
+        rows.push(DlRuleRow {
+            id: "".into(),
+            name: "FOLLOWED SHOWS".into(),
+            enabled: false,
+            kind: "header".into(),
+        });
+    }
     rows.extend(series.iter().map(|s| DlRuleRow {
         id: format!("{DL_SERIES_PREFIX}{}", s.id).into(),
-        name: format!("Following: {}", s.title).into(),
+        name: s.title.clone().into(),
         enabled: s.monitored,
+        kind: "series".into(),
     }));
     window.set_dl_rules(ModelRc::new(Rc::new(VecModel::from(rows))));
     Ok(())
@@ -4301,9 +4363,9 @@ fn main() {
             }
             let store = lock_store(&shared);
             let removed = match id.strip_prefix(DL_SERIES_PREFIX) {
-                // Removing a followed show only unfollows it; what it
-                // downloaded stays.
-                Some(series_id) => following::unfollow(&store, series_id).map(|()| true),
+                // Deleting a followed show removes it from the app's list;
+                // what it already downloaded stays on disk.
+                Some(series_id) => commands::remove_series(&store, series_id),
                 None => commands::remove_rule(&store, id.as_ref()),
             };
             match removed {
@@ -4411,7 +4473,7 @@ fn main() {
                     r
                 })
                 .collect();
-            w.set_dl_facets(ModelRc::new(Rc::new(VecModel::from(rows))));
+            set_dl_facet_rows(&w, rows);
             let store = lock_store(&shared);
             apply_simple_facets(&w, &store);
         });
@@ -4968,6 +5030,7 @@ fn main() {
             if let Err(e) = update_feed_panel(&w, &store) {
                 report_error(&w, "feeds unreadable", e);
             }
+            let _ = refresh_dl_rules(&w, &store);
         });
     }
 
@@ -4984,6 +5047,24 @@ fn main() {
             if let Err(e) = update_feed_panel(&w, &store) {
                 report_error(&w, "feeds unreadable", e);
             }
+            let _ = refresh_dl_rules(&w, &store);
+        });
+    }
+
+    {
+        let weak = window.as_weak();
+        let shared = shared.clone();
+        window.on_remove_followed(move |series_id| {
+            let Some(w) = weak.upgrade() else { return };
+            let store = lock_store(&shared);
+            match commands::remove_series(&store, series_id.as_ref()) {
+                Ok(_) => w.set_status("".into()),
+                Err(e) => report_cmd_error(&w, "command failed", &e),
+            }
+            if let Err(e) = update_feed_panel(&w, &store) {
+                report_error(&w, "feeds unreadable", e);
+            }
+            let _ = refresh_dl_rules(&w, &store);
         });
     }
 
