@@ -2313,7 +2313,19 @@ fn refresh_dl_preview(window: &Main, store: &Store) -> Result<(), String> {
     let caches = store.load_all_entry_caches().map_err(|e| e.to_string())?;
     let checked = checked_dl_feed_ids(window);
     let in_scope = |id: &str| checked.is_empty() || checked.iter().any(|c| c == id);
-    let working = working_rule_from_editor(window, checked.clone());
+    let mut working = working_rule_from_editor(window, checked.clone());
+    // A followed show takes resolution as a ceiling, not an exact value.
+    let ceiling = window
+        .get_dl_series()
+        .then(|| std::mem::take(&mut working.resolution));
+    let under_ceiling = |title: &str| {
+        ceiling.as_deref().is_none_or(|max| {
+            pixeltorrent::series::within_max_resolution(
+                &clearing_any(max),
+                &pixeltorrent::release::parse(title),
+            )
+        })
+    };
     let mut rows: Vec<DlPreviewRow> = Vec::new();
     for feed in feeds.iter().filter(|f| in_scope(&f.id)) {
         let list = caches.iter().find(|(id, _)| id == &feed.id);
@@ -2321,7 +2333,9 @@ fn refresh_dl_preview(window: &Main, store: &Store) -> Result<(), String> {
             .map(|(_, entries)| {
                 entries
                     .iter()
-                    .filter(|e| rules::title_matches_rule(&working, &e.title))
+                    .filter(|e| {
+                        rules::title_matches_rule(&working, &e.title) && under_ceiling(&e.title)
+                    })
                     .collect()
             })
             .unwrap_or_default();
@@ -3183,6 +3197,80 @@ fn begin_magnet_add(w: &Main, shared: &Arc<Shared>, link: String) {
     if stage_magnet(shared, w, &store, &id, &link) {
         refresh(w, shared, &engine, &store);
     }
+}
+
+/// Save a PNG of every screen the UI has (see `screenshot::plan`) under
+/// `<data dir>\screenshots\<time>\`, then put the window back as it was.
+/// Started by launching the app with `--screenshots`.
+fn capture_screens(shared: &Arc<Shared>) {
+    show_main_window(shared);
+    let main = lock_main(shared).clone().and_then(|w| w.upgrade());
+    let Some(w) = main else { return };
+    let plan = pixeltorrent::screenshot::plan(include_str!("../ui/main.slint"));
+    let dir = data_dir()
+        .join("screenshots")
+        .join(rss::now_unix().to_string());
+    if let Err(e) = std::fs::create_dir_all(&dir) {
+        w.set_status(format!("screenshots: cannot create {}: {e}", dir.display()).into());
+        return;
+    }
+    let (tab, detail, view, section, dl_open) = (
+        w.get_active_tab(),
+        w.get_detail_tab(),
+        w.get_feed_view(),
+        w.get_settings_section(),
+        w.get_dl_open(),
+    );
+    let mut saved = 0;
+    let mut failure = None;
+    for screen in &plan {
+        w.set_active_tab(screen.active_tab);
+        if let Some(d) = screen.detail_tab {
+            w.set_detail_tab(d);
+        }
+        if let Some(v) = screen.feed_view {
+            w.set_feed_view(v);
+            w.invoke_filter_feed_entries(w.get_feed_item_query());
+        }
+        if let Some(sec) = screen.settings_section {
+            w.set_settings_section(sec);
+        }
+        if screen.downloader {
+            w.invoke_open_downloader();
+        } else {
+            w.set_dl_open(false);
+        }
+        match w.window().take_snapshot() {
+            Ok(buf) => {
+                let png = pixeltorrent::screenshot::encode_png(
+                    buf.width(),
+                    buf.height(),
+                    buf.as_bytes(),
+                );
+                match std::fs::write(dir.join(format!("{}.png", screen.file)), png) {
+                    Ok(()) => saved += 1,
+                    Err(e) => failure = Some(format!("write failed: {e}")),
+                }
+            }
+            Err(e) => failure = Some(format!("snapshot failed: {e}")),
+        }
+    }
+    w.set_active_tab(tab);
+    w.set_detail_tab(detail);
+    w.set_feed_view(view);
+    w.set_settings_section(section);
+    w.set_dl_open(dl_open);
+    w.invoke_filter_feed_entries(w.get_feed_item_query());
+    let _ = std::fs::write(
+        data_dir().join("screenshots").join("latest.txt"),
+        dir.display().to_string(),
+    );
+    let note = match failure {
+        Some(f) => format!("Screenshots: {saved} saved, then {f}"),
+        None => format!("Saved {saved} screenshots to {}", dir.display()),
+    };
+    log::info!("{note}");
+    w.set_status(note.into());
 }
 
 /// Open links or files handed to the app on the command line or forwarded
@@ -4270,6 +4358,7 @@ fn main() {
                 report_cmd_error_prefixed(&w, "rule migration failed", &e);
                 return;
             }
+            let _ = following::clean_series_titles(&store);
             if let Err(e) = refresh_dl_rules(&w, &store) {
                 report_error(&w, "rules unreadable", e);
                 return;
@@ -5014,10 +5103,16 @@ fn main() {
     {
         let weak = window.as_weak();
         let shared = shared.clone();
-        window.on_follow_show(move |feed_id, show| {
+        window.on_follow_show(move |feed_id, show, release| {
             let Some(w) = weak.upgrade() else { return };
             let store = lock_store(&shared);
-            match following::follow(&store, feed_id.as_ref(), show.as_ref(), rss::now_unix()) {
+            match following::follow_release(
+                &store,
+                feed_id.as_ref(),
+                show.as_ref(),
+                release.as_ref(),
+                rss::now_unix(),
+            ) {
                 Ok(_) => {
                     w.set_status("Following. Downloading the episodes already in the feed...".into());
                     // Poll now so the backfill starts straight away.
@@ -6013,11 +6108,24 @@ fn main() {
     let _instance_guard = instance_listener.map(|listener| {
         let shared = shared.clone();
         listener.serve(move |args| {
-            let items = instance::parse_args(&args).items;
+            let parsed = instance::parse_args(&args);
+            let (items, screenshots) = (parsed.items, parsed.screenshots);
             let shared = shared.clone();
-            let _ = slint::invoke_from_event_loop(move || handle_launch_items(&shared, items));
+            let _ = slint::invoke_from_event_loop(move || {
+                if screenshots {
+                    capture_screens(&shared);
+                }
+                handle_launch_items(&shared, items)
+            });
         })
     });
+    if launch.screenshots {
+        // Give the window a moment to open and load its data first.
+        let shared = shared.clone();
+        slint::Timer::single_shot(std::time::Duration::from_secs(4), move || {
+            capture_screens(&shared)
+        });
+    }
     if !launch.items.is_empty() {
         let shared = shared.clone();
         let items = launch.items.clone();

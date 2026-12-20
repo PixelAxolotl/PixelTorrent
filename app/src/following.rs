@@ -464,6 +464,67 @@ pub fn set_monitored(store: &Store, series_id: &str, monitored: bool) -> Result<
     Ok(())
 }
 
+/// Follow a show from one of its releases: a new show starts with that
+/// release's format (version such as OV, codecs, source, resolution) so it
+/// keeps fetching what the user followed. Settings stay editable in the RSS
+/// Downloader. A show that is already followed keeps its settings.
+pub fn follow_release(
+    store: &Store,
+    feed_id: &str,
+    show: &str,
+    release: &str,
+    now: u64,
+) -> Result<String, CmdError> {
+    let existed = store
+        .load_series()?
+        .iter()
+        .any(|s| s.id == series_id_for(show.trim()));
+    let id = follow(store, feed_id, show, now)?;
+    if !existed && !release.trim().is_empty() {
+        let parsed = release::parse(release);
+        if let Some(mut series) = store.load_series()?.into_iter().find(|s| s.id == id) {
+            let p = &mut series.profile;
+            for (slot, value) in [
+                (&mut p.version, parsed.version),
+                (&mut p.video_codec, parsed.video_codec),
+                (&mut p.audio_codec, parsed.audio_codec),
+                (&mut p.source, parsed.source),
+                (&mut p.max_resolution, parsed.resolution),
+            ] {
+                if let Some(v) = value {
+                    if slot.trim().is_empty() {
+                        *slot = v;
+                    }
+                }
+            }
+            store.upsert_series(&series)?;
+        }
+    }
+    Ok(id)
+}
+
+/// Shorten followed-show names that were saved as a whole release title
+/// ("Show S01E11 1080p WEB-DL ...") back to the show name, so later episodes
+/// match. Returns how many were changed.
+pub fn clean_series_titles(store: &Store) -> Result<usize, CmdError> {
+    let mut changed = 0;
+    for mut s in store.load_series()? {
+        let Some(clean) = release::parse(&s.title).title else {
+            continue;
+        };
+        let shorter = clean.len() < s.title.len()
+            && s.title
+                .to_lowercase()
+                .starts_with(&clean.to_lowercase());
+        if shorter {
+            s.title = clean;
+            store.upsert_series(&s)?;
+            changed += 1;
+        }
+    }
+    Ok(changed)
+}
+
 /// Settings of a followed show that the RSS Downloader editor can change.
 /// Empty strings mean "any"; they only affect future downloads, so episodes
 /// already downloaded are never fetched again in the new format.

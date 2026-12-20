@@ -960,6 +960,20 @@ fn extract_title(raw: &str, group: Option<&str>, has_ep: bool) -> Option<String>
         }
         break;
     }
+    // Scene-style names carry the tags after the show name, sometimes followed
+    // by an alternate title ("... S05E03 1080p BILI WEB-DL AAC2.0 H.265 (Zhen
+    // Hun Jie)") that stops the strip above. The first season/episode marker
+    // or resolution then ends the name.
+    if let Some(cut) = toks.iter().enumerate().skip(1).find_map(|(i, tok)| {
+        let up = tok.to_ascii_uppercase();
+        let resolution = (3..=4).contains(&up.len().saturating_sub(1))
+            && up.ends_with('P')
+            && up[..up.len() - 1].bytes().all(|b| b.is_ascii_digit());
+        let marker = parse_episode_token(&up).is_some() || is_season_token(&up);
+        (resolution || marker).then_some(i)
+    }) {
+        toks.truncate(cut);
+    }
     let title = toks
         .join(" ")
         .trim()
@@ -1202,6 +1216,23 @@ pub fn badges(parsed: &ParsedRelease) -> Vec<(String, &'static str)> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn scene_names_with_trailing_alternate_titles_keep_only_the_show() {
+        let name = |t: &str| parse(t).title;
+        assert_eq!(
+            name("[ToonsHub] RAKSHASA STREET S05E03 1080p BILI WEB-DL AAC2.0 H.265 (Zhen Hun Jie, Multi-Subs)").as_deref(),
+            Some("RAKSHASA STREET")
+        );
+        assert_eq!(
+            name("[ToonsHub] Pop Pap Polters S01E11 1080p AMZN WEB-DL DDP2.0 H.264").as_deref(),
+            Some("Pop Pap Polters")
+        );
+        assert_eq!(
+            name("[ToonsHub] Even the Student Council Has Its Holes S01E11 1080p UNCENSORED OV WEB-DL AAC2.0 H.264 (Seitokai ni mo Ana wa Aru!, English-Sub)").as_deref(),
+            Some("Even the Student Council Has Its Holes")
+        );
+    }
 
     #[test]
     fn crunchyroll_style_title() {

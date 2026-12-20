@@ -19,6 +19,7 @@ pub mod release;
 pub mod rss;
 pub mod rules;
 pub mod series;
+pub mod screenshot;
 pub mod series_poll;
 pub mod stats;
 pub mod store;

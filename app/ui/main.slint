@@ -1453,7 +1453,7 @@ export component Main inherits Window {
     in-out property <string> preset-up;
     in-out property <string> preset-alt-down;
     in-out property <string> preset-alt-up;
-    property <int> settings-section: 0;
+    in-out property <int> settings-section: 0;
 
     // Torrent table view preferences (persisted on the Rust side)
     in-out property <bool> compact-view: true;
@@ -1476,8 +1476,8 @@ export component Main inherits Window {
     in-out property <bool> selected-paused: false;
     in-out property <bool> confirm-delete-data: false;
 
-    property <int> active-tab: 0;
-    property <int> detail-tab: 0;
+    in-out property <int> active-tab: 0;
+    in-out property <int> detail-tab: 0;
 
     // Single root-level context menu state
     property <string> menu-job-id: "";
@@ -1610,7 +1610,7 @@ export component Main inherits Window {
     in-out property <string> follow-folder;
     in-out property <bool> follow-own-folder: true;
     callback refresh-shows();
-    callback follow-show(string, string);
+    callback follow-show(string, string, string);
     callback unfollow-show(string);
     callback remove-followed(string);
     in-out property <string> unfollow-id;
@@ -3104,7 +3104,7 @@ export component Main inherits Window {
                                                         root.unfollow-title = card.title;
                                                         root.unfollow-id = card.series-id;
                                                     } else {
-                                                        root.follow-show(card.feed-id, card.title);
+                                                        root.follow-show(card.feed-id, card.title, "");
                                                     }
                                                 }
                                             }
@@ -3267,7 +3267,7 @@ export component Main inherits Window {
                                                         root.unfollow-title = item.show;
                                                         root.unfollow-id = item.series-id;
                                                     } else {
-                                                        root.follow-show(item.feed-id, item.show);
+                                                        root.follow-show(item.feed-id, item.show, item.title);
                                                     }
                                                 }
                                             }
@@ -3816,7 +3816,7 @@ export component Main inherits Window {
                                             vertical-stretch: 1;
                                             for rule in root.dl-rules: Rectangle {
                                                 height: rule.kind == "header" ? 30px : 40px;
-                                                background: rule.id == root.dl-selected-id ? Theme.surface-selected : transparent;
+                                                background: rule.kind != "header" && rule.id == root.dl-selected-id ? Theme.surface-selected : transparent;
 
                                                 if rule.kind == "header": Text {
                                                     x: 12px;
@@ -3914,7 +3914,7 @@ export component Main inherits Window {
                                                         }
                                                     }
 
-                                                    if root.dl-simple: VerticalLayout {
+                                                    if root.dl-simple && !root.dl-series: VerticalLayout {
                                                         spacing: 8px;
                                                         Text {
                                                             text: "Click the bubbles to build the rule. Several in one group mean OR.";
@@ -3968,7 +3968,7 @@ export component Main inherits Window {
                                                         }
                                                     }
 
-                                                    if !root.dl-simple: VerticalLayout {
+                                                    if !root.dl-simple || root.dl-series: VerticalLayout {
                                                         spacing: 10px;
                                                         if !root.dl-series: HorizontalLayout {
                                                             spacing: 10px;
@@ -4023,7 +4023,7 @@ export component Main inherits Window {
                                                         }
                                                         HorizontalLayout {
                                                             spacing: 8px;
-                                                            FormLabel { text: "Resolution"; }
+                                                            FormLabel { text: root.dl-series ? "Max resolution" : "Resolution"; }
                                                             ChoiceChips {
                                                                 options: ["Any", "SD", "HD", "720p", "1080p", "2160p", "4K"]; kind: "resolution";
                                                                 value: root.dl-resolution;

@@ -353,7 +353,14 @@ pub fn title_matches_rule(rule: &DownloadRule, title: &str) -> bool {
     if !rule.resolution.trim().is_empty() {
         let want = or_list(&rule.resolution);
         let got = parsed.resolution.as_deref().unwrap_or("").to_lowercase();
-        if !want.contains(&got) {
+        // Values are exact resolutions ("1080p") or quality labels ("HD").
+        let hit = want.iter().any(|w| match w.as_str() {
+            "sd" => parsed.quality == Some(crate::release::Quality::Sd),
+            "hd" => parsed.quality == Some(crate::release::Quality::Hd),
+            "uhd" | "4k" => parsed.quality == Some(crate::release::Quality::Uhd),
+            exact => exact == got,
+        });
+        if !hit {
             return false;
         }
     }

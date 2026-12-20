@@ -45,6 +45,7 @@ Cargo lives at `%USERPROFILE%\.cargo\bin\cargo.exe` and may not be on `PATH`; ca
 
 - Make changes in the root checkout, not a new git worktree, unless the user says "worktree".
 - Test with debug builds (`cargo build`, `cargo test`); they compile much faster. Use a release build only for a final check or when shipping. Debug builds are slow at piece hashing, so don't judge download speed from one.
+- To see the UI, run `PixelTorrent.exe --screenshots` (it forwards to the running copy). It saves a PNG of every tab, settings section, feed view and the RSS Downloader to `%APPDATA%\pixeltorrent\screenshots\<time>\` (the folder is named in `screenshots\latest.txt`). The screen list is read from `ui/main.slint`, so new tabs are included automatically; `tests/screenshot_plan.rs` fails if a new tab-like property needs wiring into `src/screenshot.rs`.
 - Never close the running `PixelTorrent.exe` without telling the user; debug builds go to `app/target` and leave it alone.
 
 ### Agent efficiency

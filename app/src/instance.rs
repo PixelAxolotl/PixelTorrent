@@ -33,6 +33,8 @@ pub enum LaunchItem {
 pub struct LaunchArgs {
     pub items: Vec<LaunchItem>,
     pub minimized: bool,
+    /// `--screenshots`: save a picture of every screen, then carry on.
+    pub screenshots: bool,
 }
 
 /// Interpret arguments. Anything that is neither a `magnet:` link nor a
@@ -48,6 +50,8 @@ where
         let arg = arg.as_ref().trim();
         if arg.eq_ignore_ascii_case("--minimized") {
             out.minimized = true;
+        } else if arg.eq_ignore_ascii_case("--screenshots") {
+            out.screenshots = true;
         } else if arg.len() >= 8 && arg[..8].eq_ignore_ascii_case("magnet:?") {
             out.items.push(LaunchItem::Magnet(arg.to_owned()));
         } else if arg.to_ascii_lowercase().ends_with(".torrent") && !arg.starts_with('-') {

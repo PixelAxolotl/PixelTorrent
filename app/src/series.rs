@@ -194,6 +194,28 @@ pub fn resolution_rank(res: &str) -> u8 {
     }
 }
 
+/// True when a release is not above the ceiling `max`: an exact resolution
+/// ("1080p") or a quality label ("SD", "HD", "UHD", "4K"). Empty means no
+/// ceiling.
+pub fn within_max_resolution(max: &str, parsed: &crate::release::ParsedRelease) -> bool {
+    use crate::release::Quality;
+    let max = max.trim();
+    if max.is_empty() {
+        return true;
+    }
+    let ceiling_quality = match max.to_uppercase().as_str() {
+        "SD" => Some(Quality::Sd),
+        "HD" => Some(Quality::Hd),
+        "UHD" | "4K" => Some(Quality::Uhd),
+        _ => None,
+    };
+    if let Some(ceiling) = ceiling_quality {
+        return parsed.quality.is_none_or(|q| q.rank() <= ceiling.rank());
+    }
+    let ceiling = resolution_rank(max);
+    ceiling == 0 || resolution_rank(parsed.resolution.as_deref().unwrap_or("")) <= ceiling
+}
+
 fn quality_rank_of(parsed: &crate::release::ParsedRelease) -> u8 {
     parsed.quality.map(|q| q.rank()).unwrap_or(0)
 }
@@ -248,8 +270,7 @@ fn profile_allows(
     {
         return Some("required-group-mismatch".to_owned());
     }
-    let ceiling = resolution_rank(&profile.max_resolution);
-    if ceiling > 0 && resolution_rank(parsed.resolution.as_deref().unwrap_or("")) > ceiling {
+    if !within_max_resolution(&profile.max_resolution, parsed) {
         return Some("above-max-resolution".to_owned());
     }
     if group_in(&profile.avoided_groups, parsed.group.as_deref()) {

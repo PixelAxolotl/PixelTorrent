@@ -134,3 +134,37 @@ fn feed_without_filter_or_rules_matches_nothing() {
     assert!(rules::matching_rule_name(&[], &filtered, EP1).is_some());
     let _unused: Option<DownloadRule> = None;
 }
+
+#[test]
+fn followed_shows_saved_with_a_whole_release_title_get_the_show_name_back() {
+    let (store, id) = store();
+    following::follow(
+        &store,
+        &id,
+        "Quiet Harbor S01E11 1080p UNCENSORED OV WEB-DL AAC2 0 H 264 Minato, English-Sub",
+        100,
+    )
+    .unwrap();
+    assert_eq!(following::clean_series_titles(&store).unwrap(), 1);
+    assert_eq!(store.load_series().unwrap()[0].title, "Quiet Harbor");
+    // Already clean names are left alone.
+    assert_eq!(following::clean_series_titles(&store).unwrap(), 0);
+}
+
+#[test]
+fn following_from_a_release_starts_with_its_format() {
+    let (store, id) = store();
+    let release = "[ToonsHub] Quiet Harbor S01E11 1080p UNCENSORED OV WEB-DL AAC2.0 H.264";
+    let sid = following::follow_release(&store, &id, "Quiet Harbor", release, 100).unwrap();
+    let p = store.load_series().unwrap().remove(0).profile;
+    assert_eq!(p.version, "OV");
+    assert_eq!(p.video_codec, "H.264");
+    assert_eq!(p.audio_codec, "AAC");
+    assert_eq!(p.source, "WEB-DL");
+    assert_eq!(p.max_resolution, "1080p");
+    // Following again from another release keeps what the user has.
+    following::follow_release(&store, &id, "Quiet Harbor", "Quiet Harbor S01E12 720p HEVC", 200).unwrap();
+    let again = store.load_series().unwrap().remove(0);
+    assert_eq!(again.id, sid);
+    assert_eq!(again.profile.video_codec, "H.264");
+}
