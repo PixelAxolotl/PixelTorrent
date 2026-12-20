@@ -51,6 +51,7 @@ fn ui_prefs_default_to_compact_with_reference_columns() {
     assert!(prefs.show_up);
     assert!(prefs.show_eta);
     assert!(prefs.show_ratio);
+    assert!(prefs.show_added);
     assert!(!prefs.show_size);
     assert!(!prefs.show_peers);
 }

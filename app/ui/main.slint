@@ -17,6 +17,7 @@ struct JobRow {
     peers-text: string,
     eta-text: string,
     ratio-text: string,
+    added-text: string,
     tags-text: string,
 }
 
@@ -94,6 +95,8 @@ struct FeedBadgeRow {
     text: string,
     kind: string,
     tip: string,
+    // Right edge of this bubble in px from the row start (rows only; 0 elsewhere).
+    end: int,
 }
 
 struct ChipRow {
@@ -111,6 +114,7 @@ struct FeedItemRow {
     meta: string,
     unread: bool,
     chips: [FeedBadgeRow],
+    chips_total: int,
     more: string,
     show: string,
     series-id: string,
@@ -242,6 +246,7 @@ global Theme {
     out property <length> col-peers: 42px;
     out property <length> col-eta: 54px;
     out property <length> col-ratio: 42px;
+    out property <length> col-added: 78px;
 }
 
 component PtButton inherits Rectangle {
@@ -1318,7 +1323,7 @@ export component Main inherits Window {
     init => { Palette.color-scheme = root.dark-theme ? ColorScheme.dark : ColorScheme.light; }
     changed dark-theme => { Palette.color-scheme = root.dark-theme ? ColorScheme.dark : ColorScheme.light; }
     title: "PixelTorrent";
-    icon: @image-url("../assets/icon.png");
+    icon: root.dark-theme ? @image-url("../assets/icon.png") : @image-url("../assets/icon-light.png");
     preferred-width: 1160px;
     preferred-height: 720px;
     min-width: 940px;
@@ -1378,6 +1383,8 @@ export component Main inherits Window {
     in-out property <string> dl-min-quality: "Any";
     in-out property <string> dl-source: "Any";
     in-out property <string> dl-video: "Any";
+    in-out property <bool> dl-video-strict: false;
+    in-out property <string> dl-channels: "Any";
     in-out property <string> dl-audio: "Any";
     in-out property <string> dl-version: "Any";
     in-out property <string> dl-group;
@@ -1398,6 +1405,7 @@ export component Main inherits Window {
     in-out property <string> detail-general;
     in-out property <float> detail-progress;
     in-out property <[float]> detail-pieces;
+    in-out property <[float]> detail-bar;
     in-out property <string> detail-pieces-text;
     in-out property <[DetailPeerRow]> detail-peers;
     in-out property <[DetailTrackerRow]> detail-trackers;
@@ -1469,6 +1477,7 @@ export component Main inherits Window {
     in-out property <bool> show-peers: false;
     in-out property <bool> show-eta: true;
     in-out property <bool> show-ratio: true;
+    in-out property <bool> show-added: true;
     in-out property <int> count-all: 0;
     in-out property <int> count-downloading: 0;
     in-out property <int> count-seeding: 0;
@@ -1612,6 +1621,18 @@ export component Main inherits Window {
     in-out property <bool> follow-own-folder: true;
     callback refresh-shows();
     callback follow-show(string, string, string);
+    // How many bubbles end past `limit`, i.e. are hidden behind the "+N" bubble.
+    // Slint has no loops in expressions; out-of-range model rows read as empty (end 0).
+    pure function hidden-chips(chips: [FeedBadgeRow], limit: length) -> int {
+        (chips[0].end * 1px > limit ? 1 : 0) + (chips[1].end * 1px > limit ? 1 : 0)
+        + (chips[2].end * 1px > limit ? 1 : 0) + (chips[3].end * 1px > limit ? 1 : 0)
+        + (chips[4].end * 1px > limit ? 1 : 0) + (chips[5].end * 1px > limit ? 1 : 0)
+        + (chips[6].end * 1px > limit ? 1 : 0) + (chips[7].end * 1px > limit ? 1 : 0)
+        + (chips[8].end * 1px > limit ? 1 : 0) + (chips[9].end * 1px > limit ? 1 : 0)
+        + (chips[10].end * 1px > limit ? 1 : 0) + (chips[11].end * 1px > limit ? 1 : 0)
+        + (chips[12].end * 1px > limit ? 1 : 0) + (chips[13].end * 1px > limit ? 1 : 0)
+        + (chips[14].end * 1px > limit ? 1 : 0) + (chips[15].end * 1px > limit ? 1 : 0)
+    }
     callback unfollow-show(string);
     callback remove-followed(string);
     in-out property <string> unfollow-id;
@@ -1701,8 +1722,9 @@ export component Main inherits Window {
                     HorizontalLayout {
                         spacing: 9px;
                         alignment: center;
-                        PixelLogo {
-                            y: (parent.height - self.height) / 2;
+                        VerticalLayout {
+                            alignment: center;
+                            PixelLogo {}
                         }
                         Text {
                             text: "PixelTorrent";
@@ -2181,6 +2203,16 @@ export component Main inherits Window {
                                             sort(field) => { root.sort-field-selected(field); }
                                             right-clicked(x, y) => { root.header-menu-requested(x, y); }
                                         }
+                                        if root.show-added: ColumnHeader {
+                                            label: "ADDED";
+                                            field: "added";
+                                            active: root.sort-by;
+                                            desc: root.sort-desc;
+                                            width: Theme.col-added;
+                                            right: true;
+                                            sort(field) => { root.sort-field-selected(field); }
+                                            right-clicked(x, y) => { root.header-menu-requested(x, y); }
+                                        }
                                     }
 
                                     Rectangle {
@@ -2375,6 +2407,14 @@ export component Main inherits Window {
                                                 horizontal-alignment: right;
                                                 vertical-alignment: center;
                                             }
+                                            if root.show-added: Text {
+                                                width: Theme.col-added;
+                                                text: job.added-text;
+                                                font-size: 11px;
+                                                color: Theme.text-muted;
+                                                horizontal-alignment: right;
+                                                vertical-alignment: center;
+                                            }
                                         }
 
                                         if !root.compact-view: VerticalLayout {
@@ -2557,14 +2597,20 @@ export component Main inherits Window {
                                         }
                                         chunks := Flickable {
                                             vertical-stretch: 1;
-                                            property <int> cols: max(1, floor(self.width / 13px));
-                                            content-height: max(self.height, ceil(root.detail-pieces.length / self.cols) * 13px);
+                                            // Squares grow or shrink so the whole map fills the pane
+                                            // (scrolls only when even the smallest squares don't fit).
+                                            property <float> n: root.detail-pieces.length;
+                                            property <length> guess: sqrt((self.width / 1px) * (self.height / 1px) / max(1.0, self.n)) * 1px;
+                                            property <float> cols0: max(1.0, floor(self.width / max(1px, self.guess)));
+                                            property <length> pitch: max(5px, min(30px, min(self.width / self.cols0, self.height / max(1.0, ceil(self.n / self.cols0)))));
+                                            property <int> cols: max(1, floor(self.width / self.pitch));
+                                            content-height: max(self.height, ceil(root.detail-pieces.length / self.cols) * self.pitch);
                                             for piece[i] in root.detail-pieces: Rectangle {
-                                                x: mod(i, chunks.cols) * 13px;
-                                                y: floor(i / chunks.cols) * 13px;
-                                                width: 11px;
-                                                height: 11px;
-                                                border-radius: 2px;
+                                                x: mod(i, chunks.cols) * chunks.pitch;
+                                                y: floor(i / chunks.cols) * chunks.pitch;
+                                                width: max(2px, chunks.pitch - 2px);
+                                                height: max(2px, chunks.pitch - 2px);
+                                                border-radius: chunks.pitch > 9px ? 2px : 0px;
                                                 background: piece >= 0.999 ? Theme.success : piece > 0 ? Theme.accent : Theme.border;
                                             }
                                         }
@@ -2585,7 +2631,7 @@ export component Main inherits Window {
                                                     clip: true;
                                                     HorizontalLayout {
                                                         spacing: 0px;
-                                                        for fill in root.detail-pieces: Rectangle {
+                                                        for fill in root.detail-bar: Rectangle {
                                                             horizontal-stretch: 1;
                                                             min-width: 1px;
                                                             background: fill >= 1.0 ? Theme.info : (fill > 0.0 ? Theme.accent : transparent);
@@ -3219,57 +3265,84 @@ export component Main inherits Window {
                                             double-clicked => { root.download-hit(item.link, item.feed-id, item.title); }
                                         }
 
-                                        HorizontalLayout {
-                                            padding-left: 14px;
-                                            padding-right: 12px;
-                                            spacing: 10px;
+                                        // Fixed geometry, not a layout: the Follow button always
+                                        // sits at the same right edge, and the bubbles get exactly
+                                        // the width left over.
+                                        left := Rectangle {
+                                            x: 14px;
+                                            width: parent.width - 14px - 104px - 12px - 10px;
+                                            height: parent.height;
+                                            property <length> chips-avail: self.width;
+                                            property <bool> chips-fit: item.chips-total * 1px <= self.chips-avail;
+                                            // Room kept for the "+N" bubble when some are hidden.
+                                            property <length> chips-limit: self.chips-fit ? 100000px : self.chips-avail - 44px;
+                                            property <int> hidden: root.hidden-chips(item.chips, self.chips-limit);
 
-                                            VerticalLayout {
-                                                horizontal-stretch: 1;
-                                                alignment: center;
-                                                spacing: 6px;
-                                                Text {
-                                                    text: (item.unread ? "● " : "") + item.display;
-                                                    font-size: 13px;
-                                                    font-weight: item.unread ? 600 : 400;
-                                                    color: Theme.text;
-                                                    overflow: elide;
-                                                }
-                                                Rectangle {
-                                                    height: 22px;
-                                                    clip: true;
+                                            Text {
+                                                x: 0px;
+                                                y: 10px;
+                                                width: parent.width - 80px;
+                                                height: 20px;
+                                                text: (item.unread ? "● " : "") + item.display;
+                                                font-size: 13px;
+                                                font-weight: item.unread ? 600 : 400;
+                                                color: Theme.text;
+                                                vertical-alignment: center;
+                                                overflow: elide;
+                                            }
+                                            Text {
+                                                x: parent.width - 76px;
+                                                y: 10px;
+                                                width: 76px;
+                                                height: 20px;
+                                                text: item.meta;
+                                                font-size: 11px;
+                                                color: Theme.text-dim;
+                                                horizontal-alignment: right;
+                                                vertical-alignment: center;
+                                            }
+                                            Rectangle {
+                                                x: 0px;
+                                                y: 38px;
+                                                width: parent.width;
+                                                height: 22px;
+                                                clip: true;
                                                 HorizontalLayout {
-                                                    spacing: 4px;
-                                                    for chip in item.chips: FeedBadge {
-                                                        text: chip.text;
-                                                        kind: chip.kind;
-                                                        tip: chip.tip;
+                                                    spacing: 0px;
+                                                    alignment: start;
+                                                    for chip in item.chips: Rectangle {
+                                                        width: chip.end * 1px <= left.chips-limit ? badge.width + 4px : 0px;
+                                                        height: 22px;
+                                                        clip: true;
+                                                        badge := FeedBadge {
+                                                            x: 0px;
+                                                            text: chip.text;
+                                                            kind: chip.kind;
+                                                            tip: chip.tip;
+                                                        }
                                                     }
-                                                    if item.more != "": FeedBadge { text: item.more; kind: "other"; }
-                                                    Text {
-                                                        text: item.meta;
-                                                        font-size: 11px;
-                                                        color: Theme.text-dim;
-                                                        vertical-alignment: center;
+                                                    if left.hidden > 0: FeedBadge {
+                                                        text: "+" + left.hidden;
+                                                        kind: "other";
+                                                        tip: "More tags are in the item details";
                                                     }
-                                                    Rectangle { horizontal-stretch: 1; }
-                                                }
                                                 }
                                             }
-                                            if item.show != "": PtButton {
-                                                width: 104px;
-                                                text: item.followed ? "Following" : "Follow series";
-                                                variant: item.followed ? "secondary" : "primary";
-                                                selected: item.followed;
-                                                compact: true;
-                                                y: (parent.height - self.height) / 2;
-                                                clicked => {
-                                                    if item.followed {
-                                                        root.unfollow-title = item.show;
-                                                        root.unfollow-id = item.series-id;
-                                                    } else {
-                                                        root.follow-show(item.feed-id, item.show, item.title);
-                                                    }
+                                        }
+                                        if item.show != "": PtButton {
+                                            x: parent.width - 104px - 12px;
+                                            width: 104px;
+                                            y: (parent.height - self.height) / 2;
+                                            text: item.followed ? "Following" : "Follow series";
+                                            variant: item.followed ? "secondary" : "primary";
+                                            selected: item.followed;
+                                            compact: true;
+                                            clicked => {
+                                                if item.followed {
+                                                    root.unfollow-title = item.show;
+                                                    root.unfollow-id = item.series-id;
+                                                } else {
+                                                    root.follow-show(item.feed-id, item.show, item.title);
                                                 }
                                             }
                                         }
@@ -4049,6 +4122,11 @@ export component Main inherits Window {
                                                                 changed(v) => { root.dl-video = v; root.dl-field-changed(); }
                                                             }
                                                         }
+                                                        if root.dl-series && root.dl-video != "Any": ToggleItem {
+                                                            label: "Only this codec (skip episodes that only come in another codec)";
+                                                            checked: root.dl-video-strict;
+                                                            toggled(c) => { root.dl-video-strict = c; root.dl-field-changed(); }
+                                                        }
                                                         HorizontalLayout {
                                                             spacing: 8px;
                                                             FormLabel { text: "Audio codec"; }
@@ -4056,6 +4134,15 @@ export component Main inherits Window {
                                                                 options: ["Any", "AAC", "FLAC", "EAC3", "AC3", "DTS", "Opus"]; kind: "audio";
                                                                 value: root.dl-audio;
                                                                 changed(v) => { root.dl-audio = v; root.dl-field-changed(); }
+                                                            }
+                                                        }
+                                                        if root.dl-series: HorizontalLayout {
+                                                            spacing: 8px;
+                                                            FormLabel { text: "Prefer channels"; }
+                                                            ChoiceChips {
+                                                                options: ["Any", "2.0", "5.1"]; kind: "audio";
+                                                                value: root.dl-channels;
+                                                                changed(v) => { root.dl-channels = v; root.dl-field-changed(); }
                                                             }
                                                         }
                                                         HorizontalLayout {
@@ -6135,6 +6222,14 @@ export component Main inherits Window {
                                 horizontal-stretch: 1;
                                 checked: root.show-ratio;
                                 toggled(v) => { root.column-toggled("ratio", v); }
+                            }
+                        }
+                        Row {
+                            ToggleItem {
+                                label: "Added";
+                                horizontal-stretch: 1;
+                                checked: root.show-added;
+                                toggled(v) => { root.column-toggled("added", v); }
                             }
                         }
                     }

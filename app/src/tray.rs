@@ -5,7 +5,7 @@
 //! without it (tests, non-MSVC) fall back to Windows' stock application icon.
 
 use std::io;
-use std::sync::atomic::{AtomicIsize, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicIsize, Ordering};
 use std::sync::OnceLock;
 use windows_sys::Win32::Foundation::{HWND, LPARAM, LRESULT, POINT, WPARAM};
 use windows_sys::Win32::System::LibraryLoader::GetModuleHandleW;
@@ -36,6 +36,8 @@ pub enum TrayEvent {
     Quit,
 }
 
+/// Which icon variant to show: the dark-tile one (resource 1) or the light-tile one (resource 2).
+static DARK: AtomicBool = AtomicBool::new(true);
 static HWND_CELL: AtomicIsize = AtomicIsize::new(0);
 static TASKBAR_CREATED: AtomicIsize = AtomicIsize::new(0);
 static CALLBACK: OnceLock<Box<dyn Fn(TrayEvent) + Send + Sync>> = OnceLock::new();
@@ -60,19 +62,41 @@ fn base_data(hwnd: HWND) -> NOTIFYICONDATAW {
     nid
 }
 
-fn add_icon(hwnd: HWND) {
-    let mut nid = base_data(hwnd);
-    nid.uFlags = NIF_MESSAGE | NIF_ICON | NIF_TIP;
-    nid.uCallbackMessage = TRAY_MSG;
+fn load_icon() -> windows_sys::Win32::UI::WindowsAndMessaging::HICON {
+    let id: usize = if DARK.load(Ordering::SeqCst) { 1 } else { 2 };
     // SAFETY: loading our own resource by integer id, then a stock icon as fallback.
-    nid.hIcon = unsafe {
-        let own = LoadIconW(GetModuleHandleW(std::ptr::null()), 1 as *const u16);
+    unsafe {
+        let own = LoadIconW(GetModuleHandleW(std::ptr::null()), id as *const u16);
         if own.is_null() {
             LoadIconW(std::ptr::null_mut(), IDI_APPLICATION)
         } else {
             own
         }
-    };
+    }
+}
+
+/// Pick the tray icon variant to match the app theme; safe to call before
+/// the tray exists (the choice is used when it starts).
+pub fn set_dark(dark: bool) {
+    DARK.store(dark, Ordering::SeqCst);
+    let hwnd = HWND_CELL.load(Ordering::SeqCst) as HWND;
+    if hwnd.is_null() {
+        return;
+    }
+    let mut nid = base_data(hwnd);
+    nid.uFlags = NIF_ICON;
+    nid.hIcon = load_icon();
+    // SAFETY: `nid` is fully initialised.
+    unsafe {
+        Shell_NotifyIconW(NIM_MODIFY, &nid);
+    }
+}
+
+fn add_icon(hwnd: HWND) {
+    let mut nid = base_data(hwnd);
+    nid.uFlags = NIF_MESSAGE | NIF_ICON | NIF_TIP;
+    nid.uCallbackMessage = TRAY_MSG;
+    nid.hIcon = load_icon();
     copy_into(&mut nid.szTip, "PixelTorrent");
     // SAFETY: `nid` is fully initialised.
     unsafe {

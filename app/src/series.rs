@@ -38,6 +38,13 @@ pub struct QualityProfile {
     pub source: String,
     #[serde(default)]
     pub video_codec: String,
+    /// Soft codec preference: other codecs are still downloaded when the
+    /// preferred one is not available. `video_codec` stays the strict filter.
+    #[serde(default)]
+    pub preferred_codec: String,
+    /// Soft audio-channel preference ("2.0", "5.1"), like `preferred_codec`.
+    #[serde(default)]
+    pub preferred_channels: String,
     #[serde(default)]
     pub audio_codec: String,
     #[serde(default)]
@@ -73,6 +80,12 @@ pub struct EpisodeState {
     pub resolution: String,
     #[serde(default)]
     pub group: String,
+    /// Video codec of the stored release, for codec-preference upgrades.
+    #[serde(default)]
+    pub video_codec: String,
+    /// Audio channels of the stored release ("5.1"), for preference upgrades.
+    #[serde(default)]
+    pub audio_channels: String,
     #[serde(default)]
     pub added_at: u64,
     #[serde(default)]
@@ -234,6 +247,33 @@ pub fn candidate_score(parsed: &crate::release::ParsedRelease, profile: &Quality
     q * 10 + r * 2 + pref
 }
 
+/// True when a wait window is on and the release is not what the show prefers
+/// (a preferred group, or the preferred codec), so a better one may still come.
+fn wants_wait(p: &QualityProfile, parsed: &crate::release::ParsedRelease) -> bool {
+    p.wait_hours > 0
+        && ((!p.preferred_groups.is_empty()
+            && !group_in(&p.preferred_groups, parsed.group.as_deref()))
+            || !same_opt(parsed.video_codec.as_deref(), &p.preferred_codec)
+            || !same_opt(parsed.audio_channels.as_deref(), &p.preferred_channels))
+}
+
+/// True when the candidate has a preferred codec or audio-channel layout
+/// that the stored release lacks.
+fn codec_beats(
+    p: &QualityProfile,
+    parsed: &crate::release::ParsedRelease,
+    st: &EpisodeState,
+) -> bool {
+    let codec = p.preferred_codec.trim();
+    let channels = p.preferred_channels.trim();
+    (!codec.is_empty()
+        && same_opt(parsed.video_codec.as_deref(), codec)
+        && !st.video_codec.eq_ignore_ascii_case(codec))
+        || (!channels.is_empty()
+            && same_opt(parsed.audio_channels.as_deref(), channels)
+            && !st.audio_channels.eq_ignore_ascii_case(channels))
+}
+
 fn same_opt(got: Option<&str>, want: &str) -> bool {
     let want = want.trim();
     want.is_empty() || got.is_some_and(|g| g.eq_ignore_ascii_case(want))
@@ -374,10 +414,7 @@ pub fn evaluate_candidate(series: &Series, title: &str, now: u64) -> CandidateMa
             // First pass: hold non-preferred groups when a preferred group
             // could still arrive inside the wait window.
             let p = &series.profile;
-            if p.wait_hours > 0
-                && !p.preferred_groups.is_empty()
-                && !group_in(&p.preferred_groups, parsed.group.as_deref())
-            {
+            if wants_wait(p, &parsed) {
                 return mk(JobAction::Hold, "wait-preferred", ukeys, ueps);
             }
             let reason = if ukeys.len() == keys.len() {
@@ -391,10 +428,7 @@ pub fn evaluate_candidate(series: &Series, title: &str, now: u64) -> CandidateMa
         // First pass: hold non-preferred groups when a preferred group could
         // still arrive inside the wait window.
         let p = &series.profile;
-        if p.wait_hours > 0
-            && !p.preferred_groups.is_empty()
-            && !group_in(&p.preferred_groups, parsed.group.as_deref())
-        {
+        if wants_wait(p, &parsed) {
             return mk(JobAction::Hold, "wait-preferred", keys, episodes);
         }
         return mk(JobAction::Add, "new-episode", keys, episodes);
@@ -420,10 +454,10 @@ pub fn evaluate_candidate(series: &Series, title: &str, now: u64) -> CandidateMa
         let expired = seen
             .iter()
             .all(|st| st.pending_upgrade_until.is_none_or(|u| now >= u));
-        let preferred_beats = preferred
-            && seen
-                .iter()
-                .any(|st| !group_in(&series.profile.preferred_groups, Some(&st.group)));
+        let preferred_beats = seen.iter().any(|st| {
+            (preferred && !group_in(&series.profile.preferred_groups, Some(&st.group)))
+                || codec_beats(&series.profile, &parsed, st)
+        });
         if expired || preferred_beats || seen.iter().all(|st| improves_vs(st)) {
             let reason = if expired {
                 "hold-expired"
@@ -445,8 +479,9 @@ pub fn evaluate_candidate(series: &Series, title: &str, now: u64) -> CandidateMa
         any_improves |= improves;
         let in_window = series.profile.wait_hours > 0 && now < st.added_at.saturating_add(window);
         any_in_window |= in_window;
-        let preferred_beats =
-            preferred && !group_in(&series.profile.preferred_groups, Some(&st.group));
+        let preferred_beats = (preferred
+            && !group_in(&series.profile.preferred_groups, Some(&st.group)))
+            || codec_beats(&series.profile, &parsed, st);
         if !(improves || (in_window && preferred_beats)) {
             all_upgrade = false;
         }
@@ -533,6 +568,8 @@ pub fn record_episode(
                         quality_rank: quality_rank_of(parsed),
                         resolution: parsed.resolution.clone().unwrap_or_default(),
                         group: parsed.group.clone().unwrap_or_default(),
+                        video_codec: parsed.video_codec.clone().unwrap_or_default(),
+                        audio_channels: parsed.audio_channels.clone().unwrap_or_default(),
                         added_at: now,
                         upgraded: false,
                         pending_upgrade_until: None,
@@ -555,6 +592,8 @@ pub fn record_episode(
                         quality_rank: quality_rank_of(parsed),
                         resolution: parsed.resolution.clone().unwrap_or_default(),
                         group: parsed.group.clone().unwrap_or_default(),
+                        video_codec: parsed.video_codec.clone().unwrap_or_default(),
+                        audio_channels: parsed.audio_channels.clone().unwrap_or_default(),
                         added_at: now,
                         upgraded: false,
                         pending_upgrade_until: Some(until),
@@ -576,6 +615,8 @@ pub fn record_episode(
                         quality_rank: quality_rank_of(parsed),
                         resolution: parsed.resolution.clone().unwrap_or_default(),
                         group: parsed.group.clone().unwrap_or_default(),
+                        video_codec: parsed.video_codec.clone().unwrap_or_default(),
+                        audio_channels: parsed.audio_channels.clone().unwrap_or_default(),
                         added_at: now,
                         upgraded: true,
                         pending_upgrade_until: None,

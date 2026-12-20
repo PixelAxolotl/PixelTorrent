@@ -101,6 +101,8 @@ pub struct UiPrefs {
     pub show_eta: bool,
     #[serde(default = "default_true")]
     pub show_ratio: bool,
+    #[serde(default = "default_true")]
+    pub show_added: bool,
     /// Default for the add dialog: put files in a folder named after the
     /// torrent (true) or directly in the chosen save path (false).
     /// Superseded by `content_layout`; kept so old settings stay loadable.
@@ -200,6 +202,7 @@ impl Default for UiPrefs {
             show_peers: false,
             show_eta: true,
             show_ratio: true,
+            show_added: true,
             save_in_folder: true,
             content_layout: None,
             dark_theme: false,

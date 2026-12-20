@@ -410,3 +410,74 @@ fn add_update_remove_series_validation() {
     assert!(remove_series(&store, &id).unwrap());
     assert!(!remove_series(&store, &id).unwrap());
 }
+
+// --- soft codec preference ---
+
+#[test]
+fn preferred_codec_is_soft_without_a_wait() {
+    let mut s = series_with("Show");
+    s.profile.preferred_codec = "HEVC".to_owned();
+    // Only AVC exists: it still downloads.
+    let d = evaluate_candidate(&s, "Show S01E01 1080p WEB-DL H.264", 1000);
+    assert_eq!(d.action, JobAction::Add);
+    // The strict filter still skips other codecs.
+    let mut strict = series_with("Show");
+    strict.profile.video_codec = "HEVC".to_owned();
+    let d = evaluate_candidate(&strict, "Show S01E01 1080p WEB-DL H.264", 1000);
+    assert_eq!(d.action, JobAction::Ignore);
+}
+
+#[test]
+fn preferred_codec_waits_then_wins_inside_the_window() {
+    let mut s = series_with("Show");
+    s.profile.preferred_codec = "HEVC".to_owned();
+    s.profile.wait_hours = 24;
+    let avc = "Show S01E01 1080p WEB-DL H.264";
+    let hevc = "Show S01E01 1080p WEB-DL HEVC";
+    let d = evaluate_candidate(&s, avc, 1000);
+    assert_eq!(d.action, JobAction::Hold);
+    record_episode(&mut s, &d, "", avc, "magnet:a", 1000);
+    let d2 = evaluate_candidate(&s, hevc, 2000);
+    assert_eq!(d2.action, JobAction::Add);
+    record_episode(&mut s, &d2, "job2", hevc, "magnet:b", 2000);
+    // The preferred codec is already out: AVC afterwards is not downloaded.
+    assert_eq!(evaluate_candidate(&s, avc, 3000).action, JobAction::Ignore);
+}
+
+#[test]
+fn preferred_codec_upgrades_a_downloaded_avc_inside_the_window() {
+    let mut s = series_with("Show");
+    s.profile.preferred_codec = "HEVC".to_owned();
+    s.profile.wait_hours = 24;
+    let avc = "Show S01E01 1080p WEB-DL H.264";
+    // Wait expired once: the AVC release was downloaded.
+    let d = evaluate_candidate(&s, avc, 1000);
+    record_episode(&mut s, &d, "", avc, "magnet:a", 1000);
+    let late = 1000 + 25 * 3600;
+    let d = evaluate_candidate(&s, avc, late);
+    assert_eq!(d.action, JobAction::Add);
+    record_episode(&mut s, &d, "job1", avc, "magnet:a", late);
+    // HEVC shows up later inside a fresh window: upgrade once.
+    let d = evaluate_candidate(&s, "Show S01E01 1080p WEB-DL HEVC", late + 3600);
+    assert_eq!(d.action, JobAction::Upgrade);
+}
+
+#[test]
+fn preferred_channels_pick_5_1_over_2_0() {
+    let mut s = series_with("Show");
+    s.profile.preferred_channels = "5.1".to_owned();
+    s.profile.wait_hours = 24;
+    let two = "Show S01E01 1080p AMZN WEB-DL DUAL DDP2.0 H.264";
+    let six = "Show S01E01 1080p NF WEB-DL DUAL DDP5.1 H.264";
+    let d = evaluate_candidate(&s, two, 1000);
+    assert_eq!(d.action, JobAction::Hold);
+    record_episode(&mut s, &d, "", two, "magnet:a", 1000);
+    let d2 = evaluate_candidate(&s, six, 2000);
+    assert_eq!(d2.action, JobAction::Add);
+    record_episode(&mut s, &d2, "job2", six, "magnet:b", 2000);
+    assert_eq!(evaluate_candidate(&s, two, 3000).action, JobAction::Ignore);
+    // Soft: with no wait, a 2.0-only episode still downloads.
+    let mut soft = series_with("Show");
+    soft.profile.preferred_channels = "5.1".to_owned();
+    assert_eq!(evaluate_candidate(&soft, two, 1000).action, JobAction::Add);
+}

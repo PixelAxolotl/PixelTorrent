@@ -1776,6 +1776,8 @@ fn apply_series_input(series: &mut Series, input: &SeriesInput) -> Result<(), Cm
         wait_hours,
         batch,
         max_resolution: series.profile.max_resolution.clone(),
+        preferred_codec: series.profile.preferred_codec.clone(),
+        preferred_channels: series.profile.preferred_channels.clone(),
     };
     Ok(())
 }

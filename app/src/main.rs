@@ -332,6 +332,7 @@ fn job_row(job: &Job, tags: &Tags) -> JobRow {
         peers_text: peers_text.into(),
         eta_text: eta_text.into(),
         ratio_text: ratio_text.into(),
+        added_text: detail_date(Some(job.added_at)).into(),
         tags_text: job_tags.join(", ").into(),
     }
 }
@@ -402,6 +403,7 @@ fn apply_view(window: &Main, jobs: &[Job], view: &ViewState, tags: &Tags, reduce
     window.set_show_peers(view.prefs.show_peers);
     window.set_show_eta(view.prefs.show_eta);
     window.set_show_ratio(view.prefs.show_ratio);
+    window.set_show_added(view.prefs.show_added);
 
     let selected = window.get_selected_id();
     let paused = jobs
@@ -764,6 +766,8 @@ struct DetailView {
     general: String,
     progress: f32,
     pieces: Vec<f32>,
+    /// Capped copy of `pieces` for the Overview progress bar.
+    bar: Vec<f32>,
     pieces_text: String,
     peers: Vec<DetailPeerRow>,
     trackers: Vec<DetailTrackerRow>,
@@ -805,11 +809,12 @@ fn detail_view(engine: &Engine<PeerSession>, tags: &Tags, id: &str) -> Option<De
         j.progress
     );
     // Pieces bar payload: downsampled have-bitfield, refreshed each tick.
-    let (pieces, pieces_text) = match &d.pieces {
+    let (pieces, bar, pieces_text) = match &d.pieces {
         Some(p) => {
             let total = p.have.len();
             let have = p.have.iter().filter(|b| **b).count();
             (
+                pixeltorrent::engine::downsample_pieces(&p.have, total.min(2000)),
                 pixeltorrent::engine::downsample_pieces(&p.have, 400),
                 format!(
                     "Pieces: {} × {} (have {})",
@@ -819,7 +824,7 @@ fn detail_view(engine: &Engine<PeerSession>, tags: &Tags, id: &str) -> Option<De
                 ),
             )
         }
-        None => (Vec::new(), "Pieces: —".to_owned()),
+        None => (Vec::new(), Vec::new(), "Pieces: —".to_owned()),
     };
     if j.state == JobState::Active {
         general += &format!(
@@ -987,6 +992,7 @@ fn detail_view(engine: &Engine<PeerSession>, tags: &Tags, id: &str) -> Option<De
         general,
         progress: (j.progress / 100.0).clamp(0.0, 1.0),
         pieces,
+        bar,
         pieces_text,
         peers,
         trackers,
@@ -1001,6 +1007,7 @@ fn clear_details(w: &Main) {
     w.set_detail_general("".into());
     w.set_detail_progress(0.0);
     w.set_detail_pieces(ModelRc::new(Rc::new(VecModel::from(Vec::<f32>::new()))));
+    w.set_detail_bar(ModelRc::new(Rc::new(VecModel::from(Vec::<f32>::new()))));
     w.set_detail_pieces_text("".into());
     w.set_detail_peers(ModelRc::new(Rc::new(VecModel::from(
         Vec::<DetailPeerRow>::new(),
@@ -1022,6 +1029,7 @@ fn push_details(w: &Main, shared: &Arc<Shared>, engine: &Engine<PeerSession>, id
             w.set_detail_general(v.general.into());
             w.set_detail_progress(v.progress);
             w.set_detail_pieces(ModelRc::new(Rc::new(VecModel::from(v.pieces))));
+            w.set_detail_bar(ModelRc::new(Rc::new(VecModel::from(v.bar))));
             w.set_detail_pieces_text(v.pieces_text.into());
             if let Some(model) = changed_model(w.get_detail_peers(), v.peers) {
                 w.set_detail_peers(model);
@@ -1797,13 +1805,21 @@ fn badge_line(title: &str) -> String {
 
 /// Every tag bubble for a feed row; the row clips whatever does not fit.
 fn row_chips(title: &str) -> (Vec<FeedBadgeRow>, String) {
+    // `end` is where each bubble finishes, in px from the row's left edge, so
+    // the row can show as many as fit and count the rest. Slightly wide on
+    // purpose: a bubble that is hidden early costs less than one that spills.
+    let mut end = 0;
     let all: Vec<FeedBadgeRow> = release::badges(&release::parse(title))
         .into_iter()
         .filter(|(_, kind)| *kind != "service")
-        .map(|(text, kind)| FeedBadgeRow {
-            text: text.into(),
-            kind: kind.into(),
-            tip: release::badge_tip(kind).into(),
+        .map(|(text, kind)| {
+            end += text.chars().count() as i32 * 7 + 20;
+            FeedBadgeRow {
+                text: text.into(),
+                kind: kind.into(),
+                tip: release::badge_tip(kind).into(),
+                end,
+            }
         })
         .collect();
     (all, String::new())
@@ -1817,9 +1833,7 @@ fn clear_feed_detail(window: &Main) {
     window.set_feed_detail_meta("".into());
     window.set_feed_detail_match("".into());
     window.set_feed_detail_matches(false);
-    window.set_feed_detail_chip_rows(ModelRc::new(Rc::new(VecModel::from(
-        Vec::<ChipRow>::new(),
-    ))));
+    window.set_feed_detail_chip_rows(ModelRc::new(Rc::new(VecModel::from(Vec::<ChipRow>::new()))));
     window.set_feed_detail_fields(ModelRc::new(Rc::new(VecModel::from(
         Vec::<FeedDetailRow>::new(),
     ))));
@@ -1842,6 +1856,7 @@ fn set_detail_chips(window: &Main, title: &str) {
             text: text.into(),
             kind: kind.into(),
             tip: release::badge_tip(kind).into(),
+            end: 0,
         };
         if kind == "quality" || kind == "resolution" || kind == "episode" {
             primary.push(badge);
@@ -2003,14 +2018,12 @@ fn update_feed_panel(window: &Main, store: &Store) -> Result<(), String> {
     window.set_unread_count(unread_total as i32);
     refresh_shows(window, store);
     set_search_tag_options(window, store);
-    let mut providers = vec![
-        FeedProviderRow {
-            id: "all".into(),
-            title: "All".into(),
-            subtitle: format!("{} feeds", feeds.len()).into(),
-            count: counts.values().sum::<usize>().to_string().into(),
-        },
-    ];
+    let mut providers = vec![FeedProviderRow {
+        id: "all".into(),
+        title: "All".into(),
+        subtitle: format!("{} feeds", feeds.len()).into(),
+        count: counts.values().sum::<usize>().to_string().into(),
+    }];
     providers.extend(feeds.iter().map(|f| FeedProviderRow {
         id: f.id.clone().into(),
         title: feed_display_title(f).into(),
@@ -2093,7 +2106,14 @@ fn update_feed_panel(window: &Main, store: &Store) -> Result<(), String> {
     window.set_feed_current_subtitle(view_subtitle.into());
     let status_of = |feed: &Feed, entry: &CachedEntry| {
         let hit = rules::matching_rule_name(&rules, feed, &entry.title);
-        following::item_status(&series, &feed.url, &picks, &entry.title, hit.as_deref(), now)
+        following::item_status(
+            &series,
+            &feed.url,
+            &picks,
+            &entry.title,
+            hit.as_deref(),
+            now,
+        )
     };
     let rows: Vec<FeedItemRow> = scoped
         .iter()
@@ -2109,7 +2129,11 @@ fn update_feed_panel(window: &Main, store: &Store) -> Result<(), String> {
                 feed_id: f.id.clone().into(),
                 link: e.link.clone().into(),
                 title: e.title.clone().into(),
-                display: status.show.clone().unwrap_or_else(|| e.title.clone()).into(),
+                display: status
+                    .show
+                    .clone()
+                    .unwrap_or_else(|| e.title.clone())
+                    .into(),
                 badges: if badges.is_empty() {
                     "unparsed".into()
                 } else {
@@ -2117,6 +2141,7 @@ fn update_feed_panel(window: &Main, store: &Store) -> Result<(), String> {
                 },
                 meta: date_short(e.time).into(),
                 unread: !is_read,
+                chips_total: chips.last().map(|c| c.end).unwrap_or(0),
                 chips: ModelRc::new(Rc::new(VecModel::from(chips))),
                 more: more.into(),
                 show: status.show.unwrap_or_default().into(),
@@ -2446,13 +2471,20 @@ fn set_dl_facet_rows(window: &Main, rows: Vec<FacetRow>) {
                 return;
             }
             lines.push(FacetLine {
-                label: if *first { category.clone().into() } else { "".into() },
+                label: if *first {
+                    category.clone().into()
+                } else {
+                    "".into()
+                },
                 kind: kind.into(),
                 chips: ModelRc::new(Rc::new(VecModel::from(std::mem::take(line)))),
             });
             *first = false;
         };
-        for r in rows.iter().filter(|r| r.category.as_str() == category.as_str()) {
+        for r in rows
+            .iter()
+            .filter(|r| r.category.as_str() == category.as_str())
+        {
             let width = r.value.chars().count() * 13 / 2 + 22;
             if !line.is_empty() && used + width > BUDGET {
                 flush(&mut line, &mut first);
@@ -2540,8 +2572,16 @@ fn load_series_editor(window: &Main, store: &Store, series_id: &str) -> Result<(
     window.set_dl_min_quality(rule_form_value(&p.min_quality).into());
     window.set_dl_resolution(rule_form_value(&p.max_resolution).into());
     window.set_dl_source(rule_form_value(&p.source).into());
-    window.set_dl_video(rule_form_value(&p.video_codec).into());
+    let strict_codec = !p.video_codec.trim().is_empty();
+    window.set_dl_video_strict(strict_codec);
+    let codec = if strict_codec {
+        &p.video_codec
+    } else {
+        &p.preferred_codec
+    };
+    window.set_dl_video(rule_form_value(codec).into());
     window.set_dl_audio(rule_form_value(&p.audio_codec).into());
+    window.set_dl_channels(rule_form_value(&p.preferred_channels).into());
     window.set_dl_version(rule_form_value(&p.version).into());
     window.set_dl_group(p.required_group.clone().into());
     window.set_dl_use_regex(false);
@@ -2594,7 +2634,9 @@ fn save_series_editor(window: &Main, store: &Store) -> Result<String, commands::
         min_quality: clearing_any(window.get_dl_min_quality().as_str()),
         source: clearing_any(window.get_dl_source().as_str()),
         video_codec: clearing_any(window.get_dl_video().as_str()),
+        codec_strict: window.get_dl_video_strict(),
         audio_codec: clearing_any(window.get_dl_audio().as_str()),
+        audio_channels: clearing_any(window.get_dl_channels().as_str()),
         version: clearing_any(window.get_dl_version().as_str()),
         group: window.get_dl_group().to_string(),
         folder: window.get_dl_dir().to_string(),
@@ -3242,11 +3284,8 @@ fn capture_screens(shared: &Arc<Shared>) {
         }
         match w.window().take_snapshot() {
             Ok(buf) => {
-                let png = pixeltorrent::screenshot::encode_png(
-                    buf.width(),
-                    buf.height(),
-                    buf.as_bytes(),
-                );
+                let png =
+                    pixeltorrent::screenshot::encode_png(buf.width(), buf.height(), buf.as_bytes());
                 match std::fs::write(dir.join(format!("{}.png", screen.file)), png) {
                     Ok(()) => saved += 1,
                     Err(e) => failure = Some(format!("write failed: {e}")),
@@ -3976,6 +4015,7 @@ fn main() {
         panic!("slint window failed: {e}");
     });
     window.set_dark_theme(settings.ui.dark_theme);
+    tray::set_dark(settings.ui.dark_theme);
     push_settings_to_ui(&window, &settings);
     *lock_main(&shared) = Some(window.as_weak());
     {
@@ -4818,6 +4858,7 @@ fn main() {
                     "peers" => view.prefs.show_peers = visible,
                     "eta" => view.prefs.show_eta = visible,
                     "ratio" => view.prefs.show_ratio = visible,
+                    "added" => view.prefs.show_added = visible,
                     _ => {}
                 }
                 view.prefs.clone()
@@ -4892,6 +4933,7 @@ fn main() {
                 view.prefs.clone()
             };
             w.set_dark_theme(dark);
+            tray::set_dark(dark);
             if let Some(a) = lock_add_window(&shared).clone().and_then(|a| a.upgrade()) {
                 a.set_dark_theme(dark);
             }
@@ -5114,7 +5156,9 @@ fn main() {
                 rss::now_unix(),
             ) {
                 Ok(_) => {
-                    w.set_status("Following. Downloading the episodes already in the feed...".into());
+                    w.set_status(
+                        "Following. Downloading the episodes already in the feed...".into(),
+                    );
                     // Poll now so the backfill starts straight away.
                     let _ = lock_requests(&shared)
                         .as_ref()
@@ -6012,6 +6056,7 @@ fn main() {
                                 w.set_detail_pieces(ModelRc::new(Rc::new(VecModel::from(
                                     v.pieces,
                                 ))));
+                                w.set_detail_bar(ModelRc::new(Rc::new(VecModel::from(v.bar))));
                                 w.set_detail_pieces_text(v.pieces_text.into());
                                 if let Some(model) = changed_model(w.get_detail_peers(), v.peers) {
                                     w.set_detail_peers(model);

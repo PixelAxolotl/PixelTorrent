@@ -222,7 +222,6 @@ fn show_folder(feed_dir: &str, own_folder: bool, settings: &Settings, show: &str
         .into_owned()
 }
 
-
 /// Follow one show from one feed. The next poll downloads every cached
 /// release of it (the episode followed on and earlier ones); newer episodes
 /// then download on their own.
@@ -433,7 +432,10 @@ pub fn item_status(
         };
     }
     let (will_download, text) = match (rule_hit, show.as_deref()) {
-        (Some(rule), _) => (true, format!("Will download automatically. Matches {rule}.")),
+        (Some(rule), _) => (
+            true,
+            format!("Will download automatically. Matches {rule}."),
+        ),
         (None, Some(name)) => (
             false,
             format!("Not followed, so it will not download. Follow {name} to get new episodes."),
@@ -466,7 +468,9 @@ pub fn set_monitored(store: &Store, series_id: &str, monitored: bool) -> Result<
 
 /// Follow a show from one of its releases: a new show starts with that
 /// release's format (version such as OV, codecs, source, resolution) so it
-/// keeps fetching what the user followed. Settings stay editable in the RSS
+/// keeps fetching what the user followed. The video codec is only a
+/// preference (other codecs still download when it is not available); the
+/// other settings are strict. Settings stay editable in the RSS
 /// Downloader. A show that is already followed keeps its settings.
 pub fn follow_release(
     store: &Store,
@@ -486,7 +490,8 @@ pub fn follow_release(
             let p = &mut series.profile;
             for (slot, value) in [
                 (&mut p.version, parsed.version),
-                (&mut p.video_codec, parsed.video_codec),
+                (&mut p.preferred_codec, parsed.video_codec),
+                (&mut p.preferred_channels, parsed.audio_channels),
                 (&mut p.audio_codec, parsed.audio_codec),
                 (&mut p.source, parsed.source),
                 (&mut p.max_resolution, parsed.resolution),
@@ -513,9 +518,7 @@ pub fn clean_series_titles(store: &Store) -> Result<usize, CmdError> {
             continue;
         };
         let shorter = clean.len() < s.title.len()
-            && s.title
-                .to_lowercase()
-                .starts_with(&clean.to_lowercase());
+            && s.title.to_lowercase().starts_with(&clean.to_lowercase());
         if shorter {
             s.title = clean;
             store.upsert_series(&s)?;
@@ -534,7 +537,12 @@ pub struct SeriesEdit {
     pub min_quality: String,
     pub source: String,
     pub video_codec: String,
+    /// True: only this codec downloads. False: it is a preference and
+    /// other codecs still download when it is not available.
+    pub codec_strict: bool,
     pub audio_codec: String,
+    /// Preferred audio channels ("2.0", "5.1"); soft, never skips an episode.
+    pub audio_channels: String,
     pub version: String,
     pub group: String,
     pub folder: String,
@@ -552,8 +560,16 @@ pub fn edit_series(store: &Store, series_id: &str, edit: &SeriesEdit) -> Result<
     profile.max_resolution = edit.max_resolution.trim().to_owned();
     profile.min_quality = edit.min_quality.trim().to_owned();
     profile.source = edit.source.trim().to_owned();
-    profile.video_codec = edit.video_codec.trim().to_owned();
+    let codec = edit.video_codec.trim().to_owned();
+    if edit.codec_strict {
+        profile.video_codec = codec;
+        profile.preferred_codec.clear();
+    } else {
+        profile.video_codec.clear();
+        profile.preferred_codec = codec;
+    }
     profile.audio_codec = edit.audio_codec.trim().to_owned();
+    profile.preferred_channels = edit.audio_channels.trim().to_owned();
     profile.version = edit.version.trim().to_owned();
     profile.required_group = edit.group.trim().to_owned();
     series.folder = edit.folder.trim().to_owned();

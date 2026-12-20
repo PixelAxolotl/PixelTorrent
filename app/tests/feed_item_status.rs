@@ -26,7 +26,11 @@ fn unfollowed_item_says_follow_the_show() {
     let status = following::item_status(&[], URL, &Picks::new(), EP2, None, 10);
     assert!(!status.followed && !status.will_download);
     assert_eq!(status.show.as_deref(), Some("Quiet Harbor"));
-    assert!(status.text.contains("Follow Quiet Harbor"), "{}", status.text);
+    assert!(
+        status.text.contains("Follow Quiet Harbor"),
+        "{}",
+        status.text
+    );
 }
 
 #[test]
@@ -76,7 +80,8 @@ fn follow_flags_a_backfill_that_hands_back_cached_releases_once() {
     assert!(series[0].backfill);
     let feeds = store.load_feeds().unwrap();
     let caches = store.load_all_entry_caches().unwrap();
-    let (links, cleared) = pixeltorrent::series_poll::backfill_links(&mut series, &feeds, &caches, &[]);
+    let (links, cleared) =
+        pixeltorrent::series_poll::backfill_links(&mut series, &feeds, &caches, &[]);
     let mut titles: Vec<&str> = links.iter().map(|l| l.title.as_str()).collect();
     titles.sort();
     assert_eq!(titles, vec![EP1, EP2]);
@@ -98,6 +103,7 @@ fn editing_a_followed_show_changes_future_settings_only() {
         &following::SeriesEdit {
             max_resolution: "720p".into(),
             video_codec: "HEVC".into(),
+            codec_strict: true,
             folder: "D:/Anime/Harbor".into(),
             ..Default::default()
         },
@@ -158,13 +164,22 @@ fn following_from_a_release_starts_with_its_format() {
     let sid = following::follow_release(&store, &id, "Quiet Harbor", release, 100).unwrap();
     let p = store.load_series().unwrap().remove(0).profile;
     assert_eq!(p.version, "OV");
-    assert_eq!(p.video_codec, "H.264");
+    assert_eq!(p.video_codec, "");
+    assert_eq!(p.preferred_codec, "H.264");
     assert_eq!(p.audio_codec, "AAC");
+    assert_eq!(p.preferred_channels, "2.0");
     assert_eq!(p.source, "WEB-DL");
     assert_eq!(p.max_resolution, "1080p");
     // Following again from another release keeps what the user has.
-    following::follow_release(&store, &id, "Quiet Harbor", "Quiet Harbor S01E12 720p HEVC", 200).unwrap();
+    following::follow_release(
+        &store,
+        &id,
+        "Quiet Harbor",
+        "Quiet Harbor S01E12 720p HEVC",
+        200,
+    )
+    .unwrap();
     let again = store.load_series().unwrap().remove(0);
     assert_eq!(again.id, sid);
-    assert_eq!(again.profile.video_codec, "H.264");
+    assert_eq!(again.profile.preferred_codec, "H.264");
 }
