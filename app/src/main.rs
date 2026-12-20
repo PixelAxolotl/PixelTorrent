@@ -2410,6 +2410,10 @@ fn rebuild_dl_facets(window: &Main, store: &Store) -> Result<(), String> {
 
 /// Load a stored rule into the editor, then rebuild scope UI + preview.
 fn load_dl_editor(window: &Main, store: &Store, id: &str) -> Result<(), String> {
+    if let Some(series_id) = id.strip_prefix(DL_SERIES_PREFIX) {
+        return load_series_editor(window, store, series_id);
+    }
+    window.set_dl_note("".into());
     let rules = store.load_rules().map_err(|e| e.to_string())?;
     let feeds = store.load_feeds().map_err(|e| e.to_string())?;
     let Some(rule) = rules.iter().find(|r| r.id == id) else {
@@ -2448,10 +2452,97 @@ fn load_dl_editor(window: &Main, store: &Store, id: &str) -> Result<(), String> 
 }
 
 const DL_NEW_RULE_ID: &str = "__new_rule__";
+/// Followed shows are listed in the RSS Downloader under this id prefix.
+const DL_SERIES_PREFIX: &str = "series:";
+
+const DL_SERIES_NOTE: &str = "Followed show. Changes only apply to episodes not downloaded yet, so nothing you already have is fetched again. Resolution here is the highest accepted.";
+
+/// Load a followed show into the rule editor.
+fn load_series_editor(window: &Main, store: &Store, series_id: &str) -> Result<(), String> {
+    let series = store.load_series().map_err(|e| e.to_string())?;
+    let feeds = store.load_feeds().map_err(|e| e.to_string())?;
+    let Some(s) = series.iter().find(|s| s.id == series_id) else {
+        return Err("followed show not found".to_owned());
+    };
+    let p = &s.profile;
+    window.set_dl_selected_id(format!("{DL_SERIES_PREFIX}{}", s.id).into());
+    window.set_dl_name(s.title.clone().into());
+    window.set_dl_show(s.title.clone().into());
+    window.set_dl_episodes("".into());
+    window.set_dl_must("".into());
+    window.set_dl_must_not("".into());
+    window.set_dl_dir(s.folder.clone().into());
+    window.set_dl_min_quality(rule_form_value(&p.min_quality).into());
+    window.set_dl_resolution(rule_form_value(&p.max_resolution).into());
+    window.set_dl_source(rule_form_value(&p.source).into());
+    window.set_dl_video(rule_form_value(&p.video_codec).into());
+    window.set_dl_audio(rule_form_value(&p.audio_codec).into());
+    window.set_dl_version(rule_form_value(&p.version).into());
+    window.set_dl_group(p.required_group.clone().into());
+    window.set_dl_use_regex(false);
+    window.set_dl_ignore_days("0".into());
+    window.set_dl_layout("default".into());
+    window.set_dl_error("".into());
+    window.set_dl_note(DL_SERIES_NOTE.into());
+    let feed_rows: Vec<DlFeedRow> = feeds
+        .iter()
+        .map(|f| DlFeedRow {
+            id: f.id.clone().into(),
+            name: feed_display_title(f).into(),
+            checked: s.feed_urls.is_empty() || s.feed_urls.iter().any(|u| u == &f.url),
+        })
+        .collect();
+    window.set_dl_feeds(ModelRc::new(Rc::new(VecModel::from(feed_rows))));
+    rebuild_dl_facets_with(window, store, Some(&[]))?;
+    refresh_dl_preview(window, store)
+}
+
+/// Save the editor back onto the followed show it was loaded from.
+fn save_series_editor(window: &Main, store: &Store) -> Result<String, commands::CmdError> {
+    let selected = window.get_dl_selected_id().to_string();
+    let series_id = selected.strip_prefix(DL_SERIES_PREFIX).unwrap_or_default();
+    let feeds = store.load_feeds()?;
+    let checked = checked_dl_feed_ids(window);
+    let all_checked = feeds.iter().all(|f| checked.iter().any(|c| c == &f.id));
+    if checked.is_empty() {
+        return Err(commands::rule_feed_scope(&[], &[]).unwrap_err());
+    }
+    let feed_urls = if all_checked {
+        Vec::new()
+    } else {
+        feeds
+            .iter()
+            .filter(|f| checked.iter().any(|c| c == &f.id))
+            .map(|f| f.url.clone())
+            .collect()
+    };
+    // The editor takes an OR list of resolutions; a followed show keeps the highest.
+    let resolution = clearing_any(window.get_dl_resolution().as_str());
+    let max_resolution = resolution
+        .split(',')
+        .map(str::trim)
+        .max_by_key(|r| pixeltorrent::series::resolution_rank(r))
+        .unwrap_or_default()
+        .to_owned();
+    let edit = following::SeriesEdit {
+        max_resolution,
+        min_quality: clearing_any(window.get_dl_min_quality().as_str()),
+        source: clearing_any(window.get_dl_source().as_str()),
+        video_codec: clearing_any(window.get_dl_video().as_str()),
+        audio_codec: clearing_any(window.get_dl_audio().as_str()),
+        version: clearing_any(window.get_dl_version().as_str()),
+        group: window.get_dl_group().to_string(),
+        folder: window.get_dl_dir().to_string(),
+        feed_urls,
+    };
+    following::edit_series(store, series_id, &edit)?;
+    Ok(selected)
+}
 
 /// Open a blank rule draft without writing it to rules.json.
 fn load_new_dl_editor(window: &Main, store: &Store) -> Result<(), String> {
     let feeds = store.load_feeds().map_err(|e| e.to_string())?;
+    window.set_dl_note("".into());
     window.set_dl_selected_id(DL_NEW_RULE_ID.into());
     window.set_dl_name("New rule".into());
     window.set_dl_show("".into());
@@ -2487,11 +2578,19 @@ fn load_new_dl_editor(window: &Main, store: &Store) -> Result<(), String> {
 fn refresh_dl_rules(window: &Main, store: &Store) -> Result<(), String> {
     let rules = commands::list_rules(store).map_err(|e| e.message)?;
     let selected = window.get_dl_selected_id().to_string();
-    if !selected.is_empty() && selected != DL_NEW_RULE_ID && !rules.iter().any(|r| r.id == selected)
+    let series = store.load_series().map_err(|e| e.to_string())?;
+    let series_ids: Vec<String> = series
+        .iter()
+        .map(|s| format!("{DL_SERIES_PREFIX}{}", s.id))
+        .collect();
+    if !selected.is_empty()
+        && selected != DL_NEW_RULE_ID
+        && !rules.iter().any(|r| r.id == selected)
+        && !series_ids.contains(&selected)
     {
         window.set_dl_selected_id("".into());
     }
-    let rows: Vec<DlRuleRow> = rules
+    let mut rows: Vec<DlRuleRow> = rules
         .iter()
         .map(|r| DlRuleRow {
             id: r.id.clone().into(),
@@ -2499,6 +2598,11 @@ fn refresh_dl_rules(window: &Main, store: &Store) -> Result<(), String> {
             enabled: r.enabled,
         })
         .collect();
+    rows.extend(series.iter().map(|s| DlRuleRow {
+        id: format!("{DL_SERIES_PREFIX}{}", s.id).into(),
+        name: format!("Following: {}", s.title).into(),
+        enabled: s.monitored,
+    }));
     window.set_dl_rules(ModelRc::new(Rc::new(VecModel::from(rows))));
     Ok(())
 }
@@ -4172,7 +4276,11 @@ fn main() {
                 .iter()
                 .find(|r| r.id == id)
                 .is_some_and(|r| r.enabled);
-            match commands::toggle_rule(&store, id.as_ref(), enabled) {
+            let toggled = match id.strip_prefix(DL_SERIES_PREFIX) {
+                Some(series_id) => following::set_monitored(&store, series_id, enabled),
+                None => commands::toggle_rule(&store, id.as_ref(), enabled),
+            };
+            match toggled {
                 Ok(()) => {
                     if let Err(e) = refresh_dl_rules(&w, &store) {
                         report_error(&w, "rules unreadable", e);
@@ -4192,7 +4300,13 @@ fn main() {
                 return;
             }
             let store = lock_store(&shared);
-            match commands::remove_rule(&store, id.as_ref()) {
+            let removed = match id.strip_prefix(DL_SERIES_PREFIX) {
+                // Removing a followed show only unfollows it; what it
+                // downloaded stays.
+                Some(series_id) => following::unfollow(&store, series_id).map(|()| true),
+                None => commands::remove_rule(&store, id.as_ref()),
+            };
+            match removed {
                 Ok(_) => {
                     w.set_dl_selected_id("".into());
                     if let Err(e) = refresh_dl_rules(&w, &store) {
@@ -4222,6 +4336,10 @@ fn main() {
             if id.is_empty() || id == DL_NEW_RULE_ID {
                 return;
             }
+            if id.starts_with(DL_SERIES_PREFIX) {
+                w.set_status("A followed show cannot be duplicated.".into());
+                return;
+            }
             let store = lock_store(&shared);
             match commands::duplicate_rule(&store, id.as_ref()) {
                 Ok(new_id) => {
@@ -4243,7 +4361,12 @@ fn main() {
         window.on_dl_save_rule(move || {
             let Some(w) = weak.upgrade() else { return };
             let store = lock_store(&shared);
-            match save_dl_editor(&w, &store) {
+            let saved = if w.get_dl_selected_id().starts_with(DL_SERIES_PREFIX) {
+                save_series_editor(&w, &store)
+            } else {
+                save_dl_editor(&w, &store)
+            };
+            match saved {
                 Ok(id) => {
                     w.set_dl_selected_id(id.clone().into());
                     w.set_dl_error("".into());
@@ -4833,7 +4956,13 @@ fn main() {
             let Some(w) = weak.upgrade() else { return };
             let store = lock_store(&shared);
             match following::follow(&store, feed_id.as_ref(), show.as_ref(), rss::now_unix()) {
-                Ok(_) => w.set_status("".into()),
+                Ok(_) => {
+                    w.set_status("Following. Downloading the episodes already in the feed...".into());
+                    // Poll now so the backfill starts straight away.
+                    let _ = lock_requests(&shared)
+                        .as_ref()
+                        .is_some_and(|tx| tx.send(WorkerRequest::PollFeeds).is_ok());
+                }
                 Err(e) => report_cmd_error(&w, "command failed", &e),
             }
             if let Err(e) = update_feed_panel(&w, &store) {
@@ -5342,8 +5471,24 @@ fn main() {
                     // snapshot for this tick.
                     let (pending, fetch_errors, series_list) = {
                         let store = lock_store(&shared);
-                        let (pending, fetch_errors) = rss::commit_results(&store, &feeds, results);
-                        let series_list = store.load_series().unwrap_or_default();
+                        let (mut pending, fetch_errors) =
+                            rss::commit_results(&store, &feeds, results);
+                        let mut series_list = store.load_series().unwrap_or_default();
+                        // Just-followed shows also take the cached releases
+                        // (the followed episode and earlier ones).
+                        let caches = store.load_all_entry_caches().unwrap_or_default();
+                        let (extra, cleared) = series_poll::backfill_links(
+                            &mut series_list,
+                            &feeds,
+                            &caches,
+                            &pending,
+                        );
+                        for i in cleared {
+                            if let Err(e) = store.upsert_series(&series_list[i]) {
+                                problems.push(format!("series backfill: {e}"));
+                            }
+                        }
+                        pending.extend(extra);
                         (pending, fetch_errors, series_list)
                     };
                     for (feed_id, e) in fetch_errors {

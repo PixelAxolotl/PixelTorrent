@@ -78,12 +78,12 @@ fn cache_keeps_non_matching_items() {
 }
 
 #[test]
-fn cache_caps_at_200_evicting_oldest() {
+fn cache_caps_at_the_limit_evicting_oldest() {
     let dir = fresh_dir();
     let store = Store::open(&dir).unwrap();
     let feed = Feed::new("http://example.com/g", "");
     store.add_feed(&feed).unwrap();
-    let entries: Vec<CachedEntry> = (0..250u64)
+    let entries: Vec<CachedEntry> = (0..3050u64)
         .map(|i| CachedEntry {
             title: format!("ep {i}"),
             link: format!("magnet:?xt=urn:btih:{i:04x}"),
@@ -93,9 +93,9 @@ fn cache_caps_at_200_evicting_oldest() {
         .collect();
     store.save_entry_cache(&feed.id, &entries).unwrap();
     let back = store.load_entry_cache(&feed.id).unwrap();
-    assert_eq!(back.len(), 200);
+    assert_eq!(back.len(), pixeltorrent::store::ENTRY_CACHE_CAP);
     assert!(back.iter().all(|e| e.time >= 1_050));
-    assert!(back.iter().any(|e| e.time == 1_249));
+    assert!(back.iter().any(|e| e.time == 4_049));
 }
 
 #[test]

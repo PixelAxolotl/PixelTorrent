@@ -67,7 +67,7 @@ fn feed_without_a_filter_lists_everything_and_downloads_nothing() {
 }
 
 #[test]
-fn followed_show_downloads_only_newer_episodes() {
+fn followed_show_downloads_the_followed_episode_and_newer_ones() {
     let (store, id) = store();
     rss::fetch_candidates(&store, &feed_xml(&[EP1]), 100).unwrap();
     following::follow(&store, &id, "Quiet Harbor", 100).unwrap();
@@ -85,9 +85,8 @@ fn followed_show_downloads_only_newer_episodes() {
         .collect();
     assert!(actions.contains(&(EP2, JobAction::Add)), "{actions:?}");
     assert!(!actions.iter().any(|(t, _)| *t == OTHER), "{actions:?}");
-    assert!(actions
-        .iter()
-        .all(|(t, a)| *t != EP1 || *a == JobAction::Ignore));
+    // The episode it was followed on is not skipped any more.
+    assert!(actions.contains(&(EP1, JobAction::Add)), "{actions:?}");
 }
 
 #[test]

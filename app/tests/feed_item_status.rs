@@ -37,7 +37,7 @@ fn rule_match_names_the_rule() {
 }
 
 #[test]
-fn followed_show_downloads_newer_episodes_only() {
+fn followed_show_downloads_every_cached_episode() {
     let (store, id) = store();
     let cache = vec![pixeltorrent::store::CachedEntry {
         title: EP1.to_owned(),
@@ -54,8 +54,76 @@ fn followed_show_downloads_newer_episodes_only() {
     assert!(newer.followed && newer.will_download, "{}", newer.text);
     assert!(newer.series_id.is_some());
 
+    // The episode it was followed on and earlier ones download too.
     let old = following::item_status(&series, URL, &picks, EP1, None, 200);
-    assert!(old.followed && !old.will_download, "{}", old.text);
+    assert!(old.followed && old.will_download, "{}", old.text);
+}
+
+#[test]
+fn follow_flags_a_backfill_that_hands_back_cached_releases_once() {
+    let (store, id) = store();
+    let entry = |t: &str| pixeltorrent::store::CachedEntry {
+        title: t.to_owned(),
+        link: format!("magnet:?xt={t}"),
+        time: 1,
+        key: t.to_owned(),
+    };
+    let cache = vec![entry(EP1), entry(EP2), entry("Other Show - 03 [1080p]")];
+    store.save_entry_cache(&id, &cache).unwrap();
+    following::follow(&store, &id, "Quiet Harbor", 100).unwrap();
+
+    let mut series = store.load_series().unwrap();
+    assert!(series[0].backfill);
+    let feeds = store.load_feeds().unwrap();
+    let caches = store.load_all_entry_caches().unwrap();
+    let (links, cleared) = pixeltorrent::series_poll::backfill_links(&mut series, &feeds, &caches, &[]);
+    let mut titles: Vec<&str> = links.iter().map(|l| l.title.as_str()).collect();
+    titles.sort();
+    assert_eq!(titles, vec![EP1, EP2]);
+    assert_eq!(cleared, vec![0]);
+    assert!(!series[0].backfill);
+
+    // A second pass has nothing left to hand back.
+    let (again, _) = pixeltorrent::series_poll::backfill_links(&mut series, &feeds, &caches, &[]);
+    assert!(again.is_empty());
+}
+
+#[test]
+fn editing_a_followed_show_changes_future_settings_only() {
+    let (store, id) = store();
+    let sid = following::follow(&store, &id, "Quiet Harbor", 100).unwrap();
+    following::edit_series(
+        &store,
+        &sid,
+        &following::SeriesEdit {
+            max_resolution: "720p".into(),
+            video_codec: "HEVC".into(),
+            folder: "D:/Anime/Harbor".into(),
+            ..Default::default()
+        },
+    )
+    .unwrap();
+    let s = store.load_series().unwrap().remove(0);
+    assert_eq!(s.profile.max_resolution, "720p");
+    assert_eq!(s.profile.video_codec, "HEVC");
+    assert_eq!(s.folder, "D:/Anime/Harbor");
+    following::set_monitored(&store, &sid, false).unwrap();
+    assert!(!store.load_series().unwrap()[0].monitored);
+}
+
+#[test]
+fn entry_cache_keeps_far_more_than_the_live_feed_window() {
+    let (store, id) = store();
+    let many: Vec<pixeltorrent::store::CachedEntry> = (0..1000)
+        .map(|n| pixeltorrent::store::CachedEntry {
+            title: format!("Show - {n:03}"),
+            link: format!("magnet:?xt={n}"),
+            time: n,
+            key: format!("k{n}"),
+        })
+        .collect();
+    store.save_entry_cache(&id, &many).unwrap();
+    assert_eq!(store.load_entry_cache(&id).unwrap().len(), 1000);
 }
 
 #[test]

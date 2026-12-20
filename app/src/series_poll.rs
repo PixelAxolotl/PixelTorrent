@@ -8,7 +8,7 @@ use crate::rss::NewLink;
 use crate::series::{
     evaluate_candidate, record_episode, title_matches_series, CandidateMatch, Series,
 };
-use crate::store::Feed;
+use crate::store::{CachedEntry, Feed};
 use std::collections::HashSet;
 
 /// One feed item owned by a monitored series, with the match already made.
@@ -203,4 +203,56 @@ pub fn complete_hold_download(
             && st.held_title.as_deref() == Some(title)
             && !keys.contains(k.as_str()))
     });
+}
+
+/// Cached releases that a just-followed show should download: every cached
+/// item the show owns, on the feeds it follows, that `pending` does not
+/// already carry. Clears `backfill` on each series it handled and returns
+/// their indexes so the caller can save them.
+pub fn backfill_links(
+    series: &mut [Series],
+    feeds: &[Feed],
+    caches: &[(String, Vec<CachedEntry>)],
+    pending: &[NewLink],
+) -> (Vec<NewLink>, Vec<usize>) {
+    let mut out: Vec<NewLink> = Vec::new();
+    let mut cleared = Vec::new();
+    let flagged: Vec<usize> = series
+        .iter()
+        .enumerate()
+        .filter(|(_, s)| s.backfill && s.monitored)
+        .map(|(i, _)| i)
+        .collect();
+    if flagged.is_empty() {
+        return (out, cleared);
+    }
+    for (feed_id, entries) in caches {
+        let Some(feed) = feeds.iter().find(|f| &f.id == feed_id) else {
+            continue;
+        };
+        for entry in entries {
+            let Some(owner) = owning_series(series, Some(&feed.url), &entry.title) else {
+                continue;
+            };
+            if !flagged.contains(&owner) {
+                continue;
+            }
+            let taken = |l: &NewLink| l.feed_id == *feed_id && l.key == entry.key;
+            if pending.iter().any(taken) || out.iter().any(taken) {
+                continue;
+            }
+            out.push(NewLink {
+                feed_id: feed_id.clone(),
+                link: entry.link.clone(),
+                title: entry.title.clone(),
+                key: entry.key.clone(),
+                time: entry.time,
+            });
+        }
+    }
+    for i in flagged {
+        series[i].backfill = false;
+        cleared.push(i);
+    }
+    (out, cleared)
 }

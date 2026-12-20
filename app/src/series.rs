@@ -106,6 +106,10 @@ pub struct Series {
     /// Match the parsed show name exactly instead of as a substring.
     #[serde(default)]
     pub exact: bool,
+    /// Set when the show was just followed: the next poll downloads the
+    /// cached releases (the episode it was followed on and earlier ones).
+    #[serde(default)]
+    pub backfill: bool,
 }
 
 impl Series {
@@ -121,6 +125,7 @@ impl Series {
             last_episode: None,
             episodes: BTreeMap::new(),
             exact: false,
+            backfill: false,
         }
     }
 }

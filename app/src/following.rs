@@ -4,7 +4,7 @@
 
 use crate::commands::CmdError;
 use crate::release::{self, ParsedRelease};
-use crate::series::{episode_key, pack_key, resolution_rank, EpisodeState, QualityProfile, Series};
+use crate::series::{resolution_rank, QualityProfile, Series};
 use crate::store::{series_id_for, CachedEntry, Settings, Store};
 use std::collections::{BTreeMap, BTreeSet};
 
@@ -222,59 +222,11 @@ fn show_folder(feed_dir: &str, own_folder: bool, settings: &Settings, show: &str
         .into_owned()
 }
 
-fn mark_already_out(series: &mut Series, entries: &[CachedEntry], picks: &Picks, now: u64) {
-    let key = show_key(&series.title);
-    for entry in entries {
-        let Some((show, parsed)) = show_of(&entry.title, picks) else {
-            continue;
-        };
-        let show = show_key(&show);
-        if show != key && !series.aliases.iter().any(|a| show_key(a) == show) {
-            continue;
-        }
-        for &s in &parsed.pack_seasons {
-            series
-                .episodes
-                .entry(pack_key(s))
-                .or_insert_with(|| EpisodeState {
-                    job_id: ALREADY_OUT.to_owned(),
-                    title: entry.title.clone(),
-                    link: entry.link.clone(),
-                    group: parsed.group.clone().unwrap_or_default(),
-                    added_at: now,
-                    upgraded: true,
-                    ..Default::default()
-                });
-        }
-        for &(season, e) in &parsed.season_episodes {
-            series
-                .episodes
-                .entry(episode_key(season, e))
-                .or_insert_with(|| EpisodeState {
-                    job_id: ALREADY_OUT.to_owned(),
-                    title: entry.title.clone(),
-                    link: entry.link.clone(),
-                    quality_rank: parsed.quality.map(|q| q.rank()).unwrap_or(0),
-                    resolution: parsed.resolution.clone().unwrap_or_default(),
-                    group: parsed.group.clone().unwrap_or_default(),
-                    added_at: now,
-                    upgraded: true,
-                    ..Default::default()
-                });
-            let rank = (season.unwrap_or(0), e);
-            if series
-                .last_episode
-                .is_none_or(|(s, last)| rank > (s.unwrap_or(0), last))
-            {
-                series.last_episode = Some((season, e));
-            }
-        }
-    }
-}
 
-/// Follow one show from one feed. Episodes already listed are left alone;
-/// newer ones download on their own.
-pub fn follow(store: &Store, feed_id: &str, show: &str, now: u64) -> Result<String, CmdError> {
+/// Follow one show from one feed. The next poll downloads every cached
+/// release of it (the episode followed on and earlier ones); newer episodes
+/// then download on their own.
+pub fn follow(store: &Store, feed_id: &str, show: &str, _now: u64) -> Result<String, CmdError> {
     let title = show.trim();
     if title.is_empty() {
         return Err(CmdError::new("bad_series", "show name must be non-empty"));
@@ -285,7 +237,6 @@ pub fn follow(store: &Store, feed_id: &str, show: &str, now: u64) -> Result<Stri
         .find(|f| f.id == feed_id)
         .ok_or_else(|| CmdError::new("not_found", "feed not found"))?;
     let settings = store.load_settings()?;
-    let entries = store.load_entry_cache(feed_id)?;
     let picks = store.load_picks()?;
     let id = series_id_for(title);
     let mut series = match store.load_series()?.into_iter().find(|s| s.id == id) {
@@ -311,7 +262,9 @@ pub fn follow(store: &Store, feed_id: &str, show: &str, now: u64) -> Result<Stri
             series.aliases.push(picked.clone());
         }
     }
-    mark_already_out(&mut series, &entries, &picks, now);
+    // Backfill: the next poll downloads the cached releases of this show,
+    // the episode followed on and everything before it.
+    series.backfill = true;
     store.upsert_series(&series)?;
     Ok(id)
 }
@@ -497,4 +450,53 @@ pub fn item_status(
         will_download,
         text,
     }
+}
+
+/// Turn a followed show on or off without touching what it has downloaded.
+pub fn set_monitored(store: &Store, series_id: &str, monitored: bool) -> Result<(), CmdError> {
+    let mut series = store
+        .load_series()?
+        .into_iter()
+        .find(|s| s.id == series_id)
+        .ok_or_else(|| CmdError::new("not_found", "series not found"))?;
+    series.monitored = monitored;
+    store.upsert_series(&series)?;
+    Ok(())
+}
+
+/// Settings of a followed show that the RSS Downloader editor can change.
+/// Empty strings mean "any"; they only affect future downloads, so episodes
+/// already downloaded are never fetched again in the new format.
+#[derive(Debug, Clone, Default)]
+pub struct SeriesEdit {
+    pub max_resolution: String,
+    pub min_quality: String,
+    pub source: String,
+    pub video_codec: String,
+    pub audio_codec: String,
+    pub version: String,
+    pub group: String,
+    pub folder: String,
+    /// Feed URLs the show is followed on; empty means every feed.
+    pub feed_urls: Vec<String>,
+}
+
+pub fn edit_series(store: &Store, series_id: &str, edit: &SeriesEdit) -> Result<(), CmdError> {
+    let mut series = store
+        .load_series()?
+        .into_iter()
+        .find(|s| s.id == series_id)
+        .ok_or_else(|| CmdError::new("not_found", "series not found"))?;
+    let profile = &mut series.profile;
+    profile.max_resolution = edit.max_resolution.trim().to_owned();
+    profile.min_quality = edit.min_quality.trim().to_owned();
+    profile.source = edit.source.trim().to_owned();
+    profile.video_codec = edit.video_codec.trim().to_owned();
+    profile.audio_codec = edit.audio_codec.trim().to_owned();
+    profile.version = edit.version.trim().to_owned();
+    profile.required_group = edit.group.trim().to_owned();
+    series.folder = edit.folder.trim().to_owned();
+    series.feed_urls = edit.feed_urls.clone();
+    store.upsert_series(&series)?;
+    Ok(())
 }

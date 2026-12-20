@@ -1358,6 +1358,7 @@ export component Main inherits Window {
     in-out property <[DlFeedRow]> dl-feeds;
     in-out property <[DlPreviewRow]> dl-preview;
     in-out property <string> dl-error;
+    in-out property <string> dl-note;
     in-out property <string> filter-text;
     in-out property <string> selected-id;
     in-out property <string> detail-general;
@@ -4046,6 +4047,13 @@ export component Main inherits Window {
                                                             vertical-alignment: center;
                                                             overflow: elide;
                                                         }
+                                                    }
+
+                                                    if root.dl-note != "": Text {
+                                                        text: root.dl-note;
+                                                        font-size: 11px;
+                                                        color: Theme.text-muted;
+                                                        wrap: word-wrap;
                                                     }
 
                                                     if root.dl-error != "": Text {

@@ -359,6 +359,10 @@ impl Default for Settings {
     }
 }
 
+/// Items kept per feed so a show followed later can still be backfilled
+/// from items the live feed has already dropped.
+pub const ENTRY_CACHE_CAP: usize = 3000;
+
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 pub struct CachedEntry {
     pub title: String,
@@ -834,7 +838,7 @@ impl Store {
     }
 
     /// Merge entries into a feed's search cache keyed by entry key, capping
-    /// at 200 per feed and evicting the oldest by time.
+    /// at `ENTRY_CACHE_CAP` per feed and evicting the oldest by time.
     pub fn save_entry_cache(
         &self,
         feed_id: &str,
@@ -851,9 +855,9 @@ impl Store {
                 list.push(e.clone());
             }
         }
-        if list.len() > 200 {
+        if list.len() > ENTRY_CACHE_CAP {
             list.sort_by_key(|e| e.time);
-            list.drain(..list.len() - 200);
+            list.drain(..list.len() - ENTRY_CACHE_CAP);
         }
         let bytes = serde_json::to_vec_pretty(&map)?;
         Self::write_atomic(&self.cache_path(), &bytes)
