@@ -1,0 +1,29 @@
+# Plans and history
+
+What was planned, what shipped, and what is still open. The detailed per-slice plans, review reports, and the bug-hunt plan that used to live in the repo were removed once their work landed; they remain in git history (before the `docs: clean up plans and update docs` commit).
+
+## Shipped
+
+| Date | Work | Where to read about it now |
+|---|---|---|
+| 2026-12-14 | Product design draft and review rounds | `docs/designs/pixeltorrent.md` (some sections are historical) |
+| 2026-12-15 | Growth slices: save-folder picker with smart default, torrent details and peer list, global caps/share goals/queue order, RSS episode filters, feed search | `DOCS.md` 1.3 to 1.7 |
+| 2026-12-15 | File picker (choose files at add time and later), RSS smart feeds and release parser, compact Torrents table with sidebar | `DOCS.md` 1.2, 1.3, 1.6 |
+| 2026-12-15 | Anime automation: series matching in the RSS poll, qBittorrent import, library/organize helpers | `DOCS.md` 1.5, 1.11 |
+| 2026-12-18 | Following, tags, chunk map, grouped search | `DOCS.md` 1.5, 1.8, 1.9 |
+| 2026-12-18 | Rustorrent parity: automation, schedule, transfers, create torrent, encryption policy, web seeds, super-seeding | `DOCS.md` 1.10 |
+| 2026-12-18 | Quiet background: notices, tray, disk guard, risky-file warning, single instance, backup, blocklist preset | `DOCS.md` 1.10, 1.12 |
+| 2026-12-20 | RSS rework: All items default, Unread tab, tag bubbles, Follow backfills earlier episodes and shows up in the RSS Downloader, `--screenshots` | `DOCS.md` 1.5, 1.6 |
+| 2026-12-20 | Bug-hunt audit fixes across RSS, rules, engine, stats, settings, qBittorrent import | commit `533053e` |
+
+Not wired into the UI (helpers only): `library.rs` path templating and `organize.rs` post-download organizing. The anime-automation plan's AniList/TVDB metadata lookup and per-series caps were not built.
+
+## Open
+
+See `docs/WIP-TODO.md` for the live list. In short: VPN adapter binding, app lock, and BitTorrent v2 (waiting on upstream rqbit).
+
+## Decided against
+
+- Indexer search: search stays scoped to your own feeds.
+- Upgrade-on-better-release.
+- Airing calendar and feed-health view: postponed; a larger schedule feature may follow once the app is solid.

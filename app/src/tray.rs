@@ -1,8 +1,8 @@
 //! Notification-area (tray) icon with balloon/toast notices.
 //!
 //! A hidden window on its own thread owns the icon and its message loop.
-//! The icon is Windows' stock application icon: the exe has no icon
-//! resource of its own yet.
+//! The icon is the exe's own icon resource (id 1, see `build.rs`); builds
+//! without it (tests, non-MSVC) fall back to Windows' stock application icon.
 
 use std::io;
 use std::sync::atomic::{AtomicIsize, Ordering};
@@ -64,8 +64,15 @@ fn add_icon(hwnd: HWND) {
     let mut nid = base_data(hwnd);
     nid.uFlags = NIF_MESSAGE | NIF_ICON | NIF_TIP;
     nid.uCallbackMessage = TRAY_MSG;
-    // SAFETY: loading a stock icon needs no module handle.
-    nid.hIcon = unsafe { LoadIconW(std::ptr::null_mut(), IDI_APPLICATION) };
+    // SAFETY: loading our own resource by integer id, then a stock icon as fallback.
+    nid.hIcon = unsafe {
+        let own = LoadIconW(GetModuleHandleW(std::ptr::null()), 1 as *const u16);
+        if own.is_null() {
+            LoadIconW(std::ptr::null_mut(), IDI_APPLICATION)
+        } else {
+            own
+        }
+    };
     copy_into(&mut nid.szTip, "PixelTorrent");
     // SAFETY: `nid` is fully initialised.
     unsafe {

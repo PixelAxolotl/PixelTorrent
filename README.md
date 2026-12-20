@@ -1,3 +1,10 @@
+<p align="center">
+  <picture>
+    <source media="(prefers-color-scheme: dark)" srcset="logo-dark.svg">
+    <img src="logo.svg" alt="PixelTorrent logo" width="96">
+  </picture>
+</p>
+
 # PixelTorrent
 
 **A Windows desktop torrent client that follows your shows and downloads new episodes for you.**
@@ -39,8 +46,8 @@ It also works as a straightforward everyday client. You get a queue with speed l
 
 3. **Follow a show.** Open Following and click Add a feed.
    - Paste the RSS or Atom feed URL, optionally give it a display name, pick a quality ceiling, and choose whether each show gets its own folder.
-   - Click Add feed, then Update all. Open All shows and press Follow next to a show you want.
-   - Only newer episodes download on their own. Items already in the feed when you follow are marked as out, and specials can be assigned by hand under Not recognised.
+   - Click Add feed, then Update all. Press Follow series on any item of a show you want.
+   - Following downloads the episode you pressed it on and earlier cached ones, then newer episodes download on their own. Specials can be assigned by hand under Not recognised.
    - Click Tags on a show card to give future downloads of that show tags.
 
 4. **Set speed and seeding.** Click the speed pill in the top right to toggle between Normal and Reduced modes, or right-click it to edit both presets. In Settings > Speed and Settings > Seeding, choose caps in KiB/s (0 means no limit) and optional seeding goals.
@@ -58,7 +65,7 @@ The top bar switches between four views. The Torrents and Following tabs carry c
 | Area | What it is for |
 |---|---|
 | **Torrents** | The main download list. Paste or drop torrents at the top, filter by name, pause or resume, open Files, reorder the queue, Remove or Delete data, and switch between compact and expanded rows. The left sidebar filters by All, Downloading, Seeding, Finished, or Needs attention, plus tags. Sort by any column from the menu and show or hide columns. |
-| **Following** | Your RSS feeds and everything they contain. Switch between Following (shows you follow), All shows (everything found in the feed), Not recognised (items without a show or episode), and All items (the raw cached releases). Manage feeds, follow or unfollow shows, assign loose items with Choose show, and open RSS Downloader. |
+| **Following** | Your RSS feeds and everything they contain. Tabs: All items (the raw cached releases, the default), Unread, Following (shows you follow), All shows (everything found in the feed), and Not recognised (items without a show or episode). Manage feeds, follow or unfollow shows, assign loose items with Choose show, and open RSS Downloader. |
 | **Search** | Offline search over cached feed releases. Results are grouped by show and episode with a Recommended pick and an expandable list of other releases. Chips filter by Quality, Video, Audio, Source, Group, and Tags. |
 | **Settings** | Downloads, Import, Feeds, Speed, Seeding, Appearance, Statistics, and Advanced. Save applies your changes; Appearance and Statistics do not need a save. |
 
@@ -112,7 +119,7 @@ The details pane sits below the torrent table and has five tabs:
 
 - [**Full Documentation**](DOCS.md) covers every settings section, RSS Downloader fields, network and proxy rules, qBittorrent import details, saved files, troubleshooting, build commands, tests, and architecture.
 - [**Design Notes**](docs/designs/pixeltorrent.md) contains the product and redesign notes. Some early sections are historical; the current code is the source of truth.
-- [**Implementation Plans**](docs/superpowers/) collects the slice plans and specs written during development.
+- [**Plans and history**](docs/PLANS.md) summarises what was planned and shipped; open items are in [`docs/WIP-TODO.md`](docs/WIP-TODO.md).
 - [**AGENTS.md**](AGENTS.md) lists the contributor rules and invariants for changing the codebase.
 
 ---

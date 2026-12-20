@@ -494,11 +494,11 @@ component NavTab inherits Rectangle {
     }
 }
 
-// The logo: a P built from square cells with a pink top-right corner.
+// The logo (logo C): a P built from square cells with a pink dot to the right.
 component PixelLogo inherits Rectangle {
     property <length> cell: 3px;
 
-    width: cell * 5;
+    width: cell * 6;
     height: cell * 7;
 
     for c in [
@@ -517,8 +517,8 @@ component PixelLogo inherits Rectangle {
         background: Theme.text;
     }
     Rectangle {
-        x: 4 * root.cell;
-        y: 0;
+        x: 5 * root.cell;
+        y: 3 * root.cell;
         width: root.cell;
         height: root.cell;
         background: Theme.accent;
@@ -1318,6 +1318,7 @@ export component Main inherits Window {
     init => { Palette.color-scheme = root.dark-theme ? ColorScheme.dark : ColorScheme.light; }
     changed dark-theme => { Palette.color-scheme = root.dark-theme ? ColorScheme.dark : ColorScheme.light; }
     title: "PixelTorrent";
+    icon: @image-url("../assets/icon.png");
     preferred-width: 1160px;
     preferred-height: 720px;
     min-width: 940px;

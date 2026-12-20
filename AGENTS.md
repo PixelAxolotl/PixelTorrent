@@ -19,7 +19,7 @@ Windows desktop torrent/magnet downloader in Rust + Slint. Watches RSS feeds, ma
   - `ui/main.slint` — UI, compiled by `build.rs`
   - `tests/` — integration tests, one file per area
 - `docs/designs/` — product design (`pixeltorrent.md`)
-- `docs/superpowers/` — plans, one file per slice
+- `docs/PLANS.md` — plans and history; `docs/WIP-TODO.md` — open items
 - `app/gen/` — generated Slint/Tauri schemas, do not hand-edit
 - `tools/build-and-copy.ps1` — release build, stops a running copy, copies `PixelTorrent.exe`/`.pdb` to the repo root
 
@@ -62,8 +62,8 @@ Cargo lives at `%USERPROFILE%\.cargo\bin\cargo.exe` and may not be on `PATH`; ca
 - Tests: integration tests in `app/tests/`, one file per area, no network in tests. Run `cargo test` before committing.
 - Dependencies: Rust edition 2021; `slint` for UI, `librqbit` for torrents. Do not add a crate for something the std or an existing dependency covers.
 - Persistence is plain JSON files under `%APPDATA%\pixeltorrent`; keep `Store::open` paths and the `StoreError::Corrupt` handling intact.
-- Docs: product changes update `docs/designs/pixeltorrent.md`; multi-step work gets a plan in `docs/superpowers/`.
-- Git: push to `origin` only when the user asks. `third-party/rqbit` is a submodule of the fork https://github.com/PixelAxolotl/rqbit; when the gitlink moves to a new fork commit, push that commit to the fork first (on a named branch), then push PixelTorrent, so a fresh clone can fetch it. Commit messages: plain imperative summary, no AI attribution trailers.
+- Docs: product changes update `docs/designs/pixeltorrent.md`; open work goes in `docs/WIP-TODO.md`; when it ships, summarise it in `docs/PLANS.md` instead of keeping a long plan file.
+- Git: push to `origin` only when the user asks. `third-party/rqbit` is a submodule of the fork https://github.com/PixelAxolotl/rqbit; when the gitlink moves to a new fork commit, push that commit to the fork first (on a named branch), then push PixelTorrent, so a fresh clone can fetch it. Commit messages: Conventional Commits (`feat(scope): summary`), authored as Pixel, no AI attribution trailers.
 
 ## Git ignored
 

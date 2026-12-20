@@ -36,7 +36,7 @@ This guide covers everything PixelTorrent does, the settings that control it, wh
 
 ## 1.1 Launching and Saved Data
 
-Run `PixelTorrent.exe`. PixelTorrent is a Windows GUI app with no command-line flags.
+Run `PixelTorrent.exe`. PixelTorrent is a Windows GUI app. Its one command-line flag is `--screenshots`, which forwards to the running copy and saves a PNG of every tab, Settings section, feed view, and the RSS Downloader to `%APPDATA%\pixeltorrent\screenshots\<time>\` (the folder name is in `screenshots\latest.txt`).
 
 - **Data directory:** `%APPDATA%\pixeltorrent` (normally `C:\Users\<you>\AppData\Roaming\pixeltorrent`).
 - **Default download folder:** `%APPDATA%\pixeltorrent\downloads`, used when no save path has been chosen yet. Change it under Settings > Downloads or per torrent in the Add window.
@@ -67,12 +67,12 @@ The Torrents view is the main library and queue.
 
 The Following view manages feeds and show automation.
 
-- **Toolbar:** Add a feed, Update all, Mark items read, RSS Downloader., and a Back to shows button while browsing All items.
+- **Toolbar:** Add a feed, Update all, Mark items read, and RSS Downloader.
 - **Feed sidebar:** select a feed to browse its items. Edit and Remove work on real feeds, not the built-in all/unread views.
-- **View buttons:** Following (shows you follow), All shows (every show recognised in the selected feed), Not recognised (items without a show or episode), and All items (raw cached releases).
+- **View tabs:** All items (the default: raw cached releases), Unread, Following (shows you follow), All shows (every show recognised in the selected feed), and Not recognised (items without a show or episode). Sidebars can be resized by dragging their edges.
 - **Show cards:** show the title, feed presence, followed state, tags, a Tags button, and Follow or Following. Following a show makes new episodes download automatically.
 - **Loose items:** for entries that could not be sorted into a show, Download grabs the release and Choose show assigns it to a show you have seen before. The app remembers your pick for similar future items.
-- **All items:** a list of cached releases for the selected feed. Double-click a row or use the details panel to download it. Selecting a release shows its parsed title fields, metadata, source link, and whether an RSS Downloader rule matches.
+- **All items:** a list of cached releases for the selected feed, each row showing the show name and tag bubbles. Press Follow series on a row to follow that show, or double-click a row or use the details panel to download it. Selecting a release shows its parsed title fields, every tag bubble, the source link, and a plain-words status of what the app will do with it (followed show, matching rule, or nothing).
 
 ### Search
 
@@ -163,15 +163,18 @@ PixelTorrent starts caching items right after you add a feed; nothing downloads 
 ### Updating and Reading
 
 - Feeds are polled automatically on the interval in Settings > Feeds (default 300 seconds). Worker polling respects this interval; Update all forces a check immediately.
-- Each feed keeps a recent cache of entries (newest 200) and a record of read/seen keys.
-- Mark items read updates the read state for cached items so they stop showing as new.
+- Feeds are also polled shortly after launch, so a new feed is filled without waiting a full interval.
+- Each feed keeps a cache of its newest 3000 entries, so a show followed later can still be backfilled from items the live feed has already dropped, plus a record of read/seen keys.
+- Mark items read updates the read state for cached items so they leave the Unread tab.
 
 ### Following a Show
 
-- Open All shows, find the show, and click Follow. The app creates a follow for that exact show title.
-- Episodes already listed in the feed when you follow are marked as out/already seen. Only newer episodes download automatically.
+- Press Follow series on any item in All items, or Follow on a show card in All shows. The app creates a follow for that exact show title.
+- Follow backfills: the next poll downloads every cached release of the show, the episode you pressed Follow on and earlier ones, then newer episodes download on their own. Episodes already downloaded are never fetched again.
+- A new follow starts with the format of the release you pressed it on (version such as OV or DUB, codecs, source, resolution), so it keeps fetching what you chose. A show that is already followed keeps its settings.
+- The followed show also appears in the RSS Downloader as an editable entry; change its format there (see [1.6](#16-rss-downloader-rules)). Changes only affect future downloads. The resolution on a followed show is a ceiling, not an exact match.
 - If several releases for the same new episode appear together, PixelTorrent tries the best-quality one first, respecting the feed's quality ceiling, and holds the remaining releases as fallbacks.
-- Clicking Following next to a followed show stops automatic downloads. It does not remove existing torrents or cached entries.
+- Clicking Following next to a followed show asks whether to Keep in RSS Downloader (stop downloading new episodes but keep the entry so you can tweak it or follow again) or Remove from it too. It never removes existing torrents or cached entries.
 - Click Tags on a show card to manage show tags. New automatic downloads of that show receive those tags.
 - Each show can use its own folder inside the feed's configured folder.
 
@@ -183,17 +186,17 @@ Items whose titles cannot be parsed into a show and episode appear under Not rec
 
 All items is the raw cached-release browser for the selected feed. It shows each item's title, parsed badges, metadata, and read state. Selecting an item opens the ITEM DETAILS panel with parsed fields, the rule match banner if any, the source link, and a Download this release action. Double-clicking a row also downloads it.
 
-The feed's filter box narrows this list. Clear the filter or press Back to shows to return.
+The feed's filter box narrows this list. Clear the filter to see every item again.
 
 ### Editing and Removing Feeds
 
-The sidebar Edit button reopens the feed dialog with its current name, quality ceiling, save folder, and per-show folder option. Remove deletes the feed from your list. Neither action automatically deletes torrents you have already downloaded.
+The sidebar Edit button reopens the feed dialog with its current link, name, quality ceiling, save folder, and per-show folder option, so a feed's URL can be changed in place. Remove deletes the feed from your list. Neither action automatically deletes torrents you have already downloaded.
 
 ## 1.6 RSS Downloader Rules
 
 RSS Downloader adds automatic release picks on top of Feed Following. Open it with the RSS Downloader. button on Following. A rule can watch one, several, or all feeds and decide which newly cached releases match.
 
-- **Followed shows do not need a rule.** They already download new episodes automatically. Rules are useful for extra filtering, quality constraints, regex matching, custom destinations, and automatic picks from feeds where you have not followed individual shows.
+- **Followed shows do not need a rule.** They already download new episodes automatically, and each one is listed in the RSS Downloader as an editable entry whose format settings you can change. Rules are useful for extra filtering, quality constraints, regex matching, custom destinations, and automatic picks from feeds where you have not followed individual shows.
 - **Rules run on releases received in later feed polls.** Releases already cached when you save a rule appear in the preview but are not grabbed retroactively. Use Download in All items for an older release.
 - The right-hand preview works on releases already cached for the ticked feeds.
 - Rules are stored in `rules.json`.
@@ -208,7 +211,7 @@ Simple mode builds a rule from checkboxes:
 
 - **Rule name:** a label for your list.
 - **Show name:** type to filter suggestions taken from parsed cached titles (for example, `Severance`).
-- **Facet checkboxes:** grouped by category with labels such as `Quality: 1080p` or `Video: HEVC`. They are generated from cached feed titles in the feeds ticked for this rule.
+- **Format bubbles:** click the bubbles to build the rule, grouped by category with labels such as `Quality: 1080p` or `Video: HEVC`. They are generated from cached feed titles in the feeds ticked for this rule.
 - **Multiple ticks within one group mean OR.** Use several groups to narrow the match, and the Show name box to target one show.
 
 Switch to Advanced at any time to see or edit the resulting full rule; ticking Simple mode switches back to the shorthand editor.
@@ -224,7 +227,7 @@ Advanced mode exposes every rule field:
 | **Show name** | Restricts the rule to matching show titles. |
 | **Episodes** | Episode pattern list, for example `S01E02`, `S01E02-E08`, `S01`, or `E02` (placeholder shows accepted shapes). |
 | **Min quality** | Minimum tier: Any, SD, HD, or UHD. Acts as a floor. |
-| **Resolution** | Exact resolutions: Any, SD, HD, 720p, 1080p, 2160p, 4K. Several checks are OR-ed rather than treated as a floor. |
+| **Resolution** | Any, SD, HD, UHD, 4K, 720p, 1080p, or 2160p. The SD/HD/UHD/4K options match by quality bucket; several checks are OR-ed rather than treated as a floor. On a followed show this is Max resolution, a ceiling. |
 | **Source** | Any, WEB-DL, WEBRip, BluRay, HDTV, or DVDRip. |
 | **Video codec** | Any, HEVC, H.264, or AV1. |
 | **Audio codec** | Any, AAC, FLAC, EAC3, AC3, DTS, or Opus. |
@@ -513,7 +516,7 @@ Everything lives under `%APPDATA%\pixeltorrent`.
 | `rss.json` | RSS feeds: name, URL, quality ceiling, save folder, and per-show folder option. |
 | `rules.json` | RSS Downloader rules. |
 | `read.json` | Seen/read item keys per feed, capped per feed. |
-| `search_cache.json` | Cached feed releases per feed, newest 200 kept. |
+| `search_cache.json` | Cached feed releases per feed, newest 3000 kept. |
 | `series.json` | Shows you follow and their episode/out-of-scope state. |
 | `picks.json` | Remembered loose-item show assignments. |
 | `tags.json` | Tag names and torrent assignments. |
@@ -671,7 +674,7 @@ Coverage groups include:
 - Search, tags, lifetime statistics, tracker lists, qBittorrent import, and library helpers (`slice5_search`, `tags`, `lifetime_stats`, `trackers_list`, `qbimport`, `qbimport_execute`, `organize`, `library`).
 - Details, peers, checking status, UI model/redesign behavior, picker paths, and glyph coverage (`details_enrichment`, `details_general`, `checking_status`, `peersession_sources`, `ui_redesign`, `ui_view`, `file_picker`, `slint_glyphs`, `audit_fixes`, `review_fixes`).
 
-The only GitHub workflow in the repository checks commit message formatting (rejecting AI-attribution trailers). There is no build or test CI workflow here; run the local checks before committing.
+Two GitHub workflows run on pushes to `main` and on pull requests: `ci.yml` builds and runs the offline test suite on Windows (a lint job reports fmt/clippy without blocking), and `commit-message-check.yml` rejects AI-attribution trailers in commit messages. Run the local checks before committing.
 
 ## Project Layout
 
@@ -689,6 +692,7 @@ PixelTorrent/
 │   │   ├── release.rs         Release title parsing and badges
 │   │   ├── rules.rs           RSS Downloader rules, simple facets, match preview, search facets
 │   │   ├── following.rs       Show grouping, follows, show tags, loose-item picks
+│   │   ├── screenshot.rs      `--screenshots` capture of every tab and feed view
 │   │   ├── series.rs          Followed-series model
 │   │   ├── series_poll.rs     Selecting and downloading new episodes
 │   │   ├── tags.rs            Tag validation and assignments
@@ -710,7 +714,8 @@ PixelTorrent/
 ├── docs/
 │   ├── designs/
 │   │   └── pixeltorrent.md    Product/design notes (some sections historical)
-│   └── superpowers/           Slice plans and specs
+│   ├── PLANS.md               What was planned and shipped
+│   └── WIP-TODO.md            Open items
 ├── third-party/
 │   └── rqbit/                 Git submodule: PixelAxolotl/rqbit fork
 ├── tools/
@@ -771,7 +776,7 @@ These rules come from `AGENTS.md` and reflect how the code is structured:
 - **No unnecessary dependencies.** Rust edition 2021. Use the standard library, existing crates, or existing house patterns before adding a crate.
 - **Do not rely on `catch_unwind`.** Release profiles use `panic = abort`; failures should surface through `Result` and typed errors, not caught panics.
 - **Keep `release` lean.** The fast release profile is intentional; reserve LTO and single codegen unit for `dist`.
-- **Documentation follows changes.** Product behavior changes update `docs/designs/pixeltorrent.md`; multi-step work gets a plan under `docs/superpowers/`.
+- **Documentation follows changes.** Product behavior changes update `docs/designs/pixeltorrent.md`; open work goes in `docs/WIP-TODO.md` and finished work is summarised in `docs/PLANS.md`.
 - **Git etiquette.** Push to `origin` only when asked. If the `third-party/rqbit` gitlink changes, push the fork commit to a named branch on `https://github.com/PixelAxolotl/rqbit` first. Use plain imperative commit summaries with no AI attribution trailers.
 
 ### Persistence and Error Handling Flow
