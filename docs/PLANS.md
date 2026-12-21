@@ -15,6 +15,8 @@ What was planned, what shipped, and what is still open. The detailed per-slice p
 | 2026-12-18 | Quiet background: notices, tray, disk guard, risky-file warning, single instance, backup, blocklist preset | `DOCS.md` 1.10, 1.12 |
 | 2026-12-20 | RSS rework: All items default, Unread tab, tag bubbles, Follow backfills earlier episodes and shows up in the RSS Downloader, `--screenshots` | `DOCS.md` 1.5, 1.6 |
 | 2026-12-20 | Bug-hunt audit fixes across RSS, rules, engine, stats, settings, qBittorrent import | commit `533053e` |
+| 2026-12-20 | qBittorrent-style menu polish: shared menu rules (disabled reasons, accessible buttons), row Copy submenu, keyboard shortcuts, sticky tag menu, tray toggle/menu/tooltip/Pause all, resizable + resettable compact columns with last-column lock, status-row bulk Start/Stop/Remove menu, one shared removal confirmation dialog | `docs/designs/pixeltorrent.md` (Torrent table, Quiet background) |
+| 2026-12-21 | Scrollable torrent Tags submenu, saved drag-to-reorder columns, aligned Trackers table | `docs/designs/pixeltorrent.md` (Torrent table) |
 
 Not wired into the UI (helpers only): `library.rs` path templating and `organize.rs` post-download organizing. The anime-automation plan's AniList/TVDB metadata lookup and per-series caps were not built.
 

@@ -2439,6 +2439,15 @@ impl<B: Backend> Engine<B> {
         path
     }
 
+    /// Original magnet link when the job was added from one.
+    pub fn source_magnet(&self, id: &str) -> Option<String> {
+        let raw = self.backend.source_data(id)?;
+        match crate::peersession::decode_source(&raw).ok()? {
+            crate::peersession::Source::Magnet { link } if !link.is_empty() => Some(link),
+            _ => None,
+        }
+    }
+
     /// Ids of jobs with a live backend handle (downloading or seeding).
     pub fn running_ids(&self) -> Vec<String> {
         self.order

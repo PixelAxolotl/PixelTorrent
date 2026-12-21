@@ -38,13 +38,14 @@ use std::collections::{HashMap, HashSet};
 use std::os::windows::process::CommandExt;
 use std::path::{Path, PathBuf};
 use std::rc::Rc;
-use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::sync::mpsc::{self, Sender};
 use std::sync::{Arc, Mutex, MutexGuard};
-use std::time::Duration;
+use std::time::{Duration, SystemTime, UNIX_EPOCH};
 
 // Lock order everywhere: engine, then store, then the leaf state locks
-// (files, add, add_window, files_window, main_window, view, selected).
+// (files, add, add_window, files_window, main_window, view, selected,
+// pending_remove).
 // Never take engine/store/files while holding a leaf lock, and never hold
 // any lock across a network fetch or a magnet metadata resolve. Background
 // magnet resolves run on cloned PeerSession handles and report back through
@@ -65,6 +66,8 @@ struct Shared {
     add_window: Mutex<Option<slint::Weak<AddWindow>>>,
     view: Mutex<ViewState>,
     selected: Mutex<Option<String>>,
+    /// Jobs waiting for confirmation in the shared removal dialog.
+    pending_remove: Mutex<Vec<String>>,
     /// Cached tags.json contents; updated on every tag mutation.
     tags: Mutex<Tags>,
     /// Lifetime stats tracker; leaf lock, never held with engine or store.
@@ -73,6 +76,9 @@ struct Shared {
     tray: Mutex<Option<tray::Tray>>,
     /// Mirror of the "keep running in the tray" setting for window events.
     to_tray: AtomicBool,
+    /// Window focus state and when it last changed, for tray-click toggling.
+    focused: AtomicBool,
+    focus_changed_ms: AtomicU64,
     /// Cached automation.json; leaf lock, updated on every save.
     automation: Mutex<Automation>,
 }
@@ -234,13 +240,7 @@ fn fmt_size(bytes: u64) -> String {
 }
 
 fn fmt_speed(bytes_per_sec: u64) -> String {
-    if bytes_per_sec >= 1_048_576 {
-        format!("{:.1} MB/s", bytes_per_sec as f64 / 1_048_576.0)
-    } else if bytes_per_sec >= 1024 {
-        format!("{:.0} kB/s", bytes_per_sec as f64 / 1024.0)
-    } else {
-        format!("{bytes_per_sec} B/s")
-    }
+    commands::format_speed(bytes_per_sec)
 }
 
 fn fmt_eta(secs: u64) -> String {
@@ -373,6 +373,11 @@ fn view_snapshot(shared: &Arc<Shared>) -> ViewState {
     lock_view(shared).clone()
 }
 
+fn update_tray_status(tooltip: &str, paused: bool) {
+    tray::set_all_paused(paused);
+    tray::set_tooltip(tooltip);
+}
+
 /// Filter/sort `jobs` for the table and push every view-dependent property to
 /// the Slint window. Callers hold the engine lock; no store lock is held.
 fn apply_view(window: &Main, jobs: &[Job], view: &ViewState, tags: &Tags, reduced: bool) {
@@ -404,6 +409,37 @@ fn apply_view(window: &Main, jobs: &[Job], view: &ViewState, tags: &Tags, reduce
     window.set_show_eta(view.prefs.show_eta);
     window.set_show_ratio(view.prefs.show_ratio);
     window.set_show_added(view.prefs.show_added);
+
+    let mut offset = 10.0;
+    let mut after_name = false;
+    let columns: Vec<_> = commands::visible_columns(&view.prefs)
+        .into_iter()
+        .map(|(key, label, width)| {
+            let column = TorrentColumn {
+                key: key.into(),
+                label: label.into(),
+                fixed_width: width as f32,
+                fixed_offset: offset,
+                after_name,
+            };
+            offset += column.fixed_width + 6.0;
+            after_name |= key == "name";
+            column
+        })
+        .collect();
+    window.set_torrent_columns_fixed(offset + 4.0); // Last gap (6) becomes right padding (10).
+    if !window
+        .get_torrent_columns()
+        .iter()
+        .eq(columns.iter().cloned())
+    {
+        window.set_torrent_columns(ModelRc::new(VecModel::from(columns)));
+    }
+
+    update_tray_status(
+        &commands::tray_tooltip(jobs),
+        commands::all_jobs_paused(jobs),
+    );
 
     let selected = window.get_selected_id();
     let paused = jobs
@@ -696,6 +732,13 @@ fn lock_view(shared: &Arc<Shared>) -> MutexGuard<'_, ViewState> {
 
 fn lock_selected(shared: &Arc<Shared>) -> MutexGuard<'_, Option<String>> {
     shared.selected.lock().unwrap_or_else(|e| e.into_inner())
+}
+
+fn lock_pending_remove(shared: &Arc<Shared>) -> MutexGuard<'_, Vec<String>> {
+    shared
+        .pending_remove
+        .lock()
+        .unwrap_or_else(|e| e.into_inner())
 }
 
 fn lock_tags(shared: &Arc<Shared>) -> MutexGuard<'_, Tags> {
@@ -1056,6 +1099,16 @@ fn sync_tag_menu(window: &Main, tags: &Tags, job_id: &str) {
             checked: tags.is_assigned(job_id, name),
         })
         .collect();
+    // Update in place so the open tag menu keeps its scroll position.
+    let current = window.get_tag_menu();
+    if current.row_count() == rows.len() {
+        for (i, row) in rows.into_iter().enumerate() {
+            if current.row_data(i).as_ref() != Some(&row) {
+                current.set_row_data(i, row);
+            }
+        }
+        return;
+    }
     window.set_tag_menu(ModelRc::new(Rc::new(VecModel::from(rows))));
 }
 
@@ -2966,20 +3019,129 @@ fn push_settings_to_ui(window: &Main, settings: &Settings) {
     push_caps_to_ui(window, settings);
 }
 
-fn remove_job_from_ui(window: &Main, shared: &Arc<Shared>, id: &str, delete_data: bool) {
-    window.set_confirm_delete_data(false);
+/// Open the shared removal dialog for `ids`; names come from the engine snapshot.
+fn request_remove(window: &Main, shared: &Arc<Shared>, ids: Vec<String>, delete_files: bool) {
+    if ids.is_empty() {
+        return;
+    }
+    let names: Vec<String> = {
+        let engine = lock_engine(shared);
+        let jobs = engine.jobs();
+        ids.iter()
+            .map(|id| {
+                jobs.iter()
+                    .find(|j| &j.id == id)
+                    .map(|j| j.name.clone())
+                    .unwrap_or_default()
+            })
+            .collect()
+    };
+    *lock_pending_remove(shared) = ids;
+    window.set_remove_title(commands::remove_title(&names).into());
+    window.set_remove_files(delete_files);
+    window.set_remove_focus_pending(true);
+    window.set_remove_open(true);
+}
+
+fn confirm_remove(window: &Main, shared: &Arc<Shared>) {
+    let ids = std::mem::take(&mut *lock_pending_remove(shared));
+    let delete_files = window.get_remove_files();
     let mut engine = lock_engine(shared);
     let store = lock_store(shared);
-    match commands::remove_job(&mut engine, id, delete_data) {
-        Ok(()) => {
-            if let Err(e) = commands::forget_job_tags(&store, id) {
-                report_cmd_error(window, "command failed", &e);
-            } else if let Ok(tags) = store.load_tags() {
-                *lock_tags(shared) = tags;
+    let mut errors = Vec::new();
+    for id in &ids {
+        match commands::remove_job(&mut engine, id, delete_files) {
+            Ok(()) => {
+                if let Err(e) = commands::forget_job_tags(&store, id) {
+                    errors.push(e);
+                } else if let Ok(tags) = store.load_tags() {
+                    *lock_tags(shared) = tags;
+                }
             }
-            refresh(window, shared, &engine, &store);
+            Err(e) => errors.push(e),
         }
-        Err(e) => report_cmd_error(window, "command failed", &e),
+    }
+    window.set_remove_open(false);
+    window.set_remove_focus_pending(false);
+    refresh(window, shared, &engine, &store);
+    if let Some(first) = errors.first() {
+        if errors.len() == 1 {
+            report_cmd_error(window, "command failed", first);
+        } else {
+            for e in &errors {
+                log::error!("command failed: [{}] {}", e.code, e.message);
+            }
+            window
+                .set_status(format!("{} removals failed: {}", errors.len(), first.message).into());
+        }
+    }
+}
+
+fn cancel_remove(window: &Main, shared: &Arc<Shared>) {
+    lock_pending_remove(shared).clear();
+    window.set_remove_open(false);
+    window.set_remove_focus_pending(false);
+}
+
+/// Ids visible under a clicked status row with the current text and tag filters.
+fn status_visible_ids(shared: &Arc<Shared>, key: &str) -> Vec<String> {
+    let (filter, tag) = {
+        let view = lock_view(shared);
+        (view.filter.clone(), view.tag.clone())
+    };
+    let tags = lock_tags(shared).clone();
+    let jobs = lock_engine(shared).jobs();
+    commands::visible_job_ids(&jobs, &filter, StatusFilter::from_key(key), &tags, &tag)
+}
+
+fn prepare_status_menu(window: &Main, shared: &Arc<Shared>, key: &str) {
+    let key = StatusFilter::from_key(key).as_key().to_owned();
+    let ids = status_visible_ids(shared, &key);
+    let counts = {
+        let jobs = lock_engine(shared).jobs();
+        commands::bulk_status_counts(&jobs, &ids)
+    };
+    window.set_status_menu_key(key.into());
+    window.set_status_start_label(format!("Start ({})", counts.startable).into());
+    window.set_status_stop_label(format!("Stop ({})", counts.stoppable).into());
+    window.set_status_remove_label(format!("Remove ({})…", counts.total).into());
+    window.set_status_start_enabled(counts.startable > 0);
+    window.set_status_stop_enabled(counts.stoppable > 0);
+    window.set_status_remove_enabled(counts.total > 0);
+}
+
+/// Start (resume) or stop (pause) every visible torrent under `key` whose state
+/// matches the action.
+fn run_status_bulk(window: &Main, shared: &Arc<Shared>, key: &str, start: bool) {
+    let visible = status_visible_ids(shared, key);
+    let mut engine = lock_engine(shared);
+    let store = lock_store(shared);
+    let jobs = engine.jobs();
+    let ids: Vec<String> = jobs
+        .iter()
+        .filter(|j| {
+            visible.iter().any(|id| id == &j.id)
+                && if start {
+                    matches!(j.state, JobState::Paused | JobState::Error)
+                } else {
+                    matches!(
+                        j.state,
+                        JobState::Active | JobState::Queued | JobState::Checking
+                    )
+                }
+        })
+        .map(|j| j.id.clone())
+        .collect();
+    let outcome = if start {
+        commands::resume_jobs(&mut engine, &ids)
+    } else {
+        commands::pause_jobs(&mut engine, &ids)
+    };
+    refresh(window, shared, &engine, &store);
+    if let Some(first) = outcome.errors.first() {
+        report_cmd_error(window, "bulk action failed", first);
+    } else if outcome.changed > 0 {
+        window.set_status("".into());
     }
 }
 
@@ -3173,6 +3335,10 @@ fn accept_dropped_torrents(window: &Main, shared: &Arc<Shared>) {
     let weak = window.as_weak();
     let shared = shared.clone();
     window.window().on_winit_window_event(move |_, event| {
+        if let WindowEvent::Focused(focused) = event {
+            shared.focused.store(*focused, Ordering::SeqCst);
+            shared.focus_changed_ms.store(now_ms(), Ordering::SeqCst);
+        }
         // A zero-sized resize is how Windows reports minimizing.
         if let WindowEvent::Resized(size) = event {
             if (size.width == 0 || size.height == 0)
@@ -3243,12 +3409,74 @@ fn quit_app(shared: &Arc<Shared>) {
     let _ = slint::quit_event_loop();
 }
 
+fn now_ms() -> u64 {
+    SystemTime::now()
+        .duration_since(UNIX_EPOCH)
+        .map(|d| d.as_millis() as u64)
+        .unwrap_or(0)
+}
+
 /// Bring the main window back from the tray or the taskbar.
 fn show_main_window(shared: &Arc<Shared>) {
     let main = lock_main(shared).clone().and_then(|w| w.upgrade());
     if let Some(w) = main {
         w.window().set_minimized(false);
         let _ = w.show();
+    }
+}
+
+/// Tray icon click: hide only when the window is visible, restored and in
+/// front (allowing for focus moving to the taskbar just before the click).
+fn toggle_main_window(shared: &Arc<Shared>) {
+    let main = lock_main(shared).clone().and_then(|w| w.upgrade());
+    let Some(w) = main else { return };
+    let focused = shared.focused.load(Ordering::SeqCst);
+    let changed = shared.focus_changed_ms.load(Ordering::SeqCst);
+    let lost_recently = !focused && changed > 0 && now_ms().saturating_sub(changed) < 300;
+    let in_front = focused || lost_recently;
+    if w.window().is_visible() && !w.window().is_minimized() && in_front {
+        let _ = w.hide();
+    } else {
+        show_main_window(shared);
+    }
+}
+
+/// Pick a .torrent file and open the Add window (no locks held across the dialog).
+fn pick_and_open_add_file(shared: &Arc<Shared>) {
+    let picked = rfd::FileDialog::new()
+        .add_filter("Torrent", &["torrent"])
+        .pick_file();
+    let Some(path) = picked else { return };
+    *lock_add(shared) = Some(PendingSource::File(path.to_string_lossy().into_owned()));
+    open_add_window(shared);
+}
+
+/// Show the torrents tab and focus the magnet-link box.
+fn focus_add_link(shared: &Arc<Shared>) {
+    show_main_window(shared);
+    let main = lock_main(shared).clone().and_then(|w| w.upgrade());
+    let Some(w) = main else { return };
+    w.set_active_tab(0);
+    let weak = w.as_weak();
+    // Let the torrents tab exist before asking its input to take focus.
+    slint::Timer::single_shot(Duration::from_millis(0), move || {
+        if let Some(w) = weak.upgrade() {
+            w.set_add_focus_request(1);
+        }
+    });
+}
+
+fn toggle_pause_all_from_tray(shared: &Arc<Shared>) {
+    let main = lock_main(shared).clone().and_then(|w| w.upgrade());
+    let Some(w) = main else { return };
+    let mut engine = lock_engine(shared);
+    let store = lock_store(shared);
+    match commands::toggle_pause_all(&mut engine) {
+        Ok(()) => {
+            w.set_status("".into());
+            refresh(&w, shared, &engine, &store);
+        }
+        Err(e) => report_cmd_error(&w, "tray pause/resume failed", &e),
     }
 }
 
@@ -3561,7 +3789,9 @@ fn wire_quiet(window: &Main, shared: &Arc<Shared>) {
         let weak = window.as_weak();
         let shared = shared.clone();
         window.on_save_quiet(move || {
-            let Some(w) = weak.upgrade() else { return false };
+            let Some(w) = weak.upgrade() else {
+                return false;
+            };
             let input = commands::QuietInput {
                 notify_complete: w.get_q_notify_complete(),
                 notify_errors: w.get_q_notify_errors(),
@@ -4070,10 +4300,13 @@ fn main() {
             tag: String::new(),
         }),
         selected: Mutex::new(None),
+        pending_remove: Mutex::new(Vec::new()),
         tags: Mutex::new(initial_tags),
         stats: Mutex::new(initial_stats),
         tray: Mutex::new(None),
         to_tray: AtomicBool::new(settings.quiet.minimize_to_tray),
+        focused: AtomicBool::new(false),
+        focus_changed_ms: AtomicU64::new(0),
         automation: Mutex::new(initial_automation),
     });
 
@@ -4155,17 +4388,28 @@ fn main() {
     {
         let weak = window.as_weak();
         let shared = shared.clone();
-        window.on_remove_job(move |id| {
+        window.on_request_remove(move |id, delete_files| {
             let Some(w) = weak.upgrade() else { return };
-            remove_job_from_ui(&w, &shared, id.as_ref(), false);
+            if id.is_empty() {
+                return;
+            }
+            request_remove(&w, &shared, vec![id.to_string()], delete_files);
         });
     }
     {
         let weak = window.as_weak();
         let shared = shared.clone();
-        window.on_remove_job_data(move |id| {
+        window.on_confirm_remove(move || {
             let Some(w) = weak.upgrade() else { return };
-            remove_job_from_ui(&w, &shared, id.as_ref(), true);
+            confirm_remove(&w, &shared);
+        });
+    }
+    {
+        let weak = window.as_weak();
+        let shared = shared.clone();
+        window.on_cancel_remove(move || {
+            let Some(w) = weak.upgrade() else { return };
+            cancel_remove(&w, &shared);
         });
     }
     action!(on_move_job_up, |engine: &mut Engine<PeerSession>,
@@ -4198,12 +4442,7 @@ fn main() {
         let shared = shared.clone();
         window.on_add_file(move || {
             let Some(_) = weak.upgrade() else { return };
-            let picked = rfd::FileDialog::new()
-                .add_filter("Torrent", &["torrent"])
-                .pick_file();
-            let Some(path) = picked else { return };
-            *lock_add(&shared) = Some(PendingSource::File(path.to_string_lossy().into_owned()));
-            open_add_window(&shared);
+            pick_and_open_add_file(&shared);
         });
     }
 
@@ -4726,7 +4965,6 @@ fn main() {
         let shared = shared.clone();
         window.on_select_job(move |id| {
             let Some(w) = weak.upgrade() else { return };
-            w.set_confirm_delete_data(false);
             {
                 let engine = lock_engine(&shared);
                 push_details(&w, &shared, &engine, id.as_ref());
@@ -4799,6 +5037,57 @@ fn main() {
                     recompute_jobs(&w, &shared);
                 }
                 Err(e) => report_cmd_error(&w, "command failed", &e),
+            }
+        });
+    }
+
+    {
+        let weak = window.as_weak();
+        let shared = shared.clone();
+        window.on_prepare_copy(move |id| {
+            let Some(w) = weak.upgrade() else { return };
+            let fields = {
+                let engine = lock_engine(&shared);
+                commands::copy_fields(&engine, id.as_ref())
+            };
+            let f = fields.unwrap_or_default();
+            w.set_copy_name(f.name.into());
+            w.set_copy_hash(f.info_hash.into());
+            w.set_copy_magnet(f.magnet.into());
+            w.set_copy_path(f.content_path.into());
+        });
+    }
+
+    {
+        let weak = window.as_weak();
+        let shared = shared.clone();
+        window.on_copy_field(move |id, field| {
+            let Some(w) = weak.upgrade() else { return };
+            let fields = {
+                let engine = lock_engine(&shared);
+                commands::copy_fields(&engine, id.as_ref())
+            };
+            let fields = match fields {
+                Ok(f) => f,
+                Err(e) => {
+                    report_cmd_error(&w, "copy failed", &e);
+                    return;
+                }
+            };
+            let (label, text) = match field.as_ref() {
+                "name" => ("name", fields.name),
+                "hash" => ("info hash", fields.info_hash),
+                "magnet" => ("magnet link", fields.magnet),
+                "path" => ("content path", fields.content_path),
+                _ => return,
+            };
+            if text.is_empty() {
+                w.set_status("Nothing to copy".into());
+                return;
+            }
+            match pixeltorrent::clipboard::set_text(&text) {
+                Ok(()) => w.set_status(format!("Copied {label}").into()),
+                Err(e) => w.set_status(format!("Clipboard unavailable: {e}").into()),
             }
         });
     }
@@ -4890,6 +5179,40 @@ fn main() {
     {
         let weak = window.as_weak();
         let shared = shared.clone();
+        window.on_prepare_status_menu(move |key| {
+            let Some(w) = weak.upgrade() else { return };
+            prepare_status_menu(&w, &shared, key.as_ref());
+        });
+    }
+    {
+        let weak = window.as_weak();
+        let shared = shared.clone();
+        window.on_status_bulk_start(move |key| {
+            let Some(w) = weak.upgrade() else { return };
+            run_status_bulk(&w, &shared, key.as_ref(), true);
+        });
+    }
+    {
+        let weak = window.as_weak();
+        let shared = shared.clone();
+        window.on_status_bulk_stop(move |key| {
+            let Some(w) = weak.upgrade() else { return };
+            run_status_bulk(&w, &shared, key.as_ref(), false);
+        });
+    }
+    {
+        let weak = window.as_weak();
+        let shared = shared.clone();
+        window.on_status_bulk_remove_request(move |key| {
+            let Some(w) = weak.upgrade() else { return };
+            let ids = status_visible_ids(&shared, key.as_ref());
+            request_remove(&w, &shared, ids, false);
+        });
+    }
+
+    {
+        let weak = window.as_weak();
+        let shared = shared.clone();
         window.on_sort_field_selected(move |key| {
             let Some(w) = weak.upgrade() else { return };
             let field = SortField::from_key(key.as_ref());
@@ -4945,18 +5268,74 @@ fn main() {
             let Some(w) = weak.upgrade() else { return };
             let prefs = {
                 let mut view = lock_view(&shared);
-                match key.as_ref() {
-                    "status" => view.prefs.show_status = visible,
-                    "size" => view.prefs.show_size = visible,
-                    "progress" => view.prefs.show_progress = visible,
-                    "down" => view.prefs.show_down = visible,
-                    "up" => view.prefs.show_up = visible,
-                    "peers" => view.prefs.show_peers = visible,
-                    "eta" => view.prefs.show_eta = visible,
-                    "ratio" => view.prefs.show_ratio = visible,
-                    "added" => view.prefs.show_added = visible,
-                    _ => {}
+                if !commands::set_column_visible(&mut view.prefs, key.as_ref(), visible) {
+                    return;
                 }
+                view.prefs.clone()
+            };
+            persist_prefs(&shared, &w, &prefs);
+            recompute_jobs(&w, &shared);
+        });
+    }
+
+    {
+        let weak = window.as_weak();
+        let shared = shared.clone();
+        window.on_column_dropped(move |source, x, name_width| {
+            let Some(w) = weak.upgrade() else { return };
+            let columns = w.get_torrent_columns();
+            let Some(target) = columns
+                .iter()
+                .find(|column| {
+                    let start =
+                        column.fixed_offset + if column.after_name { name_width } else { 0.0 };
+                    let width = if column.key == "name" {
+                        name_width
+                    } else {
+                        column.fixed_width
+                    };
+                    x < start + width + 3.0
+                })
+                .or_else(|| columns.iter().last())
+            else {
+                return;
+            };
+            let prefs = {
+                let mut view = lock_view(&shared);
+                if !commands::move_column(&mut view.prefs, source.as_ref(), target.key.as_ref()) {
+                    return;
+                }
+                view.prefs.clone()
+            };
+            persist_prefs(&shared, &w, &prefs);
+            recompute_jobs(&w, &shared);
+        });
+    }
+
+    {
+        let weak = window.as_weak();
+        let shared = shared.clone();
+        window.on_resize_columns(move || {
+            let Some(w) = weak.upgrade() else { return };
+            let prefs = {
+                let jobs = lock_engine(&shared).jobs();
+                let mut view = lock_view(&shared);
+                view.prefs.col_widths = commands::autofit_column_widths(&jobs);
+                view.prefs.clone()
+            };
+            persist_prefs(&shared, &w, &prefs);
+            recompute_jobs(&w, &shared);
+        });
+    }
+
+    {
+        let weak = window.as_weak();
+        let shared = shared.clone();
+        window.on_reset_columns(move || {
+            let Some(w) = weak.upgrade() else { return };
+            let prefs = {
+                let mut view = lock_view(&shared);
+                commands::reset_columns(&mut view.prefs);
                 view.prefs.clone()
             };
             persist_prefs(&shared, &w, &prefs);
@@ -5521,7 +5900,7 @@ fn main() {
                         },
                     }
                 }
-                let (rows, summary, counts, tags, stat_lines) = {
+                let (rows, summary, counts, tags, stat_lines, tray_tip, all_paused) = {
                     let mut engine = lock_engine(&shared);
                     engine.tick();
                     let all_jobs = engine.jobs();
@@ -5551,7 +5930,11 @@ fn main() {
                         .iter()
                         .map(|j| job_row(j, &tags))
                         .collect::<Vec<_>>();
-                    (rows, summary, counts, tags, stat_lines)
+                    let tray_tip = commands::tray_tooltip(&all_jobs);
+                    let all_paused = commands::all_jobs_paused(&all_jobs);
+                    (
+                        rows, summary, counts, tags, stat_lines, tray_tip, all_paused,
+                    )
                 };
                 // Automation: speed schedule, speed groups, post-completion
                 // actions and the watch folder. No lock is held here; each
@@ -6136,6 +6519,7 @@ fn main() {
                     if let Some(w) = weak.upgrade() {
                         w.set_jobs(ModelRc::new(Rc::new(VecModel::from(rows))));
                         w.set_summary_text(summary.into());
+                        update_tray_status(&tray_tip, all_paused);
                         w.set_stats_headline(stat_rows(stat_lines.0));
                         w.set_stats_rows(stat_rows(stat_lines.1));
                         w.set_count_all(counts.all as i32);
@@ -6232,6 +6616,10 @@ fn main() {
             let shared = shared.clone();
             let _ = slint::invoke_from_event_loop(move || match event {
                 tray::TrayEvent::Open => show_main_window(&shared),
+                tray::TrayEvent::Toggle => toggle_main_window(&shared),
+                tray::TrayEvent::AddFile => pick_and_open_add_file(&shared),
+                tray::TrayEvent::AddLink => focus_add_link(&shared),
+                tray::TrayEvent::TogglePauseAll => toggle_pause_all_from_tray(&shared),
                 tray::TrayEvent::Quit => quit_app(&shared),
             });
         }

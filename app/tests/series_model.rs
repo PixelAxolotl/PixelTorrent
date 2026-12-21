@@ -19,6 +19,9 @@ fn fresh_dir() -> PathBuf {
         std::process::id(),
         id
     ));
+    // A recycled process id can land on a leftover folder from an earlier
+    // run; clear it so every test starts from an empty store.
+    let _ = std::fs::remove_dir_all(&dir);
     std::fs::create_dir_all(&dir).unwrap();
     dir
 }
@@ -463,21 +466,44 @@ fn preferred_codec_upgrades_a_downloaded_avc_inside_the_window() {
 }
 
 #[test]
-fn preferred_channels_pick_5_1_over_2_0() {
+fn preferred_channels_is_a_strict_filter() {
     let mut s = series_with("Show");
     s.profile.preferred_channels = "5.1".to_owned();
     s.profile.wait_hours = 24;
     let two = "Show S01E01 1080p AMZN WEB-DL DUAL DDP2.0 H.264";
     let six = "Show S01E01 1080p NF WEB-DL DUAL DDP5.1 H.264";
     let d = evaluate_candidate(&s, two, 1000);
-    assert_eq!(d.action, JobAction::Hold);
-    record_episode(&mut s, &d, "", two, "magnet:a", 1000);
+    assert_eq!(d.action, JobAction::Ignore);
+    assert_eq!(d.reason, "audio-channels-mismatch");
     let d2 = evaluate_candidate(&s, six, 2000);
     assert_eq!(d2.action, JobAction::Add);
     record_episode(&mut s, &d2, "job2", six, "magnet:b", 2000);
-    assert_eq!(evaluate_candidate(&s, two, 3000).action, JobAction::Ignore);
-    // Soft: with no wait, a 2.0-only episode still downloads.
-    let mut soft = series_with("Show");
-    soft.profile.preferred_channels = "5.1".to_owned();
-    assert_eq!(evaluate_candidate(&soft, two, 1000).action, JobAction::Add);
+    let d3 = evaluate_candidate(&s, two, 3000);
+    assert_eq!(d3.action, JobAction::Ignore);
+    assert_eq!(d3.reason, "audio-channels-mismatch");
+    // The filter is strict regardless of the wait window.
+    let mut no_wait = series_with("Show");
+    no_wait.profile.preferred_channels = "5.1".to_owned();
+    let d = evaluate_candidate(&no_wait, two, 1000);
+    assert_eq!(d.action, JobAction::Ignore);
+    assert_eq!(d.reason, "audio-channels-mismatch");
+    assert_eq!(
+        evaluate_candidate(&no_wait, six, 1000).action,
+        JobAction::Add
+    );
+    // And reversed: preferring 2.0 rejects a 5.1-only release.
+    let mut two_pref = series_with("Show");
+    two_pref.profile.preferred_channels = "2.0".to_owned();
+    let d = evaluate_candidate(&two_pref, six, 1000);
+    assert_eq!(d.action, JobAction::Ignore);
+    assert_eq!(d.reason, "audio-channels-mismatch");
+    assert_eq!(
+        evaluate_candidate(&two_pref, two, 2000).action,
+        JobAction::Add
+    );
+    // A title without a channel tag cannot prove a match, so it is rejected too.
+    let untagged = "Show S01E01 1080p WEB-DL H.264";
+    let d = evaluate_candidate(&two_pref, untagged, 3000);
+    assert_eq!(d.action, JobAction::Ignore);
+    assert_eq!(d.reason, "audio-channels-mismatch");
 }

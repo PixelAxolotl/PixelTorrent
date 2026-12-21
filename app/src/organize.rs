@@ -318,6 +318,11 @@ fn copy_new(source: &Path, dest: &Path) -> io::Result<()> {
     }
     if let Err(e) = fs::hard_link(&tmp, dest) {
         let _ = fs::remove_file(&tmp);
+        // Windows may report an existing destination as PermissionDenied
+        // rather than AlreadyExists. Keep collision errors consistent.
+        if fs::symlink_metadata(dest).is_ok() {
+            return Err(io::Error::new(io::ErrorKind::AlreadyExists, e));
+        }
         return Err(e);
     }
     let _ = fs::remove_file(&tmp);

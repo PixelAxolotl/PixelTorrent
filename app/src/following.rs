@@ -541,7 +541,7 @@ pub struct SeriesEdit {
     /// other codecs still download when it is not available.
     pub codec_strict: bool,
     pub audio_codec: String,
-    /// Preferred audio channels ("2.0", "5.1"); soft, never skips an episode.
+    /// Audio channels ("2.0", "5.1", "6.1", "7.1"); only matching releases download.
     pub audio_channels: String,
     pub version: String,
     pub group: String,

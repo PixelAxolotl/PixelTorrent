@@ -1,8 +1,13 @@
 use pixeltorrent::commands::{
-    dropped_torrent, query_jobs, save_ui_prefs, status_counts, SortField, StatusFilter,
+    all_jobs_paused, autofit_column_widths, bulk_status_counts, dropped_torrent, format_speed,
+    move_column, query_jobs, remove_title, reset_columns, resolve_column_widths, save_ui_prefs,
+    set_column_visible, status_counts, tray_tooltip, visible_column_count, visible_columns,
+    visible_job_ids, SortField, StatusFilter,
 };
 use pixeltorrent::engine::{Job, JobState};
-use pixeltorrent::store::{Store, UiPrefs};
+use pixeltorrent::store::{ContentLayout, Store, UiPrefs};
+use pixeltorrent::tags::Tags;
+use std::collections::BTreeMap;
 use std::path::PathBuf;
 use std::sync::atomic::{AtomicU64, Ordering};
 
@@ -236,4 +241,250 @@ fn only_existing_torrent_files_are_accepted_when_dropped() {
     );
     assert_eq!(dropped_torrent(&other), None);
     assert_eq!(dropped_torrent(&dir.join("missing.torrent")), None);
+}
+
+#[test]
+fn settings_without_column_widths_load_cleanly() {
+    let dir = fresh_dir();
+    let store = Store::open(&dir).unwrap();
+    std::fs::write(
+        dir.join("settings.json"),
+        br#"{"per_torrent_cap":50,"total_cap":200,"max_active":5,"save_path":"x","poll_secs":300,"ui":{"compact_view":false,"show_size":true}}"#,
+    )
+    .unwrap();
+    let settings = store.load_settings().unwrap();
+    let prefs = settings.ui;
+    assert!(!prefs.compact_view);
+    assert!(prefs.show_size);
+    assert!(prefs.col_widths.is_empty());
+    assert!(prefs.col_order.is_empty());
+    assert_eq!(resolve_column_widths(&prefs)["status"], 64);
+}
+
+#[test]
+fn tray_tooltip_tracks_empty_paused_and_live_speeds() {
+    assert_eq!(tray_tooltip(&[]), "PixelTorrent");
+    assert!(!all_jobs_paused(&[]));
+
+    let paused = vec![job("p", "Paused", JobState::Paused)];
+    assert!(all_jobs_paused(&paused));
+    assert_eq!(tray_tooltip(&paused), "PixelTorrent — Paused");
+
+    let finished = vec![
+        job("d", "Done", JobState::Done),
+        job("e", "Error", JobState::Error),
+    ];
+    assert!(!all_jobs_paused(&finished));
+    assert_eq!(tray_tooltip(&finished), "PixelTorrent — ↓ 0 B/s · ↑ 0 B/s");
+
+    let mut a = job("a", "Active", JobState::Active);
+    a.down_speed = 1_048_576;
+    a.up_speed = 2048;
+    let mut b = job("b", "Also active", JobState::Active);
+    b.down_speed = 512;
+    b.up_speed = 1024;
+    let mut p = job("p", "Paused", JobState::Paused);
+    p.down_speed = 9_999_999;
+    let jobs = vec![a, b, p];
+    assert!(!all_jobs_paused(&jobs));
+    assert_eq!(tray_tooltip(&jobs), "PixelTorrent — ↓ 1.0 MB/s · ↑ 3 kB/s");
+    assert_eq!(format_speed(1023), "1023 B/s");
+    assert_eq!(format_speed(1536), "2 kB/s");
+}
+
+#[test]
+fn paused_rule_ignores_lists_without_paused_jobs() {
+    assert!(!all_jobs_paused(&[
+        job("a", "Active", JobState::Active),
+        job("p", "Paused", JobState::Paused),
+    ]));
+    assert!(!all_jobs_paused(&[job("q", "Queued", JobState::Queued)]));
+    assert!(!all_jobs_paused(&[job(
+        "c",
+        "Checking",
+        JobState::Checking
+    )]));
+    assert!(all_jobs_paused(&[
+        job("p", "Paused", JobState::Paused),
+        job("d", "Done", JobState::Done),
+    ]));
+}
+
+#[test]
+fn remove_title_names_one_torrent_and_counts_many() {
+    assert_eq!(
+        remove_title(&["Ubuntu ISO".to_owned()]),
+        "Remove \"Ubuntu ISO\"?"
+    );
+    assert_eq!(remove_title(&["".to_owned()]), "Remove 1 torrent?");
+    assert_eq!(remove_title(&["  ".to_owned()]), "Remove 1 torrent?");
+    assert_eq!(
+        remove_title(&["A".to_owned(), "B".to_owned(), "C".to_owned()]),
+        "Remove 3 torrents?"
+    );
+    assert_eq!(remove_title(&[]), "Remove 0 torrents?");
+}
+
+#[test]
+fn bulk_status_counts_cover_checking_and_ignore_missing_ids() {
+    let jobs = vec![
+        job("a", "Active", JobState::Active),
+        job("b", "Paused", JobState::Paused),
+        job("c", "Checking", JobState::Checking),
+        job("d", "Error", JobState::Error),
+        job("e", "Queued", JobState::Queued),
+        job("f", "Done", JobState::Done),
+    ];
+    let ids: Vec<String> = ["a", "b", "c", "d", "e", "f", "missing"]
+        .iter()
+        .map(|s| s.to_string())
+        .collect();
+    let counts = bulk_status_counts(&jobs, &ids);
+    assert_eq!(
+        (counts.total, counts.startable, counts.stoppable),
+        (6, 2, 3)
+    );
+}
+
+#[test]
+fn visible_job_ids_intersect_clicked_status_text_and_tag() {
+    let jobs = vec![
+        job("a", "Ubuntu ISO", JobState::Paused),
+        job("b", "Debian ISO", JobState::Checking),
+        job("c", "Fedora ISO", JobState::Done),
+        job("d", "Arch ISO", JobState::Error),
+        job("e", "Mint ISO", JobState::Active),
+    ];
+    let mut tags = Tags::default();
+    for id in ["a", "b", "c"] {
+        tags.assign(id, "linux").unwrap();
+    }
+    tags.assign("d", "other").unwrap();
+
+    let ids = |text: &str, status: StatusFilter, tag: &str| {
+        visible_job_ids(&jobs, text, status, &tags, tag)
+    };
+    assert_eq!(ids("ubuntu", StatusFilter::Downloading, ""), ["a"]);
+    assert_eq!(ids("iso", StatusFilter::Downloading, "linux"), ["a", "b"]);
+    assert_eq!(ids("", StatusFilter::Seeding, "linux"), ["c"]);
+    assert!(ids("", StatusFilter::Attention, "linux").is_empty());
+    assert!(ids("mint", StatusFilter::Seeding, "").is_empty());
+    assert_eq!(ids("", StatusFilter::Attention, "other"), ["d"]);
+    assert_eq!(ids("", StatusFilter::Downloading, ""), ["a", "b", "e"]);
+}
+
+#[test]
+fn last_visible_column_cannot_be_hidden() {
+    let mut prefs = UiPrefs {
+        show_status: true,
+        show_progress: false,
+        show_size: false,
+        show_down: false,
+        show_up: false,
+        show_peers: false,
+        show_eta: false,
+        show_ratio: false,
+        show_added: false,
+        ..Default::default()
+    };
+    assert_eq!(visible_column_count(&prefs), 1);
+    assert!(!set_column_visible(&mut prefs, "status", false));
+    assert!(prefs.show_status);
+    assert!(!set_column_visible(&mut prefs, "bogus", true));
+    assert!(set_column_visible(&mut prefs, "eta", true));
+    assert_eq!(visible_column_count(&prefs), 2);
+    assert!(set_column_visible(&mut prefs, "status", false));
+    assert!(!prefs.show_status);
+    assert_eq!(visible_column_count(&prefs), 1);
+    assert!(!set_column_visible(&mut prefs, "eta", false));
+    assert!(prefs.show_eta);
+}
+
+#[test]
+fn column_widths_resolve_clamp_autofit_and_reset() {
+    let mut prefs = UiPrefs::default();
+    prefs.col_widths = BTreeMap::from([
+        ("status".to_owned(), 999),
+        ("progress".to_owned(), 10),
+        ("unknown".to_owned(), 50),
+    ]);
+    let widths = resolve_column_widths(&prefs);
+    assert_eq!(widths["status"], 110);
+    assert_eq!(widths["progress"], 78);
+    assert_eq!(widths["size"], 56);
+    assert_eq!(widths["down"], 62);
+    assert_eq!(widths.len(), 9);
+
+    let mut huge = job("big", "Big", JobState::Active);
+    huge.down_speed = u64::MAX;
+    huge.up_speed = u64::MAX;
+    huge.peers = 123_456_789;
+    huge.eta_secs = Some(u64::MAX);
+    huge.progress = 100.0;
+    let fitted = autofit_column_widths(&[huge]);
+    assert_eq!(fitted["progress"], 84);
+    assert_eq!(fitted["peers"], 76);
+    assert_eq!(fitted["down"], 104);
+    assert_eq!(fitted["up"], 104);
+    assert_eq!(fitted["eta"], 84);
+    assert_eq!(fitted["status"], 56);
+    let empty = autofit_column_widths(&[]);
+    assert_eq!(empty["progress"], 78);
+
+    prefs.compact_view = false;
+    prefs.status_filter = "active".into();
+    prefs.sort_by = "down".into();
+    prefs.sort_desc = true;
+    prefs.dark_theme = true;
+    prefs.show_size = true;
+    prefs.show_status = false;
+    prefs.set_layout(ContentLayout::NoSubfolder);
+    reset_columns(&mut prefs);
+    let defaults = UiPrefs::default();
+    assert_eq!(prefs.show_status, defaults.show_status);
+    assert_eq!(prefs.show_progress, defaults.show_progress);
+    assert_eq!(prefs.show_size, defaults.show_size);
+    assert_eq!(prefs.show_down, defaults.show_down);
+    assert_eq!(prefs.show_up, defaults.show_up);
+    assert_eq!(prefs.show_peers, defaults.show_peers);
+    assert_eq!(prefs.show_eta, defaults.show_eta);
+    assert_eq!(prefs.show_ratio, defaults.show_ratio);
+    assert_eq!(prefs.show_added, defaults.show_added);
+    assert!(prefs.col_widths.is_empty());
+    assert!(!prefs.compact_view);
+    assert_eq!(prefs.status_filter, "active");
+    assert_eq!(prefs.sort_by, "down");
+    assert!(prefs.sort_desc);
+    assert!(prefs.dark_theme);
+    assert_eq!(prefs.layout(), ContentLayout::NoSubfolder);
+}
+
+#[test]
+fn reordered_columns_survive_visibility_changes_and_reload() {
+    let mut prefs = UiPrefs {
+        col_order: ["down", "unknown", "down", "name"]
+            .map(str::to_owned)
+            .to_vec(),
+        ..Default::default()
+    };
+    let keys = |prefs: &UiPrefs| {
+        visible_columns(prefs)
+            .into_iter()
+            .map(|(key, _, _)| key)
+            .collect::<Vec<_>>()
+    };
+    assert_eq!(&keys(&prefs)[..4], ["down", "name", "status", "progress"]);
+    assert!(move_column(&mut prefs, "status", "down"));
+    assert!(set_column_visible(&mut prefs, "down", false));
+    assert_eq!(&keys(&prefs)[..3], ["status", "name", "progress"]);
+
+    let store = Store::open(fresh_dir()).unwrap();
+    save_ui_prefs(&store, prefs).unwrap();
+    let mut prefs = store.load_settings().unwrap().ui;
+    assert!(set_column_visible(&mut prefs, "down", true));
+    assert_eq!(&keys(&prefs)[..4], ["status", "down", "name", "progress"]);
+    assert!(move_column(&mut prefs, "status", "progress"));
+    assert_eq!(&keys(&prefs)[..4], ["down", "name", "progress", "status"]);
+    reset_columns(&mut prefs);
+    assert_eq!(keys(&prefs), keys(&UiPrefs::default()));
 }

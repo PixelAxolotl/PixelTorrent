@@ -6,7 +6,7 @@ use crate::store::{
     series_id_for, CachedEntry, ContentLayout, Feed, Settings, Store, StoreError, UiPrefs,
 };
 use serde::Serialize;
-use std::collections::HashSet;
+use std::collections::{BTreeMap, HashSet};
 use std::path::{Component, Path, PathBuf};
 use std::sync::MutexGuard;
 
@@ -619,6 +619,78 @@ pub fn remove_job<B: crate::engine::Backend>(
     engine.remove(id, delete_data).map_err(CmdError::from)
 }
 
+/// Confirmation title for the shared removal dialog: name one torrent, else count.
+pub fn remove_title(names: &[String]) -> String {
+    if names.len() == 1 && !names[0].trim().is_empty() {
+        format!("Remove \"{}\"?", names[0])
+    } else if names.len() == 1 {
+        "Remove 1 torrent?".to_owned()
+    } else {
+        format!("Remove {} torrents?", names.len())
+    }
+}
+
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
+pub struct BulkStatusCounts {
+    pub total: usize,
+    pub startable: usize,
+    pub stoppable: usize,
+}
+
+pub fn bulk_status_counts(jobs: &[Job], ids: &[String]) -> BulkStatusCounts {
+    let mut counts = BulkStatusCounts::default();
+    for id in ids {
+        let Some(job) = jobs.iter().find(|j| &j.id == id) else {
+            continue;
+        };
+        counts.total += 1;
+        if matches!(job.state, JobState::Paused | JobState::Error) {
+            counts.startable += 1;
+        }
+        if matches!(
+            job.state,
+            JobState::Active | JobState::Queued | JobState::Checking
+        ) {
+            counts.stoppable += 1;
+        }
+    }
+    counts
+}
+
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
+pub struct BulkOutcome {
+    pub changed: usize,
+    pub errors: Vec<CmdError>,
+}
+
+pub fn pause_jobs<B: crate::engine::Backend>(
+    engine: &mut Engine<B>,
+    ids: &[String],
+) -> BulkOutcome {
+    let mut outcome = BulkOutcome::default();
+    for id in ids {
+        match pause_job(engine, id) {
+            Ok(()) => outcome.changed += 1,
+            Err(e) => outcome.errors.push(e),
+        }
+    }
+    outcome
+}
+
+pub fn resume_jobs<B: crate::engine::Backend>(
+    engine: &mut Engine<B>,
+    ids: &[String],
+) -> BulkOutcome {
+    let mut outcome = BulkOutcome::default();
+    for id in ids {
+        match resume_job(engine, id) {
+            Ok(()) => outcome.changed += 1,
+            Err(e) => outcome.errors.push(e),
+        }
+    }
+    outcome
+}
+
 pub fn list_jobs<B: crate::engine::Backend>(engine: &Engine<B>) -> Result<Vec<Job>, CmdError> {
     Ok(engine.jobs())
 }
@@ -843,11 +915,410 @@ pub fn save_ui_prefs(store: &Store, prefs: UiPrefs) -> Result<UiPrefs, CmdError>
     Ok(prefs)
 }
 
+/// Speed text shared by the table and the tray tooltip.
+pub fn format_speed(bytes_per_sec: u64) -> String {
+    if bytes_per_sec >= 1_048_576 {
+        format!("{:.1} MB/s", bytes_per_sec as f64 / 1_048_576.0)
+    } else if bytes_per_sec >= 1024 {
+        format!("{:.0} kB/s", bytes_per_sec as f64 / 1024.0)
+    } else {
+        format!("{bytes_per_sec} B/s")
+    }
+}
+
+/// True when there is something paused and nothing runnable left to pause.
+pub fn all_jobs_paused(jobs: &[Job]) -> bool {
+    jobs.iter().any(|j| j.state == JobState::Paused)
+        && !jobs.iter().any(|j| {
+            matches!(
+                j.state,
+                JobState::Active | JobState::Queued | JobState::Checking
+            )
+        })
+}
+
+/// Tray tooltip: "Paused" when the unfinished work is paused, otherwise live
+/// totals from active jobs (or just the app name when there are no jobs).
+pub fn tray_tooltip(jobs: &[Job]) -> String {
+    if jobs.is_empty() {
+        return "PixelTorrent".to_owned();
+    }
+    if all_jobs_paused(jobs) {
+        return "PixelTorrent — Paused".to_owned();
+    }
+    let down: u64 = jobs
+        .iter()
+        .filter(|j| j.state == JobState::Active)
+        .map(|j| j.down_speed)
+        .sum();
+    let up: u64 = jobs
+        .iter()
+        .filter(|j| j.state == JobState::Active)
+        .map(|j| j.up_speed)
+        .sum();
+    format!(
+        "PixelTorrent — ↓ {} · ↑ {}",
+        format_speed(down),
+        format_speed(up)
+    )
+}
+
+/// Tray "Pause all"/"Resume all": pause active and queued jobs, or resume
+/// every paused job when nothing runnable remains.
+pub fn toggle_pause_all<B: crate::engine::Backend>(engine: &mut Engine<B>) -> Result<(), CmdError> {
+    let jobs = engine.jobs();
+    if all_jobs_paused(&jobs) {
+        for job in jobs.iter().filter(|j| j.state == JobState::Paused) {
+            engine.resume(&job.id).map_err(CmdError::from)?;
+        }
+    } else {
+        for job in jobs.iter().filter(|j| {
+            matches!(
+                j.state,
+                JobState::Active | JobState::Queued | JobState::Checking
+            )
+        }) {
+            engine.pause(&job.id).map_err(CmdError::from)?;
+        }
+    }
+    Ok(())
+}
+
+#[derive(Clone, Copy)]
+struct ColumnSpec {
+    key: &'static str,
+    header: &'static str,
+    default: i32,
+    min: i32,
+    max: i32,
+}
+
+const COLUMN_SPECS: [ColumnSpec; 9] = [
+    ColumnSpec {
+        key: "status",
+        header: "STATUS",
+        default: 64,
+        min: 48,
+        max: 110,
+    },
+    ColumnSpec {
+        key: "progress",
+        header: "PROGRESS",
+        default: 78,
+        min: 78,
+        max: 110,
+    },
+    ColumnSpec {
+        key: "size",
+        header: "SIZE",
+        default: 56,
+        min: 48,
+        max: 96,
+    },
+    ColumnSpec {
+        key: "down",
+        header: "DOWN",
+        default: 62,
+        min: 52,
+        max: 104,
+    },
+    ColumnSpec {
+        key: "up",
+        header: "UP",
+        default: 58,
+        min: 48,
+        max: 104,
+    },
+    ColumnSpec {
+        key: "peers",
+        header: "PEERS",
+        default: 42,
+        min: 42,
+        max: 76,
+    },
+    ColumnSpec {
+        key: "eta",
+        header: "ETA",
+        default: 54,
+        min: 48,
+        max: 84,
+    },
+    ColumnSpec {
+        key: "ratio",
+        header: "RATIO",
+        default: 42,
+        min: 42,
+        max: 72,
+    },
+    ColumnSpec {
+        key: "added",
+        header: "ADDED",
+        default: 78,
+        min: 64,
+        max: 108,
+    },
+];
+
+fn column_visible(prefs: &UiPrefs, key: &str) -> Option<bool> {
+    Some(match key {
+        "status" => prefs.show_status,
+        "progress" => prefs.show_progress,
+        "size" => prefs.show_size,
+        "down" => prefs.show_down,
+        "up" => prefs.show_up,
+        "peers" => prefs.show_peers,
+        "eta" => prefs.show_eta,
+        "ratio" => prefs.show_ratio,
+        "added" => prefs.show_added,
+        _ => return None,
+    })
+}
+
+/// Number of optional columns currently visible (NAME is always shown).
+pub fn visible_column_count(prefs: &UiPrefs) -> usize {
+    COLUMN_SPECS
+        .iter()
+        .filter(|c| column_visible(prefs, c.key).unwrap_or(false))
+        .count()
+}
+
+/// Set one column's visibility, refusing to hide the last visible column.
+/// Returns false for unknown keys and refused hides.
+pub fn set_column_visible(prefs: &mut UiPrefs, key: &str, visible: bool) -> bool {
+    let Some(current) = column_visible(prefs, key) else {
+        return false;
+    };
+    if !visible && current && visible_column_count(prefs) <= 1 {
+        return false;
+    }
+    match key {
+        "status" => prefs.show_status = visible,
+        "progress" => prefs.show_progress = visible,
+        "size" => prefs.show_size = visible,
+        "down" => prefs.show_down = visible,
+        "up" => prefs.show_up = visible,
+        "peers" => prefs.show_peers = visible,
+        "eta" => prefs.show_eta = visible,
+        "ratio" => prefs.show_ratio = visible,
+        "added" => prefs.show_added = visible,
+        _ => return false,
+    }
+    true
+}
+
+/// Keep known columns in saved order, then append any missing columns in default order.
+fn column_order(prefs: &UiPrefs) -> Vec<&'static str> {
+    let defaults: Vec<_> = std::iter::once("name")
+        .chain(COLUMN_SPECS.iter().map(|spec| spec.key))
+        .collect();
+    let mut order = Vec::with_capacity(defaults.len());
+    for key in prefs
+        .col_order
+        .iter()
+        .map(String::as_str)
+        .chain(defaults.iter().copied())
+    {
+        if let Some(&known) = defaults.iter().find(|&&known| known == key) {
+            if !order.contains(&known) {
+                order.push(known);
+            }
+        }
+    }
+    order
+}
+
+pub fn visible_columns(prefs: &UiPrefs) -> Vec<(&'static str, &'static str, i32)> {
+    let widths = resolve_column_widths(prefs);
+    column_order(prefs)
+        .into_iter()
+        .filter_map(|key| {
+            if key == "name" {
+                return Some((key, "NAME", 0));
+            }
+            let spec = COLUMN_SPECS.iter().find(|spec| spec.key == key)?;
+            column_visible(prefs, key)
+                .filter(|&visible| visible)
+                .map(|_| (key, spec.header, widths[key]))
+        })
+        .collect()
+}
+
+/// Move a visible column to the target's slot, preserving the order of the other columns.
+pub fn move_column(prefs: &mut UiPrefs, source: &str, target: &str) -> bool {
+    let mut order = column_order(prefs);
+    let Some(from) = order.iter().position(|&key| key == source) else {
+        return false;
+    };
+    let Some(to) = order.iter().position(|&key| key == target) else {
+        return false;
+    };
+    if from == to {
+        return false;
+    }
+    let key = order.remove(from);
+    order.insert(to, key);
+    prefs.col_order = order.into_iter().map(str::to_owned).collect();
+    true
+}
+
+/// Stored widths merged with defaults and clamped to each column's range.
+pub fn resolve_column_widths(prefs: &UiPrefs) -> BTreeMap<String, i32> {
+    COLUMN_SPECS
+        .iter()
+        .map(|spec| {
+            let raw = prefs
+                .col_widths
+                .get(spec.key)
+                .copied()
+                .unwrap_or(spec.default);
+            (spec.key.to_owned(), raw.clamp(spec.min, spec.max))
+        })
+        .collect()
+}
+
+fn column_fmt_size(bytes: u64) -> String {
+    const GB: u64 = 1_073_741_824;
+    const MB: u64 = 1_048_576;
+    if bytes >= GB {
+        format!("{:.1} GB", bytes as f64 / GB as f64)
+    } else if bytes >= MB {
+        format!("{:.1} MB", bytes as f64 / MB as f64)
+    } else if bytes >= 1024 {
+        format!("{:.0} kB", bytes as f64 / 1024.0)
+    } else {
+        format!("{bytes} B")
+    }
+}
+
+fn column_fmt_eta(secs: u64) -> String {
+    if secs >= 3600 {
+        format!("{}h {:02}m", secs / 3600, secs % 3600 / 60)
+    } else {
+        format!("{}m {:02}s", secs / 60, secs % 60)
+    }
+}
+
+fn column_cell_text(key: &str, job: &Job) -> String {
+    let active = job.state == JobState::Active;
+    match key {
+        "status" => match job.state {
+            JobState::Queued => "queued",
+            JobState::Active => "active",
+            JobState::Checking => "checking",
+            JobState::Paused => "paused",
+            JobState::Done => "done",
+            JobState::Error => "error",
+        }
+        .to_owned(),
+        "progress" => format!("{:.1}%", job.progress),
+        "size" if job.size_bytes > 0 => column_fmt_size(job.size_bytes),
+        "down" if active => format_speed(job.down_speed),
+        "up" if active => format_speed(job.up_speed),
+        "peers" if active => job.peers.to_string(),
+        "eta" if active => job
+            .eta_secs
+            .map(column_fmt_eta)
+            .unwrap_or_else(|| "—".to_owned()),
+        "ratio" if job.size_bytes > 0 => format!("{:.2}", job.ratio),
+        "added" if job.added_at > 0 => "0000-00-00".to_owned(),
+        _ => "—".to_owned(),
+    }
+}
+
+/// Estimate column widths from header and cell text lengths (about 7px per
+/// character plus padding), clamped per column. PROGRESS reserves room for
+/// the bar and percentage label and never drops below 78px.
+pub fn autofit_column_widths(jobs: &[Job]) -> BTreeMap<String, i32> {
+    COLUMN_SPECS
+        .iter()
+        .map(|spec| {
+            let header_chars = spec.header.chars().count();
+            let cell_chars = jobs
+                .iter()
+                .map(|j| column_cell_text(spec.key, j).chars().count())
+                .max()
+                .unwrap_or(0);
+            let mut width = header_chars.max(cell_chars) as i32 * 7 + 14;
+            if spec.key == "progress" {
+                width = width.max(38 + cell_chars as i32 * 7 + 4);
+            }
+            (spec.key.to_owned(), width.clamp(spec.min, spec.max))
+        })
+        .collect()
+}
+
+/// Restore default column visibility, widths and order, keeping all other prefs.
+pub fn reset_columns(prefs: &mut UiPrefs) {
+    let defaults = UiPrefs::default();
+    prefs.show_status = defaults.show_status;
+    prefs.show_progress = defaults.show_progress;
+    prefs.show_size = defaults.show_size;
+    prefs.show_down = defaults.show_down;
+    prefs.show_up = defaults.show_up;
+    prefs.show_peers = defaults.show_peers;
+    prefs.show_eta = defaults.show_eta;
+    prefs.show_ratio = defaults.show_ratio;
+    prefs.show_added = defaults.show_added;
+    prefs.col_widths.clear();
+    prefs.col_order.clear();
+}
+
 pub fn details_job<B: crate::engine::Backend>(
     engine: &Engine<B>,
     id: &str,
 ) -> Result<JobDetails, CmdError> {
     engine.details(id).map_err(CmdError::from)
+}
+
+/// What the row "Copy" menu can put on the clipboard for one job.
+#[derive(Debug, Clone, PartialEq, Eq, Default)]
+pub struct CopyFields {
+    pub name: String,
+    pub info_hash: String,
+    pub magnet: String,
+    pub content_path: String,
+}
+
+/// Percent-encode a magnet `dn` value (UTF-8, unreserved characters kept).
+fn encode_component(text: &str) -> String {
+    let mut out = String::with_capacity(text.len());
+    for byte in text.bytes() {
+        if byte.is_ascii_alphanumeric() || matches!(byte, b'-' | b'_' | b'.' | b'~') {
+            out.push(byte as char);
+        } else {
+            out.push_str(&format!("%{byte:02X}"));
+        }
+    }
+    out
+}
+
+/// Copyable values for one job: its name, info hash, magnet link and content
+/// path. Empty strings mean the value is unavailable.
+pub fn copy_fields<B: crate::engine::Backend>(
+    engine: &Engine<B>,
+    id: &str,
+) -> Result<CopyFields, CmdError> {
+    let job = engine
+        .jobs()
+        .into_iter()
+        .find(|j| j.id == id)
+        .ok_or_else(|| CmdError::new("not_found", format!("no torrent with id {id}")))?;
+    let magnet = engine.source_magnet(id).unwrap_or_else(|| {
+        if job.name.is_empty() {
+            format!("magnet:?xt=urn:btih:{id}")
+        } else {
+            format!(
+                "magnet:?xt=urn:btih:{id}&dn={}",
+                encode_component(&job.name)
+            )
+        }
+    });
+    Ok(CopyFields {
+        name: job.name,
+        info_hash: id.to_owned(),
+        magnet,
+        content_path: engine.content_dir(id).to_string_lossy().into_owned(),
+    })
 }
 
 pub fn is_video_path(path: &Path) -> bool {
@@ -928,6 +1399,21 @@ pub fn jobs_with_tag(jobs: Vec<Job>, tags: &crate::tags::Tags, tag: &str) -> Vec
     }
     jobs.into_iter()
         .filter(|j| tags.is_assigned(&j.id, tag))
+        .collect()
+}
+
+/// Job ids visible under a clicked status row, current text filter and tag filter.
+pub fn visible_job_ids(
+    jobs: &[Job],
+    text_filter: &str,
+    status: StatusFilter,
+    tags: &crate::tags::Tags,
+    tag_filter: &str,
+) -> Vec<String> {
+    let filtered = query_jobs(jobs, text_filter, status, SortField::Queue, false);
+    jobs_with_tag(filtered, tags, tag_filter)
+        .into_iter()
+        .map(|j| j.id)
         .collect()
 }
 

@@ -103,6 +103,12 @@ pub struct UiPrefs {
     pub show_ratio: bool,
     #[serde(default = "default_true")]
     pub show_added: bool,
+    /// Per-column pixel widths keyed by column name; absent keys use defaults.
+    #[serde(default)]
+    pub col_widths: BTreeMap<String, i32>,
+    /// Left-to-right order of compact torrent columns, including Name.
+    #[serde(default)]
+    pub col_order: Vec<String>,
     /// Default for the add dialog: put files in a folder named after the
     /// torrent (true) or directly in the chosen save path (false).
     /// Superseded by `content_layout`; kept so old settings stay loadable.
@@ -203,6 +209,8 @@ impl Default for UiPrefs {
             show_eta: true,
             show_ratio: true,
             show_added: true,
+            col_widths: BTreeMap::new(),
+            col_order: Vec::new(),
             save_in_folder: true,
             content_layout: None,
             dark_theme: false,

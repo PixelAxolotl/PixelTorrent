@@ -16,7 +16,13 @@ fn every_tab_section_and_view_in_the_ui_is_captured() {
             "feed view {view} missing"
         );
     }
-    assert!(screens.iter().filter(|s| s.settings_section.is_some()).count() >= 12);
+    assert!(
+        screens
+            .iter()
+            .filter(|s| s.settings_section.is_some())
+            .count()
+            >= 12
+    );
     // File names are unique and ordered.
     let mut names: Vec<&str> = screens.iter().map(|s| s.file.as_str()).collect();
     let before = names.len();

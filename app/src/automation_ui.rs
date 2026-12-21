@@ -191,7 +191,9 @@ pub fn wire(window: &Main, shared: &Arc<Shared>) {
         let weak = window.as_weak();
         let shared = shared.clone();
         window.on_auto_save(move || {
-            let Some(w) = weak.upgrade() else { return false };
+            let Some(w) = weak.upgrade() else {
+                return false;
+            };
             let mut next = current(&shared);
             next.watch_enabled = w.get_auto_watch_enabled();
             next.watch_dir = w.get_auto_watch_dir().trim().to_owned();

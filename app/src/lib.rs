@@ -2,6 +2,8 @@ pub mod automation;
 pub mod autorun;
 pub mod backup;
 pub mod blocklist;
+#[cfg(windows)]
+pub mod clipboard;
 pub mod commands;
 pub mod create;
 pub mod engine;
@@ -18,8 +20,8 @@ pub mod quiet;
 pub mod release;
 pub mod rss;
 pub mod rules;
-pub mod series;
 pub mod screenshot;
+pub mod series;
 pub mod series_poll;
 pub mod stats;
 pub mod store;

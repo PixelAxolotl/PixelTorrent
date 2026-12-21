@@ -1,4 +1,7 @@
-use pixeltorrent::commands::{query_jobs, status_counts, SortField, StatusFilter};
+use pixeltorrent::commands::{
+    bulk_status_counts, pause_jobs, query_jobs, remove_job, resume_jobs, status_counts,
+    toggle_pause_all, SortField, StatusFilter,
+};
 use pixeltorrent::engine::{Backend, Engine, EngineCaps, EngineError, Job, JobState, TorrentStats};
 use pixeltorrent::peersession::ListedFile;
 use pixeltorrent::store::Store;
@@ -161,6 +164,89 @@ fn job(id: &str, name: &str, state: JobState) -> Job {
         ratio: 0.0,
         added_at: 0,
     }
+}
+
+#[test]
+fn toggle_pause_all_pauses_checking_jobs() {
+    let mut engine = engine_with(true);
+    assert_eq!(engine.jobs()[0].state, JobState::Checking);
+    toggle_pause_all(&mut engine).unwrap();
+    assert_eq!(engine.jobs()[0].state, JobState::Paused);
+    // With nothing left running, the next toggle resumes it.
+    toggle_pause_all(&mut engine).unwrap();
+    assert_ne!(engine.jobs()[0].state, JobState::Paused);
+}
+
+#[test]
+fn bulk_counts_include_checking() {
+    let jobs = vec![
+        job("a", "Active", JobState::Active),
+        job("b", "Paused", JobState::Paused),
+        job("c", "Checking", JobState::Checking),
+        job("d", "Error", JobState::Error),
+        job("e", "Queued", JobState::Queued),
+        job("f", "Done", JobState::Done),
+    ];
+    let ids: Vec<String> = ["a", "b", "c", "d", "e", "f", "missing"]
+        .iter()
+        .map(|s| s.to_string())
+        .collect();
+    let counts = bulk_status_counts(&jobs, &ids);
+    assert_eq!(
+        (counts.total, counts.startable, counts.stoppable),
+        (6, 2, 3)
+    );
+}
+
+#[test]
+fn bulk_operations_continue_after_failure_and_multi_remove() {
+    let dir = fresh_dir();
+    let backend = FakeBackend {
+        checking: false,
+        next: 0,
+    };
+    let caps = EngineCaps {
+        per_torrent: 50,
+        total: 200,
+        max_active: 5,
+    };
+    let mut engine = Engine::new(backend, Store::open(&dir).unwrap(), caps);
+    for id in ["aa", "bb", "cc"] {
+        engine.add(id.into(), id.to_owned(), String::new()).unwrap();
+    }
+    engine.tick();
+    assert_eq!(engine.jobs().len(), 3);
+
+    let pause_ids = vec!["aa".to_owned(), "missing".to_owned(), "bb".to_owned()];
+    let paused = pause_jobs(&mut engine, &pause_ids);
+    assert_eq!(paused.changed, 2);
+    assert_eq!(paused.errors.len(), 1);
+    let states: Vec<JobState> = engine.jobs().iter().map(|j| j.state).collect();
+    assert_eq!(
+        states,
+        [JobState::Paused, JobState::Paused, JobState::Active]
+    );
+
+    let resume_ids = vec!["aa".to_owned(), "missing".to_owned()];
+    let resumed = resume_jobs(&mut engine, &resume_ids);
+    assert_eq!(resumed.changed, 1);
+    assert_eq!(resumed.errors.len(), 1);
+    assert_ne!(engine.jobs()[0].state, JobState::Paused);
+    assert_eq!(engine.jobs()[1].state, JobState::Paused);
+
+    let remove_ids = vec!["aa".to_owned(), "missing".to_owned(), "bb".to_owned()];
+    let mut removed = 0;
+    let mut remove_errors = 0;
+    for id in &remove_ids {
+        match remove_job(&mut engine, id, false) {
+            Ok(()) => removed += 1,
+            Err(_) => remove_errors += 1,
+        }
+    }
+    assert_eq!(removed, 2);
+    assert_eq!(remove_errors, 1);
+    assert_eq!(engine.jobs().len(), 1);
+    assert_eq!(engine.jobs()[0].id, "cc");
 }
 
 #[test]

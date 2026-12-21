@@ -42,7 +42,8 @@ pub struct QualityProfile {
     /// preferred one is not available. `video_codec` stays the strict filter.
     #[serde(default)]
     pub preferred_codec: String,
-    /// Soft audio-channel preference ("2.0", "5.1"), like `preferred_codec`.
+    /// Strict audio-channel filter ("2.0", "5.1", "6.1", "7.1"): when set,
+    /// only releases whose parsed audio channels match download.
     #[serde(default)]
     pub preferred_channels: String,
     #[serde(default)]
@@ -83,7 +84,8 @@ pub struct EpisodeState {
     /// Video codec of the stored release, for codec-preference upgrades.
     #[serde(default)]
     pub video_codec: String,
-    /// Audio channels of the stored release ("5.1"), for preference upgrades.
+    /// Audio channels of the stored release ("5.1"), persisted for file
+    /// compatibility; no longer used by preference logic.
     #[serde(default)]
     pub audio_channels: String,
     #[serde(default)]
@@ -248,30 +250,26 @@ pub fn candidate_score(parsed: &crate::release::ParsedRelease, profile: &Quality
 }
 
 /// True when a wait window is on and the release is not what the show prefers
-/// (a preferred group, or the preferred codec), so a better one may still come.
+/// (a preferred group or the preferred video codec), so a better one may
+/// still come.
 fn wants_wait(p: &QualityProfile, parsed: &crate::release::ParsedRelease) -> bool {
     p.wait_hours > 0
         && ((!p.preferred_groups.is_empty()
             && !group_in(&p.preferred_groups, parsed.group.as_deref()))
-            || !same_opt(parsed.video_codec.as_deref(), &p.preferred_codec)
-            || !same_opt(parsed.audio_channels.as_deref(), &p.preferred_channels))
+            || !same_opt(parsed.video_codec.as_deref(), &p.preferred_codec))
 }
 
-/// True when the candidate has a preferred codec or audio-channel layout
-/// that the stored release lacks.
+/// True when the candidate has a preferred video codec that the stored
+/// release lacks.
 fn codec_beats(
     p: &QualityProfile,
     parsed: &crate::release::ParsedRelease,
     st: &EpisodeState,
 ) -> bool {
     let codec = p.preferred_codec.trim();
-    let channels = p.preferred_channels.trim();
-    (!codec.is_empty()
+    !codec.is_empty()
         && same_opt(parsed.video_codec.as_deref(), codec)
-        && !st.video_codec.eq_ignore_ascii_case(codec))
-        || (!channels.is_empty()
-            && same_opt(parsed.audio_channels.as_deref(), channels)
-            && !st.audio_channels.eq_ignore_ascii_case(channels))
+        && !st.video_codec.eq_ignore_ascii_case(codec)
 }
 
 fn same_opt(got: Option<&str>, want: &str) -> bool {
@@ -297,6 +295,12 @@ fn profile_allows(
     }
     if !same_opt(parsed.audio_codec.as_deref(), &profile.audio_codec) {
         return Some("audio-codec-mismatch".to_owned());
+    }
+    if !same_opt(
+        parsed.audio_channels.as_deref(),
+        &profile.preferred_channels,
+    ) {
+        return Some("audio-channels-mismatch".to_owned());
     }
     if !same_opt(parsed.version.as_deref(), &profile.version) {
         return Some("version-mismatch".to_owned());
