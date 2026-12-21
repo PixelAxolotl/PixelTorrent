@@ -6,6 +6,8 @@ pub mod blocklist;
 pub mod clipboard;
 pub mod commands;
 pub mod create;
+#[cfg(unix)]
+pub mod desktop;
 pub mod engine;
 pub mod following;
 pub mod geoip;

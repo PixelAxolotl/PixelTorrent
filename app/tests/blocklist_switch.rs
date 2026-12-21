@@ -15,10 +15,15 @@ fn fresh_dir(name: &str) -> PathBuf {
 
 #[test]
 fn disabled_blocklist_is_inert_even_with_stored_fields() {
+    let (path, file_url) = if cfg!(windows) {
+        ("C:/somewhere/list.txt", "file:///C:/somewhere/list.txt")
+    } else {
+        ("/somewhere/list.txt", "file:///somewhere/list.txt")
+    };
     let mut s = Settings {
         save_path: fresh_dir("cfg").to_string_lossy().into_owned(),
         blocklist_url: "https://example.com/list.txt".to_owned(),
-        blocklist_path: "C:/somewhere/list.txt".to_owned(),
+        blocklist_path: path.to_owned(),
         blocklist_enabled: false,
         ..Default::default()
     };
@@ -37,11 +42,11 @@ fn disabled_blocklist_is_inert_even_with_stored_fields() {
     let cfg = SessionConfig::from_settings(&s);
     assert_eq!(
         cfg.blocklist_path.as_deref(),
-        Some(std::path::Path::new("C:/somewhere/list.txt"))
+        Some(std::path::Path::new(path))
     );
     assert_eq!(
         session_options_from(&s).blocklist_url.as_deref(),
-        Some("file:///C:/somewhere/list.txt")
+        Some(file_url)
     );
 }
 

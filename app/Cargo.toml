@@ -21,6 +21,10 @@ rfd = "0.15"
 url = "2"
 flate2 = "1"
 
+[target.'cfg(unix)'.dependencies]
+libc = "0.2"
+arboard = { version = "3.6", default-features = false }
+
 [build-dependencies]
 slint-build = "1"
 

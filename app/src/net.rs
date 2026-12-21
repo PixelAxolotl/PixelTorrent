@@ -284,7 +284,85 @@ pub fn default_gateway_v4() -> Option<Ipv4Addr> {
     Some(ip)
 }
 
-#[cfg(not(windows))]
+#[cfg(target_os = "linux")]
+pub fn default_gateway_v4() -> Option<Ipv4Addr> {
+    let table = std::fs::read_to_string("/proc/net/route").ok()?;
+    parse_proc_route_gateway(&table)
+}
+
+/// Pick the lowest-metric default route from `/proc/net/route`. The gateway
+/// column is the IPv4 address in host byte order, printed as hex.
+#[cfg(target_os = "linux")]
+fn parse_proc_route_gateway(text: &str) -> Option<Ipv4Addr> {
+    let mut best: Option<(u32, Ipv4Addr)> = None;
+    for line in text.lines().skip(1) {
+        let cols: Vec<&str> = line.split_whitespace().collect();
+        if cols.len() < 8 || cols[1] != "00000000" || cols[7] != "00000000" {
+            continue;
+        }
+        let flags = u32::from_str_radix(cols[3], 16).unwrap_or(0);
+        if flags & 0x1 == 0 {
+            continue; // RTF_UP
+        }
+        let Some(gw) = decode_route_hex(cols[2]) else {
+            continue;
+        };
+        if gw.is_unspecified() || gw.is_loopback() {
+            continue;
+        }
+        let metric = cols[6].parse::<u32>().unwrap_or(u32::MAX);
+        if best.is_none_or(|(m, _)| metric < m) {
+            best = Some((metric, gw));
+        }
+    }
+    best.map(|(_, gw)| gw)
+}
+
+#[cfg(target_os = "linux")]
+fn decode_route_hex(hex: &str) -> Option<Ipv4Addr> {
+    if hex.len() != 8 || !hex.is_ascii() {
+        return None;
+    }
+    Some(Ipv4Addr::from(
+        u32::from_str_radix(hex, 16).ok()?.to_ne_bytes(),
+    ))
+}
+
+#[cfg(target_os = "macos")]
+pub fn default_gateway_v4() -> Option<Ipv4Addr> {
+    let output = std::process::Command::new("netstat")
+        .args(["-rn", "-f", "inet"])
+        .output()
+        .or_else(|_| {
+            std::process::Command::new("/usr/sbin/netstat")
+                .args(["-rn", "-f", "inet"])
+                .output()
+        })
+        .ok()?;
+    if !output.status.success() {
+        return None;
+    }
+    parse_netstat_default(&String::from_utf8_lossy(&output.stdout))
+}
+
+#[cfg(target_os = "macos")]
+fn parse_netstat_default(text: &str) -> Option<Ipv4Addr> {
+    text.lines().find_map(|line| {
+        let mut cols = line.split_whitespace();
+        if cols.next()? != "default" {
+            return None;
+        }
+        let ip: Ipv4Addr = cols.next()?.parse().ok()?;
+        (!ip.is_unspecified() && !ip.is_loopback()).then_some(ip)
+    })
+}
+
+#[cfg(all(unix, not(any(target_os = "linux", target_os = "macos"))))]
+pub fn default_gateway_v4() -> Option<Ipv4Addr> {
+    None
+}
+
+#[cfg(not(any(windows, unix)))]
 pub fn default_gateway_v4() -> Option<Ipv4Addr> {
     None
 }
@@ -553,5 +631,38 @@ mod tests {
         assert!(parse_map_response(&map, 6882).is_err());
         map[1] = 128;
         assert!(parse_map_response(&map, 6881).is_err());
+    }
+
+    #[cfg(target_os = "linux")]
+    #[test]
+    fn proc_route_picks_lowest_metric_default() {
+        let table = "\
+Iface\tDestination\tGateway\tFlags\tRefCnt\tUse\tMetric\tMask\tMTU\tWindow\tIRTT
+eth0\t00000000\t0101A8C0\t0003\t0\t0\t200\t00000000\t0\t0\t0
+eth1\t00000000\t0B01A8C0\t0003\t0\t0\t100\t00000000\t0\t0\t0
+eth1\t0001A8C0\t00000000\t0001\t0\t0\t0\t00FFFFFF\t0\t0\t0
+";
+        assert_eq!(
+            parse_proc_route_gateway(table),
+            Some(Ipv4Addr::new(192, 168, 1, 11))
+        );
+        assert_eq!(parse_proc_route_gateway("Iface\tDestination\n"), None);
+    }
+
+    #[cfg(target_os = "macos")]
+    #[test]
+    fn netstat_default_parses_gateway() {
+        let table = "\
+Routing tables
+
+Internet:
+Destination        Gateway            Flags        Netif Expire
+default            192.168.1.1        UGScg          en0
+127                127.0.0.1          UCS            lo0
+";
+        assert_eq!(
+            parse_netstat_default(table),
+            Some(Ipv4Addr::new(192, 168, 1, 1))
+        );
     }
 }

@@ -4771,9 +4771,11 @@ dependencies = [
 name = "pixeltorrent"
 version = "0.1.0"
 dependencies = [
+ "arboard",
  "bytes",
  "feed-rs",
  "flate2",
+ "libc",
  "librqbit",
  "log",
  "reqwest",

@@ -1,6 +1,6 @@
 // GUI subsystem: launch straight into the window without a console. Excluded
 // from test builds so the test harness still prints to the terminal.
-#![cfg_attr(not(test), windows_subsystem = "windows")]
+#![cfg_attr(all(windows, not(test)), windows_subsystem = "windows")]
 
 slint::include_modules!();
 
@@ -29,13 +29,16 @@ use pixeltorrent::stats;
 use pixeltorrent::store::{CachedEntry, ContentLayout, Feed, Settings, Store, UiPrefs};
 use pixeltorrent::tags::Tags;
 use pixeltorrent::trackers;
-use pixeltorrent::tray;
-use pixeltorrent::winreg;
+mod platform;
+#[cfg(unix)]
+use pixeltorrent::desktop;
+#[cfg(windows)]
+use pixeltorrent::{tray, winreg as desktop};
+use platform::data_dir;
 use slint::winit_030::{winit::event::WindowEvent, EventResult, WinitWindowAccessor};
 use slint::{ComponentHandle, Model, ModelRc, SharedString, VecModel};
 use std::cell::RefCell;
 use std::collections::{HashMap, HashSet};
-use std::os::windows::process::CommandExt;
 use std::path::{Path, PathBuf};
 use std::rc::Rc;
 use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
@@ -72,6 +75,7 @@ struct Shared {
     tags: Mutex<Tags>,
     /// Lifetime stats tracker; leaf lock, never held with engine or store.
     stats: Mutex<stats::StatsTracker>,
+    #[cfg(windows)]
     /// Tray icon (notices and "keep running in the tray"); leaf lock.
     tray: Mutex<Option<tray::Tray>>,
     /// Mirror of the "keep running in the tray" setting for window events.
@@ -183,13 +187,6 @@ fn lock_store(shared: &Arc<Shared>) -> MutexGuard<'_, Store> {
 
 fn lock_requests(shared: &Arc<Shared>) -> MutexGuard<'_, Option<Sender<WorkerRequest>>> {
     shared.requests.lock().unwrap_or_else(|e| e.into_inner())
-}
-
-fn data_dir() -> PathBuf {
-    std::env::var_os("APPDATA")
-        .map(PathBuf::from)
-        .unwrap_or_else(|| PathBuf::from("."))
-        .join("pixeltorrent")
 }
 
 fn fatal(msg: String) -> ! {
@@ -373,6 +370,22 @@ fn view_snapshot(shared: &Arc<Shared>) -> ViewState {
     lock_view(shared).clone()
 }
 
+#[cfg(unix)]
+thread_local! {
+    static TRAY: RefCell<Option<DesktopTray>> = const { RefCell::new(None) };
+}
+
+#[cfg(unix)]
+fn update_tray_status(tooltip: &str, paused: bool) {
+    TRAY.with_borrow(|tray| {
+        if let Some(tray) = tray {
+            tray.set_status_tip(tooltip.into());
+            tray.set_paused(paused);
+        }
+    });
+}
+
+#[cfg(windows)]
 fn update_tray_status(tooltip: &str, paused: bool) {
     tray::set_all_paused(paused);
     tray::set_tooltip(tooltip);
@@ -1149,7 +1162,7 @@ fn find_video_file(dir: &Path, depth: u8) -> Option<PathBuf> {
 }
 
 /// Open a job's downloaded video (falling back to its folder), or reveal
-/// the file in Explorer. No engine/store lock is held while spawning.
+/// the file in the file manager. No engine/store lock is held while spawning.
 fn open_or_reveal_job(window: &Main, shared: &Arc<Shared>, id: &str, reveal: bool) {
     let details = {
         let engine = lock_engine(shared);
@@ -1180,23 +1193,10 @@ fn open_or_reveal_job(window: &Main, shared: &Arc<Shared>, id: &str, reveal: boo
     if video.is_none() && dir.is_file() {
         video = Some(dir.clone());
     }
-    let result = if reveal {
-        if let Some(file) = &video {
-            std::process::Command::new("explorer.exe")
-                .raw_arg(format!("/select,\"{}\"", file.display()))
-                .spawn()
-        } else {
-            std::process::Command::new("explorer.exe").arg(&dir).spawn()
-        }
-    } else {
-        let target = video.unwrap_or_else(|| dir.clone());
-        std::process::Command::new("explorer.exe")
-            .arg(&target)
-            .spawn()
-    };
+    let result = platform::open(video.as_deref().unwrap_or(&dir), reveal && video.is_some());
     match result {
         Ok(_) => window.set_status("".into()),
-        Err(e) => report_error(window, "cannot open in Explorer", e),
+        Err(e) => report_error(window, "cannot open in the file manager", e),
     }
 }
 
@@ -1235,7 +1235,7 @@ fn open_job_smart(window: &Main, shared: &Arc<Shared>, id: &str) {
     }
     match found.len() {
         0 => window.set_status("The files are not on disk".into()),
-        1 => open_in_explorer(window, &found[0].1),
+        1 => open_file(window, &found[0].1),
         _ => {
             // Videos first, then the rest, each alphabetical.
             found.sort_by(|a, b| {
@@ -1257,8 +1257,8 @@ fn open_job_smart(window: &Main, shared: &Arc<Shared>, id: &str) {
     }
 }
 
-fn open_in_explorer(window: &Main, path: &Path) {
-    match std::process::Command::new("explorer.exe").arg(path).spawn() {
+fn open_file(window: &Main, path: &Path) {
+    match platform::open(path, false) {
         Ok(_) => window.set_status("".into()),
         Err(e) => report_error(window, "cannot open the file", e),
     }
@@ -3256,8 +3256,7 @@ fn wire_qb_import(window: &Main, shared: &Arc<Shared>) {
         let scan = scan.clone();
         window.on_qb_find(move || {
             let Some(w) = weak.upgrade() else { return };
-            let local = std::env::var("LOCALAPPDATA").ok();
-            match commands::default_qb_dir(local.as_deref()) {
+            match platform::qb_dir() {
                 Some(dir) => scan_qb_dir(&w, &shared, &scan, dir),
                 None => {
                     clear_qb_scan(&w, &scan);
@@ -3340,6 +3339,7 @@ fn accept_dropped_torrents(window: &Main, shared: &Arc<Shared>) {
             shared.focus_changed_ms.store(now_ms(), Ordering::SeqCst);
         }
         // A zero-sized resize is how Windows reports minimizing.
+        #[cfg(windows)]
         if let WindowEvent::Resized(size) = event {
             if (size.width == 0 || size.height == 0)
                 && shared.to_tray.load(Ordering::Relaxed)
@@ -3404,7 +3404,9 @@ fn shutdown_save(shared: &Arc<Shared>) {
 fn quit_app(shared: &Arc<Shared>) {
     shutdown_save(shared);
     // Dropping the tray removes its icon before the process ends.
+    #[cfg(windows)]
     let tray = shared.tray.lock().unwrap_or_else(|e| e.into_inner()).take();
+    #[cfg(windows)]
     drop(tray);
     let _ = slint::quit_event_loop();
 }
@@ -3480,7 +3482,12 @@ fn toggle_pause_all_from_tray(shared: &Arc<Shared>) {
     }
 }
 
-/// Show a balloon/toast notice if the tray exists.
+#[cfg(unix)]
+fn tray_notify(_: &Arc<Shared>, title: &str, body: &str, warning: bool) {
+    platform::notify(title, body, warning);
+}
+
+#[cfg(windows)]
 fn tray_notify(shared: &Arc<Shared>, title: &str, body: &str, warning: bool) {
     if let Some(t) = shared
         .tray
@@ -3817,9 +3824,9 @@ fn wire_quiet(window: &Main, shared: &Arc<Shared>) {
                     match std::env::current_exe() {
                         Ok(exe) => {
                             if let Err(e) =
-                                winreg::set_autostart(saved.quiet.start_with_windows, &exe)
+                                desktop::set_autostart(saved.quiet.start_with_windows, &exe)
                             {
-                                message = format!("Saved, but start with Windows failed: {e}");
+                                message = format!("Saved, but login startup failed: {e}");
                             }
                         }
                         Err(e) => message = format!("Saved, but the program path is unknown: {e}"),
@@ -3836,21 +3843,20 @@ fn wire_quiet(window: &Main, shared: &Arc<Shared>) {
             }
         });
     }
+    #[cfg(not(target_os = "macos"))]
     {
         let weak = window.as_weak();
-        let shared = shared.clone();
         window.on_set_default_handler(move || {
             let Some(w) = weak.upgrade() else { return };
-            let _ = &shared;
-            let message = match std::env::current_exe() {
-                Ok(exe) => match winreg::register_handlers(&exe) {
-                    Ok(()) => {
-                        winreg::open_default_apps_settings();
-                        "PixelTorrent is registered. In the Windows page that just opened, choose PixelTorrent for magnet links and .torrent files.".to_owned()
-                    }
-                    Err(e) => format!("Could not register: {e}"),
-                },
-                Err(e) => format!("Could not find the program path: {e}"),
+            let message = match std::env::current_exe().and_then(|exe| desktop::register_handlers(&exe)) {
+                #[cfg(windows)]
+                Ok(()) => {
+                    desktop::open_default_apps_settings();
+                    "In Windows Default apps, choose PixelTorrent for magnet links and .torrent files.".to_owned()
+                }
+                #[cfg(unix)]
+                Ok(()) => "Registered for magnet links and .torrent files.".to_owned(),
+                Err(e) => format!("Could not register: {e}"),
             };
             w.set_q_message(message.into());
         });
@@ -4037,6 +4043,17 @@ fn wire_quiet(window: &Main, shared: &Arc<Shared>) {
 
 fn main() {
     let dir = data_dir();
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::{DirBuilderExt, PermissionsExt};
+        // The instance token and saved feeds are private to this user.
+        std::fs::DirBuilder::new()
+            .recursive(true)
+            .mode(0o700)
+            .create(&dir)
+            .and_then(|_| std::fs::set_permissions(&dir, std::fs::Permissions::from_mode(0o700)))
+            .unwrap_or_else(|e| fatal(format!("Cannot prepare {}: {e}", dir.display())));
+    }
     let log_path = match logging::init(&dir) {
         Ok(path) => Some(path),
         Err(e) => {
@@ -4303,6 +4320,7 @@ fn main() {
         pending_remove: Mutex::new(Vec::new()),
         tags: Mutex::new(initial_tags),
         stats: Mutex::new(initial_stats),
+        #[cfg(windows)]
         tray: Mutex::new(None),
         to_tray: AtomicBool::new(settings.quiet.minimize_to_tray),
         focused: AtomicBool::new(false),
@@ -4322,6 +4340,7 @@ fn main() {
         panic!("slint window failed: {e}");
     });
     window.set_dark_theme(settings.ui.dark_theme);
+    #[cfg(windows)]
     tray::set_dark(settings.ui.dark_theme);
     push_settings_to_ui(&window, &settings);
     *lock_main(&shared) = Some(window.as_weak());
@@ -4988,7 +5007,7 @@ fn main() {
             let Some(w) = weak.upgrade() else { return };
             let path = PathBuf::from(path.as_str());
             if path.is_file() {
-                open_in_explorer(&w, &path);
+                open_file(&w, &path);
             } else {
                 w.set_status("The file is no longer there".into());
             }
@@ -5085,7 +5104,11 @@ fn main() {
                 w.set_status("Nothing to copy".into());
                 return;
             }
-            match pixeltorrent::clipboard::set_text(&text) {
+            #[cfg(windows)]
+            let copied = pixeltorrent::clipboard::set_text(&text);
+            #[cfg(unix)]
+            let copied = platform::copy_text(&text);
+            match copied {
                 Ok(()) => w.set_status(format!("Copied {label}").into()),
                 Err(e) => w.set_status(format!("Clipboard unavailable: {e}").into()),
             }
@@ -5408,6 +5431,7 @@ fn main() {
                 view.prefs.clone()
             };
             w.set_dark_theme(dark);
+            #[cfg(windows)]
             tray::set_dark(dark);
             if let Some(a) = lock_add_window(&shared).clone().and_then(|a| a.upgrade()) {
                 a.set_dark_theme(dark);
@@ -6587,29 +6611,12 @@ fn main() {
         });
     }
 
-    {
-        let shared = shared.clone();
-        window.window().on_close_requested(move || {
-            let tray_ready = shared
-                .tray
-                .lock()
-                .unwrap_or_else(|e| e.into_inner())
-                .is_some();
-            if shared.to_tray.load(Ordering::Relaxed) && tray_ready {
-                // Keep running in the tray; save now in case of a crash later.
-                save_stats_if_dirty(&shared);
-                return slint::CloseRequestResponse::HideWindow;
-            }
-            quit_app(&shared);
-            slint::CloseRequestResponse::HideWindow
-        });
-    }
-
     accept_dropped_torrents(&window, &shared);
 
     automation_ui::wire(&window, &shared);
 
     // Tray icon: completion notices and "keep running in the tray".
+    #[cfg(windows)]
     match tray::Tray::start({
         let shared = shared.clone();
         move |event| {
@@ -6627,11 +6634,51 @@ fn main() {
         Ok(t) => *shared.tray.lock().unwrap_or_else(|e| e.into_inner()) = Some(t),
         Err(e) => eprintln!("pixeltorrent: tray unavailable: {e}"),
     }
+    #[cfg(windows)]
     let has_tray = shared
         .tray
         .lock()
         .unwrap_or_else(|e| e.into_inner())
         .is_some();
+
+    #[cfg(unix)]
+    let desktop_tray = platform::tray_host_available()
+        .then(|| {
+            let tray = DesktopTray::new().ok()?;
+            let open = shared.clone();
+            tray.on_reopen(move || show_main_window(&open));
+            let toggle = shared.clone();
+            tray.on_toggle(move || toggle_main_window(&toggle));
+            let file = shared.clone();
+            tray.on_add_file(move || pick_and_open_add_file(&file));
+            let link = shared.clone();
+            tray.on_add_link(move || focus_add_link(&link));
+            let pause = shared.clone();
+            tray.on_toggle_pause(move || toggle_pause_all_from_tray(&pause));
+            let quit = shared.clone();
+            tray.on_quit_app(move || quit_app(&quit));
+            Some(tray)
+        })
+        .flatten();
+    #[cfg(unix)]
+    let has_tray = desktop_tray.is_some();
+    #[cfg(unix)]
+    TRAY.set(desktop_tray);
+    window.set_tray_available(has_tray);
+    window.set_can_register(!cfg!(target_os = "macos"));
+
+    {
+        let shared = shared.clone();
+        window.window().on_close_requested(move || {
+            if shared.to_tray.load(Ordering::Relaxed) && has_tray {
+                // Keep running in the tray; save now in case of a crash later.
+                save_stats_if_dirty(&shared);
+                return slint::CloseRequestResponse::HideWindow;
+            }
+            quit_app(&shared);
+            slint::CloseRequestResponse::HideWindow
+        });
+    }
 
     // Links forwarded by later launches, and the ones this launch carries.
     let _instance_guard = instance_listener.map(|listener| {
@@ -6661,7 +6708,7 @@ fn main() {
         let _ = slint::invoke_from_event_loop(move || handle_launch_items(&shared, items));
     }
 
-    // Started with Windows: stay in the tray until the user opens us.
+    // Started at login: stay in the tray until the user opens us.
     if !(launch.minimized && has_tray) {
         window.show().expect("window failed to open");
     }

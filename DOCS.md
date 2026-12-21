@@ -36,7 +36,7 @@ This guide covers everything PixelTorrent does, the settings that control it, wh
 
 ## 1.1 Launching and Saved Data
 
-Run `PixelTorrent.exe`. PixelTorrent is a Windows GUI app. Its one command-line flag is `--screenshots`, which forwards to the running copy and saves a PNG of every tab, Settings section, feed view, and the RSS Downloader to `%APPDATA%\pixeltorrent\screenshots\<time>\` (the folder name is in `screenshots\latest.txt`).
+Run `PixelTorrent.exe`. For Linux and macOS, see the [source build instructions and data directories](README.md#linux-and-macos). Its one command-line flag is `--screenshots`, which forwards to the running copy and saves a PNG of every tab, Settings section, feed view, and the RSS Downloader to `%APPDATA%\pixeltorrent\screenshots\<time>\` (the folder name is in `screenshots\latest.txt`).
 
 - **Data directory:** `%APPDATA%\pixeltorrent` (normally `C:\Users\<you>\AppData\Roaming\pixeltorrent`).
 - **Default download folder:** `%APPDATA%\pixeltorrent\downloads`, used when no save path has been chosen yet. Change it under Settings > Downloads or per torrent in the Add window.
@@ -492,7 +492,7 @@ There is no bundled VPN, no built-in TUN/TAP driver, and no per-torrent proxy se
 ### Appearance
 
 - **Light** and **Dark** themes are chosen under Settings > Appearance. The change saves immediately.
-- **Themes** apply to the main window and open in-app dialogs. Native Windows file dialogs keep the system look.
+- **Themes** apply to the main window and open in-app dialogs. Native file dialogs keep the system look.
 - Torrent view preferences (compact or expanded rows, chosen sort, visible columns, status filter, default content layout, and theme) are saved with your UI preferences. Name, tag, and feed text filters are session-only.
 
 ### Lifetime and Session Statistics
@@ -568,7 +568,7 @@ For diagnostics, the status line at the bottom of the window is the first place 
 
 | Requirement | Notes |
 |---|---|
-| Windows 10 or 11, 64-bit | PixelTorrent is Windows-only by design and uses Windows networking APIs and path handling. |
+| Windows 10 or 11, Linux, or macOS | The Windows instructions below use MSVC; see [Linux and macOS](README.md#linux-and-macos) for native builds. |
 | Rust and Cargo | Developed and tested with Rust 1.100.1, edition 2021. Use an MSVC-target toolchain that can link a Windows executable. If `cargo` is not on `PATH`, use `%USERPROFILE%\.cargo\bin\cargo.exe`. |
 | Git with submodules | The rqbit fork is a git submodule under `third-party/rqbit`. |
 | PowerShell | Used for the release/copy script. |
@@ -674,7 +674,7 @@ Coverage groups include:
 - Search, tags, lifetime statistics, tracker lists, qBittorrent import, and library helpers (`slice5_search`, `tags`, `lifetime_stats`, `trackers_list`, `qbimport`, `qbimport_execute`, `organize`, `library`).
 - Details, peers, checking status, UI model/redesign behavior, picker paths, and glyph coverage (`details_enrichment`, `details_general`, `checking_status`, `peersession_sources`, `ui_redesign`, `ui_view`, `file_picker`, `slint_glyphs`, `audit_fixes`, `review_fixes`).
 
-Two GitHub workflows run on pushes to `main` and on pull requests: `ci.yml` builds and runs the offline test suite on Windows (a lint job reports fmt/clippy without blocking), and `commit-message-check.yml` rejects AI-attribution trailers in commit messages. Run the local checks before committing.
+Two GitHub workflows run on pushes to `main` and on pull requests: `ci.yml` builds and runs the offline test suite on Windows and Ubuntu 24.04 (a lint job reports fmt/clippy without blocking), and `commit-message-check.yml` rejects AI-attribution trailers in commit messages. New features and fixes must work on Linux and Windows. Run the local checks before committing.
 
 ## Project Layout
 

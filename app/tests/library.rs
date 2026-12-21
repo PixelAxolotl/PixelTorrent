@@ -230,6 +230,7 @@ fn unicode_and_blank_values() {
 }
 
 #[test]
+#[cfg(any(windows, target_os = "macos"))]
 fn plan_same_path_ignores_case_and_separator() {
     let plan = plan_destination(
         Path::new("C:/LIB/Show/A.MKV"),
@@ -240,6 +241,20 @@ fn plan_same_path_ignores_case_and_separator() {
     )
     .unwrap();
     assert_eq!(plan.destination, PathBuf::from("C:/lib/Show/a.mkv"));
+}
+
+#[test]
+#[cfg(all(unix, not(target_os = "macos")))]
+fn plan_same_path_is_case_sensitive_on_unix() {
+    let plan = plan_destination(
+        Path::new("/lib/Show/A.MKV"),
+        Path::new("/lib"),
+        Path::new("Show/a.mkv"),
+        OrganizeMode::Move,
+        |p| p == Path::new("/lib/Show/a.mkv"),
+    )
+    .unwrap();
+    assert_eq!(plan.destination, PathBuf::from("/lib/Show/a (2).mkv"));
 }
 
 #[test]

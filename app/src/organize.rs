@@ -170,7 +170,14 @@ pub fn is_cross_device_error(e: &io::Error) -> bool {
         return true;
     }
     // Windows ERROR_NOT_SAME_DEVICE; the kind mapping is not reliable there.
-    e.raw_os_error() == Some(17)
+    #[cfg(windows)]
+    {
+        e.raw_os_error() == Some(17)
+    }
+    #[cfg(not(windows))]
+    {
+        false
+    }
 }
 
 /// Render `template` then place `source` at the planned destination.

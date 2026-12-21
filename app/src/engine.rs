@@ -329,9 +329,10 @@ pub fn content_dir(output_dir: &str, folder: &str) -> String {
         .into_owned()
 }
 
-/// Target folder normalized for cross-job comparison: absolute,
-/// case-insensitive, with separators, "." and trailing dots/spaces folded the
-/// way Windows resolves paths.
+/// Target folder normalized for cross-job comparison: absolute, with `.` and
+/// `..` folded and case folded on Windows/macOS (their default filesystems are
+/// case-insensitive). Windows additionally folds separators and trailing
+/// dots/spaces the way the OS resolves paths.
 fn target_key(output_dir: &str, folder: &str) -> String {
     let joined = if folder.is_empty() || folder == "." {
         if output_dir.is_empty() {
@@ -361,16 +362,25 @@ fn target_key_raw(raw: &str) -> String {
                 out.pop();
             }
             Component::Normal(part) => {
+                #[cfg(windows)]
                 let cleaned = part
                     .to_string_lossy()
                     .trim_end_matches(['.', ' '])
-                    .to_lowercase();
+                    .to_owned();
+                #[cfg(not(windows))]
+                let cleaned = part.to_string_lossy().into_owned();
                 out.push(cleaned);
             }
             other => out.push(other.as_os_str()),
         }
     }
-    out.to_string_lossy().replace('/', "\\")
+    #[cfg(windows)]
+    let key = out.to_string_lossy().replace('/', "\\").to_lowercase();
+    #[cfg(target_os = "macos")]
+    let key = out.to_string_lossy().to_lowercase();
+    #[cfg(all(unix, not(target_os = "macos")))]
+    let key = out.to_string_lossy().into_owned();
+    key
 }
 
 struct Destination {
@@ -408,9 +418,9 @@ fn destination_for(
 }
 
 fn paths_overlap(a: &str, b: &str) -> bool {
-    a == b
-        || a.strip_prefix(b).is_some_and(|rest| rest.starts_with('\\'))
-        || b.strip_prefix(a).is_some_and(|rest| rest.starts_with('\\'))
+    let a = std::path::Path::new(a);
+    let b = std::path::Path::new(b);
+    a.starts_with(b) || b.starts_with(a)
 }
 
 fn destinations_collide(a: &Destination, b: &Destination) -> bool {
@@ -2634,5 +2644,53 @@ impl<B: Backend> Engine<B> {
                 })
             })
             .collect()
+    }
+}
+
+#[cfg(test)]
+mod path_key_tests {
+    use super::*;
+
+    #[test]
+    fn destination_keys_follow_platform_case_and_name_rules() {
+        let base = target_key("/save", "Show");
+        assert_eq!(base, target_key_raw("/save/Show"));
+        #[cfg(any(windows, target_os = "macos"))]
+        assert_eq!(base, target_key("/save", "show"));
+        #[cfg(all(unix, not(target_os = "macos")))]
+        assert_ne!(base, target_key("/save", "show"));
+        #[cfg(windows)]
+        assert_eq!(target_key("/save", "name"), target_key("/save", "name."));
+        #[cfg(not(windows))]
+        assert_ne!(target_key("/save", "name"), target_key("/save", "name."));
+    }
+
+    #[test]
+    fn overlap_detects_nested_paths_but_not_sibling_prefixes() {
+        let base = target_key("/save", "Show");
+        let nested = target_key("/save", "Show/Sub");
+        let sibling = target_key("/save", "Show2");
+        assert!(paths_overlap(&base, &base));
+        assert!(paths_overlap(&base, &nested));
+        assert!(paths_overlap(&nested, &base));
+        assert!(!paths_overlap(&base, &sibling));
+    }
+
+    #[cfg(not(windows))]
+    #[test]
+    fn unix_backslash_is_part_of_the_file_name() {
+        let base = target_key("/save", "a");
+        let named = target_key("/save", "a\\b");
+        assert!(!paths_overlap(&base, &named));
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn overlap_handles_the_filesystem_root() {
+        let root = target_key_raw("/");
+        let nested = target_key("/save", "Show");
+        assert!(paths_overlap(&root, &nested));
+        assert!(paths_overlap(&nested, &root));
+        assert!(paths_overlap(&root, &root));
     }
 }

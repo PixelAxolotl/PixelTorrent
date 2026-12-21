@@ -325,10 +325,8 @@ fn save_error_is_recorded_and_poll_continues() {
     let url_b = "https://b.example/rss";
     feed_with_baseline(&store, url_a, "show", OLD);
     feed_with_baseline(&store, url_b, "show", OLD);
-    let rss_path = dir.join("rss.json");
-    let mut perms = std::fs::metadata(&rss_path).unwrap().permissions();
-    perms.set_readonly(true);
-    std::fs::set_permissions(&rss_path, perms).unwrap();
+    // Read-only files can still be replaced by rename on Unix.
+    std::fs::create_dir(dir.join("rss.tmp")).unwrap();
     let http = FakeHttp {
         pages: HashMap::from([
             (

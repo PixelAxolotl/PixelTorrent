@@ -52,13 +52,36 @@ where
             out.minimized = true;
         } else if arg.eq_ignore_ascii_case("--screenshots") {
             out.screenshots = true;
-        } else if arg.len() >= 8 && arg[..8].eq_ignore_ascii_case("magnet:?") {
+        } else if arg
+            .get(..8)
+            .is_some_and(|prefix| prefix.eq_ignore_ascii_case("magnet:?"))
+        {
             out.items.push(LaunchItem::Magnet(arg.to_owned()));
-        } else if arg.to_ascii_lowercase().ends_with(".torrent") && !arg.starts_with('-') {
-            out.items.push(LaunchItem::TorrentFile(PathBuf::from(arg)));
+        } else if let Some(path) = torrent_path_arg(arg) {
+            out.items.push(LaunchItem::TorrentFile(path));
         }
     }
     out
+}
+
+/// A `.torrent` argument: a plain path or a `file://` URL from a desktop
+/// entry (`%U`), decoded before the extension check.
+fn torrent_path_arg(arg: &str) -> Option<PathBuf> {
+    if arg.starts_with('-') {
+        return None;
+    }
+    let path = if arg
+        .get(..5)
+        .is_some_and(|prefix| prefix.eq_ignore_ascii_case("file:"))
+    {
+        url::Url::parse(arg).ok()?.to_file_path().ok()?
+    } else {
+        PathBuf::from(arg)
+    };
+    path.extension()
+        .and_then(|ext| ext.to_str())
+        .is_some_and(|ext| ext.eq_ignore_ascii_case("torrent"))
+        .then_some(path)
 }
 
 fn random_token() -> String {

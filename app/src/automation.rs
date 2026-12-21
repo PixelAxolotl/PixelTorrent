@@ -391,13 +391,37 @@ pub fn local_time_now() -> (u8, u16) {
     (weekday, st.wHour * 60 + st.wMinute)
 }
 
-/// UTC fallback for non-Windows builds (tests on other hosts).
-#[cfg(not(windows))]
+/// Local `(weekday 0 = Monday, minute of day)` right now (Unix).
+#[cfg(unix)]
 pub fn local_time_now() -> (u8, u16) {
     let secs = std::time::SystemTime::now()
         .duration_since(std::time::UNIX_EPOCH)
         .map(|d| d.as_secs())
         .unwrap_or(0);
+    let time = secs as libc::time_t;
+    let mut tm: libc::tm = unsafe { std::mem::zeroed() };
+    // SAFETY: `tm` is a valid out-pointer; localtime_r fills it.
+    let ok = unsafe { !libc::localtime_r(&time, &mut tm).is_null() };
+    if ok {
+        // tm_wday counts Sunday as 0.
+        let weekday = (tm.tm_wday + 6).rem_euclid(7) as u8;
+        return (weekday, (tm.tm_hour * 60 + tm.tm_min) as u16);
+    }
+    utc_time(secs)
+}
+
+/// UTC fallback for platforms without a local-time call.
+#[cfg(not(any(windows, unix)))]
+pub fn local_time_now() -> (u8, u16) {
+    let secs = std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .map(|d| d.as_secs())
+        .unwrap_or(0);
+    utc_time(secs)
+}
+
+#[cfg(not(windows))]
+fn utc_time(secs: u64) -> (u8, u16) {
     // 1970-01-01 was a Thursday (weekday 3 with Monday = 0).
     let days = secs / 86_400;
     (((days + 3) % 7) as u8, ((secs % 86_400) / 60) as u16)
@@ -460,10 +484,16 @@ pub struct ScriptVars<'a> {
 
 /// Expand `%N` (name), `%F` (path), `%I` (infohash) and `%Z` (size in bytes)
 /// in a command template. `%%` is a literal percent sign. Substituted values
-/// are wrapped in double quotes so names with spaces stay one argument; any
-/// quote inside a value is dropped, since Windows file names cannot hold one.
+/// stay one argument. On Unix only reference the environment variables:
+/// torrent metadata must never become shell source.
 pub fn expand_script(template: &str, vars: &ScriptVars) -> String {
-    let quote = |s: &str| format!("\"{}\"", s.replace('"', ""));
+    #[cfg(unix)]
+    let (name, path, hash) = (r#""$PT_NAME""#, r#""$PT_PATH""#, r#""$PT_INFOHASH""#);
+    #[cfg(windows)]
+    let (name, path, hash) = {
+        let quote = |s: &str| format!("\"{}\"", s.replace('"', ""));
+        (quote(vars.name), quote(vars.path), quote(vars.infohash))
+    };
     let mut out = String::with_capacity(template.len() + 32);
     let mut chars = template.chars();
     while let Some(c) = chars.next() {
@@ -472,9 +502,9 @@ pub fn expand_script(template: &str, vars: &ScriptVars) -> String {
             continue;
         }
         match chars.next() {
-            Some('N') => out.push_str(&quote(vars.name)),
-            Some('F') => out.push_str(&quote(vars.path)),
-            Some('I') => out.push_str(&quote(vars.infohash)),
+            Some('N') => out.push_str(&name),
+            Some('F') => out.push_str(&path),
+            Some('I') => out.push_str(&hash),
             Some('Z') => out.push_str(&vars.size_bytes.to_string()),
             Some('%') => out.push('%'),
             Some(other) => {
@@ -487,7 +517,7 @@ pub fn expand_script(template: &str, vars: &ScriptVars) -> String {
     out
 }
 
-/// Run the completion script through `cmd /C` without opening a console
+/// Run the completion script through the platform shell without a console
 /// window. Returns once the process has started; its exit is not awaited so
 /// a slow script never stalls the worker.
 pub fn spawn_script(
@@ -496,6 +526,7 @@ pub fn spawn_script(
     working_dir: Option<&Path>,
 ) -> std::io::Result<()> {
     let command = expand_script(template, vars);
+    #[cfg(windows)]
     let mut cmd = std::process::Command::new("cmd");
     // `raw_arg` hands the line to cmd untouched so the quotes added by
     // `expand_script` survive.
@@ -505,11 +536,12 @@ pub fn spawn_script(
         cmd.arg("/C").raw_arg(format!("\"{command}\""));
         cmd.creation_flags(0x0800_0000); // CREATE_NO_WINDOW
     }
-    #[cfg(not(windows))]
-    {
-        cmd = std::process::Command::new("sh");
+    #[cfg(unix)]
+    let mut cmd = {
+        let mut cmd = std::process::Command::new("/bin/sh");
         cmd.arg("-c").arg(&command);
-    }
+        cmd
+    };
     if let Some(dir) = working_dir.filter(|d| d.is_dir()) {
         cmd.current_dir(dir);
     }

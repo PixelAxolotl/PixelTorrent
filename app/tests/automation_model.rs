@@ -258,6 +258,12 @@ fn script_expansion() {
         infohash: "abc",
         size_bytes: 42,
     };
+    #[cfg(unix)]
+    assert_eq!(
+        expand_script("copy %F x_%I %Z 100%% %N %q %", &v),
+        r#"copy "$PT_PATH" x_"$PT_INFOHASH" 42 100% "$PT_NAME" %q %"#
+    );
+    #[cfg(windows)]
     assert_eq!(
         expand_script("copy %F x_%I %Z 100%% %N %q %", &v),
         "copy \"D:\\dl\\My Show\" x_\"abc\" 42 100% \"My Show\" %q %"

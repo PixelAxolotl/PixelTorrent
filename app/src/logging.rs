@@ -208,7 +208,31 @@ fn timestamp() -> String {
     )
 }
 
-#[cfg(not(windows))]
+#[cfg(unix)]
+fn timestamp() -> String {
+    let now = std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .unwrap_or_default();
+    let time = now.as_secs() as libc::time_t;
+    let mut tm: libc::tm = unsafe { std::mem::zeroed() };
+    // SAFETY: `tm` is a valid out-pointer; localtime_r fills it.
+    let ok = unsafe { !libc::localtime_r(&time, &mut tm).is_null() };
+    if ok {
+        return format!(
+            "{:04}-{:02}-{:02} {:02}:{:02}:{:02}.{:03}",
+            tm.tm_year + 1900,
+            tm.tm_mon + 1,
+            tm.tm_mday,
+            tm.tm_hour,
+            tm.tm_min,
+            tm.tm_sec,
+            now.subsec_millis()
+        );
+    }
+    format!("{}.{:03}Z", now.as_secs(), now.subsec_millis())
+}
+
+#[cfg(not(any(windows, unix)))]
 fn timestamp() -> String {
     let d = std::time::SystemTime::now()
         .duration_since(std::time::UNIX_EPOCH)

@@ -290,7 +290,13 @@ fn cross_device_predicate_only_matches_cross_device() {
         ErrorKind::CrossesDevices,
         "exdev"
     )));
+    #[cfg(windows)]
     assert!(is_cross_device_error(&Error::from_raw_os_error(17)));
+    #[cfg(not(windows))]
+    {
+        assert!(!is_cross_device_error(&Error::from_raw_os_error(17)));
+        assert!(is_cross_device_error(&Error::from_raw_os_error(18)));
+    }
     assert!(!is_cross_device_error(&Error::new(
         ErrorKind::PermissionDenied,
         "denied"

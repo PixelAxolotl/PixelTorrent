@@ -14,7 +14,6 @@ env:
 
 jobs:
   # Every commit must compile and pass the offline test suite.
-  # The app is Windows-only (windows-sys, registry, tray), so build on Windows.
   build-test:
     runs-on: windows-latest
     defaults:
@@ -31,6 +30,28 @@ jobs:
       - name: Build
         run: cargo build --all-targets --locked
       - name: Test (offline; live_net tests are #[ignore])
+        run: cargo test --locked
+
+  linux:
+    runs-on: ubuntu-24.04
+    defaults:
+      run:
+        working-directory: app
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          submodules: recursive
+      - uses: dtolnay/rust-toolchain@stable
+      - uses: Swatinem/rust-cache@v2
+        with:
+          workspaces: app
+      - name: Install Linux build dependencies
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y build-essential cmake pkg-config libssl-dev libfontconfig1-dev
+      - name: Build
+        run: cargo build --all-targets --locked
+      - name: Test offline
         run: cargo test --locked
 
   # Style checks are reported but do not block until the tree is clean.

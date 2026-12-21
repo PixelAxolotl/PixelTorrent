@@ -739,17 +739,25 @@ fn normalized_collisions_and_disjoint_flat_files() {
         .collect();
     assert_eq!(specs[&id_for(50)], ".");
     assert_eq!(specs[&id_for(52)], ".");
-    assert!(
-        specs[&id_for(51)].starts_with("second ["),
-        "{:?}",
-        specs[&id_for(51)]
-    );
     assert_eq!(specs[&id_for(60)], "Show");
-    assert!(
-        specs[&id_for(61)].starts_with("show ["),
-        "{:?}",
-        specs[&id_for(61)]
-    );
+    #[cfg(any(windows, target_os = "macos"))]
+    {
+        assert!(
+            specs[&id_for(51)].starts_with("second ["),
+            "{:?}",
+            specs[&id_for(51)]
+        );
+        assert!(
+            specs[&id_for(61)].starts_with("show ["),
+            "{:?}",
+            specs[&id_for(61)]
+        );
+    }
+    #[cfg(target_os = "linux")]
+    {
+        assert_eq!(specs[&id_for(51)], ".");
+        assert_eq!(specs[&id_for(61)], "show");
+    }
 }
 
 #[test]

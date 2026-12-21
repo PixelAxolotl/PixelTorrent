@@ -324,11 +324,25 @@ pub struct PlannedDestination {
     pub mode: OrganizeMode,
 }
 
-/// Windows paths compare case-insensitively; `/` and `\` spell the same
-/// separator, so normalize both before comparing.
+/// Windows and default macOS filesystems compare case-insensitively; Windows
+/// also treats `/` and `\` as the same separator. Linux paths are case
+/// sensitive.
 fn same_path(a: &Path, b: &Path) -> bool {
-    let norm = |p: &Path| p.to_string_lossy().to_lowercase().replace('/', "\\");
-    norm(a) == norm(b)
+    #[cfg(windows)]
+    {
+        let norm = |p: &Path| p.to_string_lossy().to_lowercase().replace('/', "\\");
+        norm(a) == norm(b)
+    }
+    #[cfg(target_os = "macos")]
+    {
+        let norm = |p: &Path| p.to_string_lossy().to_lowercase();
+        norm(a) == norm(b)
+    }
+    #[cfg(all(unix, not(target_os = "macos")))]
+    {
+        let norm = |p: &Path| p.components().collect::<PathBuf>();
+        norm(a) == norm(b)
+    }
 }
 
 /// Collision-free destination inside `library_root` for `relative`.

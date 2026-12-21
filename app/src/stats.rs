@@ -184,7 +184,36 @@ pub fn disk_space(path: &Path) -> Option<(u64, u64)> {
     (ok != 0).then_some((free, total))
 }
 
-#[cfg(not(windows))]
+#[cfg(unix)]
+pub fn disk_space(path: &Path) -> Option<(u64, u64)> {
+    use std::ffi::CString;
+    use std::os::unix::ffi::OsStrExt;
+
+    let mut probe = path.to_path_buf();
+    while !probe.exists() {
+        if !probe.pop() {
+            return None;
+        }
+    }
+    let c_path = CString::new(probe.as_os_str().as_bytes()).ok()?;
+    let mut vfs: libc::statvfs = unsafe { std::mem::zeroed() };
+    // SAFETY: `c_path` is NUL-terminated and `vfs` is a valid out-pointer.
+    let ok = unsafe { libc::statvfs(c_path.as_ptr(), &mut vfs) };
+    if ok != 0 {
+        return None;
+    }
+    let block = if vfs.f_frsize > 0 {
+        vfs.f_frsize
+    } else {
+        vfs.f_bsize
+    };
+    let block = block as u64;
+    let free = (vfs.f_bavail as u64).saturating_mul(block);
+    let total = (vfs.f_blocks as u64).saturating_mul(block);
+    Some((free, total))
+}
+
+#[cfg(not(any(windows, unix)))]
 pub fn disk_space(_path: &Path) -> Option<(u64, u64)> {
     None
 }

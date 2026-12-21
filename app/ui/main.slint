@@ -1550,6 +1550,28 @@ export component FilesWindow inherits Window {
     }
 }
 
+export component DesktopTray inherits SystemTrayIcon {
+    icon: @image-url("../assets/icon.png");
+    in property <string> status-tip: "PixelTorrent";
+    in property <bool> paused;
+    tooltip: root.status-tip;
+    callback toggle();
+    callback add-file();
+    callback add-link();
+    callback toggle-pause();
+    title: "PixelTorrent";
+    callback reopen();
+    callback quit-app();
+    clicked => { root.toggle(); }
+    Menu {
+        MenuItem { title: "Open PixelTorrent"; activated => { root.reopen(); } }
+        MenuItem { title: "Add torrent file"; activated => { root.add-file(); } }
+        MenuItem { title: "Add magnet link"; activated => { root.add-link(); } }
+        MenuItem { title: root.paused ? "Resume all" : "Pause all"; activated => { root.toggle-pause(); } }
+        MenuItem { title: "Quit"; activated => { root.quit-app(); } }
+    }
+}
+
 export component Main inherits Window {
     default-font-family: "Zen Kaku Gothic New";
     in-out property <bool> dark-theme <=> Theme.dark;
@@ -1676,6 +1698,8 @@ export component Main inherits Window {
     // Background section: notices, tray, disk guard, risky files, updates.
     in-out property <bool> q-notify-complete: false;
     in-out property <bool> q-notify-errors: true;
+    in property <bool> tray-available;
+    in property <bool> can-register;
     in-out property <bool> q-to-tray: false;
     in-out property <bool> q-autostart: false;
     in-out property <bool> q-disk-guard: true;
@@ -3092,7 +3116,7 @@ export component Main inherits Window {
                               padding-left: 10px;
                               padding-right: 10px;
                               Text {
-                                  text: "Pick a .torrent file in File Explorer, or paste a magnet link and press Enter.";
+                                  text: "Pick a .torrent file, or paste a magnet link and press Enter.";
                                   font-size: 11px;
                                   color: Theme.text-muted;
                                   overflow: elide;
@@ -5288,17 +5312,17 @@ export component Main inherits Window {
                                             checked <=> root.q-warn-suspicious;
                                         }
                                         Text {
-                                            text: "Tray and startup";
+                                            text: root.tray-available ? "Tray and startup" : "Startup";
                                             font-size: 12px;
                                             font-weight: 700;
                                             color: Theme.text;
                                         }
-                                        PtCheck {
-                                            text: "Keep running in the tray when I close or minimize the window (use Quit in the tray menu to exit)";
+                                        if root.tray-available: PtCheck {
+                                            text: "Keep running in the tray when I close the window (use Quit in the tray menu to exit)";
                                             checked <=> root.q-to-tray;
                                         }
                                         PtCheck {
-                                            text: "Start with Windows, minimized to the tray";
+                                            text: root.tray-available ? "Start at login, minimized to the tray" : "Start PixelTorrent when I log in";
                                             checked <=> root.q-autostart;
                                         }
                                         Text {
@@ -5363,19 +5387,19 @@ export component Main inherits Window {
                                                 horizontal-stretch: 1;
                                             }
                                         }
-                                        Text {
+                                        if root.can-register: Text {
                                             text: "Opening links and files";
                                             font-size: 12px;
                                             font-weight: 700;
                                             color: Theme.text;
                                         }
-                                        Text {
-                                            text: "Register PixelTorrent for magnet links and .torrent files. Windows keeps the final say, so it opens its Default apps page where you pick PixelTorrent.";
+                                        if root.can-register: Text {
+                                            text: "Register PixelTorrent for magnet links and .torrent files. Your desktop may ask you to confirm the change.";
                                             font-size: 11px;
                                             color: Theme.text-dim;
                                             wrap: word-wrap;
                                         }
-                                        HorizontalLayout {
+                                        if root.can-register: HorizontalLayout {
                                             alignment: start;
                                             PtButton {
                                                 text: "Make PixelTorrent the default";

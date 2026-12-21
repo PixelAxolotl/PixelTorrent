@@ -120,7 +120,7 @@ pub fn disk_block_reason(
 
 /// Free bytes available to the current user on the drive holding `path`.
 /// Walks up to the nearest existing folder so a not-yet-created save path
-/// still resolves. `None` off Windows or when the call fails.
+/// still resolves. `None` when the platform has no probe or the call fails.
 #[cfg(windows)]
 pub fn free_bytes(path: &Path) -> Option<u64> {
     use std::os::windows::ffi::OsStrExt;
@@ -141,8 +141,8 @@ pub fn free_bytes(path: &Path) -> Option<u64> {
 }
 
 #[cfg(not(windows))]
-pub fn free_bytes(_path: &Path) -> Option<u64> {
-    None
+pub fn free_bytes(path: &Path) -> Option<u64> {
+    crate::stats::disk_space(path).map(|(free, _)| free)
 }
 
 /// Drive label for messages ("D:" for `D:\Downloads`), or the path itself.

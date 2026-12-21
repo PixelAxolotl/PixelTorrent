@@ -34,7 +34,7 @@ Implementation status: release parsing, series matching/polling, qBittorrent imp
 *   No built-in search site or index. RSS and direct magnet/file input only.
 *   No built-in VPN or anonymizer. User handles network privacy outside the app.
 *   No media player or file conversion. Files land on disk as-is.
-*   Windows desktop only. No mobile app.
+*   Windows desktop plus experimental Linux and macOS builds. No mobile app. Unix builds share the Slint UI and torrent engine; see [platform setup and limitations](../../README.md#linux-and-macos).
 
 ## Future Improvements
 

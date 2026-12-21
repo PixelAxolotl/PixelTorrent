@@ -179,10 +179,11 @@ pub fn percent_decode(s: &str) -> String {
 /// One-line display name for the add window: file name, magnet dn=, or truncated hash.
 pub fn add_summary(source: &str, is_file: bool) -> String {
     let text = if is_file {
-        std::path::Path::new(source)
-            .file_name()
-            .map(|n| n.to_string_lossy().into_owned())
-            .unwrap_or_else(|| source.to_owned())
+        source
+            .rsplit(['/', '\\'])
+            .find(|part| !part.is_empty())
+            .unwrap_or(source)
+            .to_owned()
     } else {
         let dn = source.split('&').find_map(|p| p.strip_prefix("dn="));
         let base = dn.unwrap_or(source);

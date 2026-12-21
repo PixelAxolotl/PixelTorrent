@@ -7,13 +7,13 @@
 
 # PixelTorrent
 
-**A Windows desktop torrent client that follows your shows and downloads new episodes for you.**
+**A desktop torrent client that follows your shows and downloads new episodes for you.**
 
 PixelTorrent handles `.torrent` files and magnet links with a multi-connected Rust engine built on rqbit, wrapped in a pixel-styled Slint interface. It is made for the way a lot of people actually use BitTorrent: subscribe to RSS feeds, pick the shows you care about, and let the next episode arrive without hunting through listings every week.
 
 It also works as a straightforward everyday client. You get a queue with speed limits, file selection, seeding goals, tags, search across everything your feeds have already listed, detailed peer and piece views, optional proxy and blocklist controls, and an importer for moving your torrents over from qBittorrent.
 
-> **Platform:** Windows 10 and 11 (64-bit). PixelTorrent is an early development build, so features, settings, and saved data can change between updates.
+> **Platforms:** Windows 10 and 11 (64-bit), plus experimental Linux and macOS source builds. PixelTorrent is an early development build, so features, settings, and saved data can change between updates.
 
 > **Network Safety Note:** PixelTorrent connects directly to BitTorrent peers, trackers, and (when enabled) the DHT, so your IP address is visible to the swarm. Optional proxy, blocklist, and country lookup settings are available, but the app does not include a VPN. Download only material you have the right to download.
 
@@ -34,11 +34,31 @@ It also works as a straightforward everyday client. You get a queue with speed l
 
 ---
 
+## Linux and macOS
+
+Install stable Rust with [rustup](https://rustup.rs/). On Ubuntu 24.04, install the build and desktop dependencies with:
+
+```sh
+sudo apt install build-essential cmake pkg-config libssl-dev libxkbcommon-x11-0 libgl1-mesa-dri libx11-xcb1 xdg-utils libnotify-bin libglib2.0-bin
+```
+
+On macOS, install the Xcode command line tools with `xcode-select --install`. On either platform, from the repository root:
+
+```sh
+git submodule update --init --recursive
+cd app
+cargo run --locked
+```
+
+Use `cargo build --release --locked` for normal download speeds. Run `target/release/pixeltorrent` from its permanent location before enabling login startup or registering Linux default handlers. On macOS, open torrents inside the app or paste magnets; the standalone binary does not register as a default app.
+
+Linux stores data in `$XDG_DATA_HOME/pixeltorrent` (default `~/.local/share/pixeltorrent`); macOS uses `~/Library/Application Support/pixeltorrent`. Downloads default to the `downloads` subfolder. On Linux, tray mode needs a StatusNotifier host and `gdbus`. Without one, closing saves and exits, and login startup shows the window.
+
 ## Quick Start
 
-1. **Launch PixelTorrent.** Run `PixelTorrent.exe` from the repository root or your build output. Settings and state live under `%APPDATA%\pixeltorrent`, and the default download folder is `%APPDATA%\pixeltorrent\downloads` unless you change it in Settings > Downloads. Closing the window saves your queue, settings, and statistics.
+1. **Launch PixelTorrent.** On Windows, run `PixelTorrent.exe` from the repository root or your build output. Settings and state live under `%APPDATA%\pixeltorrent`, and the default download folder is `%APPDATA%\pixeltorrent\downloads` unless you change it in Settings > Downloads. Closing the window saves your queue, settings, and statistics.
 
-2. **Add your first download.** On the Torrents tab, paste a magnet link into the box at the top and press Enter or click Add. To use a `.torrent` file, click `Open torrent.`, or drop the file from File Explorer onto the window.
+2. **Add your first download.** On the Torrents tab, paste a magnet link into the box at the top and press Enter or click Add. To use a `.torrent` file, click `Open torrent.`, or drop the file from your file manager onto the window.
    - In the Add window, choose the download folder and content layout.
    - Tick Start paused if you want to review it before it runs.
    - Expand the file list to untick files or click priorities to cycle H (high), N (normal), and L (low).
