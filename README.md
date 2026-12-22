@@ -24,10 +24,10 @@ It also works as a straightforward everyday client. You get a queue with speed l
 - **Download magnets and `.torrent` files.** Paste a magnet link, pick a `.torrent` file, or drop one onto the window. Choose a destination, content layout, start-paused, and file priorities (H / N / L), and change included files later.
 - **Line up a queue and control speed.** Pick how many downloads run at once, reorder waiting torrents, set per-torrent and total connection limits, and cap upload and download speeds. A speed pill in the top bar switches between Normal and Reduced presets.
 - **Seed on your own terms.** Stop seeding at a share ratio, after a number of minutes, or whichever comes first. A goal can pause the torrent, or remove it from the list while keeping its files.
-- **Follow shows from RSS feeds.** Add one or more feeds, let PixelTorrent sort items into shows, and press Follow. Episodes listed before you followed are marked as already out; new ones download automatically, with an optional quality ceiling, per-show folders, and tags.
+- **Follow shows from RSS feeds.** Add one or more feeds, let PixelTorrent sort items into shows, and press Follow. A preview lets you pick all cached episodes, future episodes only, or a starting episode before confirming. After that, new episodes download automatically, with an optional quality ceiling, per-show folders, and tags.
 - **Automate picks with RSS Downloader rules.** Build simple checkbox rules or advanced rules with show names, episode patterns, quality, source, codecs, release group, include/exclude text, regex, custom save path, and layout. A live preview shows which cached releases match.
 - **Search what your feeds already found.** Search is offline against your cached feed releases. Results group by show and episode, highlight a recommended release, and let you narrow by quality, video, audio, source, group, and tag.
-- **Inspect a torrent from the inside.** Select a torrent to see progress, speeds, connections, share ratio, piece map, file list, connected peers with optional country data, and tracker status.
+- **Inspect a torrent from the inside.** Select a torrent to see progress, speeds, connections, share ratio, piece map, file list, connected peers with optional country data, and tracker status. Force recheck verifies files and repairs missing or damaged pieces; Set location moves data or points a torrent at files already moved.
 - **Tag torrents and shows.** Add tags to individual torrents or to a followed show so new automatic downloads inherit them. Tags filter the torrent sidebar, and show tags filter Search results.
 - **Bring your torrents over from qBittorrent.** Preview an import from qBittorrent's backup data, keep your files in place, and skip what PixelTorrent already has.
 - **Tune connections, privacy, and looks.** Control listening, UPnP, NAT-PMP, IPv4-only, uTP, DHT, LSD, tracker behavior, SOCKS/HTTP proxy routing, blocklists, and optional GeoIP country lookup. Switch between light and dark themes and follow lifetime statistics.
@@ -67,7 +67,8 @@ Linux stores data in `$XDG_DATA_HOME/pixeltorrent` (default `~/.local/share/pixe
 3. **Follow a show.** Open Following and click Add a feed.
    - Paste the RSS or Atom feed URL, optionally give it a display name, pick a quality ceiling, and choose whether each show gets its own folder.
    - Click Add feed, then Update all. Press Follow series on any item of a show you want.
-   - Following downloads the episode you pressed it on and earlier cached ones, then newer episodes download on their own. Specials can be assigned by hand under Not recognised.
+   - Check the preview: choose all cached episodes, future episodes only, or a starting episode, then Confirm. Cancel leaves the show untouched.
+   - Following queues the releases shown in the preview, then newer episodes download on their own. Specials can be assigned by hand under Not recognised.
    - Click Tags on a show card to give future downloads of that show tags.
 
 4. **Set speed and seeding.** Click the speed pill in the top right to toggle between Normal and Reduced modes, or right-click it to edit both presets. In Settings > Speed and Settings > Seeding, choose caps in KiB/s (0 means no limit) and optional seeding goals.
@@ -111,7 +112,9 @@ The details pane sits below the torrent table and has five tabs:
 - **Reordering starts with Queue sort.** The Move up and Move down buttons are enabled only when the list is sorted by Queue. Waiting torrents run in that order as active slots open up.
 - **Use the speed pill often.** Left-click toggles Normal and Reduced. Right-click edits the four preset caps; 0 means unlimited. Changes save as soon as you click `Save presets`.
 - **Remove keeps files; Delete data does not.** Remove from list or the context menu's Remove from list leaves downloaded data alone. Delete data asks for confirmation, then removes the torrent's downloaded content safely using its recorded folder and layout. Existing files in the target folder are hash-checked and adopted instead of causing a duplicate-file error.
-- **Follow is the automatic switch.** A show in All shows does not download just because it appears in a feed. Press Follow to make future episodes download automatically. Use show Tags so each new automatic download inherits them.
+- **Follow is the automatic switch.** A show in All shows does not download just because it appears in a feed. Press Follow, pick the starting point in the preview, and confirm to make new episodes download automatically. Use show Tags so each new automatic download inherits them.
+- **Read why a release was skipped.** Select it in All items and check the status banner in ITEM DETAILS. It shows the deciding reason, such as an existing episode, codec mismatch, or a preferred release still pending.
+- **Repair or relocate with the row menu.** Force recheck verifies selected files and repairs missing or damaged pieces; Set location moves data safely or points at files already moved. Paused jobs stay paused, and partial moves recover on restart.
 - **Rules are optional when you follow.** A followed show downloads new episodes without a rule. RSS Downloader rules are for extra control, for filtering releases, or for automatic grabs when you are not following the show individually.
 - **Search only sees cached entries.** If Search is empty, click Update all on Following to poll your feeds. Search does not contact an indexer or the open internet.
 - **Back up while closed.** Copy `%APPDATA%\pixeltorrent` with the app closed if you want a full backup of settings, feeds, tags, and resume state.
@@ -122,7 +125,7 @@ The details pane sits below the torrent table and has five tabs:
 
 | Issue | What to try |
 |---|---|
-| I followed a show but an episode listed in the feed did not download. | Episodes already listed when you pressed Follow are treated as out. Only newer episodes download automatically. Do a manual Download from All items if you want an old one. |
+| I followed a show but an episode listed in the feed did not download. | The follow preview may have been set to future episodes only or a later starting episode. Check the show's queue in the RSS Downloader, or unfollow and follow again with the earlier episodes selected. You can also download one manually from All items. |
 | A feed never finds new shows or episodes. | Press Update all. Check the feed link in your browser, confirm the poll interval in Settings > Feeds, and look at the status line for fetch errors. |
 | A magnet's file list stays on "Fetching file list from peers." | Metadata has to come from peers. You can add it now and open Files later, or cancel and try again once peers or trackers are reachable. |
 | An HTTP proxy fails when "Route all traffic" is on. | HTTP and HTTPS proxies cannot carry peer traffic. Use a `socks5://` or `socks5h://` proxy, or uncheck `Send all traffic through the proxy, and stop if it fails *` so only HTTP traffic uses the proxy. |

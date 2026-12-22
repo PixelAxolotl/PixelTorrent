@@ -1,5 +1,6 @@
 use pixeltorrent::automation::Automation;
 use pixeltorrent::autorun;
+use pixeltorrent::create::{create, CreateInput};
 use pixeltorrent::engine::{
     AddSpec, Backend, Engine, EngineCaps, EngineError, JobState, PeerRow, RememberSource,
     TorrentStats,
@@ -35,6 +36,7 @@ struct Fake {
     limit_calls: Vec<(usize, u32, u32)>,
     not_live: bool,
     remembered: Arc<Mutex<Vec<String>>>,
+    torrent: Arc<Mutex<Option<Vec<u8>>>>,
 }
 
 impl RememberSource for Fake {
@@ -78,7 +80,13 @@ impl Backend for Fake {
     }
     fn set_output_dir(&mut self, _id: &str, _dir: String) {}
     fn source_data(&self, _id: &str) -> Option<Vec<u8>> {
-        Some(br#"{"Magnet":{"link":"magnet:?xt=urn:btih:aa"}}"#.to_vec())
+        let torrent = self.torrent.lock().unwrap().clone();
+        match torrent {
+            Some(bytes) => Some(pixeltorrent::peersession::encode_source(
+                &pixeltorrent::peersession::Source::TorrentBytes { bytes },
+            )),
+            None => Some(br#"{"Magnet":{"link":"magnet:?xt=urn:btih:aa"}}"#.to_vec()),
+        }
     }
     fn file_list(&self, _h: &usize) -> Option<Vec<ListedFile>> {
         Some(
@@ -129,6 +137,16 @@ fn finished_stats() -> TorrentStats {
     }
 }
 
+fn make_torrent(dir: &std::path::Path) -> Vec<u8> {
+    let made = create(&CreateInput {
+        source: dir.to_string_lossy().into_owned(),
+        piece: "16 KiB".into(),
+        ..Default::default()
+    })
+    .unwrap();
+    std::fs::read(&made.path).unwrap()
+}
+
 fn engine_with(dir: &PathBuf, backend: Fake) -> Engine<Fake> {
     Engine::new(
         backend,
@@ -175,9 +193,11 @@ fn move_on_complete_relocates_and_keeps_seeding() {
     let dir = fresh_dir("move");
     let save = dir.join("dl");
     let dest = dir.join("done");
+    let torrent = Arc::new(Mutex::new(None));
     let backend = Fake {
         stats: finished_stats(),
         files: vec!["a.bin".into(), "sub/b.bin".into()],
+        torrent: torrent.clone(),
         ..Default::default()
     };
     let engine = Mutex::new(engine_with(&dir, backend));
@@ -194,11 +214,13 @@ fn move_on_complete_relocates_and_keeps_seeding() {
         std::fs::create_dir_all(content.join("sub")).unwrap();
         std::fs::write(content.join("a.bin"), b"A").unwrap();
         std::fs::write(content.join("sub/b.bin"), b"B").unwrap();
+        *torrent.lock().unwrap() = Some(make_torrent(&content));
     }
+    let store = Store::open(&dir).unwrap();
     let mut auto = Automation::default();
     auto.move_enabled = true;
     auto.move_dir = dest.to_string_lossy().into_owned();
-    let notes = autorun::handle_completions(&engine, &auto);
+    let notes = autorun::handle_completions(&engine, &store, &auto);
     assert!(notes.iter().any(|n| n.starts_with("moved")), "{notes:?}");
 
     let e = engine.lock().unwrap();
@@ -223,9 +245,11 @@ fn failed_move_goes_back_to_the_old_folder() {
     let dir = fresh_dir("movefail");
     let save = dir.join("dl");
     let dest = dir.join("done");
+    let torrent = Arc::new(Mutex::new(None));
     let backend = Fake {
         stats: finished_stats(),
         files: vec!["a.bin".into()],
+        torrent: torrent.clone(),
         ..Default::default()
     };
     let engine = Mutex::new(engine_with(&dir, backend));
@@ -241,15 +265,17 @@ fn failed_move_goes_back_to_the_old_folder() {
         let content = e.content_dir("aa");
         std::fs::create_dir_all(&content).unwrap();
         std::fs::write(content.join("a.bin"), b"A").unwrap();
+        *torrent.lock().unwrap() = Some(make_torrent(&content));
         // A file of that name already sits in the destination.
         let target = dest.join(content.strip_prefix(&save).unwrap());
         std::fs::create_dir_all(&target).unwrap();
         std::fs::write(target.join("a.bin"), b"other").unwrap();
     }
+    let store = Store::open(&dir).unwrap();
     let mut auto = Automation::default();
     auto.move_enabled = true;
     auto.move_dir = dest.to_string_lossy().into_owned();
-    let notes = autorun::handle_completions(&engine, &auto);
+    let notes = autorun::handle_completions(&engine, &store, &auto);
     assert!(notes.iter().any(|n| n.contains("failed")), "{notes:?}");
     let e = engine.lock().unwrap();
     assert!(
@@ -287,10 +313,11 @@ fn script_gets_the_final_path() {
         .unwrap();
         e.tick_elapsed(1);
     }
+    let store = Store::open(&dir).unwrap();
     let mut auto = Automation::default();
     auto.script_enabled = true;
     auto.script_cmd = format!("echo %N %I > \"{}\"", out.display());
-    assert!(autorun::handle_completions(&engine, &auto).is_empty());
+    assert!(autorun::handle_completions(&engine, &store, &auto).is_empty());
     for _ in 0..50 {
         if std::fs::read_to_string(&out)
             .map(|t| !t.is_empty())

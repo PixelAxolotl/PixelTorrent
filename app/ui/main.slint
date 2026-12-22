@@ -129,6 +129,14 @@ struct FeedItemRow {
     followed: bool,
 }
 
+struct FollowRow {
+    title: string,
+    summary: string,
+    status: string,
+    // "download" | "waiting" | "skip"
+    kind: string,
+}
+
 struct FacetRow {
     index: int,
     category: string,
@@ -815,6 +823,7 @@ component TorrentCell inherits Rectangle {
     }
 
     if root.field == "progress": PtProgressBar {
+        x: 0px;
         y: (parent.height - self.height) / 2;
         width: 34px;
         height: 4px;
@@ -823,7 +832,7 @@ component TorrentCell inherits Rectangle {
     }
 
     if root.field != "name" && root.field != "status": Text {
-        x: root.field == "progress" ? 38px : 0px;
+        x: root.field == "progress" ? 42px : 0px;
         width: parent.width - self.x;
         height: parent.height;
         text: root.field == "progress" ? root.job.progress-text
@@ -1086,12 +1095,13 @@ component FeedViewTabs inherits HorizontalLayout {
     in property <int> shows;
     in property <int> loose;
     in property <int> unread;
+    in property <bool> compact: false;
     callback pick(int);
     spacing: 4px;
-    PtButton { y: (parent.height - self.height) / 2; text: "All items"; compact: true; selected: root.view == 3; clicked => { root.pick(3); } }
+    PtButton { y: (parent.height - self.height) / 2; text: root.compact ? "All" : "All items"; compact: true; selected: root.view == 3; clicked => { root.pick(3); } }
     PtButton { y: (parent.height - self.height) / 2; text: "Following " + root.following; compact: true; selected: root.view == 0; clicked => { root.pick(0); } }
-    PtButton { y: (parent.height - self.height) / 2; text: "All shows " + root.shows; compact: true; selected: root.view == 1; clicked => { root.pick(1); } }
-    PtButton { y: (parent.height - self.height) / 2; text: "Not recognised " + root.loose; compact: true; selected: root.view == 2; clicked => { root.pick(2); } }
+    PtButton { y: (parent.height - self.height) / 2; text: (root.compact ? "Shows " : "All shows ") + root.shows; compact: true; selected: root.view == 1; clicked => { root.pick(1); } }
+    PtButton { y: (parent.height - self.height) / 2; text: (root.compact ? "Other " : "Not recognised ") + root.loose; compact: true; selected: root.view == 2; clicked => { root.pick(2); } }
     PtButton { y: (parent.height - self.height) / 2; text: "Unread " + root.unread; compact: true; selected: root.view == 4; clicked => { root.pick(4); } }
 }
 
@@ -1783,16 +1793,18 @@ export component Main inherits Window {
     property <length> status-menu-width: 212px;
     property <length> status-menu-height: 104px;
     property <bool> remove-dialog-visible: remove-dialog.is-open;
+    property <bool> follow-dialog-visible: follow-dialog.is-open;
     property <length> tags-menu-height: 42px + min(240px, root.tag-menu.length * 30px);
     property <length> tags-menu-x: 0px;
     property <length> tags-menu-y: 0px;
-    property <length> menu-height: 399px;
+    property <length> menu-height: 461px;
     property <bool> filter-esc-blur: false;
     // Dialogs and overlays that own the keyboard while open.
     property <bool> overlay-open:
         root.open-pick-title != "" || root.unfollow-id != ""
         || root.picking-title != "" || root.show-tags-title != ""
-        || root.dl-open || root.feed-form-open || root.remove-open;
+        || root.dl-open || root.feed-form-open || root.remove-open
+        || root.follow-open || root.location-open;
     property <length> copy-menu-x: 0px;
     property <length> copy-menu-y: 0px;
     in-out property <string> copy-name: "";
@@ -1927,6 +1939,27 @@ export component Main inherits Window {
     in-out property <bool> follow-own-folder: true;
     callback refresh-shows();
     callback follow-show(string, string, string);
+    // Follow preview / options dialog (PT-02 / PT-21).
+    in-out property <bool> follow-open: false;
+    in-out property <string> follow-feed-id: "";
+    in-out property <string> follow-title: "";
+    in-out property <string> follow-release: "";
+    in-out property <string> follow-start: "all";
+    in-out property <string> follow-from-episode: "";
+    in-out property <string> follow-preview-summary: "";
+    in-out property <string> follow-preview-error: "";
+    in-out property <[FollowRow]> follow-preview-rows: [];
+    callback follow-preview-changed(string, string);
+    callback follow-confirm(string, string);
+    callback follow-cancel();
+    // Set location dialog (PT-12).
+    property <bool> location-open: location-popup.is-open;
+    in-out property <string> location-job-id: "";
+    in-out property <string> location-name: "";
+    in-out property <string> location-dir: "";
+    callback open-location(string);
+    callback location-browse();
+    callback set-location(string, string, bool);
     // How many bubbles end past `limit`, i.e. are hidden behind the "+N" bubble.
     // Slint has no loops in expressions; out-of-range model rows read as empty (end 0).
     pure function hidden-chips(chips: [FeedBadgeRow], limit: length) -> int {
@@ -1967,6 +2000,7 @@ export component Main inherits Window {
     callback restore-settings();
     callback check-updates();
     callback force-start-job(string);
+    callback force-recheck(string);
     callback open-limits(string);
     callback save-limits(string, string, string, string);
     callback toggle-speed-mode();
@@ -2033,6 +2067,19 @@ export component Main inherits Window {
             root.cancel-remove();
         }
     }
+    changed follow-open => {
+        if (root.follow-open) {
+            follow-dialog.show();
+        } else {
+            follow-dialog.close();
+        }
+    }
+    changed follow-dialog-visible => {
+        // Clicked outside: leave the store untouched and reset the dialog.
+        if (!root.follow-dialog-visible && root.follow-open) {
+            root.follow-cancel();
+        }
+    }
 
     // Keyboard: Esc closes the top dialog, clears the filter or the selection; Delete
     // removes the selected torrent / rule. Ctrl+F focuses and selects the filter,
@@ -2057,6 +2104,8 @@ export component Main inherits Window {
                 if root.picking-title != "" { root.picking-title = ""; return accept; }
                 if root.dl-open { root.close-downloader(); return accept; }
                 if root.feed-form-open { root.feed-form-open = false; root.feed-form-error = ""; return accept; }
+                if root.follow-open { root.follow-cancel(); return accept; }
+                if root.location-open { location-popup.close(); return accept; }
                 if root.remove-open { root.cancel-remove(); return accept; }
                 if root.active-tab == 0 && root.filter-text != "" {
                     root.filter-text = "";
@@ -3319,7 +3368,24 @@ export component Main inherits Window {
                                     padding: 12px;
                                     spacing: 8px;
 
-                                    HorizontalLayout {
+                                    if root.width < 1200px: VerticalLayout {
+                                        spacing: 6px;
+                                        FeedViewTabs {
+                                            compact: true;
+                                            view: root.feed-view;
+                                            following: root.following-count;
+                                            shows: root.all-shows-count;
+                                            loose: root.loose-count;
+                                            unread: root.unread-count;
+                                            pick(v) => { root.feed-view = v; root.filter-feed-entries(root.feed-item-query); }
+                                        }
+                                        PtInput {
+                                            placeholder-text: "Find a show in this feed";
+                                            text <=> root.show-query;
+                                            edited(v) => { root.refresh-shows(); }
+                                        }
+                                    }
+                                    if root.width >= 1200px: HorizontalLayout {
                                         spacing: 4px;
                                         FeedViewTabs {
                                             view: root.feed-view;
@@ -3442,6 +3508,7 @@ export component Main inherits Window {
                                             spacing: 8px;
 
                                             FeedViewTabs {
+                                                compact: root.width < 1200px;
                                                 view: root.feed-view;
                                                 following: root.following-count;
                                                 shows: root.all-shows-count;
@@ -3451,6 +3518,7 @@ export component Main inherits Window {
                                             }
                                             Rectangle { horizontal-stretch: 1; }
                                             Text {
+                                                visible: root.width >= 1100px;
                                                 text: root.feed-items.length == 0 ? "" : "\{root.feed-items.length} items";
                                                 font-size: 10px;
                                                 color: Theme.text-muted;
@@ -3629,6 +3697,7 @@ export component Main inherits Window {
                                         VerticalLayout {
                                             padding: 14px;
                                             spacing: 10px;
+                                            alignment: start;
 
                                             Text {
                                                 text: root.feed-detail-title;
@@ -3648,21 +3717,21 @@ export component Main inherits Window {
                                             }
 
                                             Rectangle {
-                                                height: 34px;
                                                 border-radius: Theme.radius;
                                                 border-width: 1px;
                                                 border-color: root.feed-detail-matches ? Theme.success.with-alpha(0.5) : Theme.warning.with-alpha(0.5);
                                                 background: root.feed-detail-matches ? Theme.success-bg : Theme.warning-bg;
-                                                HorizontalLayout {
+                                                VerticalLayout {
                                                     padding-left: 10px;
                                                     padding-right: 10px;
+                                                    padding-top: 8px;
+                                                    padding-bottom: 8px;
                                                     Text {
                                                         text: root.feed-detail-match;
                                                         font-size: 11px;
                                                         font-weight: 600;
                                                         color: root.feed-detail-matches ? Theme.success : Theme.warning;
-                                                        vertical-alignment: center;
-                                                        overflow: elide;
+                                                        wrap: word-wrap;
                                                     }
                                                 }
                                             }
@@ -6277,6 +6346,21 @@ export component Main inherits Window {
                     }
                 }
                 MenuEntry {
+                    label: "Force recheck";
+                    clicked => {
+                        root.force-recheck(root.menu-job-id);
+                        context-menu.close();
+                    }
+                }
+                MenuEntry {
+                    label: "Set location…";
+                    clicked => {
+                        root.open-location(root.menu-job-id);
+                        context-menu.close();
+                        location-popup.show();
+                    }
+                }
+                MenuEntry {
                     label: "Speed & ratio limits…";
                     clicked => {
                         root.open-limits(root.menu-job-id);
@@ -6326,7 +6410,7 @@ export component Main inherits Window {
                         context-menu.close();
                         root.tags-menu-x = root.menu-x + 472px <= root.width
                             ? root.menu-x + 236px : max(0px, root.menu-x - 236px);
-                        root.tags-menu-y = clamp(root.menu-y + 262px, 0px, root.height - root.tags-menu-height);
+                        root.tags-menu-y = clamp(root.menu-y + 324px, 0px, root.height - root.tags-menu-height);
                         tags-menu.show();
                     }
                 }
@@ -7066,6 +7150,262 @@ export component Main inherits Window {
                     clicked => {
                         status-menu.close();
                         root.status-bulk-remove-request(root.status-menu-key);
+                    }
+                }
+            }
+        }
+    }
+
+    // Follow options + preview (PT-02 / PT-21).
+    follow-dialog := PopupWindow {
+        x: (root.width - self.width) / 2;
+        y: (root.height - self.height) / 2;
+        width: 560px;
+        height: 470px;
+        close-policy: PopupClosePolicy.close-on-click-outside;
+
+        Rectangle {
+            background: Theme.surface;
+            border-width: 1px;
+            border-color: Theme.border;
+            border-radius: Theme.radius-lg;
+
+            VerticalLayout {
+                padding: 14px;
+                spacing: 8px;
+
+                Text {
+                    text: "Follow " + root.follow-title;
+                    font-size: 13px;
+                    font-weight: 700;
+                    color: Theme.text;
+                    overflow: elide;
+                }
+                Text {
+                    text: "Choose which cached episodes to download. This only decides what happens in this feed; nothing is saved until you confirm.";
+                    font-size: 11px;
+                    color: Theme.text-dim;
+                    wrap: word-wrap;
+                }
+                ToggleItem {
+                    label: "All cached episodes";
+                    checked: root.follow-start == "all";
+                    toggled(v) => {
+                        if (v) {
+                            root.follow-start = "all";
+                            root.follow-preview-changed("all", root.follow-from-episode);
+                        }
+                    }
+                }
+                ToggleItem {
+                    label: "Future episodes only";
+                    checked: root.follow-start == "future";
+                    toggled(v) => {
+                        if (v) {
+                            root.follow-start = "future";
+                            root.follow-preview-changed("future", root.follow-from-episode);
+                        }
+                    }
+                }
+                HorizontalLayout {
+                    spacing: 8px;
+                    alignment: start;
+                    ToggleItem {
+                        width: 190px;
+                        label: "Starting from episode";
+                        checked: root.follow-start == "from";
+                        toggled(v) => {
+                            if (v) {
+                                root.follow-start = "from";
+                                root.follow-preview-changed("from", root.follow-from-episode);
+                            }
+                        }
+                    }
+                    PtInput {
+                        text <=> root.follow-from-episode;
+                        placeholder-text: "3 or S01E03";
+                        enabled: root.follow-start == "from";
+                        horizontal-stretch: 1;
+                        edited(v) => {
+                            if (root.follow-start == "from") {
+                                root.follow-preview-changed("from", v);
+                            }
+                        }
+                    }
+                }
+                if root.follow-preview-error != "": Text {
+                    text: root.follow-preview-error;
+                    font-size: 11px;
+                    color: Theme.danger;
+                    wrap: word-wrap;
+                }
+                Text {
+                    text: root.follow-preview-summary;
+                    font-size: 12px;
+                    font-weight: 600;
+                    color: Theme.text;
+                    wrap: word-wrap;
+                }
+                Rectangle {
+                    vertical-stretch: 1;
+                    background: Theme.surface-alt;
+                    border-width: 1px;
+                    border-color: Theme.border;
+                    border-radius: Theme.radius;
+                    clip: true;
+
+                    if root.follow-preview-rows.length == 0 && root.follow-preview-error == "": Text {
+                        text: "No cached releases match this show yet.";
+                        font-size: 11px;
+                        color: Theme.text-dim;
+                        horizontal-alignment: center;
+                        vertical-alignment: center;
+                    }
+                    if root.follow-preview-rows.length > 0: ListView {
+                        for row in root.follow-preview-rows: Rectangle {
+                            height: 42px;
+                            background: transparent;
+                            VerticalLayout {
+                                padding-left: 8px;
+                                padding-right: 8px;
+                                spacing: 1px;
+                                alignment: center;
+                                Text {
+                                    text: row.title;
+                                    font-size: 11px;
+                                    color: Theme.text;
+                                    overflow: elide;
+                                }
+                                HorizontalLayout {
+                                    spacing: 6px;
+                                    Text {
+                                        text: row.summary;
+                                        font-size: 10px;
+                                        color: Theme.text-dim;
+                                        horizontal-stretch: 1;
+                                        overflow: elide;
+                                    }
+                                    Text {
+                                        text: row.status;
+                                        font-size: 10px;
+                                        font-weight: 600;
+                                        color: row.kind == "download" ? Theme.success
+                                            : row.kind == "waiting" ? Theme.warning : Theme.text-muted;
+                                        overflow: elide;
+                                    }
+                                }
+                            }
+                            Rectangle {
+                                y: parent.height - 1px;
+                                height: 1px;
+                                width: parent.width;
+                                background: Theme.border-subtle;
+                            }
+                        }
+                    }
+                }
+                HorizontalLayout {
+                    alignment: end;
+                    spacing: 8px;
+                    PtButton {
+                        text: "Cancel";
+                        compact: true;
+                        clicked => { root.follow-cancel(); }
+                    }
+                    PtButton {
+                        text: "Confirm follow";
+                        compact: true;
+                        variant: "primary";
+                        enabled: root.follow-preview-error == "";
+                        clicked => {
+                            root.follow-confirm(root.follow-start, root.follow-from-episode);
+                        }
+                    }
+                }
+            }
+        }
+    }
+
+    // Safe Set location dialog (PT-12).
+    location-popup := PopupWindow {
+        x: (root.width - self.width) / 2;
+        y: (root.height - self.height) / 2;
+        width: 500px;
+        height: 230px;
+        close-policy: PopupClosePolicy.close-on-click-outside;
+
+        Rectangle {
+            background: Theme.surface;
+            border-width: 1px;
+            border-color: Theme.border;
+            border-radius: Theme.radius-lg;
+
+            VerticalLayout {
+                padding: 14px;
+                spacing: 10px;
+
+                Text {
+                    text: "Set location";
+                    font-size: 13px;
+                    font-weight: 700;
+                    color: Theme.text;
+                }
+                Text {
+                    text: root.location-name;
+                    font-size: 11px;
+                    color: Theme.text-dim;
+                    overflow: elide;
+                }
+                Text {
+                    text: "Folder";
+                    font-size: 12px;
+                    color: Theme.text-muted;
+                }
+                HorizontalLayout {
+                    spacing: 8px;
+                    PtInput {
+                        text <=> root.location-dir;
+                        placeholder-text: "Destination folder";
+                        horizontal-stretch: 1;
+                    }
+                    PtButton {
+                        text: "Browse…";
+                        compact: true;
+                        clicked => { root.location-browse(); }
+                    }
+                }
+                Text {
+                    text: "Move files copies, verifies, and commits to the new folder; files are only removed from the old location after verification. Choose Files are already here to point at complete verified files without moving anything.";
+                    font-size: 11px;
+                    color: Theme.text-dim;
+                    wrap: word-wrap;
+                }
+                HorizontalLayout {
+                    alignment: end;
+                    spacing: 8px;
+                    PtButton {
+                        text: "Cancel";
+                        compact: true;
+                        clicked => { location-popup.close(); }
+                    }
+                    PtButton {
+                        text: "Files are already here";
+                        compact: true;
+                        enabled: root.location-dir != "" && root.location-job-id != "";
+                        clicked => {
+                            root.set-location(root.location-job-id, root.location-dir, true);
+                            location-popup.close();
+                        }
+                    }
+                    PtButton {
+                        text: "Move files";
+                        compact: true;
+                        variant: "primary";
+                        enabled: root.location-dir != "" && root.location-job-id != "";
+                        clicked => {
+                            root.set-location(root.location-job-id, root.location-dir, false);
+                            location-popup.close();
+                        }
                     }
                 }
             }

@@ -410,7 +410,7 @@ fn column_widths_resolve_clamp_autofit_and_reset() {
     ]);
     let widths = resolve_column_widths(&prefs);
     assert_eq!(widths["status"], 110);
-    assert_eq!(widths["progress"], 78);
+    assert_eq!(widths["progress"], 88);
     assert_eq!(widths["size"], 56);
     assert_eq!(widths["down"], 62);
     assert_eq!(widths.len(), 9);
@@ -422,14 +422,14 @@ fn column_widths_resolve_clamp_autofit_and_reset() {
     huge.eta_secs = Some(u64::MAX);
     huge.progress = 100.0;
     let fitted = autofit_column_widths(&[huge]);
-    assert_eq!(fitted["progress"], 84);
+    assert_eq!(fitted["progress"], 88);
     assert_eq!(fitted["peers"], 76);
     assert_eq!(fitted["down"], 104);
     assert_eq!(fitted["up"], 104);
     assert_eq!(fitted["eta"], 84);
     assert_eq!(fitted["status"], 56);
     let empty = autofit_column_widths(&[]);
-    assert_eq!(empty["progress"], 78);
+    assert_eq!(empty["progress"], 88);
 
     prefs.compact_view = false;
     prefs.status_filter = "active".into();

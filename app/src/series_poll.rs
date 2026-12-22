@@ -205,6 +205,56 @@ pub fn complete_hold_download(
     });
 }
 
+/// NewLinks approved by Follow preview and still waiting for intake.
+pub fn follow_queue_links(series: &[Series], feeds: &[Feed]) -> Vec<NewLink> {
+    let mut out = Vec::new();
+    for s in series.iter().filter(|s| s.monitored) {
+        for p in &s.follow_queue {
+            if !feeds.iter().any(|f| f.id == p.feed_id) {
+                continue;
+            }
+            out.push(NewLink {
+                feed_id: p.feed_id.clone(),
+                link: p.link.clone(),
+                title: p.title.clone(),
+                key: p.key.clone(),
+                time: p.time,
+            });
+        }
+    }
+    out
+}
+
+/// Drop approved Follow links whose feed no longer exists, so orphans do not
+/// stay queued forever. Returns indexes of series that changed.
+pub fn prune_orphan_follow_queue(series: &mut [Series], feeds: &[Feed]) -> Vec<usize> {
+    let mut dirty = Vec::new();
+    for (i, s) in series.iter_mut().enumerate() {
+        let before = s.follow_queue.len();
+        s.follow_queue
+            .retain(|p| feeds.iter().any(|f| f.id == p.feed_id));
+        if s.follow_queue.len() != before {
+            dirty.push(i);
+        }
+    }
+    dirty
+}
+
+/// Drop follow-queue entries that were handled (or are no longer needed).
+/// Returns indexes of series that changed so the caller can save them.
+pub fn clear_follow_queue(series: &mut [Series], done: &HashSet<(String, String)>) -> Vec<usize> {
+    let mut dirty = Vec::new();
+    for (i, s) in series.iter_mut().enumerate() {
+        let before = s.follow_queue.len();
+        s.follow_queue
+            .retain(|p| !done.contains(&(p.feed_id.clone(), p.key.clone())));
+        if s.follow_queue.len() != before {
+            dirty.push(i);
+        }
+    }
+    dirty
+}
+
 /// Cached releases that a just-followed show should download: every cached
 /// item the show owns, on the feeds it follows, that `pending` does not
 /// already carry. Clears `backfill` on each series it handled and returns

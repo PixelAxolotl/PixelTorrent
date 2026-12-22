@@ -1005,8 +1005,8 @@ const COLUMN_SPECS: [ColumnSpec; 9] = [
     ColumnSpec {
         key: "progress",
         header: "PROGRESS",
-        default: 78,
-        min: 78,
+        default: 88,
+        min: 88,
         max: 110,
     },
     ColumnSpec {
@@ -1228,7 +1228,7 @@ fn column_cell_text(key: &str, job: &Job) -> String {
 
 /// Estimate column widths from header and cell text lengths (about 7px per
 /// character plus padding), clamped per column. PROGRESS reserves room for
-/// the bar and percentage label and never drops below 78px.
+/// the bar and percentage label and never drops below 88px.
 pub fn autofit_column_widths(jobs: &[Job]) -> BTreeMap<String, i32> {
     COLUMN_SPECS
         .iter()
@@ -1241,7 +1241,7 @@ pub fn autofit_column_widths(jobs: &[Job]) -> BTreeMap<String, i32> {
                 .unwrap_or(0);
             let mut width = header_chars.max(cell_chars) as i32 * 7 + 14;
             if spec.key == "progress" {
-                width = width.max(38 + cell_chars as i32 * 7 + 4);
+                width = width.max(42 + cell_chars as i32 * 7 + 4);
             }
             (spec.key.to_owned(), width.clamp(spec.min, spec.max))
         })
@@ -2739,4 +2739,240 @@ pub fn set_job_limits<B: crate::engine::Backend>(
         .set_torrent_limits(id, limits)
         .map_err(CmdError::from)?;
     Ok(limits)
+}
+
+/// Preview Follow selection (PT-02 / PT-21). Reads only.
+pub fn preview_follow(
+    store: &Store,
+    feed_id: &str,
+    show: &str,
+    release: &str,
+    opts: &crate::following::FollowOptions,
+    now: u64,
+) -> Result<crate::following::FollowPreview, CmdError> {
+    crate::following::preview_follow(store, feed_id, show, release, opts, now)
+}
+
+/// Confirm Follow and persist the approved cached releases + policy.
+pub fn confirm_follow(
+    store: &Store,
+    feed_id: &str,
+    show: &str,
+    release: &str,
+    opts: &crate::following::FollowOptions,
+    now: u64,
+) -> Result<(String, crate::following::FollowPreview), CmdError> {
+    crate::following::confirm_follow(store, feed_id, show, release, opts, now)
+}
+
+/// Result of a Force recheck or repair.
+#[derive(Debug, Clone, Serialize)]
+pub struct RecheckOutcome {
+    pub summary: String,
+    pub verified_pieces: usize,
+    pub missing_pieces: usize,
+    pub damaged_pieces: usize,
+    pub repaired: bool,
+    pub complete: bool,
+}
+
+/// Verify a job's local files on demand. Repairs missing/damaged data by
+/// re-admitting the job while preserving pause state, selection, priorities,
+/// limits and force-start. Runs synchronously; callers with a UI should run
+/// verification off the UI thread via the context/report split.
+pub fn recheck_job<B: crate::engine::Backend>(
+    engine: &mut Engine<B>,
+    id: &str,
+) -> Result<RecheckOutcome, CmdError> {
+    let ctx = engine.recheck_context(id)?;
+    let report =
+        crate::verification::verify_torrent(&ctx.bytes, &ctx.content_dir, ctx.selected.as_ref())
+            .map_err(|e| CmdError::new("verify_fail", e))?;
+    apply_recheck(engine, &ctx, &report)
+}
+
+/// Apply a precomputed verification report to a job.
+pub fn apply_recheck<B: crate::engine::Backend>(
+    engine: &mut Engine<B>,
+    ctx: &crate::engine::RecheckContext,
+    report: &crate::verification::VerificationReport,
+) -> Result<RecheckOutcome, CmdError> {
+    let repaired = engine.apply_recheck(ctx, report)?;
+    let mut summary = report.summary();
+    if repaired {
+        summary.push_str(" Repair started from existing files.");
+    }
+    Ok(RecheckOutcome {
+        summary,
+        verified_pieces: report.verified_pieces,
+        missing_pieces: report.missing_pieces,
+        damaged_pieces: report.damaged_pieces,
+        repaired,
+        complete: report.complete,
+    })
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum LocationMode {
+    /// Copy, verify, commit, then remove originals.
+    Move,
+    /// Files already exist at the new location; verify and point there.
+    AlreadyThere,
+}
+
+#[derive(Debug, Clone, Serialize)]
+pub struct LocationOutcome {
+    pub message: String,
+    pub new_dir: String,
+    pub copied_files: usize,
+}
+
+fn lock_engine<B: crate::engine::Backend>(
+    engine: &std::sync::Mutex<Engine<B>>,
+) -> MutexGuard<'_, Engine<B>> {
+    engine.lock().unwrap_or_else(|e| e.into_inner())
+}
+
+/// Set a job's location safely (PT-12). Copies and verifies without holding
+/// any lock; the engine mutex is taken only for short context/plan/commit
+/// steps. `store` may be a cheap clone so callers do not hold the store lock
+/// during long I/O.
+pub fn set_location<B: crate::engine::Backend>(
+    engine: &std::sync::Mutex<Engine<B>>,
+    store: &Store,
+    id: &str,
+    new_dir: &str,
+    mode: LocationMode,
+) -> Result<LocationOutcome, CmdError> {
+    let new_dir = new_dir.trim();
+    if new_dir.is_empty() {
+        return Err(CmdError::new("bad_location", "choose a destination folder"));
+    }
+    let loc = { lock_engine(engine).location_context(id)? };
+    let bytes = loc
+        .bytes
+        .as_ref()
+        .ok_or_else(|| CmdError::new("not_ready", "torrent metadata is not available yet"))?;
+    let selected = loc.selected.as_ref();
+    let target_content = if loc.folder.is_empty() || loc.folder == "." {
+        std::path::PathBuf::from(new_dir)
+    } else {
+        std::path::PathBuf::from(new_dir).join(&loc.folder)
+    };
+    match mode {
+        LocationMode::Move => {
+            let _guard = crate::relocation::move_guard();
+            if loc.files.is_empty() {
+                return Err(CmdError::new(
+                    "bad_location",
+                    "this torrent has no local files to move yet",
+                ));
+            }
+            let padding = crate::relocation::padding_indexes(bytes);
+            // A single-file torrent may move into a subfolder of its current
+            // output directory because the destination file itself is not a
+            // source file. Multi-file jobs keep the stricter folder check.
+            let file_collision = crate::relocation::destinations_overlap_sources(
+                &loc.content_dir,
+                &target_content,
+                &loc.files,
+                selected,
+                Some(&padding),
+            );
+            if crate::relocation::paths_overlap(&loc.content_dir, &target_content)
+                && !(loc.files.len() == 1 && !file_collision)
+            {
+                return Err(CmdError::new(
+                    "bad_location",
+                    "destination overlaps the current location",
+                ));
+            }
+            // Check destination before taking the job offline so an obvious
+            // collision leaves everything untouched.
+            crate::relocation::ensure_destination_free(
+                &target_content,
+                &loc.files,
+                selected,
+                Some(&padding),
+            )
+            .map_err(|e| CmdError::new("bad_location", e))?;
+            let plan = { lock_engine(engine).relocate_begin(id, new_dir)? };
+            let source = crate::relocation::VerifySource { bytes, selected };
+            let mut journal = match crate::relocation::copy_and_verify(
+                store,
+                id,
+                &plan.old_base,
+                &plan.new_base,
+                &plan.files,
+                Some(&source),
+                &plan.new_output_dir,
+            ) {
+                Ok(j) => j,
+                Err(e) => {
+                    let _ = lock_engine(engine).relocate_finish(&plan, Err(e.clone()));
+                    return Err(CmdError::new("move_failed", e));
+                }
+            };
+            let copied = journal.copied.len();
+            if let Err(e) = crate::relocation::mark_committing(store, &mut journal) {
+                let _ = lock_engine(engine).relocate_finish(&plan, Err(e.clone()));
+                let _ = crate::relocation::recover_pending(store);
+                return Err(CmdError::new("move_failed", e));
+            }
+            let finish = { lock_engine(engine).relocate_finish(&plan, Ok(())) };
+            match finish {
+                None => {
+                    if let Err(e) = crate::relocation::commit_and_cleanup(store, journal) {
+                        return Err(CmdError::new("move_cleanup", e));
+                    }
+                    Ok(LocationOutcome {
+                        message: format!(
+                            "Moved to {new_dir}. {copied} file(s) copied, verified and committed."
+                        ),
+                        new_dir: new_dir.to_owned(),
+                        copied_files: copied,
+                    })
+                }
+                Some(e) => {
+                    // Engine failed to reattach at the new folder: roll back
+                    // the staged destination and keep the originals.
+                    let _ = crate::relocation::recover_pending(store);
+                    Err(CmdError::new("move_failed", e))
+                }
+            }
+        }
+        LocationMode::AlreadyThere => {
+            if crate::relocation::normalize_path(&loc.content_dir)
+                == crate::relocation::normalize_path(&target_content)
+            {
+                return Err(CmdError::new("bad_location", "already in that folder"));
+            }
+            let report = crate::verification::verify_torrent(bytes, &target_content, selected)
+                .map_err(|e| CmdError::new("verify_fail", e))?;
+            if !report.complete {
+                return Err(CmdError::new(
+                    "verify_fail",
+                    format!(
+                        "Files at the destination are not complete: {}. The current location was kept.",
+                        report.summary()
+                    ),
+                ));
+            }
+            let plan = { lock_engine(engine).relocate_begin(id, new_dir)? };
+            let finish = { lock_engine(engine).relocate_finish(&plan, Ok(())) };
+            match finish {
+                None => Ok(LocationOutcome {
+                    message: format!("Now using existing files at {new_dir}."),
+                    new_dir: new_dir.to_owned(),
+                    copied_files: 0,
+                }),
+                Some(e) => Err(CmdError::new("move_failed", e)),
+            }
+        }
+    }
+}
+
+/// Finish or roll back a relocation interrupted by a crash.
+pub fn recover_relocation(store: &Store) -> Result<Option<String>, CmdError> {
+    Ok(crate::relocation::recover_pending(store)?)
 }

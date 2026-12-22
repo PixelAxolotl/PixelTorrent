@@ -1033,6 +1033,28 @@ impl Store {
         Ok(true)
     }
 
+    fn decisions_path(&self) -> PathBuf {
+        self.dir.join("decisions.json")
+    }
+
+    /// Latest automatic decision per feed item. Missing means none yet; a
+    /// corrupt file falls back to its `.bak`.
+    pub fn load_decisions(&self) -> Result<crate::decisions::Decisions, StoreError> {
+        Ok(Self::load_json_backup(
+            &self.decisions_path(),
+            crate::decisions::Decisions::default(),
+        )?
+        .0)
+    }
+
+    pub fn save_decisions(
+        &self,
+        decisions: &crate::decisions::Decisions,
+    ) -> Result<(), StoreError> {
+        let bytes = serde_json::to_vec_pretty(decisions)?;
+        Self::write_atomic(&self.decisions_path(), &bytes)
+    }
+
     fn tags_path(&self) -> PathBuf {
         self.dir.join("tags.json")
     }
@@ -1051,6 +1073,41 @@ impl Store {
     pub fn save_picks(&self, picks: &crate::following::Picks) -> Result<(), StoreError> {
         let bytes = serde_json::to_vec_pretty(picks)?;
         Self::write_atomic(&self.picks_path(), &bytes)
+    }
+
+    fn relocation_journal_path(&self) -> PathBuf {
+        self.dir.join("relocation-journal.json")
+    }
+
+    pub fn load_relocation_journal(
+        &self,
+    ) -> Result<Option<crate::relocation::RelocationJournal>, StoreError> {
+        match Self::read_json_with_backup(&self.relocation_journal_path()) {
+            Ok(Some(j)) => Ok(Some(j)),
+            Ok(None) => Ok(None),
+            Err(e) => Err(e),
+        }
+    }
+
+    pub fn save_relocation_journal(
+        &self,
+        journal: &crate::relocation::RelocationJournal,
+    ) -> Result<(), StoreError> {
+        let bytes = serde_json::to_vec_pretty(journal)?;
+        Self::write_atomic(&self.relocation_journal_path(), &bytes)
+    }
+
+    pub fn clear_relocation_journal(&self) -> Result<(), StoreError> {
+        let path = self.relocation_journal_path();
+        let bak = Self::backup_path(&path);
+        for file in [path, bak] {
+            match fs::remove_file(&file) {
+                Ok(()) => {}
+                Err(e) if e.kind() == io::ErrorKind::NotFound => {}
+                Err(e) => return Err(StoreError::Io(e)),
+            }
+        }
+        Ok(())
     }
 
     pub fn load_tags(&self) -> Result<crate::tags::Tags, StoreError> {
@@ -1109,7 +1166,7 @@ impl Store {
     }
 }
 
-pub(crate) fn series_id_for(title: &str) -> String {
+pub fn series_id_for(title: &str) -> String {
     let mut hash: u64 = 0xcbf29ce484222325;
     for b in title.trim().to_lowercase().bytes() {
         hash ^= u64::from(b);

@@ -5,7 +5,7 @@
 use crate::commands::CmdError;
 use crate::release::{self, ParsedRelease};
 use crate::series::{resolution_rank, QualityProfile, Series};
-use crate::store::{series_id_for, CachedEntry, Settings, Store};
+use crate::store::{series_id_for, CachedEntry, Feed, Settings, Store};
 use std::collections::{BTreeMap, BTreeSet};
 
 /// User picks for items the parser could not place: stem -> show title.
@@ -406,22 +406,56 @@ pub fn item_status(
     rule_hit: Option<&str>,
     now: u64,
 ) -> ItemStatus {
+    item_status_with_record(series, feed_url, picks, title, rule_hit, now, None)
+}
+
+/// Like [`item_status`], preferring the stored poll outcome explanation for
+/// followed shows so the deciding reason stays as it was when decided.
+pub fn item_status_with_record(
+    series: &[Series],
+    feed_url: &str,
+    picks: &Picks,
+    title: &str,
+    rule_hit: Option<&str>,
+    now: u64,
+    record: Option<&crate::decisions::DecisionRecord>,
+) -> ItemStatus {
     let show = show_of(title, picks).map(|(s, _)| s);
     let owner = show
         .as_deref()
         .and_then(|s| series_for(series, feed_url, &show_key(s)))
         .filter(|s| s.monitored);
     if let (Some(owner), Some(name)) = (owner, show.as_deref()) {
+        let decision = crate::series::evaluate_candidate(owner, title, now);
         let will = matches!(
-            crate::series::evaluate_candidate(owner, title, now).action,
+            decision.action,
             crate::series::JobAction::Add | crate::series::JobAction::Upgrade
         );
         let text = if will {
             format!("Will download automatically. You follow {}.", owner.title)
         } else {
-            format!(
-                "You follow {name}, but this one will not download: you already have it, it is older than where you started, or it is outside your quality limit."
-            )
+            let winner = decision
+                .keys
+                .iter()
+                .find_map(|k| owner.episodes.get(k))
+                .map(|st| st.title.as_str())
+                .filter(|t| *t != title);
+            match record.filter(|r| {
+                r.title == title
+                    && r.series_id.is_some()
+                    && matches!(r.outcome.as_str(), "skipped" | "waiting" | "failed")
+            }) {
+                Some(rec) => rec.explanation.clone(),
+                None => format!(
+                    "You follow {name}. {}",
+                    crate::decisions::explain_reason(
+                        &decision.reason,
+                        title,
+                        winner,
+                        Some(&owner.title)
+                    )
+                ),
+            }
         };
         return ItemStatus {
             show,
@@ -506,6 +540,396 @@ pub fn follow_release(
         }
     }
     Ok(id)
+}
+
+/// Options chosen in the Follow dialog.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct FollowOptions {
+    pub start: crate::series::FollowStart,
+    pub from: Option<(Option<u32>, u32)>,
+}
+
+impl Default for FollowOptions {
+    fn default() -> Self {
+        Self {
+            start: crate::series::FollowStart::AllCached,
+            from: None,
+        }
+    }
+}
+
+/// Parse the Follow dialog's starting-episode box: `3`, `03`, `S01E03` or
+/// `1x03`. Returns `(season, episode)` with `None` season for absolute numbers.
+pub fn parse_episode_start(text: &str) -> Option<(Option<u32>, u32)> {
+    let t = text.trim().to_ascii_lowercase();
+    if t.is_empty() {
+        return None;
+    }
+    let parsed = if let Some(rest) = t.strip_prefix('s') {
+        let (s, e) = rest.split_once('e')?;
+        (Some(s.parse::<u32>().ok()?), e.parse::<u32>().ok()?)
+    } else if let Some((s, e)) = t.split_once('x') {
+        (Some(s.parse::<u32>().ok()?), e.parse::<u32>().ok()?)
+    } else {
+        (None, t.parse::<u32>().ok()?)
+    };
+    (parsed.1 > 0).then_some(parsed)
+}
+
+/// One cached release evaluated for Follow preview or confirmation.
+#[derive(Debug, Clone)]
+pub struct FollowPreviewRow {
+    pub feed_id: String,
+    pub title: String,
+    pub link: String,
+    pub key: String,
+    pub time: u64,
+    pub action: crate::series::JobAction,
+    pub reason: String,
+    pub episodes: Vec<(Option<u32>, u32)>,
+    pub summary: String,
+    pub will_download: bool,
+    pub waiting: bool,
+}
+
+/// What Follow would do with the cached releases, shared by preview and the
+/// actual confirmed download.
+#[derive(Debug, Clone, Default)]
+pub struct FollowPreview {
+    pub rows: Vec<FollowPreviewRow>,
+    pub download_count: usize,
+    pub episode_count: usize,
+    pub waiting_count: usize,
+    /// Skipped releases that fall before the chosen start point.
+    pub skipped_before_start: usize,
+    /// Skipped releases whose numbering does not match the start point.
+    pub skipped_mixed: usize,
+    /// Skipped alternate releases (duplicates, covered episodes, worse formats).
+    pub skipped_alternates: usize,
+    pub highest_known: Option<(Option<u32>, u32)>,
+    /// The start cutoff after resolving a bare episode number against the
+    /// show's numbering, as persisted when the follow is confirmed.
+    pub resolved_from: Option<(u32, u32)>,
+}
+
+impl FollowPreview {
+    pub fn summary(&self) -> String {
+        let releases = if self.download_count == 1 {
+            "1 release".to_owned()
+        } else {
+            format!("{} releases", self.download_count)
+        };
+        let eps = if self.episode_count == 1 {
+            "1 episode".to_owned()
+        } else {
+            format!("{} episodes", self.episode_count)
+        };
+        let mut text = format!("{releases} · {eps}");
+        if self.waiting_count > 0 {
+            text.push_str(&format!(" · {} waiting", self.waiting_count));
+        }
+        if self.skipped_before_start > 0 {
+            text.push_str(&format!(
+                " · {} before start skipped",
+                self.skipped_before_start
+            ));
+        }
+        if self.skipped_mixed > 0 {
+            text.push_str(&format!(
+                " · {} mixed numbering skipped",
+                self.skipped_mixed
+            ));
+        }
+        if self.skipped_alternates > 0 {
+            let word = if self.skipped_alternates == 1 {
+                "alternate"
+            } else {
+                "alternates"
+            };
+            text.push_str(&format!(" · {} {word} skipped", self.skipped_alternates));
+        }
+        text
+    }
+}
+
+/// Build (without saving) the series a Follow dialog would create or update,
+/// including release-format inheritance for a brand new show.
+fn build_follow_series(
+    store: &Store,
+    feed_id: &str,
+    show: &str,
+    release: &str,
+) -> Result<(Series, Feed), CmdError> {
+    let title = show.trim();
+    if title.is_empty() {
+        return Err(CmdError::new("bad_series", "show name must be non-empty"));
+    }
+    let feed = store
+        .load_feeds()?
+        .into_iter()
+        .find(|f| f.id == feed_id)
+        .ok_or_else(|| CmdError::new("not_found", "feed not found"))?;
+    let settings = store.load_settings()?;
+    let picks = store.load_picks()?;
+    let id = series_id_for(title);
+    let existed = store.load_series()?.iter().any(|s| s.id == id);
+    let mut series = match store.load_series()?.into_iter().find(|s| s.id == id) {
+        Some(mut existing) => {
+            if !existing.feed_urls.is_empty() && !existing.feed_urls.contains(&feed.url) {
+                existing.feed_urls.push(feed.url.clone());
+            }
+            existing.monitored = true;
+            existing
+        }
+        None => {
+            let mut series = Series::new(&id, title);
+            series.exact = true;
+            series.feed_urls = vec![feed.url.clone()];
+            series.profile = quality_profile(&feed.follow_quality);
+            series.folder = show_folder(&feed.rule_dir, feed.show_folders, &settings, title);
+            series
+        }
+    };
+    let key = show_key(title);
+    for (picked, target) in &picks {
+        if show_key(target) == key && !series.aliases.iter().any(|a| show_key(a) == *picked) {
+            series.aliases.push(picked.clone());
+        }
+    }
+    if !existed && !release.trim().is_empty() {
+        let parsed = release::parse(release);
+        let p = &mut series.profile;
+        for (slot, value) in [
+            (&mut p.version, parsed.version),
+            (&mut p.preferred_codec, parsed.video_codec),
+            (&mut p.preferred_channels, parsed.audio_channels),
+            (&mut p.audio_codec, parsed.audio_codec),
+            (&mut p.source, parsed.source),
+            (&mut p.max_resolution, parsed.resolution),
+        ] {
+            if let Some(v) = value {
+                if slot.trim().is_empty() {
+                    *slot = v;
+                }
+            }
+        }
+    }
+    Ok((series, feed))
+}
+
+fn preview_from_series(
+    series: &Series,
+    feeds: &[Feed],
+    caches: &[(String, Vec<CachedEntry>)],
+    opts: &FollowOptions,
+    now: u64,
+) -> FollowPreview {
+    use crate::series::{episode_key, evaluate_candidate, record_episode, JobAction};
+    let mut draft = series.clone();
+    draft.monitored = true;
+    draft.backfill = false;
+    draft.follow_start = opts.start;
+    draft.follow_after = None;
+    draft.follow_queue.clear();
+
+    let allowed_feed =
+        |url: &str| draft.feed_urls.is_empty() || draft.feed_urls.iter().any(|u| u == url);
+    let mut candidates: Vec<(String, CachedEntry)> = Vec::new();
+    for (feed_id, entries) in caches {
+        let Some(feed) = feeds.iter().find(|f| &f.id == feed_id) else {
+            continue;
+        };
+        if !allowed_feed(&feed.url) {
+            continue;
+        }
+        for entry in entries {
+            if crate::series::title_matches_series(&draft, &entry.title) {
+                candidates.push((feed_id.clone(), entry.clone()));
+            }
+        }
+    }
+    // Highest known episode: cached releases, followed history, and last_episode.
+    let mut highest: Option<(Option<u32>, u32)> = draft.last_episode;
+    let mut max_season: Option<u32> = None;
+    let mut bump = |ep: (Option<u32>, u32)| {
+        if let Some(s) = ep.0 {
+            max_season = Some(max_season.map_or(s, |m| m.max(s)));
+        }
+        if ep.1 == crate::rss::SEASON_ONLY {
+            return;
+        }
+        let rank = (ep.0.unwrap_or(0), ep.1);
+        if highest.is_none_or(|h| rank > (h.0.unwrap_or(0), h.1)) {
+            highest = Some(ep);
+        }
+    };
+    for (_, entry) in &candidates {
+        for ep in release::parse(&entry.title).season_episodes {
+            bump(ep);
+        }
+    }
+    for k in draft.episodes.keys() {
+        if let Some(rest) = k.strip_prefix('S') {
+            if let Some((s, e)) = rest.split_once('E') {
+                if let (Ok(s), Ok(e)) = (s.parse::<u32>(), e.parse::<u32>()) {
+                    bump((Some(s), e));
+                }
+            }
+        } else if let Some(rest) = k.strip_prefix('E') {
+            if let Ok(e) = rest.parse::<u32>() {
+                bump((None, e));
+            }
+        }
+    }
+    if opts.start == crate::series::FollowStart::FutureOnly {
+        draft.follow_after = highest.map(|(s, e)| (s.unwrap_or(0), e));
+    }
+    // A bare episode number ("3") means episode 3 of the show's numbering:
+    // the latest season for a seasonal show, absolute for an absolute show.
+    let resolved_from = opts.from.map(|(season, ep)| match season {
+        Some(s) => (s, ep),
+        None => match highest.and_then(|(s, _)| s).or(max_season) {
+            Some(s) => (s, ep),
+            None => (0, ep),
+        },
+    });
+    draft.follow_from = resolved_from;
+
+    candidates.sort_by(|a, b| {
+        release_rank(&b.1.title)
+            .cmp(&release_rank(&a.1.title))
+            .then_with(|| b.1.time.cmp(&a.1.time))
+            .then_with(|| a.1.title.cmp(&b.1.title))
+    });
+    let mut preview = FollowPreview {
+        highest_known: highest,
+        resolved_from,
+        ..Default::default()
+    };
+    let mut seen_links = std::collections::HashSet::new();
+    let mut working = draft;
+    for (feed_id, entry) in candidates {
+        if !seen_links.insert(entry.link.clone()) {
+            continue;
+        }
+        let decision = evaluate_candidate(&working, &entry.title, now);
+        let summary = release::episode_label(&decision.parsed)
+            .filter(|s| !s.trim().is_empty())
+            .unwrap_or_else(|| entry.title.clone());
+        let will_download = matches!(decision.action, JobAction::Add | JobAction::Upgrade);
+        let waiting = decision.action == JobAction::Hold;
+        match decision.action {
+            JobAction::Add | JobAction::Upgrade | JobAction::Hold => {
+                if waiting {
+                    preview.waiting_count += 1;
+                } else {
+                    preview.download_count += 1;
+                }
+                preview.episode_count += decision
+                    .keys
+                    .iter()
+                    .filter(|k| !k.ends_with("PACK"))
+                    .count()
+                    .max(1);
+                record_episode(
+                    &mut working,
+                    &decision,
+                    if waiting { "" } else { "preview" },
+                    &entry.title,
+                    &entry.link,
+                    now,
+                );
+                let _ = episode_key;
+            }
+            JobAction::Ignore => match decision.reason.as_str() {
+                "outside-follow-start" => preview.skipped_before_start += 1,
+                "mixed-numbering" => preview.skipped_mixed += 1,
+                _ => preview.skipped_alternates += 1,
+            },
+        }
+        preview.rows.push(FollowPreviewRow {
+            feed_id,
+            title: entry.title,
+            link: entry.link,
+            key: entry.key,
+            time: entry.time,
+            action: decision.action,
+            reason: decision.reason,
+            episodes: decision.episodes,
+            summary,
+            will_download,
+            waiting,
+        });
+    }
+    preview
+}
+
+/// Preview what Follow would queue for the cached releases of this show.
+/// Reads only; nothing is saved or downloaded.
+pub fn preview_follow(
+    store: &Store,
+    feed_id: &str,
+    show: &str,
+    release: &str,
+    opts: &FollowOptions,
+    now: u64,
+) -> Result<FollowPreview, CmdError> {
+    if opts.start == crate::series::FollowStart::FromEpisode && opts.from.is_none() {
+        return Err(CmdError::new(
+            "bad_series",
+            "choose a starting episode for this follow option",
+        ));
+    }
+    let (series, _) = build_follow_series(store, feed_id, show, release)?;
+    let feeds = store.load_feeds()?;
+    let caches = store.load_all_entry_caches()?;
+    Ok(preview_from_series(&series, &feeds, &caches, opts, now))
+}
+
+/// Confirm Follow with the chosen options. The approved cached releases from
+/// the same selection used by the preview are queued for intake; the series
+/// policy persists so later polls never add earlier episodes.
+pub fn confirm_follow(
+    store: &Store,
+    feed_id: &str,
+    show: &str,
+    release: &str,
+    opts: &FollowOptions,
+    now: u64,
+) -> Result<(String, FollowPreview), CmdError> {
+    if opts.start == crate::series::FollowStart::FromEpisode && opts.from.is_none() {
+        return Err(CmdError::new(
+            "bad_series",
+            "choose a starting episode for this follow option",
+        ));
+    }
+    let (mut series, _) = build_follow_series(store, feed_id, show, release)?;
+    let feeds = store.load_feeds()?;
+    let caches = store.load_all_entry_caches()?;
+    let preview = preview_from_series(&series, &feeds, &caches, opts, now);
+    series.follow_start = opts.start;
+    series.follow_from = preview.resolved_from;
+    series.follow_after = if opts.start == crate::series::FollowStart::FutureOnly {
+        preview.highest_known.map(|(s, e)| (s.unwrap_or(0), e))
+    } else {
+        None
+    };
+    series.backfill = false;
+    series.follow_queue = preview
+        .rows
+        .iter()
+        .filter(|r| r.will_download || r.waiting)
+        .map(|r| crate::series::PendingRelease {
+            feed_id: r.feed_id.clone(),
+            title: r.title.clone(),
+            link: r.link.clone(),
+            key: r.key.clone(),
+            time: r.time,
+        })
+        .collect();
+    let id = series.id.clone();
+    store.upsert_series(&series)?;
+    Ok((id, preview))
 }
 
 /// Shorten followed-show names that were saved as a whole release title

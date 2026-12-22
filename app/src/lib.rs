@@ -6,6 +6,7 @@ pub mod blocklist;
 pub mod clipboard;
 pub mod commands;
 pub mod create;
+pub mod decisions;
 #[cfg(unix)]
 pub mod desktop;
 pub mod engine;
@@ -20,6 +21,7 @@ pub mod peersession;
 pub mod qbimport;
 pub mod quiet;
 pub mod release;
+pub mod relocation;
 pub mod rss;
 pub mod rules;
 pub mod screenshot;
@@ -31,5 +33,6 @@ pub mod tags;
 pub mod trackers;
 #[cfg(windows)]
 pub mod tray;
+pub mod verification;
 #[cfg(windows)]
 pub mod winreg;

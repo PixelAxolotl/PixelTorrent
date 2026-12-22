@@ -28,6 +28,49 @@ fn default_monitored() -> bool {
     true
 }
 
+/// Where a newly followed show starts taking releases from.
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "lowercase")]
+pub enum FollowStart {
+    /// Download every cached release of the show.
+    #[default]
+    AllCached,
+    /// Only episodes newer than the highest one known when followed.
+    FutureOnly,
+    /// Episodes at or after the chosen starting episode.
+    FromEpisode,
+}
+
+impl FollowStart {
+    pub fn as_str(self) -> &'static str {
+        match self {
+            FollowStart::AllCached => "all",
+            FollowStart::FutureOnly => "future",
+            FollowStart::FromEpisode => "from",
+        }
+    }
+
+    pub fn from_label(s: &str) -> Option<Self> {
+        match s.trim().to_lowercase().as_str() {
+            "all" | "all-cached" => Some(FollowStart::AllCached),
+            "future" | "future-only" => Some(FollowStart::FutureOnly),
+            "from" | "from-episode" => Some(FollowStart::FromEpisode),
+            _ => None,
+        }
+    }
+}
+
+/// One cached release approved by Follow preview and waiting for intake.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct PendingRelease {
+    pub feed_id: String,
+    pub title: String,
+    pub link: String,
+    pub key: String,
+    #[serde(default)]
+    pub time: u64,
+}
+
 /// Structured acceptance rule for one series. All fields `serde(default)` so
 /// old files without them still load.
 #[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
@@ -125,6 +168,19 @@ pub struct Series {
     /// cached releases (the episode it was followed on and earlier ones).
     #[serde(default)]
     pub backfill: bool,
+    /// Follow boundary remembered across restarts.
+    #[serde(default)]
+    pub follow_start: FollowStart,
+    /// First episode accepted for `FollowStart::FromEpisode` (season 0 means
+    /// absolute numbering). `None` with `FromEpisode` accepts everything.
+    #[serde(default)]
+    pub follow_from: Option<(u32, u32)>,
+    /// Highest known episode at follow time for `FollowStart::FutureOnly`.
+    #[serde(default)]
+    pub follow_after: Option<(u32, u32)>,
+    /// Releases approved in the Follow preview, consumed by the poll worker.
+    #[serde(default)]
+    pub follow_queue: Vec<PendingRelease>,
 }
 
 impl Series {
@@ -141,8 +197,81 @@ impl Series {
             episodes: BTreeMap::new(),
             exact: false,
             backfill: false,
+            follow_start: FollowStart::AllCached,
+            follow_from: None,
+            follow_after: None,
+            follow_queue: Vec::new(),
         }
     }
+}
+
+fn episode_point(season: Option<u32>, ep: u32) -> (u32, u32) {
+    (season.unwrap_or(0), ep)
+}
+
+/// Check every episode of a release against the show's follow boundary.
+/// A batch crossing the cutoff is skipped as a whole. Mixing absolute and
+/// seasonal numbering with the stored boundary is reported separately from
+/// simply being before the cutoff.
+pub fn follow_boundary_allows(
+    series: &Series,
+    episodes: &[(Option<u32>, u32)],
+) -> Result<(), &'static str> {
+    if episodes.is_empty() {
+        return Ok(());
+    }
+    match series.follow_start {
+        FollowStart::AllCached => Ok(()),
+        FollowStart::FutureOnly => match series.follow_after {
+            None => Ok(()),
+            Some(bound) => follow_boundary_check(episodes, bound, false),
+        },
+        FollowStart::FromEpisode => match series.follow_from {
+            None => Ok(()),
+            Some(bound) => follow_boundary_check(episodes, bound, true),
+        },
+    }
+}
+
+fn follow_boundary_check(
+    episodes: &[(Option<u32>, u32)],
+    bound: (u32, u32),
+    inclusive: bool,
+) -> Result<(), &'static str> {
+    // Bound season 0 is the sentinel for absolute numbering.
+    let bound_absolute = bound.0 == 0;
+    for &(season, ep) in episodes {
+        let ep_absolute = ep != crate::rss::SEASON_ONLY && season.is_none();
+        if ep_absolute != bound_absolute {
+            return Err("mixed-numbering");
+        }
+    }
+    for &(season, ep) in episodes {
+        if ep == crate::rss::SEASON_ONLY {
+            let Some(season) = season else {
+                return Err("mixed-numbering");
+            };
+            let inside = if inclusive {
+                season > bound.0 || (season == bound.0 && bound.1 <= 1)
+            } else {
+                season > bound.0
+            };
+            if !inside {
+                return Err("outside-follow-start");
+            }
+        } else {
+            let point = episode_point(season, ep);
+            let inside = if inclusive {
+                point >= bound
+            } else {
+                point > bound
+            };
+            if !inside {
+                return Err("outside-follow-start");
+            }
+        }
+    }
+    Ok(())
 }
 
 /// Stable key for (season, episode). `None` season = absolute numbering.
@@ -388,6 +517,9 @@ pub fn evaluate_candidate(series: &Series, title: &str, now: u64) -> CandidateMa
     episodes.sort();
     episodes.dedup();
     let keys: Vec<String> = episodes.iter().map(|&(s, e)| episode_key(s, e)).collect();
+    if let Err(reason) = follow_boundary_allows(series, &episodes) {
+        return mk(JobAction::Ignore, reason, keys, episodes);
+    }
     // A season pack on record covers the rest of its season; drop those
     // covered keys individually before deciding what the release adds.
     let mut kept: Vec<(String, (Option<u32>, u32))> = Vec::new();
@@ -534,6 +666,9 @@ fn evaluate_season_pack(
         .map(|&s| (Some(s), crate::rss::SEASON_ONLY))
         .collect();
     let keys: Vec<String> = parsed.pack_seasons.iter().map(|&s| pack_key(s)).collect();
+    if let Err(reason) = follow_boundary_allows(series, &episodes) {
+        return mk(JobAction::Ignore, reason, keys, episodes);
+    }
     if keys.iter().any(|k| series.episodes.contains_key(k)) {
         return mk(JobAction::Ignore, "duplicate", keys, episodes);
     }

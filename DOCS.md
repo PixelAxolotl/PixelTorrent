@@ -60,7 +60,7 @@ The Torrents view is the main library and queue.
 - **Tags sidebar:** lists tags with counts. Click a tag to filter the table by it; click it again to clear the tag filter.
 - **Table:** compact rows show a single summary line. Expanded rows show extra inline information. Sort from the header menu: Queue, Name, Status, Size, Progress, Down, Up, Peers, ETA, Ratio, or Added, ascending or descending. The same menu toggles columns: Status, Progress, Size, Down, Up, Peers, ETA, and Ratio. Name is always shown; Down and Up are shown by default, Size and Peers are hidden by default.
 - **Default order:** Queue sort, with manual Move up / Move down controls available only in that mode. The order is saved.
-- **Context menu:** right-click a torrent for Open (when a completed video or folder can be opened), Show in folder, Resume or Pause, Choose files., Move up, Move down, the tag toggles plus `+ New tag.`, Remove from list, and Delete data.
+- **Context menu:** right-click a torrent for Open (when a completed video or folder can be opened), Show in folder, Resume or Pause, Force recheck, Set location…, Choose files., Move up, Move down, the tag toggles plus `+ New tag.`, Remove from list, and Delete data.
 - **Empty states:** with no torrents, the table says there is nothing yet and points at the add box; with a filter applied, it suggests changing the filter, status, or search text.
 
 ### Following
@@ -70,9 +70,9 @@ The Following view manages feeds and show automation.
 - **Toolbar:** Add a feed, Update all, Mark items read, and RSS Downloader.
 - **Feed sidebar:** select a feed to browse its items. Edit and Remove work on real feeds, not the built-in all/unread views.
 - **View tabs:** All items (the default: raw cached releases), Unread, Following (shows you follow), All shows (every show recognised in the selected feed), and Not recognised (items without a show or episode). Sidebars can be resized by dragging their edges.
-- **Show cards:** show the title, feed presence, followed state, tags, a Tags button, and Follow or Following. Following a show makes new episodes download automatically.
+- **Show cards:** show the title, feed presence, followed state, tags, a Tags button, and Follow or Following. Following opens a preview where you choose all cached episodes, future episodes only, or a starting episode before confirming. Nothing is saved until Confirm.
 - **Loose items:** for entries that could not be sorted into a show, Download grabs the release and Choose show assigns it to a show you have seen before. The app remembers your pick for similar future items.
-- **All items:** a list of cached releases for the selected feed, each row showing the show name and tag bubbles. Press Follow series on a row to follow that show, or double-click a row or use the details panel to download it. Selecting a release shows its parsed title fields, every tag bubble, the source link, and a plain-words status of what the app will do with it (followed show, matching rule, or nothing).
+- **All items:** a list of cached releases for the selected feed, each row showing the show name and tag bubbles. Press Follow series on a row to follow that show, or double-click a row or use the details panel to download it. Selecting a release shows its parsed title fields, every tag bubble, the source link, and a plain-words status of what the app will do with it (followed show, matching rule, or nothing). When the latest poll skipped, held, or failed a release, the banner also gives the deciding reason, such as an existing episode, codec mismatch, or preferred release still pending.
 
 ### Search
 
@@ -119,6 +119,12 @@ The layout is recorded per job. Delete data uses it to know which files and fold
 - **Downloads at the same time** (default 5): additional torrents wait in line.
 - **Connections per torrent** (default 50) and **Connections in total** (default 200) cap peer connections.
 - Waiting jobs run in queue order. Sort by Queue to use Move up and Move down in the toolbar or context menu.
+
+### Force Recheck and Set Location
+
+- **Force recheck** (row menu) hashes the selected files against the torrent's piece hashes and reports verified, missing, and damaged pieces. Run it on a complete file to confirm it; missing or damaged pieces start a repair. Pause state, queue position, file selection and priorities, per-torrent limits, and force-start are preserved. Shared pieces whose bytes in unselected files are absent or unreadable are reported as Skipped.
+- **Set location…** (row menu) chooses a destination folder and one of two actions. **Move** copies selected files, verifies them, commits the move, then removes the copied originals. **Files are already here** accepts the destination only when the selected content fully verifies, leaving the old location untouched.
+- Overlapping destinations, same-folder requests, file collisions, and incomplete destinations are rejected. Moves journal their progress in `relocation-journal.json`; startup recovery rolls back partial destinations or finishes cleanup. Paused jobs stay paused, and Force recheck is refused while a move is in flight.
 
 ### Pausing, Removing, and Deleting
 
@@ -169,8 +175,9 @@ PixelTorrent starts caching items right after you add a feed; nothing downloads 
 
 ### Following a Show
 
-- Press Follow series on any item in All items, or Follow on a show card in All shows. The app creates a follow for that exact show title.
-- Follow backfills: the next poll downloads every cached release of the show, the episode you pressed Follow on and earlier ones, then newer episodes download on their own. Episodes already downloaded are never fetched again.
+- Press Follow series on any item in All items, or Follow on a show card in All shows. A dialog opens for that exact show title.
+- Choose **All cached episodes**, **Future episodes only**, or **Starting from episode** (accepts `3`, `03`, `S01E03`, or `1x03`). The preview updates as you change the choice and shows the releases that would enter the queue and the skipped count. Confirm saves the follow and queue; Cancel leaves both untouched.
+- The starting point is remembered: later polls never add episodes before it, and a batch release crossing the cutoff is skipped. Episodes already downloaded are never fetched again.
 - A new follow starts with the format of the release you pressed it on (version such as OV or DUB, codecs, source, resolution), so it keeps fetching what you chose. A show that is already followed keeps its settings.
 - The followed show also appears in the RSS Downloader as an editable entry; change its format there (see [1.6](#16-rss-downloader-rules)). Changes only affect future downloads. The resolution on a followed show is a ceiling, not an exact match.
 - If several releases for the same new episode appear together, PixelTorrent tries the best-quality one first, respecting the feed's quality ceiling, and holds the remaining releases as fallbacks.
@@ -517,7 +524,9 @@ Everything lives under `%APPDATA%\pixeltorrent`.
 | `rules.json` | RSS Downloader rules. |
 | `read.json` | Seen/read item keys per feed, capped per feed. |
 | `search_cache.json` | Cached feed releases per feed, newest 3000 kept. |
-| `series.json` | Shows you follow and their episode/out-of-scope state. |
+| `series.json` | Shows you follow, their episode/out-of-scope state, and saved follow cutoff. |
+| `decisions.json` | Latest poll decision per cached feed item, used for the why-wasn't-this-downloaded message in Item Details. |
+| `relocation-journal.json` | In-progress Set location move, used for crash recovery. |
 | `picks.json` | Remembered loose-item show assignments. |
 | `tags.json` | Tag names and torrent assignments. |
 | `queue.json` | Manual queue order. |
@@ -538,11 +547,11 @@ JSON files are written through temporary files and renamed into place. Settings 
 |---|---|
 | `Only .torrent files can be dropped here` | You dropped something other than a `.torrent` file. Use the file picker for magnets or open the `.torrent` itself. |
 | A drop or add does nothing because an Add window is already open. | Only one Add window can be open. Finish or cancel it (`Finish the open Add window, then drop the next file`), then try again. |
-| Following shows nothing after pressing Follow. | Only episodes newer than the follow trigger automatic downloads; already-listed episodes are marked out. Use Download on a specific All items release for an older one. If the feed had no items yet, click Update all. |
+| Following shows nothing after pressing Follow. | The follow preview may be set to Future episodes only or a later Starting from episode. Check the show's queue in the RSS Downloader, or unfollow and follow again with the earlier episodes selected. If the feed had no items yet, click Update all. |
 | A show with `S2 - 11` titles still gets skipped after upgrading. | The fix applies to newly fetched items. Releases marked seen by an older build stay skipped; download one manually from All items, or remove and re-add the feed to clear its seen items. |
 | Search is empty or misses a recent release. | Search only reads cached feed releases. Click Update all, then search again. Check that no facet chip or tag filter is active. |
 | A rule does not match an item you expected. | Check the rule's enabled checkbox, its Save path/match fields, and its `Apply rule to feeds` ticks (no ticks means all feeds). Look at MATCHING ARTICLES after Update all. Remember Resolution is exact while Min quality is a floor. |
-| A newly followed show's old episode downloads anyway. | It should not if it was listed at follow time. Clear the feed cache state by checking the episode in All items, or remove and re-add the follow only if you intentionally want a fresh baseline. Downloading manually is always available. |
+| A newly followed show's old episode downloads anyway. | Check which cached episodes were selected in the follow preview. Use Future episodes only or Starting from episode to skip earlier ones. Because the cutoff is remembered, a batch release crossing it is skipped as a whole. |
 | A magnet shows `Fetching file list from peers.` indefinitely. | Metadata comes from peers. Check connections, proxy settings, and trackers; cancel and retry later, or add it and open Files once metadata arrives. A job with unknown metadata can still download the full torrent. |
 | Feeds fail with `feed refused the request (HTTP 403) for ...` or another fetch error. | The server rejected the request or is unreachable. Verify the link in a browser, check proxy/network access, and try Update all again. Some sites block feed readers without a browser session. |
 | Speed limits do not seem to apply. | The top-right pill may be in Reduced mode. Left-click to switch, right-click to inspect both presets; 0 means unlimited. Check that you pressed Save settings for Speed. Caps apply live to running jobs. |

@@ -35,10 +35,10 @@ Keep assignments in the task tracker or agent chat so parallel agents don't all 
 ## Following and episode management
 
 - [ ] **PT-01 · Missing episode detection** (Medium) — Flag gaps between known episodes of a followed show. Offer matching releases from cached feeds and distinguish unavailable episodes from ones the user skipped.
-- [ ] **PT-02 · Follow customization** (Medium) — Offer all cached episodes, future episodes only or a starting episode. Remember the choice across restarts and avoid adding earlier episodes on later polls.
+- [x] **PT-02 · Follow customization** (Medium) — Offer all cached episodes, future episodes only or a starting episode. Remember the choice across restarts and avoid adding earlier episodes on later polls.
 - [ ] **PT-03 · Automatic library organization** (Medium) — Preview a show and season path such as `Show/Season 01/Show - S01E03.mkv`. Organize completed episodes without overwriting files or interrupting seeding. Review the existing [library](../app/src/library.rs) and [organize](../app/src/organize.rs) helpers first.
 - [ ] **PT-04 · Episode download history** (Medium) — Keep release group, quality, date and last known location after a torrent leaves the queue. Show whether the file can still be found.
-- [ ] **PT-05 · Why wasn't this downloaded?** (Small) — Expand Item Details with the deciding reason, such as a codec mismatch, an existing episode, a preferred release still pending or another release winning. Reuse the [series matcher](../app/src/series.rs).
+- [x] **PT-05 · Why wasn't this downloaded?** (Small) — Expand Item Details with the deciding reason, such as a codec mismatch, an existing episode, a preferred release still pending or another release winning. Reuse the [series matcher](../app/src/series.rs).
 - [ ] **PT-06 · Download decision history** (Medium) — Show a chronological record of automatic adds, skips, holds and failures with the responsible show or rule. Preserve the original reason when preferences change.
 - [ ] **PT-07 · Reusable quality profiles** (Medium) — Save named presets such as Anime 1080p or HEVC Preferred, assign them to several shows and preview which shows an edit will affect.
 - [ ] **PT-08 · Upcoming episodes calendar** (Large) — Show expected release dates for followed shows. Distinguish estimates from confirmed dates and handle skipped weeks, delays and unknown dates. Choose the schedule source before building.
@@ -47,8 +47,8 @@ Keep assignments in the task tracker or agent chat so parallel agents don't all 
 
 ## Torrent management
 
-- [ ] **PT-11 · Force recheck** — Verify local files on demand, report missing or damaged pieces and let the user resume to repair them. Preserve file selection and pause state.
-- [ ] **PT-12 · Set location** — Support moving torrent data and pointing a torrent at files already moved. Verify the destination, avoid overwrites and keep the original location recoverable on failure.
+- [x] **PT-11 · Force recheck** — Verify local files on demand, report missing or damaged pieces and let the user resume to repair them. Preserve file selection and pause state.
+- [x] **PT-12 · Set location** — Support moving torrent data and pointing a torrent at files already moved. Verify the destination, avoid overwrites and keep the original location recoverable on failure.
 - [ ] **PT-13 · Stalled torrent detection** — Flag active downloads with no progress over a defined interval. Show observable causes when available and clear the flag when progress resumes.
 - [ ] **PT-14 · Smart queue** — Optionally let another queued torrent use a stalled download's slot. Respect manual pauses, force starts and queue limits when the stalled torrent recovers.
 - [ ] **PT-15 · Batch magnet import** — Accept multiple pasted links, flag invalid entries and duplicates, then let the user review and add the selected items together.
@@ -60,7 +60,7 @@ Keep assignments in the task tracker or agent chat so parallel agents don't all 
 
 ## RSS and automation
 
-- [ ] **PT-21 · Follow preview** — Show the episodes and release count that would enter the queue before the user confirms Follow. Update the preview as options change. Cancel leaves the show and queue untouched.
+- [x] **PT-21 · Follow preview** — Show the episodes and release count that would enter the queue before the user confirms Follow. Update the preview as options change. Cancel leaves the show and queue untouched.
 - [ ] **PT-22 · Release group preferences** — Let users rank preferred groups, set a wait window and see when a fallback release becomes eligible.
 - [ ] **PT-23 · Show aliases editor** — Manage alternative titles and abbreviations for a followed show. Preview matching cached releases and warn when another show uses the same alias.
 - [ ] **PT-24 · Season-specific following** — Restrict a follow to selected seasons. Show how releases without a season number will be handled.

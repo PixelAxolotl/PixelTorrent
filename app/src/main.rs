@@ -12,6 +12,7 @@ use pixeltorrent::autorun;
 use pixeltorrent::blocklist;
 use pixeltorrent::commands::QbPreviewRow;
 use pixeltorrent::commands::{self, CmdError, SortField, StatusCounts, StatusFilter};
+use pixeltorrent::decisions::{self, DecisionRecord};
 use pixeltorrent::engine::{AddOptions, Backend, Engine, EngineCaps, Job, JobState};
 use pixeltorrent::following;
 use pixeltorrent::geoip;
@@ -23,7 +24,7 @@ use pixeltorrent::quiet;
 use pixeltorrent::release;
 use pixeltorrent::rss::{self, NewLink, RealHttp};
 use pixeltorrent::rules::{self, DownloadRule, FacetFilter, SimpleFacets};
-use pixeltorrent::series::{record_episode, JobAction};
+use pixeltorrent::series::{record_episode, FollowStart, JobAction};
 use pixeltorrent::series_poll;
 use pixeltorrent::stats;
 use pixeltorrent::store::{CachedEntry, ContentLayout, Feed, Settings, Store, UiPrefs};
@@ -573,6 +574,80 @@ fn refresh_shows(window: &Main, store: &Store) {
             .map(SharedString::from)
             .collect::<Vec<_>>(),
     ))));
+}
+
+/// Parse the Follow dialog's start choice + episode box.
+fn follow_options(start: &str, from: &str) -> Result<following::FollowOptions, String> {
+    let start = FollowStart::from_label(start).unwrap_or(FollowStart::AllCached);
+    let from = if start == FollowStart::FromEpisode {
+        Some(
+            following::parse_episode_start(from)
+                .ok_or_else(|| "enter a starting episode like 3 or S01E03".to_owned())?,
+        )
+    } else {
+        None
+    };
+    Ok(following::FollowOptions { start, from })
+}
+
+fn follow_rows(preview: &following::FollowPreview, show: &str) -> Vec<FollowRow> {
+    preview
+        .rows
+        .iter()
+        .map(|row| {
+            let (status, kind) = if row.will_download {
+                ("Download", "download")
+            } else if row.waiting {
+                ("Waiting", "waiting")
+            } else {
+                ("Skip", "skip")
+            };
+            let explanation = decisions::explain_reason(&row.reason, &row.title, None, Some(show));
+            let summary = if row.summary.trim().is_empty() {
+                explanation
+            } else {
+                format!("{} · {}", row.summary, explanation)
+            };
+            FollowRow {
+                title: row.title.clone().into(),
+                summary: summary.into(),
+                status: status.into(),
+                kind: kind.into(),
+            }
+        })
+        .collect()
+}
+
+/// Recompute the Follow preview for the options currently in the dialog.
+fn refresh_follow_preview(w: &Main, store: &Store) {
+    let feed_id = w.get_follow_feed_id().to_string();
+    let show = w.get_follow_title().to_string();
+    let release = w.get_follow_release().to_string();
+    let start = w.get_follow_start().to_string();
+    let from = w.get_follow_from_episode().to_string();
+    let empty = || ModelRc::new(Rc::new(VecModel::from(Vec::<FollowRow>::new())));
+    let opts = match follow_options(&start, &from) {
+        Ok(o) => o,
+        Err(e) => {
+            w.set_follow_preview_summary("".into());
+            w.set_follow_preview_error(e.into());
+            w.set_follow_preview_rows(empty());
+            return;
+        }
+    };
+    match commands::preview_follow(store, &feed_id, &show, &release, &opts, rss::now_unix()) {
+        Ok(preview) => {
+            let rows = follow_rows(&preview, &show);
+            w.set_follow_preview_summary(preview.summary().into());
+            w.set_follow_preview_error("".into());
+            w.set_follow_preview_rows(ModelRc::new(Rc::new(VecModel::from(rows))));
+        }
+        Err(e) => {
+            w.set_follow_preview_summary("".into());
+            w.set_follow_preview_error(e.message.into());
+            w.set_follow_preview_rows(empty());
+        }
+    }
 }
 
 fn release_row(entry: &CachedEntry) -> ReleaseRow {
@@ -2154,6 +2229,7 @@ fn update_feed_panel(window: &Main, store: &Store) -> Result<(), String> {
     let unread_only = window.get_feed_view() == 4 || selected_id == "unread";
     let series = store.load_series().map_err(|e| e.to_string())?;
     let picks = store.load_picks().map_err(|e| e.to_string())?;
+    let decisions = store.load_decisions().unwrap_or_default();
     let now = rss::now_unix();
     let mut scoped: Vec<(&Feed, &CachedEntry)> = Vec::new();
     for (feed_id, list) in &caches {
@@ -2223,13 +2299,14 @@ fn update_feed_panel(window: &Main, store: &Store) -> Result<(), String> {
     window.set_feed_current_subtitle(view_subtitle.into());
     let status_of = |feed: &Feed, entry: &CachedEntry| {
         let hit = rules::matching_rule_name(&rules, feed, &entry.title);
-        following::item_status(
+        following::item_status_with_record(
             &series,
             &feed.url,
             &picks,
             &entry.title,
             hit.as_deref(),
             now,
+            decisions.get(&feed.id, &entry.key),
         )
     };
     let rows: Vec<FeedItemRow> = scoped
@@ -4264,6 +4341,17 @@ fn main() {
     for warning in &resume_warnings {
         log::warn!("resume: {warning}");
     }
+    let relocation_notice = match commands::recover_relocation(&store) {
+        Ok(Some(note)) => {
+            log::info!("relocation recovery: {note}");
+            Some(format!("relocation: {note}"))
+        }
+        Ok(None) => None,
+        Err(e) => {
+            log::error!("relocation recovery failed: {}", e.message);
+            Some(format!("relocation recovery failed: {}", e.message))
+        }
+    };
     log::info!(
         "resumes loaded: jobs={} warnings={}",
         engine.jobs().len(),
@@ -4362,6 +4450,9 @@ fn main() {
     }
     for warning in &resume_warnings {
         startup_problems.push(format!("resume: {warning}"));
+    }
+    if let Some(notice) = relocation_notice {
+        startup_problems.push(notice);
     }
     if !startup_problems.is_empty() {
         window.set_status(startup_problems.join(" | ").into());
@@ -4507,6 +4598,126 @@ fn main() {
             if let Some(dir) = rfd::FileDialog::new().pick_folder() {
                 w.set_save_path(dir.to_string_lossy().into_owned().into());
             }
+        });
+    }
+
+    {
+        let shared = shared.clone();
+        window.on_force_recheck(move |id| {
+            let id = id.to_string();
+            let shared = shared.clone();
+            post_status(&shared, format!("Checking {id}…"));
+            std::thread::spawn(move || {
+                let ctx = { lock_engine(&shared).recheck_context(&id) };
+                let ctx = match ctx {
+                    Ok(ctx) => ctx,
+                    Err(e) => {
+                        post_status(&shared, format!("Force recheck failed: {e}"));
+                        return;
+                    }
+                };
+                let report = match pixeltorrent::verification::verify_torrent(
+                    &ctx.bytes,
+                    &ctx.content_dir,
+                    ctx.selected.as_ref(),
+                ) {
+                    Ok(report) => report,
+                    Err(e) => {
+                        post_status(&shared, format!("Force recheck failed: {e}"));
+                        return;
+                    }
+                };
+                let outcome = {
+                    let mut engine = lock_engine(&shared);
+                    commands::apply_recheck(&mut engine, &ctx, &report)
+                };
+                let status = match outcome {
+                    Ok(outcome) => outcome.summary,
+                    Err(e) => format!("Force recheck failed: {}", e.message),
+                };
+                let main = lock_main(&shared).clone();
+                let shared = shared.clone();
+                let _ = slint::invoke_from_event_loop(move || {
+                    if let Some(w) = main.and_then(|m| m.upgrade()) {
+                        let engine = lock_engine(&shared);
+                        let store = lock_store(&shared);
+                        refresh(&w, &shared, &engine, &store);
+                        w.set_status(status.into());
+                    }
+                });
+            });
+        });
+    }
+
+    {
+        let weak = window.as_weak();
+        let shared = shared.clone();
+        window.on_open_location(move |id| {
+            let Some(w) = weak.upgrade() else { return };
+            let engine = lock_engine(&shared);
+            match engine.details(id.as_ref()) {
+                Ok(details) => {
+                    w.set_location_job_id(id);
+                    w.set_location_name(details.job.name.into());
+                    w.set_location_dir(details.save_dir.into());
+                }
+                Err(e) => report_error(&w, "set location", e),
+            }
+        });
+    }
+
+    {
+        let weak = window.as_weak();
+        window.on_location_browse(move || {
+            let Some(w) = weak.upgrade() else { return };
+            let mut dialog = rfd::FileDialog::new();
+            let current = w.get_location_dir().to_string();
+            if !current.trim().is_empty() {
+                dialog = dialog.set_directory(current);
+            }
+            if let Some(dir) = dialog.pick_folder() {
+                w.set_location_dir(dir.to_string_lossy().into_owned().into());
+            }
+        });
+    }
+
+    {
+        let shared = shared.clone();
+        window.on_set_location(move |job_id, dir, already_there| {
+            let id = job_id.to_string();
+            let dir = dir.to_string();
+            let store = lock_store(&shared).clone();
+            let shared = shared.clone();
+            let mode = if already_there {
+                commands::LocationMode::AlreadyThere
+            } else {
+                commands::LocationMode::Move
+            };
+            post_status(
+                &shared,
+                if already_there {
+                    format!("Verifying files at {dir}…")
+                } else {
+                    format!("Moving files to {dir}…")
+                },
+            );
+            std::thread::spawn(move || {
+                let result = commands::set_location(&shared.engine, &store, &id, &dir, mode);
+                let status = match result {
+                    Ok(outcome) => outcome.message,
+                    Err(e) => format!("Set location failed: {}", e.message),
+                };
+                let main = lock_main(&shared).clone();
+                let shared = shared.clone();
+                let _ = slint::invoke_from_event_loop(move || {
+                    if let Some(w) = main.and_then(|m| m.upgrade()) {
+                        let engine = lock_engine(&shared);
+                        let store = lock_store(&shared);
+                        refresh(&w, &shared, &engine, &store);
+                        w.set_status(status.into());
+                    }
+                });
+            });
         });
     }
 
@@ -5646,29 +5857,86 @@ fn main() {
         let shared = shared.clone();
         window.on_follow_show(move |feed_id, show, release| {
             let Some(w) = weak.upgrade() else { return };
+            w.set_follow_feed_id(feed_id);
+            w.set_follow_title(show);
+            w.set_follow_release(release);
+            w.set_follow_start("all".into());
+            w.set_follow_from_episode("".into());
+            {
+                let store = lock_store(&shared);
+                refresh_follow_preview(&w, &store);
+            }
+            w.set_follow_open(true);
+        });
+    }
+
+    {
+        let weak = window.as_weak();
+        let shared = shared.clone();
+        window.on_follow_preview_changed(move |start, from| {
+            let Some(w) = weak.upgrade() else { return };
+            w.set_follow_start(start);
+            w.set_follow_from_episode(from);
             let store = lock_store(&shared);
-            match following::follow_release(
+            refresh_follow_preview(&w, &store);
+        });
+    }
+
+    {
+        let weak = window.as_weak();
+        let shared = shared.clone();
+        window.on_follow_confirm(move |start, from| {
+            let Some(w) = weak.upgrade() else { return };
+            let feed_id = w.get_follow_feed_id().to_string();
+            let show = w.get_follow_title().to_string();
+            let release = w.get_follow_release().to_string();
+            let opts = match follow_options(start.as_ref(), from.as_ref()) {
+                Ok(o) => o,
+                Err(e) => {
+                    w.set_follow_preview_error(e.into());
+                    return;
+                }
+            };
+            let store = lock_store(&shared);
+            match commands::confirm_follow(
                 &store,
-                feed_id.as_ref(),
-                show.as_ref(),
-                release.as_ref(),
+                &feed_id,
+                &show,
+                &release,
+                &opts,
                 rss::now_unix(),
             ) {
-                Ok(_) => {
-                    w.set_status(
-                        "Following. Downloading the episodes already in the feed...".into(),
-                    );
-                    // Poll now so the backfill starts straight away.
+                Ok((_, preview)) => {
+                    w.set_follow_open(false);
+                    w.set_follow_preview_error("".into());
+                    w.set_status(format!("Following {show}. {}", preview.summary()).into());
+                    // Poll now so the approved releases enter the queue.
                     let _ = lock_requests(&shared)
                         .as_ref()
                         .is_some_and(|tx| tx.send(WorkerRequest::PollFeeds).is_ok());
                 }
-                Err(e) => report_cmd_error(&w, "command failed", &e),
+                Err(e) => {
+                    w.set_follow_preview_error(e.message.into());
+                    return;
+                }
             }
             if let Err(e) = update_feed_panel(&w, &store) {
                 report_error(&w, "feeds unreadable", e);
             }
             let _ = refresh_dl_rules(&w, &store);
+        });
+    }
+
+    {
+        let weak = window.as_weak();
+        window.on_follow_cancel(move || {
+            let Some(w) = weak.upgrade() else { return };
+            w.set_follow_open(false);
+            w.set_follow_preview_summary("".into());
+            w.set_follow_preview_error("".into());
+            w.set_follow_preview_rows(ModelRc::new(Rc::new(VecModel::from(
+                Vec::<FollowRow>::new(),
+            ))));
         });
     }
 
@@ -5992,7 +6260,12 @@ fn main() {
                         let running = engine.running_ids();
                         engine.apply_torrent_limits(&auto.group_limits(&running));
                     }
-                    problems.extend(autorun::handle_completions(&shared.engine, &auto));
+                    let autorun_store = lock_store(&shared).clone();
+                    problems.extend(autorun::handle_completions(
+                        &shared.engine,
+                        &autorun_store,
+                        &auto,
+                    ));
                     if auto.watch_enabled && tick.is_multiple_of(5) {
                         let dir = PathBuf::from(auto.watch_dir.trim());
                         for outcome in
@@ -6192,11 +6465,16 @@ fn main() {
                     };
                     // Store phase: seen keys and search cache, plus a series
                     // snapshot for this tick.
-                    let (pending, fetch_errors, series_list) = {
+                    let (pending, fetch_errors, series_list, mut decision_log) = {
                         let store = lock_store(&shared);
                         let (mut pending, fetch_errors) =
                             rss::commit_results(&store, &feeds, results);
                         let mut series_list = store.load_series().unwrap_or_default();
+                        for i in series_poll::prune_orphan_follow_queue(&mut series_list, &feeds) {
+                            if let Err(e) = store.upsert_series(&series_list[i]) {
+                                problems.push(format!("series queue: {e}"));
+                            }
+                        }
                         // Just-followed shows also take the cached releases
                         // (the followed episode and earlier ones).
                         let caches = store.load_all_entry_caches().unwrap_or_default();
@@ -6212,13 +6490,42 @@ fn main() {
                             }
                         }
                         pending.extend(extra);
-                        (pending, fetch_errors, series_list)
+                        pending.extend(series_poll::follow_queue_links(&series_list, &feeds));
+                        let mut seen = HashSet::new();
+                        pending.retain(|l| seen.insert((l.feed_id.clone(), l.key.clone())));
+                        let mut decision_log = store.load_decisions().unwrap_or_default();
+                        decision_log.retain_cached(&caches);
+                        (pending, fetch_errors, series_list, decision_log)
                     };
                     for (feed_id, e) in fetch_errors {
                         problems.push(format!("feed {feed_id}: {e}"));
                     }
                     let mut ready: Vec<(&NewLink, Option<Vec<u8>>)> = Vec::new();
                     let mut failed: Vec<(String, String)> = Vec::new();
+                    let mut poll_records: Vec<DecisionRecord> = Vec::new();
+                    let record_now = now;
+                    let mut push_record =
+                        |item: &NewLink,
+                         outcome: &str,
+                         action: &str,
+                         reason: &str,
+                         explanation: String,
+                         series: Option<(&str, &str)>,
+                         winner: Option<&str>| {
+                            poll_records.push(DecisionRecord {
+                                feed_id: item.feed_id.clone(),
+                                key: item.key.clone(),
+                                title: item.title.clone(),
+                                outcome: outcome.to_owned(),
+                                action: action.to_owned(),
+                                reason: reason.to_owned(),
+                                explanation,
+                                series_id: series.map(|s| s.0.to_owned()),
+                                series_title: series.map(|s| s.1.to_owned()),
+                                winner_title: winner.map(str::to_owned),
+                                decided_at: record_now,
+                            });
+                        };
                     for item in &pending {
                         if item.link.starts_with("magnet:") {
                             ready.push((item, None));
@@ -6228,6 +6535,20 @@ fn main() {
                                 Err(e) => {
                                     problems.push(format!("feed {}: {}", item.feed_id, e));
                                     failed.push((item.feed_id.clone(), item.key.clone()));
+                                    push_record(
+                                        item,
+                                        "failed",
+                                        "error",
+                                        "torrent-fetch-failed",
+                                        decisions::explain_reason(
+                                            "torrent-fetch-failed",
+                                            &item.title,
+                                            None,
+                                            None,
+                                        ),
+                                        None,
+                                        None,
+                                    );
                                 }
                             }
                         }
@@ -6284,6 +6605,7 @@ fn main() {
                         let mut working = series_list;
                         let mut dirty: HashSet<usize> = HashSet::new();
                         let mut fired_rules: HashSet<String> = HashSet::new();
+                        let mut handled: HashSet<(String, String)> = HashSet::new();
                         for (item, bytes) in &ready {
                             let matched = pixeltorrent::rules::matching_rule_available(
                                 &rules,
@@ -6314,6 +6636,38 @@ fn main() {
                                         problems
                                             .push(format!("feed {}: unstage: {e}", item.feed_id));
                                     }
+                                    push_record(
+                                        item,
+                                        "skipped",
+                                        "ignore",
+                                        "rule-cooldown",
+                                        decisions::explain_reason(
+                                            "rule-cooldown",
+                                            &item.title,
+                                            None,
+                                            None,
+                                        ),
+                                        None,
+                                        None,
+                                    );
+                                    continue;
+                                }
+                                if matched.is_none() {
+                                    push_record(
+                                        item,
+                                        "not-followed",
+                                        "ignore",
+                                        "no-rule",
+                                        decisions::explain_reason(
+                                            "no-rule",
+                                            &item.title,
+                                            None,
+                                            None,
+                                        ),
+                                        None,
+                                        None,
+                                    );
+                                    handled.insert((item.feed_id.clone(), item.key.clone()));
                                     continue;
                                 }
                                 let dir = commands::rule_save_dir(&settings, matched.as_ref());
@@ -6339,6 +6693,21 @@ fn main() {
                                 };
                                 match out {
                                     Ok(_) => {
+                                        handled.insert((item.feed_id.clone(), item.key.clone()));
+                                        push_record(
+                                            item,
+                                            "rule",
+                                            "add",
+                                            "rule",
+                                            decisions::explain_reason(
+                                                "rule",
+                                                &item.title,
+                                                None,
+                                                None,
+                                            ),
+                                            None,
+                                            None,
+                                        );
                                         // Cooldown bookkeeping: later items
                                         // this poll and the next poll skip it.
                                         fire_rule(
@@ -6351,11 +6720,27 @@ fn main() {
                                     Err(e) => {
                                         problems.push(format!("feed {}: {}", item.feed_id, e));
                                         failed.push((item.feed_id.clone(), item.key.clone()));
+                                        push_record(
+                                            item,
+                                            "failed",
+                                            "error",
+                                            "add-failed",
+                                            format!("Could not add this release: {e}"),
+                                            None,
+                                            None,
+                                        );
                                     }
                                 }
                                 continue;
                             };
                             let idx = plan.series_index;
+                            let winner_title = plan
+                                .decision
+                                .keys
+                                .iter()
+                                .find_map(|k| working[idx].episodes.get(k))
+                                .map(|st| st.title.clone())
+                                .filter(|t| t != &item.title);
                             match plan.decision.action {
                                 // Owned but waiting: record provisionally, no
                                 // download. The feed key stays staged.
@@ -6369,9 +6754,42 @@ fn main() {
                                         now,
                                     );
                                     dirty.insert(idx);
+                                    handled.insert((item.feed_id.clone(), item.key.clone()));
+                                    let reason = plan.decision.reason.clone();
+                                    push_record(
+                                        item,
+                                        "waiting",
+                                        "hold",
+                                        &reason,
+                                        decisions::explain_reason(
+                                            &reason,
+                                            &item.title,
+                                            None,
+                                            Some(&plan.series_title),
+                                        ),
+                                        Some((&plan.series_id, &plan.series_title)),
+                                        None,
+                                    );
                                 }
                                 // Owned and rejected: stay staged, no download.
-                                JobAction::Ignore => {}
+                                JobAction::Ignore => {
+                                    handled.insert((item.feed_id.clone(), item.key.clone()));
+                                    let reason = plan.decision.reason.clone();
+                                    push_record(
+                                        item,
+                                        "skipped",
+                                        "ignore",
+                                        &reason,
+                                        decisions::explain_reason(
+                                            &reason,
+                                            &item.title,
+                                            winner_title.as_deref(),
+                                            Some(&plan.series_title),
+                                        ),
+                                        Some((&plan.series_id, &plan.series_title)),
+                                        winner_title.as_deref(),
+                                    );
+                                }
                                 JobAction::Add | JobAction::Upgrade => {
                                     // Series folder wins over the matched
                                     // rule's dir; empty falls back as usual.
@@ -6400,6 +6818,9 @@ fn main() {
                                     };
                                     match out {
                                         Ok(id) => {
+                                            let action =
+                                                decisions::action_label(plan.decision.action);
+                                            let reason = plan.decision.reason.clone();
                                             record_episode(
                                                 &mut working[idx],
                                                 &plan.decision,
@@ -6409,6 +6830,22 @@ fn main() {
                                                 now,
                                             );
                                             dirty.insert(idx);
+                                            handled
+                                                .insert((item.feed_id.clone(), item.key.clone()));
+                                            push_record(
+                                                item,
+                                                "download",
+                                                action,
+                                                &reason,
+                                                decisions::explain_reason(
+                                                    &reason,
+                                                    &item.title,
+                                                    None,
+                                                    Some(&plan.series_title),
+                                                ),
+                                                Some((&plan.series_id, &plan.series_title)),
+                                                None,
+                                            );
                                             fire_rule(
                                                 &mut rules,
                                                 &mut fired_rules,
@@ -6431,6 +6868,15 @@ fn main() {
                                                 plan.series_title, e
                                             ));
                                             failed.push((item.feed_id.clone(), item.key.clone()));
+                                            push_record(
+                                                item,
+                                                "failed",
+                                                "error",
+                                                "add-failed",
+                                                format!("Could not add this release: {e}"),
+                                                Some((&plan.series_id, &plan.series_title)),
+                                                None,
+                                            );
                                         }
                                     }
                                 }
@@ -6509,10 +6955,24 @@ fn main() {
                                 }
                             }
                         }
+                        // Consume approved Follow selections once handled;
+                        // failures stay queued for the next poll.
+                        for idx in series_poll::clear_follow_queue(&mut working, &handled) {
+                            dirty.insert(idx);
+                        }
                         for idx in &dirty {
                             if let Err(e) = store.upsert_series(&working[*idx]) {
                                 problems.push(format!("series: save: {e}"));
                             }
+                        }
+                    }
+                    if !poll_records.is_empty() {
+                        for record in poll_records {
+                            decision_log.put(record);
+                        }
+                        let store = lock_store(&shared);
+                        if let Err(e) = store.save_decisions(&decision_log) {
+                            problems.push(format!("decisions: save: {e}"));
                         }
                     }
                     if !failed.is_empty() {

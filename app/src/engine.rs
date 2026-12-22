@@ -758,6 +758,30 @@ pub struct CompletedJob {
     pub dir: String,
 }
 
+/// Snapshot for verification and safe relocation (PT-11 / PT-12).
+#[derive(Debug, Clone)]
+pub struct JobLocation {
+    pub id: String,
+    pub output_dir: String,
+    pub folder: String,
+    pub layout: crate::store::ContentLayout,
+    pub content_dir: std::path::PathBuf,
+    pub bytes: Option<Vec<u8>>,
+    pub selected: Option<HashSet<usize>>,
+    pub files: Vec<String>,
+}
+
+/// Snapshot for Force recheck verification outside the engine lock.
+#[derive(Debug, Clone)]
+pub struct RecheckContext {
+    pub id: String,
+    pub bytes: Vec<u8>,
+    pub content_dir: std::path::PathBuf,
+    pub selected: Option<HashSet<usize>>,
+    pub priorities: Option<Vec<usize>>,
+    pub was_paused: bool,
+}
+
 /// What a relocation needs from the caller: move `files` (relative paths)
 /// from `old_base` to `new_base` with no engine lock held, then report back
 /// through `relocate_finish`.
@@ -768,6 +792,8 @@ pub struct RelocatePlan {
     pub new_base: std::path::PathBuf,
     pub files: Vec<String>,
     pub new_output_dir: String,
+    /// The job was paused before the move and must stay paused after it.
+    pub was_paused: bool,
 }
 
 // Gaps past this are treated as sleep/resume and not counted as active time.
@@ -2516,7 +2542,7 @@ impl<B: Backend> Engine<B> {
     /// the files without holding the engine lock and then calls
     /// [`Engine::relocate_finish`], whatever the outcome.
     pub fn relocate_begin(&mut self, id: &str, new_dir: &str) -> Result<RelocatePlan, EngineError> {
-        let (handle, folder) = {
+        let (handle, folder, was_paused) = {
             let job = self
                 .jobs
                 .get(id)
@@ -2524,7 +2550,11 @@ impl<B: Backend> Engine<B> {
             if self.moving.contains(id) {
                 return Err(EngineError::Backend(format!("{id} is already moving")));
             }
-            (job.handle.clone(), job.folder.clone())
+            (
+                job.handle.clone(),
+                job.folder.clone(),
+                job.state == JobState::Paused,
+            )
         };
         let Some(handle) = handle else {
             return Err(EngineError::Backend(format!("{id} has no data to move")));
@@ -2560,6 +2590,7 @@ impl<B: Backend> Engine<B> {
             new_base,
             files,
             new_output_dir: new_dir.to_owned(),
+            was_paused,
         })
     }
 
@@ -2581,15 +2612,164 @@ impl<B: Backend> Engine<B> {
             // Existing files are reused and verified, not rewritten.
             job.overwrite = true;
             job.handle = None;
-            job.state = JobState::Queued;
+            job.state = if plan.was_paused {
+                JobState::Paused
+            } else {
+                JobState::Queued
+            };
         }
         if let Some(job) = self.jobs.get(&plan.id) {
             if let Err(e) = self.save_job_resume(&plan.id, job) {
                 log::error!("engine: cannot save job {} after relocate: {e}", plan.id);
             }
         }
-        self.admit();
+        if !plan.was_paused {
+            self.admit();
+        }
         failure
+    }
+
+    /// Snapshot needed to verify a job's local files without holding the
+    /// engine lock, and to plan a safe relocation.
+    pub fn location_context(&self, id: &str) -> Result<JobLocation, EngineError> {
+        let job = self
+            .jobs
+            .get(id)
+            .ok_or_else(|| EngineError::UnknownId(id.to_owned()))?;
+        let bytes = self
+            .backend
+            .source_data(id)
+            .and_then(|raw| match crate::peersession::decode_source(&raw) {
+                Ok(crate::peersession::Source::TorrentBytes { bytes }) => Some(bytes),
+                _ => None,
+            })
+            .or_else(|| self.backend.resolved_torrent_bytes(id));
+        let selected = self.pending_only.get(id).cloned().or_else(|| {
+            job.handle
+                .as_ref()
+                .and_then(|h| self.backend.current_only(h))
+                .map(|v| v.into_iter().collect())
+        });
+        let files = self
+            .file_list(id)?
+            .map(|list| list.into_iter().map(|f| f.path).collect())
+            .unwrap_or_default();
+        Ok(JobLocation {
+            id: id.to_owned(),
+            output_dir: job.output_dir.clone(),
+            folder: job.folder.clone(),
+            layout: job.layout,
+            content_dir: self.content_dir(id),
+            bytes,
+            selected,
+            files,
+        })
+    }
+
+    /// Context for Force recheck: torrent bytes, content root, selected files
+    /// and whether the job was paused. Run verification without the lock and
+    /// hand the report to [`Engine::apply_recheck`].
+    pub fn recheck_context(&self, id: &str) -> Result<RecheckContext, EngineError> {
+        if self.moving.contains(id) {
+            return Err(EngineError::Backend(format!(
+                "{id} is being moved; try again when the move finishes"
+            )));
+        }
+        let job = self
+            .jobs
+            .get(id)
+            .ok_or_else(|| EngineError::UnknownId(id.to_owned()))?;
+        let loc = self.location_context(id)?;
+        let bytes = loc.bytes.ok_or_else(|| {
+            EngineError::Backend(format!("{id}: torrent metadata is not available yet"))
+        })?;
+        Ok(RecheckContext {
+            id: id.to_owned(),
+            bytes,
+            content_dir: loc.content_dir,
+            selected: loc.selected,
+            priorities: self.pending_priorities.get(id).cloned().or_else(|| {
+                job.handle
+                    .as_ref()
+                    .and_then(|h| self.backend.current_priorities(h))
+            }),
+            was_paused: job.state == JobState::Paused,
+        })
+    }
+
+    /// Apply a Force recheck report. If pieces are missing or damaged the
+    /// job is re-admitted from its existing files so the backend repairs
+    /// them; pause state, selection, priorities, limits and force-start stay
+    /// as they were. Returns true when a repair was started.
+    pub fn apply_recheck(
+        &mut self,
+        ctx: &RecheckContext,
+        report: &crate::verification::VerificationReport,
+    ) -> Result<bool, EngineError> {
+        if self.moving.contains(&ctx.id) {
+            return Err(EngineError::Backend(format!(
+                "{} is being moved; try again when the move finishes",
+                ctx.id
+            )));
+        }
+        if report.complete {
+            return Ok(false);
+        }
+        let id = ctx.id.clone();
+        let (handle, state) = {
+            let job = self
+                .jobs
+                .get(&id)
+                .ok_or_else(|| EngineError::UnknownId(id.clone()))?;
+            (job.handle.clone(), job.state)
+        };
+        let was_paused = state == JobState::Paused;
+        // Running jobs repair right away, forced jobs keep bypassing the
+        // queue, and paused jobs need a handle to hash-check before pausing
+        // again. Other queued jobs keep their place and wait for a slot.
+        let immediate =
+            matches!(state, JobState::Active | JobState::Paused) || self.forced.contains(&id);
+        if let Some(job) = self.jobs.get(&id) {
+            self.save_job_resume(&id, job)?;
+        }
+        if let Some(handle) = &handle {
+            self.backend.remove_torrent(handle)?;
+        }
+        self.applied_limits.remove(&id);
+        if let Some(selected) = &ctx.selected {
+            self.pending_only.insert(id.clone(), selected.clone());
+        }
+        if let Some(priorities) = &ctx.priorities {
+            self.pending_priorities
+                .insert(id.clone(), priorities.clone());
+        }
+        if let Some(job) = self.jobs.get_mut(&id) {
+            job.handle = None;
+            job.overwrite = true;
+            job.error = None;
+            job.state = JobState::Queued;
+        }
+        // Resume file carries the source; it was saved just above.
+        if immediate {
+            self.admit_one(&id, None)?;
+        }
+        if was_paused {
+            if let Some(job) = self.jobs.get(&id) {
+                self.save_job_resume(&id, job)?;
+            }
+            let handle = self.jobs.get(&id).and_then(|j| j.handle.clone());
+            if let Some(handle) = handle {
+                self.backend.pause_torrent(&handle)?;
+            }
+            if let Some(job) = self.jobs.get_mut(&id) {
+                job.state = JobState::Paused;
+            }
+        }
+        if let Some(job) = self.jobs.get(&id) {
+            self.save_job_resume(&id, job)?;
+        }
+        self.admit();
+        Ok(true)
     }
 
     pub fn jobs(&self) -> Vec<Job> {

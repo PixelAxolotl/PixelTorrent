@@ -107,30 +107,98 @@ pub fn scan_watch_folder<B: Backend + RememberSource>(
 /// finished: first move the files (the torrent keeps seeding from the new
 /// place), then run the script against the final location. Returns one
 /// human-readable line per problem or action worth showing.
-pub fn handle_completions<B: Backend>(engine: &Mutex<Engine<B>>, auto: &Automation) -> Vec<String> {
+pub fn handle_completions<B: Backend>(
+    engine: &Mutex<Engine<B>>,
+    store: &Store,
+    auto: &Automation,
+) -> Vec<String> {
     let done = lock(engine).take_completions();
     let mut notes = Vec::new();
     for job in done {
         let mut dir = job.dir.clone();
         if auto.move_enabled && !auto.move_dir.trim().is_empty() {
-            let began = lock(engine).relocate_begin(&job.id, auto.move_dir.trim());
-            match began {
-                Ok(plan) => {
-                    let moved = automation::move_files(&plan.old_base, &plan.new_base, &plan.files)
-                        .map(|_| ())
-                        .map_err(|e| e.to_string());
-                    let ok = moved.is_ok();
-                    let failure = lock(engine).relocate_finish(&plan, moved);
-                    match failure {
-                        None if ok => {
-                            dir = plan.new_base.to_string_lossy().into_owned();
-                            notes.push(format!("moved {} to {}", job.name, dir));
+            // Serialize with manual Set location moves: both use the single
+            // recovery journal.
+            let _move_guard = crate::relocation::move_guard();
+            // Snapshot the torrent metadata and take the job offline under a
+            // single short engine lock, then copy/verify/journal without any
+            // lock held, then reattach under a short lock.
+            let prepared = {
+                let mut e = lock(engine);
+                match e.location_context(&job.id) {
+                    Ok(loc) => match loc.bytes {
+                        Some(bytes) => match e.relocate_begin(&job.id, auto.move_dir.trim()) {
+                            Ok(plan) => Ok((plan, bytes, loc.selected)),
+                            Err(err) => Err(err.to_string()),
+                        },
+                        None => {
+                            Err("torrent metadata is not available to verify the move".to_owned())
                         }
-                        failure => notes.push(format!(
-                            "move of {} failed: {}",
-                            job.name,
-                            failure.unwrap_or_default()
-                        )),
+                    },
+                    Err(err) => Err(err.to_string()),
+                }
+            };
+            match prepared {
+                Ok((plan, bytes, selected)) => {
+                    let source = crate::relocation::VerifySource {
+                        bytes: &bytes,
+                        selected: selected.as_ref(),
+                    };
+                    let copied = crate::relocation::copy_and_verify(
+                        store,
+                        &job.id,
+                        &plan.old_base,
+                        &plan.new_base,
+                        &plan.files,
+                        Some(&source),
+                        &plan.new_output_dir,
+                    );
+                    match copied {
+                        Ok(mut journal) => {
+                            if let Err(e) = crate::relocation::mark_committing(store, &mut journal)
+                            {
+                                let failure = lock(engine).relocate_finish(&plan, Err(e.clone()));
+                                let _ = crate::relocation::recover_pending(store);
+                                notes.push(format!(
+                                    "move of {} failed: {}",
+                                    job.name,
+                                    failure.unwrap_or(e)
+                                ));
+                            } else {
+                                let finish = lock(engine).relocate_finish(&plan, Ok(()));
+                                match finish {
+                                    None => {
+                                        match crate::relocation::commit_and_cleanup(store, journal)
+                                        {
+                                            Ok(()) => {
+                                                dir = plan.new_base.to_string_lossy().into_owned();
+                                                notes
+                                                    .push(format!("moved {} to {}", job.name, dir));
+                                            }
+                                            Err(e) => notes.push(format!(
+                                                "move of {} committed but cleanup failed: {}",
+                                                job.name, e
+                                            )),
+                                        }
+                                    }
+                                    Some(e) => {
+                                        // Engine could not reattach at the new
+                                        // folder: roll back staged copies,
+                                        // keep originals.
+                                        let _ = crate::relocation::recover_pending(store);
+                                        notes.push(format!("move of {} failed: {}", job.name, e));
+                                    }
+                                }
+                            }
+                        }
+                        Err(e) => {
+                            let failure = lock(engine).relocate_finish(&plan, Err(e.clone()));
+                            notes.push(format!(
+                                "move of {} failed: {}",
+                                job.name,
+                                failure.unwrap_or(e)
+                            ));
+                        }
                     }
                 }
                 Err(e) => notes.push(format!("move of {} skipped: {e}", job.name)),

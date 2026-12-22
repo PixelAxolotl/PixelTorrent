@@ -18,6 +18,7 @@ What was planned, what shipped, and what is still open. The detailed per-slice p
 | 2026-12-20 | qBittorrent-style menu polish: shared menu rules (disabled reasons, accessible buttons), row Copy submenu, keyboard shortcuts, sticky tag menu, tray toggle/menu/tooltip/Pause all, resizable + resettable compact columns with last-column lock, status-row bulk Start/Stop/Remove menu, one shared removal confirmation dialog | `docs/designs/pixeltorrent.md` (Torrent table, Quiet background) |
 | 2026-12-21 | Scrollable torrent Tags submenu, saved drag-to-reorder columns, aligned Trackers table | `docs/designs/pixeltorrent.md` (Torrent table) |
 | 2026-12-20 | Experimental Linux and macOS builds, native storage, tray, startup, notifications and Linux file associations | [Platform notes](../README.md#linux-and-macos) |
+| 2026-12-22 | Round 1: Follow customization and preview (PT-02, PT-21), why-wasn't-this-downloaded explanations (PT-05), Force recheck (PT-11), Set location with verified move and recovery journal (PT-12) | `docs/designs/pixeltorrent.md` (Round 1) |
 
 Not wired into the UI (helpers only): `library.rs` path templating and `organize.rs` post-download organizing. The anime-automation plan's AniList/TVDB metadata lookup and per-series caps were not built.
 
