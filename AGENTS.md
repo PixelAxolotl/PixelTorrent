@@ -50,6 +50,36 @@ Cargo lives at `%USERPROFILE%\.cargo\bin\cargo.exe` and may not be on `PATH`; ca
 - To see the UI, run `PixelTorrent.exe --screenshots` (it forwards to the running copy). It saves a PNG of every tab, settings section, feed view and the RSS Downloader to `%APPDATA%\pixeltorrent\screenshots\<time>\` (the folder is named in `screenshots\latest.txt`). The screen list is read from `ui/main.slint`, so new tabs are included automatically; `tests/screenshot_plan.rs` fails if a new tab-like property needs wiring into `src/screenshot.rs`.
 - Never close the running `PixelTorrent.exe` without telling the user; debug builds go to `app/target` and leave it alone.
 
+### Subagents and models
+
+For multi-step work the main session coordinates: it plans, briefs subagents, checks their diffs and merges, and does not build the features itself. Pixel allows setting `model` per task from this table. Pick by lowest total cost for a good result; repeated re-edits count as cost, so do not start risky work on a weak model.
+
+| Work | Agent and model |
+|---|---|
+| Data safety (moving, deleting, restoring, recovery), hard fixes | `builder`, `claude-agent/opus#high` |
+| Normal features, merge conflicts in `main.rs`/`main.slint`, feed worker | `builder`, `opencode-go/deepseek-v4.1-flash#high` |
+| Small exact fixes with a given test, live test steps, screenshots | `builder`, `opencode-go/muse-ember-1.1#high` (very fast) |
+| Docs, log and test summaries, lookups | `opencode-go/deepseek-v4.1-flash#high` |
+| Simple code searches | `explore` (default model) |
+| Quick review of changed commits | `reviewer`, `claude-agent/opus#high` |
+| One final review of the merged branch | `reviewer`, `console-arena/claude-coding-router-preview` |
+
+- Reviews: the reviewer must be a session that did not build the code, and it reads only the changed commits. The Arena router runs once per round, as the final review; ask Pixel before paying for a second run.
+- Continue the same builder or reviewer with its `sessionID` for follow-up fixes.
+- When Pixel asks for parallel work, use worktrees with at most 2 builders at once (3 if RAM and disk allow). Set `CARGO_BUILD_JOBS=2` and run one cargo command at a time per builder.
+- Subagents do not push, merge, or touch the real `%APPDATA%\pixeltorrent`.
+
+### Finishing a feature
+
+1. Passing tests are not enough: also try the change in the running app, with a separate test profile (`APPDATA` and `LOCALAPPDATA` set to a temp folder for that process only).
+2. Show evidence: test totals, command output, screenshots. Say plainly what was not tested and which risks remain.
+3. GitHub CI is the Linux check; do not use or repair WSL.
+4. Before shipping, build the release version into a separate folder and start it with the test profile.
+5. Open a draft PR. Merging into `main` and replacing the root `PixelTorrent.exe` need Pixel's say; back up the settings folder before replacing it.
+6. Write leftover issues and suggestions in `docs/WIP-TODO.md`, then remove test folders and tools.
+
+Product rule: files moved or deleted outside the app never cause a pop-up or an automatic new download. Show "missing files" or "partly missing" and offer the fix in the right-click menu.
+
 ### Agent efficiency
 
 - `.codegraph/` is already indexed here. Ask `codegraph explore "<symbol or question>"` (MCP: `codegraph_codegraph_explore`) before grep or file reads, and treat its returned source as already read — don't re-open those files or line ranges. Never run `codegraph init` in this repo.
@@ -61,7 +91,7 @@ Cargo lives at `%USERPROFILE%\.cargo\bin\cargo.exe` and may not be on `PATH`; ca
 - Errors: typed enums per module (`StoreError`, `EngineError`), converted to `CmdError { code, message }` at the command layer; Display impls carry context. No `unwrap()` on user input or I/O in request paths. `fatal()`/`expect()` only for unrecoverable startup failures.
 - Lock order is `engine` then `store`; no lock is held across a network fetch (see the comment at the top of `src/main.rs`). Keep it that way.
 - Threads: the worker thread owns HTTP; UI updates go through `slint::invoke_from_event_loop`.
-- Tests: integration tests in `app/tests/`, one file per area, no network in tests. Run `cargo test` before committing.
+- Tests: integration tests in `app/tests/`, one file per area, no network in tests. Run the full `cargo test` suite once per completed change set, before claiming done or committing. While debugging one failure, run only that test. Never report green without a fresh full run.
 - Dependencies: Rust edition 2021; `slint` for UI, `librqbit` for torrents. Do not add a crate for something the std or an existing dependency covers.
 - Persistence is plain JSON files under `%APPDATA%\pixeltorrent`; keep `Store::open` paths and the `StoreError::Corrupt` handling intact.
 - Docs: product changes update `docs/designs/pixeltorrent.md`; open work goes in `docs/WIP-TODO.md`; when it ships, summarise it in `docs/PLANS.md` instead of keeping a long plan file.

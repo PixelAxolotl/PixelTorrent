@@ -63,6 +63,36 @@ fn load_one(store: &Store, id: &str) -> Series {
 }
 
 #[test]
+fn edited_preset_form_stays_dirty_until_saved() {
+    let store = Store::open(fresh_dir("qp-form-dirty")).unwrap();
+    let created = qp::create_preset(&store, "Base", &profile()).unwrap();
+    assert!(!qp::form_changed("Base", &profile(), Some(&created), 0));
+    let mut edited = profile();
+    edited.audio_codec = "FLAC".into();
+    assert!(qp::form_changed("Base", &edited, Some(&created), 0));
+    let saved = qp::update_preset(&store, &created.id, "Base", &edited).unwrap();
+    assert!(!qp::form_changed("Base", &saved.profile, Some(&saved), 0));
+}
+
+#[test]
+fn preset_form_flags_unsaved_name_profile_and_staged_tick_changes() {
+    let preset = qp::QualityPreset {
+        id: "p".into(),
+        name: "Base".into(),
+        profile: profile(),
+    };
+    assert!(!qp::form_changed("Base", &profile(), Some(&preset), 0));
+    assert!(qp::form_changed(" Renamed ", &profile(), Some(&preset), 0));
+    let mut edited = profile();
+    edited.audio_codec = "FLAC".into();
+    assert!(qp::form_changed("Base", &edited, Some(&preset), 0));
+    assert!(qp::form_changed("Base", &profile(), Some(&preset), 1));
+    assert!(!qp::form_changed("", &QualityProfile::default(), None, 0));
+    assert!(qp::form_changed("New", &QualityProfile::default(), None, 0));
+    assert!(qp::form_changed("", &edited, None, 0));
+}
+
+#[test]
 fn round_trip_and_assign_to_several() {
     let dir = fresh_dir("qp-roundtrip");
     let store = Store::open(&dir).unwrap();
@@ -1638,7 +1668,7 @@ fn final_save_ids_decision_and_same_poll_retry() {
     }
     let failed_id = show.id.clone();
     assert!(store
-        .upsert_series(&early.iter().find(|s| s.id == show.id).unwrap())
+        .upsert_series(early.iter().find(|s| s.id == show.id).unwrap())
         .is_err());
     let snapshot_list = series_poll::reload_poll_snapshot(&store, before_early);
     std::fs::remove_dir(dir.join("series.tmp")).unwrap();

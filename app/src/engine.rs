@@ -1,4 +1,4 @@
-use crate::guarded_storage::{Expect, FileId};
+use crate::guarded_storage::{Expect, FileId, Stamp};
 use crate::peersession::ListedFile;
 use crate::presence::{Check, Checker};
 use crate::store::{Settings, Store, StoreError};
@@ -7,7 +7,7 @@ use std::collections::{HashMap, HashSet};
 use std::fmt;
 use std::io;
 use std::sync::{Arc, Mutex};
-use std::time::{Instant, SystemTime, UNIX_EPOCH};
+use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 
 #[derive(Debug)]
 pub enum EngineError {
@@ -605,6 +605,17 @@ pub trait Backend {
             "guarded opens are not supported".to_owned(),
         ))
     }
+    /// `add_guarded` for a folder nothing changed in: the saved list of pieces
+    /// is believed, as with any other torrent.
+    fn reopen_guarded(
+        &mut self,
+        infohash: &str,
+        root: &std::path::Path,
+        root_id: FileId,
+        plan: Vec<Expect>,
+    ) -> Result<Self::Handle, EngineError> {
+        self.add_guarded(infohash, root, root_id, plan)
+    }
     /// Kept files, each with a piece where their bytes differ from what was
     /// downloaded since the torrent was last started.
     fn differing(&self, _infohash: &str) -> Vec<(usize, u64)> {
@@ -753,9 +764,15 @@ struct ResumeFile {
     /// over them and are not verified yet: never written to until they are.
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     protected: Vec<(usize, u64)>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    kept_seen: Option<KeptSeen>,
     /// Torrent bytes of a magnet job, so a restart needs no lookup.
     #[serde(default)]
     metadata: Option<Vec<u8>>,
+    /// Finished, but its move, command and history entry have not run yet;
+    /// `true` when only the history is left to do.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    unhandled: Option<bool>,
 }
 
 /// The file kept for a removed download.
@@ -772,6 +789,16 @@ pub struct Removed {
 }
 
 impl Removed {
+    pub fn name(&self) -> &str {
+        &self.resume.name
+    }
+
+    /// Bring it back paused; `false` when it was already.
+    pub fn pause(&mut self) -> bool {
+        self.resume.forced = false;
+        !std::mem::replace(&mut self.resume.paused, true)
+    }
+
     /// The .torrent bytes, when they were known at removal.
     pub fn torrent(&self) -> Option<Vec<u8>> {
         match self.source() {
@@ -801,6 +828,33 @@ struct SavedHold {
     bring_back: bool,
 }
 
+/// The protected files, and those the app had finished, as they were when the
+/// torrent was last opened: folder, then index, length and time of change (ns)
+/// of each. Nothing is written to them, so any difference is someone else's.
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+struct KeptSeen(String, Vec<(usize, u64, u64)>);
+
+impl KeptSeen {
+    fn new(root: &std::path::Path, plan: &[Expect], finished: impl Fn(usize) -> bool) -> Self {
+        let files = plan.iter().enumerate().filter_map(|(i, expect)| {
+            let (len, mtime) = match expect {
+                Expect::Protected { len, mtime, .. } => (len, mtime),
+                Expect::Writable { len, mtime, .. } if finished(i) => (len, mtime),
+                _ => return None,
+            };
+            let since = mtime.duration_since(UNIX_EPOCH).unwrap_or_default();
+            Some((i, *len, since.as_nanos() as u64))
+        });
+        Self(root.to_string_lossy().into_owned(), files.collect())
+    }
+
+    /// The files are as `before` says. One finished since then is not in it,
+    /// which costs one full check.
+    fn unchanged_since(&self, before: &Self) -> bool {
+        self.0 == before.0 && self.1.iter().all(|file| before.1.contains(file))
+    }
+}
+
 /// Which downloaded files are gone; empty until a check has named them.
 #[derive(Debug, Clone, Default)]
 struct Hold {
@@ -825,6 +879,7 @@ struct DiskState {
     metadata: Option<Vec<u8>>,
     hold: Option<Hold>,
     protected: Vec<(usize, u64)>,
+    kept_seen: Option<KeptSeen>,
     /// Seconds without a new piece since a kept file was seen to differ.
     blocked_secs: u64,
     /// Waiting for the first look at its files; the queue skips it.
@@ -914,6 +969,8 @@ struct JobEntry<H> {
     disk: DiskState,
     /// Saved as finished and not opened since, so there are no stats yet.
     finished_on_load: bool,
+    /// See `ResumeFile::unhandled`.
+    unhandled: Option<bool>,
 }
 
 impl<H> JobEntry<H> {
@@ -966,6 +1023,8 @@ pub struct Engine<B: Backend> {
     disk_block: Option<String>,
     /// Jobs that reached Done since the last `take_completions`.
     completions: Vec<CompletedJob>,
+    /// Jobs removed since the last `take_removed`.
+    removed_ids: Vec<String>,
     /// Job ids a completion was already queued for this run, so a restored
     /// job (completion time kept, no fresh completion) is distinguishable at
     /// the seed-goal removal boundary.
@@ -983,6 +1042,53 @@ pub struct Engine<B: Backend> {
     generations: u64,
     checker: Checker,
     ticks: u64,
+    /// Removed torrents whose files are still being deleted.
+    deleting: Vec<RunningDelete>,
+    /// Waiting torrents, to see whether a delete reaches them by another name.
+    alias_looks: HashMap<String, RealPlace>,
+}
+
+struct RunningDelete {
+    held: std::sync::Weak<()>,
+    place: OtherFolder,
+    /// Looked up once, when the first torrent has to wait for it.
+    real: Option<RealPlace>,
+}
+
+/// How long a drive may take to say where a folder really is.
+pub(crate) const LOOKUP_LIMIT: Duration = Duration::from_secs(10);
+
+/// Where `place` is with every link followed (a link, a mapped drive). A thread
+/// of its own asks the disk, as that can take for ever.
+struct RealPlace {
+    place: OtherFolder,
+    asked: Instant,
+    found: Arc<std::sync::OnceLock<Option<OtherFolder>>>,
+}
+
+impl RealPlace {
+    fn ask(place: OtherFolder) -> Self {
+        let found = Arc::new(std::sync::OnceLock::new());
+        let (answer, asked) = (found.clone(), place.clone());
+        let thread = std::thread::Builder::new();
+        let thread = thread.spawn(move || answer.set(crate::reattach::really_one(&asked)));
+        if let Err(e) = thread {
+            log::warn!("engine: cannot look up {}: {e}", place.dir.display());
+        }
+        Self {
+            place,
+            asked: Instant::now(),
+            found,
+        }
+    }
+
+    /// `None`: ask again. `Some(None)`: it cannot be told, so go by the names.
+    fn answer(&self) -> Option<Option<&OtherFolder>> {
+        match self.found.get() {
+            Some(real) => Some(real.as_ref()),
+            None => (self.asked.elapsed() > LOOKUP_LIMIT).then_some(None),
+        }
+    }
 }
 
 /// One Locate or Download again at a time; released on drop, also after a panic.
@@ -1114,7 +1220,10 @@ pub struct JobHistorySnapshot {
 /// Snapshot for verification and safe relocation (PT-11 / PT-12).
 #[derive(Debug, Clone)]
 pub struct JobLocation {
+    /// As far as is known: older versions saved no progress of unfinished ones.
+    pub never_opened: bool,
     pub id: String,
+    pub generation: u64,
     pub output_dir: String,
     pub folder: String,
     pub layout: crate::store::ContentLayout,
@@ -1128,6 +1237,7 @@ pub struct JobLocation {
 #[derive(Debug, Clone)]
 pub struct RecheckContext {
     pub id: String,
+    pub generation: u64,
     pub bytes: Vec<u8>,
     pub content_dir: std::path::PathBuf,
     pub selected: Option<HashSet<usize>>,
@@ -1147,9 +1257,126 @@ pub struct RelocatePlan {
     pub new_output_dir: String,
     /// The job was paused before the move and must stay paused after it.
     pub was_paused: bool,
+    /// Protected files; see `ResumeFile::protected`.
+    pub kept: Vec<usize>,
+    /// The pieces it had. Empty when an unfinished torrent was not opened since
+    /// the start, so nobody knows; `None` when it has to be complete.
+    pub had: Option<Vec<bool>>,
     /// Keep the plan until the old files are dealt with: the job cannot be
     /// removed or moved again before that.
     _held: std::sync::Arc<()>,
+}
+
+/// A removal after the torrent left the list; `finish` deletes its files.
+#[derive(Debug)]
+#[must_use]
+pub struct Removal {
+    problem: Option<EngineError>,
+    data: Option<DataDelete>,
+}
+
+/// All a delete needs to know, so that it runs without the engine. While it
+/// lives, no torrent is opened over these files.
+#[derive(Debug)]
+struct DataDelete {
+    base: String,
+    folder: String,
+    flat: bool,
+    /// Name and ticked, per file; `None` when unknown.
+    entries: Option<Vec<(String, bool)>>,
+    torrent: Vec<u8>,
+    /// Where the other torrents have their files; `None` when unknown.
+    others: Vec<(std::path::PathBuf, Option<Vec<String>>)>,
+    open: bool,
+    kept: Vec<(usize, u64)>,
+    progress: Vec<u64>,
+    completed: bool,
+    hold: Option<Hold>,
+    check: Option<Check>,
+    /// From here on the app writes to none of the files.
+    removed: SystemTime,
+    seen: Option<Arc<std::sync::OnceLock<SeenFiles>>>,
+    _held: Arc<()>,
+}
+
+/// The files a removed torrent had, by name.
+type SeenFiles = HashMap<String, Stamp>;
+
+/// Files looked at within this time after the removal are the torrent's.
+const LOOK_SOON: std::time::Duration = std::time::Duration::from_secs(2);
+
+/// Which of `names` are in `dir`. After a drive took its time, one that was
+/// changed since the removal can be anyone's. Blocks on the disk.
+fn look_at_files(dir: &std::path::Path, names: &[String], removed: SystemTime) -> SeenFiles {
+    let look = |name: &String| {
+        let path = dir.join(name);
+        crate::reattach::wait_for_drive(&path);
+        let stamp = match Stamp::of(&path) {
+            Ok(stamp) => stamp,
+            Err(e) if e.kind() == io::ErrorKind::NotFound => return None,
+            Err(e) => {
+                log::warn!("engine: cannot identify {}: {e}", path.display());
+                return None;
+            }
+        };
+        let soon = removed.elapsed().is_ok_and(|passed| passed <= LOOK_SOON);
+        (soon || stamp.changed <= removed).then(|| (name.clone(), stamp))
+    };
+    names.iter().filter_map(look).collect()
+}
+
+impl Removal {
+    /// Note which files the torrents have now, so that `finish` leaves what
+    /// comes in their place while an earlier delete takes its time. Returns at
+    /// once: a thread per save folder asks the disk.
+    pub fn note_files(removals: &mut [Removal]) {
+        let mut folders: HashMap<String, Vec<_>> = HashMap::new();
+        for data in removals.iter_mut().filter_map(|r| r.data.as_mut()) {
+            let seen = data.seen.insert(Arc::default()).clone();
+            let look = (data.dir(), data.names(), data.removed);
+            let folder = folders.entry(data.base.clone()).or_default();
+            folder.push((look, seen));
+        }
+        for (base, looks) in folders {
+            let slots: Vec<_> = looks.iter().map(|(_, seen)| seen.clone()).collect();
+            let thread = std::thread::Builder::new().spawn(move || {
+                for ((dir, names, removed), seen) in looks {
+                    let _ = seen.set(look_at_files(&dir, &names, removed));
+                }
+            });
+            if let Err(e) = thread {
+                log::error!("engine: cannot look at the files in {base}: {e}");
+                for seen in slots {
+                    let _ = seen.set(SeenFiles::new());
+                }
+            }
+        }
+    }
+
+    #[doc(hidden)]
+    pub fn files_noted(&self) -> bool {
+        let seen = self.data.as_ref().and_then(|d| d.seen.as_ref());
+        seen.is_none_or(|s| s.get().is_some())
+    }
+
+    pub fn deletes_files(&self) -> bool {
+        self.data.is_some()
+    }
+
+    /// Delete the files, if that was asked. This blocks for as long as the
+    /// drive does: call it with no lock held.
+    pub fn finish(self) -> Result<Option<String>, EngineError> {
+        let deleted = self.data.map_or(Ok(None), |data| data.run());
+        match self.problem {
+            Some(problem) => {
+                if let Err(e) = deleted {
+                    log::error!("engine: cannot delete the files of a removed torrent: {e}");
+                }
+                Err(problem)
+            }
+            None => deleted,
+        }
+    }
 }
 
 // Gaps past this are treated as sleep/resume and not counted as active time.
@@ -1173,6 +1400,7 @@ impl<B: Backend> Engine<B> {
             forced: HashSet::new(),
             disk_block: None,
             completions: Vec::new(),
+            removed_ids: Vec::new(),
             completions_sent: HashSet::new(),
             moving: HashSet::new(),
             moves: HashMap::new(),
@@ -1181,6 +1409,8 @@ impl<B: Backend> Engine<B> {
             generations: 0,
             checker: Checker::default(),
             ticks: 0,
+            deleting: Vec::new(),
+            alias_looks: HashMap::new(),
         }
     }
 
@@ -1233,15 +1463,9 @@ impl<B: Backend> Engine<B> {
         };
         let wanted =
             |i: usize| !files[i].padding && selected.as_ref().is_none_or(|s| s.contains(&i));
-        // Saved before progress was kept: a finished torrent had all it selected,
-        // so the file check has something to look for.
-        if job.finished_on_load && job.disk.progress.is_empty() {
-            job.disk.progress = (0..files.len())
-                .map(|i| if wanted(i) { files[i].len } else { 0 })
-                .collect();
-        }
-        // One byte each: another file may have been ticked since it finished, so
-        // an absent file is missing and a short one is continued.
+        // Saved before progress was kept. One byte each: another file may have
+        // been ticked since it finished, so an absent file is missing and a
+        // short one is continued.
         if job.restored && job.completed_at.is_some() && job.disk.guess.is_empty() {
             let guess = |i: usize| if wanted(i) { files[i].len.min(1) } else { 0 };
             job.disk.guess = (0..files.len()).map(guess).collect();
@@ -1368,6 +1592,11 @@ impl<B: Backend> Engine<B> {
             };
             job.disk.unchecked = false;
             let was_held = job.disk.hold.is_some();
+            // Only taken for finished, and the files say otherwise.
+            if found.short && job.finished_on_load && job.disk.progress.is_empty() {
+                job.finished_on_load = false;
+                job.stats.downloaded_bytes = 0;
+            }
             // `None`: the torrent could not be read, so nothing is known.
             if let Some(expected) = found.expected {
                 job.disk.hold = (!found.missing.is_empty()).then_some(Hold {
@@ -1394,6 +1623,20 @@ impl<B: Backend> Engine<B> {
     /// not in the list.
     pub fn generation(&self, id: &str) -> Option<u64> {
         self.jobs.get(id).map(|j| j.disk.generation)
+    }
+
+    /// Before acting on a torrent that was chosen earlier: removed and added
+    /// again it has the same id, but can have its files somewhere else.
+    pub fn ensure_same(&self, id: &str, generation: u64) -> Result<(), EngineError> {
+        let job = self.jobs.get(id);
+        let job = job.ok_or_else(|| EngineError::UnknownId(id.to_owned()))?;
+        if job.disk.generation == generation {
+            return Ok(());
+        }
+        Err(EngineError::Refused(format!(
+            "\"{}\" was removed and added again in the meantime, so it was left alone",
+            job.name
+        )))
     }
 
     pub fn is_missing_files(&self, id: &str) -> bool {
@@ -1625,6 +1868,9 @@ impl<B: Backend> Engine<B> {
                 job.layout = layout;
             }
         }
+        if self.delete_in_the_way(id, self.content_dir(id)) != Some(false) {
+            return Err(EngineError::NotReady(id.to_owned()));
+        }
         if let Some(dir) = resume.as_ref().and_then(|r| r.output_dir.clone()) {
             if !dir.is_empty() {
                 self.backend.set_output_dir(id, dir);
@@ -1708,6 +1954,7 @@ impl<B: Backend> Engine<B> {
         let mut plan = Vec::with_capacity(files.len());
         for (i, file) in files.iter().enumerate() {
             let keep = check.kept.contains(&i);
+            let ticked = check.selected.as_ref().is_none_or(|s| s.contains(&i));
             let found = if file.padding {
                 Ok(Expect::Padding)
             } else {
@@ -1715,6 +1962,7 @@ impl<B: Backend> Engine<B> {
             };
             plan.push(match found {
                 Ok(Expect::Absent) if keep => Err("is gone".to_owned()),
+                Ok(Expect::Absent) if !ticked => Ok(Expect::Unwanted),
                 found => found,
             });
             if let Some(Err(why)) = plan.last() {
@@ -1734,9 +1982,25 @@ impl<B: Backend> Engine<B> {
         }
         self.set_protected(id, kept);
         let root_id = folder_id(&check.root).map_err(|e| refused(e.to_string()))?;
-        let handle = self.backend.add_guarded(id, &check.root, root_id, plan)?;
+        let seen = KeptSeen::new(&check.root, &plan, |i| {
+            let saved = check.progress.get(i).copied().unwrap_or(0);
+            files[i].len > 0 && saved >= files[i].len
+        });
+        let before = self.jobs[id].disk.kept_seen.as_ref();
+        let handle = if before.is_some_and(|before| seen.unchanged_since(before)) {
+            self.backend
+                .reopen_guarded(id, &check.root, root_id, plan)?
+        } else {
+            self.backend.add_guarded(id, &check.root, root_id, plan)?
+        };
         let job = self.jobs.get_mut(id).expect("checked above");
         job.disk.start_when_checked = true;
+        // Only now: the open dropped the list of pieces that was saved before.
+        if job.disk.kept_seen.as_ref() != Some(&seen) {
+            job.disk.kept_seen = Some(seen);
+            self.save_job_resume(id, &self.jobs[id])
+                .unwrap_or_else(|e| log::error!("engine: cannot save what is kept of {id}: {e}"));
+        }
         Ok(handle)
     }
 
@@ -1985,6 +2249,7 @@ impl<B: Backend> Engine<B> {
         } else {
             JobState::Queued
         };
+        self.store.forget_by_hand(&infohash);
         self.order.push(infohash.clone());
         let disk = self.new_disk_state();
         self.jobs.insert(
@@ -2012,6 +2277,7 @@ impl<B: Backend> Engine<B> {
                 downloaded_total: 0,
                 completed_at: None,
                 finished_on_load: false,
+                unhandled: None,
                 added_at: now_unix(),
             },
         );
@@ -2058,6 +2324,7 @@ impl<B: Backend> Engine<B> {
         } else {
             JobState::Queued
         };
+        self.store.forget_by_hand(&infohash);
         self.order.push(infohash.clone());
         let disk = self.new_disk_state();
         self.jobs.insert(
@@ -2085,6 +2352,7 @@ impl<B: Backend> Engine<B> {
                 downloaded_total: 0,
                 completed_at: None,
                 finished_on_load: false,
+                unhandled: None,
                 added_at: now_unix(),
             },
         );
@@ -2145,6 +2413,8 @@ impl<B: Backend> Engine<B> {
             Some(handle) => Some(self.backend.resume_data(handle)),
             None => self.backend.source_data(id),
         };
+        let paused = job.state == JobState::Paused;
+        let assumed = paused && job.finished_on_load && job.disk.progress.is_empty();
         let backend = match &raw {
             Some(raw) => Some(serde_json::from_slice(raw)?),
             // A job restored without a handle: the source on disk is still the one.
@@ -2188,7 +2458,8 @@ impl<B: Backend> Engine<B> {
             active_secs: job.active_secs,
             seeded_secs: job.seeded_secs,
             paused: job.disk.hold.is_some() || job.state == JobState::Paused,
-            finished: Some(job.state == JobState::Paused && job.is_complete()),
+            // Assumed from an older version's resume: stays unknown.
+            finished: (!assumed).then(|| paused && job.is_complete()),
             only_files,
             file_priorities,
             limits: self.limits.get(id).copied().filter(|l| !l.is_default()),
@@ -2200,6 +2471,8 @@ impl<B: Backend> Engine<B> {
                 bring_back: hold.bring_back,
             }),
             protected: job.disk.protected.clone(),
+            kept_seen: job.disk.kept_seen.clone(),
+            unhandled: job.unhandled,
             metadata: job
                 .disk
                 .metadata
@@ -2738,6 +3011,11 @@ impl<B: Backend> Engine<B> {
     /// Remove a job. With `delete_data` only the torrent's own files go; the
     /// returned text says what stayed behind.
     pub fn remove(&mut self, id: &str, delete_data: bool) -> Result<Option<String>, EngineError> {
+        self.remove_begin(id, delete_data)?.finish()
+    }
+
+    /// `remove` up to the deleting of the files, which is left to the caller.
+    pub fn remove_begin(&mut self, id: &str, delete_data: bool) -> Result<Removal, EngineError> {
         self.ensure_not_moving(id)?;
         // Resolve the data dir BEFORE touching the backend: a settings error
         // here keeps backend and job untouched, so the remove can be retried.
@@ -2783,15 +3061,14 @@ impl<B: Backend> Engine<B> {
         }
         self.count_fetched(id);
         // Before anything goes: what Locate needs to bring this one back.
-        let not_kept = self
-            .in_episode_history(id)
-            .then(|| self.keep_for_locate(id).err())
-            .flatten();
-        // Read the file list while the handle is there; `None` when unknown.
-        let files = data_base.as_deref().and_then(|base| {
-            self.delete_candidates(id, &content_dir(base, &folder), flat)
-                .ok()
-        });
+        let by_hand = !self.in_episode_history(id);
+        let not_kept = if by_hand && (delete_data || !self.has_data(id)) {
+            None
+        } else {
+            self.keep_for_locate(id, by_hand).err()
+        };
+        // Read the file list while the handle is there.
+        let mut data = data_base.map(|base| self.plan_delete(id, base, folder, flat));
         if let Some(handle) = self.jobs.get(id).and_then(|job| job.handle.clone()) {
             // Hard fail: the torrent may still be live in the backend, and
             // dropping our record would orphan it beyond our control.
@@ -2801,22 +3078,13 @@ impl<B: Backend> Engine<B> {
         // strand the job: drop our record and report the problem instead.
         // Otherwise re-adding the same torrent fails as "already in list"
         // while deleting it again fails as "not in db".
-        let mut problem: Option<EngineError> = not_kept.map(|e| {
-            EngineError::Refused(format!("removed, but Locate cannot bring it back: {e}"))
-        });
+        let mut problem: Option<EngineError> =
+            not_kept.map(|e| EngineError::Refused(format!("Locate cannot bring it back: {e}")));
         if let Err(e) = self.store.remove_resume(id) {
             problem = Some(e.into());
         }
-        let mut note = None;
-        if let Some(base) = data_base.as_deref() {
-            match Self::delete_data_files(base, &folder, files.as_ref()) {
-                Ok(left) => note = left,
-                Err(e) => {
-                    problem.get_or_insert(e);
-                }
-            }
-        }
         self.jobs.remove(id);
+        self.removed_ids.push(id.to_owned());
         self.completions_sent.remove(id);
         self.limits.remove(id);
         self.applied_limits.remove(id);
@@ -2825,10 +3093,102 @@ impl<B: Backend> Engine<B> {
         self.forced.remove(id);
         self.order.retain(|other| other != id);
         self.rebalance();
-        if let Some(e) = problem {
-            return Err(e);
+        if let Some(data) = &mut data {
+            data.removed = SystemTime::now();
+            let names = |list: &Vec<(String, bool)>| list.iter().map(|f| f.0.clone()).collect();
+            let place = OtherFolder {
+                id: id.to_owned(),
+                name: "a removed torrent whose files are still being deleted".to_owned(),
+                dir: content_dir(&data.base, &data.folder).into(),
+                flat,
+                files: data.entries.as_ref().map(names),
+            };
+            self.deleting.push(RunningDelete {
+                held: Arc::downgrade(&data._held),
+                place,
+                real: None,
+            });
         }
-        Ok(note)
+        Ok(Removal { problem, data })
+    }
+
+    /// Places where the files of a removed torrent are still being deleted.
+    fn deleting(&self) -> impl Iterator<Item = &OtherFolder> {
+        let running = self.deleting.iter().filter(|d| d.held.strong_count() > 0);
+        running.map(|d| &d.place)
+    }
+
+    pub fn is_deleting(&self) -> bool {
+        self.deleting().next().is_some()
+    }
+
+    /// Whether a delete still running could take files `id` would have at `dir`.
+    /// `None`: not known yet, ask again.
+    fn delete_in_the_way(&mut self, id: &str, dir: std::path::PathBuf) -> Option<bool> {
+        let running: Vec<OtherFolder> = self.deleting().cloned().collect();
+        if running.is_empty() {
+            self.alias_looks.clear();
+            return Some(false);
+        }
+        let Some(job) = self.jobs.get(id) else {
+            return Some(false);
+        };
+        let files: Option<Vec<String>> = self
+            .listed_files_for(id, job)
+            .map(|list| list.into_iter().map(|f| f.path).collect());
+        let place = OtherFolder {
+            id: id.to_owned(),
+            name: job.name.clone(),
+            dir,
+            flat: is_flat_layout(job.layout, &job.folder, files.as_ref().map(Vec::len)),
+            files,
+        };
+        let names = place.files.as_deref().unwrap_or_default();
+        if running.iter().any(|d| d.id == id)
+            || folder_clash(&place.dir, place.flat, names, &running).is_some()
+        {
+            return Some(true);
+        }
+        let running = self.deleting.iter_mut();
+        let running = running.filter(|d| d.held.strong_count() > 0);
+        let running: Vec<&RealPlace> = running
+            .map(|d| {
+                &*d.real
+                    .get_or_insert_with(|| RealPlace::ask(d.place.clone()))
+            })
+            .collect();
+        if self.alias_looks.get(id).is_none_or(|l| l.place != place) {
+            let asking = self.alias_looks.values().filter(|l| l.answer().is_none());
+            if asking.count() >= 8 {
+                return None;
+            }
+            self.alias_looks
+                .insert(id.to_owned(), RealPlace::ask(place));
+        }
+        // Without an answer for its own folder it waits: that drive does not
+        // work now anyway, and the folder could be the one being deleted.
+        let mine = self.alias_looks[id].answer()??;
+        let names = mine.files.as_deref().unwrap_or_default();
+        let clash = |other: &OtherFolder| {
+            // Its files on their own too: a folder in it can be a link.
+            [mine.flat, true].iter().any(|flat| {
+                folder_clash(&mine.dir, *flat, names, std::slice::from_ref(other)).is_some()
+            })
+        };
+        let answers: Vec<_> = running.iter().map(|r| r.answer()).collect();
+        if answers.iter().flatten().flatten().any(|o| clash(o)) {
+            return Some(true);
+        }
+        answers.iter().all(Option::is_some).then_some(false)
+    }
+
+    /// Whether it is known by now if a running delete is in the way of a move.
+    pub(crate) fn deletes_known(&mut self, id: &str, new_dir: &str) -> bool {
+        let Some(job) = self.jobs.get(id) else {
+            return true;
+        };
+        let dir = content_dir(new_dir, &job.folder).into();
+        self.delete_in_the_way(id, dir).is_some()
     }
 
     /// File names a flat job owns for deletion. Works without an active
@@ -2888,47 +3248,109 @@ impl<B: Backend> Engine<B> {
             .collect())
     }
 
-    /// Why a file of the job is not this torrent's to delete. An open torrent
-    /// has written to the files it wants; for the rest only saved progress
-    /// tells, and a file that is missing or replaced has none of it. One that
-    /// was there first and is not verified never is. Older versions saved no
-    /// progress: a torrent that had finished then had all that was ticked.
-    fn why_kept(&self, id: &str) -> impl Fn(usize, bool, &std::path::Path) -> Option<&'static str> {
+    fn plan_delete(&self, id: &str, base: String, folder: String, flat: bool) -> DataDelete {
         let job = &self.jobs[id];
-        let open = job.handle.is_some();
-        // Saved progress says nothing about a file that is still protected.
         let live = job.handle.as_ref().map(|h| self.backend.snapshot(h));
         let live = live.filter(|s| !s.checking).map(|s| s.progress);
         let live = live.filter(|p| !p.is_empty());
+        // Saved progress says nothing about a file that is still protected.
         let mut kept = job.disk.protected.clone();
         kept.retain(|(i, len)| {
             live.as_ref()
                 .and_then(|p| p.get(*i))
                 .is_none_or(|p| p < len)
         });
-        let progress = live.unwrap_or_else(|| job.disk.progress.clone());
+        let others = self.jobs.iter().filter(|(other, _)| *other != id);
+        let others = others.map(|(other, job)| {
+            let base = self.effective_output_dir(&job.output_dir);
+            let files = self.flat_entries(other).ok();
+            let files = files.map(|list| list.into_iter().map(|f| f.0).collect());
+            (content_dir(&base, &job.folder).into(), files)
+        });
+        DataDelete {
+            base,
+            folder,
+            flat,
+            entries: self.flat_entries(id).ok(),
+            torrent: self
+                .torrent_of(id)
+                .or_else(|| self.backend.resolved_torrent_bytes(id))
+                .unwrap_or_default(),
+            others: others.collect(),
+            open: job.handle.is_some(),
+            kept,
+            progress: live.unwrap_or_else(|| job.disk.progress.clone()),
+            completed: job.completed_at.is_some(),
+            hold: job.disk.hold.clone(),
+            check: self.file_check(id),
+            removed: SystemTime::now(),
+            seen: None,
+            _held: Arc::default(),
+        }
+    }
+}
+
+/// What a delete met and did not touch.
+#[derive(Default)]
+struct Left {
+    links: bool,
+    replaced: bool,
+}
+
+const REPLACED: &str = "Files that are not the ones the torrent had when it was removed";
+
+impl DataDelete {
+    fn dir(&self) -> std::path::PathBuf {
+        content_dir(&self.base, &self.folder).into()
+    }
+
+    fn names(&self) -> Vec<String> {
+        let entries = self.entries.iter().flatten();
+        entries.map(|(name, _)| name.clone()).collect()
+    }
+
+    fn run(self) -> Result<Option<String>, EngineError> {
+        let now;
+        let seen = match &self.seen {
+            Some(seen) => seen.wait(),
+            None => {
+                now = look_at_files(&self.dir(), &self.names(), self.removed);
+                &now
+            }
+        };
+        let entries = self.entries.as_deref();
+        let files = entries.map(|entries| self.candidates(entries));
+        Self::delete_data_files(&self.base, &self.folder, files.as_ref(), seen)
+    }
+
+    /// Why a file of the job is not this torrent's to delete. An open torrent
+    /// has written to the files it wants; for the rest only saved progress
+    /// tells, and a file that is missing or replaced has none of it. One that
+    /// was there first and is not verified never is. Older versions saved no
+    /// progress: a torrent that had finished then had all that was ticked.
+    fn why_kept(&self) -> impl Fn(usize, bool, &std::path::Path) -> Option<&'static str> + '_ {
+        let (open, progress) = (self.open, &self.progress);
         let mut lost: HashSet<std::path::PathBuf> = HashSet::new();
         let mut elsewhere = false;
         if !open {
-            if let Some(hold) = &job.disk.hold {
+            if let Some(hold) = &self.hold {
                 elsewhere = hold.bring_back;
                 lost.extend(hold.missing.iter().map(Into::into));
             }
-            if let Some(check) = self.file_check(id) {
-                let found = crate::presence::look(&check);
+            if let Some(check) = &self.check {
+                let found = crate::presence::look(check);
                 lost.extend(found.missing.into_iter().map(Into::into));
             }
         }
-        let old_finished = progress.is_empty() && job.completed_at.is_some();
-        let root = self.content_dir(id);
-        let torrent = self.torrent_of(id).unwrap_or_default();
-        let files = crate::reattach::torrent_files(&torrent).map_or(Vec::new(), |(_, f)| f);
+        let old_finished = progress.is_empty() && self.completed;
+        let root = std::path::PathBuf::from(content_dir(&self.base, &self.folder));
+        let files = crate::reattach::torrent_files(&self.torrent).map_or(Vec::new(), |(_, f)| f);
         move |i, ticked, name| {
             let len = std::fs::metadata(root.join(name)).map(|m| m.len()).ok();
             let ours = progress.get(i).is_some_and(|p| *p > 0) && !lost.contains(name);
             let empty = len == Some(0) && (open || !progress.is_empty());
             let whole = files.get(i).is_some_and(|f| len == Some(f.len));
-            if elsewhere || kept.iter().any(|(k, _)| *k == i) {
+            if elsewhere || self.kept.iter().any(|(k, _)| *k == i) {
                 Some("that may not be this torrent's")
             } else if ours || empty || (ticked && (open || (old_finished && whole))) {
                 None
@@ -2945,44 +3367,29 @@ impl<B: Backend> Engine<B> {
     /// The job's files that no other job also claims, and why some were held
     /// back. A flat job shares its folder, so an unticked name there may be the
     /// user's own file.
-    fn delete_candidates(
-        &self,
-        id: &str,
-        dir: &str,
-        flat: bool,
-    ) -> Result<(Vec<String>, Option<&'static str>), EngineError> {
-        let entries = self.flat_entries(id)?;
+    fn candidates(&self, entries: &[(String, bool)]) -> (Vec<String>, Option<&'static str>) {
         // Padding is never written: a file of that name is someone else's.
-        let padding = self
-            .torrent_of(id)
-            .or_else(|| self.backend.resolved_torrent_bytes(id))
-            .map(|torrent| crate::relocation::padding_indexes(&torrent))
-            .unwrap_or_default();
+        let padding = crate::relocation::padding_indexes(&self.torrent);
         let mut claims: HashSet<std::path::PathBuf> = HashSet::new();
         let mut unknown: Vec<std::path::PathBuf> = Vec::new();
-        for (other, job) in &self.jobs {
-            if other == id {
-                continue;
-            }
-            let base = self.effective_output_dir(&job.output_dir);
-            let theirs = std::path::PathBuf::from(content_dir(&base, &job.folder));
-            let Ok(files) = self.flat_entries(other) else {
-                unknown.extend(std::fs::canonicalize(&theirs).ok());
+        for (theirs, files) in &self.others {
+            let Some(files) = files else {
+                unknown.extend(std::fs::canonicalize(theirs).ok());
                 continue;
             };
-            for (file, _) in files {
+            for file in files {
                 if let Ok(canon) = std::fs::canonicalize(theirs.join(file)) {
                     claims.insert(canon);
                 }
             }
         }
-        let root = std::path::Path::new(dir);
+        let root = std::path::PathBuf::from(content_dir(&self.base, &self.folder));
         let mut held_back = None;
-        let why_kept = self.why_kept(id);
+        let why_kept = self.why_kept();
         let files = entries
-            .into_iter()
+            .iter()
             .enumerate()
-            .filter(|(i, (_, ticked))| !padding.contains(i) && (!flat || *ticked))
+            .filter(|(i, (_, ticked))| !padding.contains(i) && (!self.flat || *ticked))
             .filter(|(i, (name, ticked))| {
                 let Ok(canon) = std::fs::canonicalize(root.join(name)) else {
                     return true;
@@ -2997,9 +3404,9 @@ impl<B: Backend> Engine<B> {
                 }
                 !claims.contains(&canon)
             })
-            .map(|(_, (name, _))| name)
+            .map(|(_, (name, _))| name.clone())
             .collect();
-        Ok((files, held_back))
+        (files, held_back)
     }
 
     /// Whether any part of `rel` below `root` is a link or a junction.
@@ -3017,6 +3424,7 @@ impl<B: Backend> Engine<B> {
         base: &str,
         folder: &str,
         files: Option<&(Vec<String>, Option<&str>)>,
+        seen: &SeenFiles,
     ) -> Result<Option<String>, EngineError> {
         let dir = std::path::PathBuf::from(content_dir(base, folder));
         let shown = dir.display();
@@ -3038,34 +3446,39 @@ impl<B: Backend> Engine<B> {
                 )));
             }
         }
-        let links = match files {
-            Some((files, _)) => Self::safe_remove_files(&dir, files),
-            None => Ok(false),
+        let left = match files {
+            Some((files, _)) => Self::safe_remove_files(&dir, files, seen),
+            None => Ok(Left::default()),
         };
         // `remove_dir` only ever takes an empty folder.
         let stayed = own_folder && std::fs::remove_dir(&dir).is_err() && dir.exists();
-        let links = links?;
+        let left = left?;
         Ok(match files {
+            _ if left.replaced => Some(format!("{REPLACED} were kept in {shown}.")),
             None if stayed || !own_folder => Some(format!(
                 "The list of files could not be read, so they were left in {shown}."
             )),
             Some((_, Some(which))) => Some(format!("Files {which} were kept in {shown}.")),
             Some(_) if stayed => Some(format!("Other files were kept in {shown}.")),
-            Some(_) if links => Some(format!("Linked files were kept in {shown}.")),
+            Some(_) if left.links => Some(format!("Linked files were kept in {shown}.")),
             _ => None,
         })
     }
 
     /// Delete the listed files under `dir`, then the folders on their way that
-    /// are empty. Nothing is deleted through a link; `true` when one was met.
-    fn safe_remove_files(dir: &std::path::Path, files: &[String]) -> Result<bool, EngineError> {
+    /// are empty. Nothing is deleted through a link, and only what was `seen`.
+    fn safe_remove_files(
+        dir: &std::path::Path,
+        files: &[String],
+        seen: &SeenFiles,
+    ) -> Result<Left, EngineError> {
         use std::path::{Component, Path, PathBuf};
         let base_canon = match std::fs::canonicalize(dir) {
             Ok(p) => p,
-            Err(e) if e.kind() == io::ErrorKind::NotFound => return Ok(false),
+            Err(e) if e.kind() == io::ErrorKind::NotFound => return Ok(Left::default()),
             Err(e) => return Err(StoreError::Io(e).into()),
         };
-        let mut links = false;
+        let mut left = Left::default();
         let mut parents: Vec<PathBuf> = Vec::new();
         let mut unsafe_path: Option<EngineError> = None;
         let mut failed: Vec<io::Error> = Vec::new();
@@ -3103,10 +3516,15 @@ impl<B: Backend> Engine<B> {
                 continue;
             }
             if Self::linked(dir, rel) {
-                links = true;
+                left.links = true;
                 continue;
             }
             if !canon.is_file() {
+                continue;
+            }
+            if !seen.get(name).is_some_and(|was| was.still_at(&path)) {
+                log::warn!("engine: kept {}: not the file it was", path.display());
+                left.replaced = true;
                 continue;
             }
             if let Err(e) = std::fs::remove_file(&path) {
@@ -3128,15 +3546,21 @@ impl<B: Backend> Engine<B> {
         }
         match failed.first() {
             Some(e) => Err(EngineError::Refused(format!(
-                "removed, but could not delete {} file(s) in {}: {e}",
+                "could not delete {} file(s) in {}: {e}{}",
                 failed.len(),
-                dir.display()
+                dir.display(),
+                if left.replaced {
+                    format!(". {REPLACED} were kept there too.")
+                } else {
+                    String::new()
+                }
             ))),
-            None => Ok(links),
+            None => Ok(left),
         }
     }
-    /// Only single normal relative components: never the save folder
-    /// itself ("" or "."), a parent, an absolute path or a prefix.
+}
+
+impl<B: Backend> Engine<B> {
     fn in_episode_history(&self, id: &str) -> bool {
         use crate::store::EpisodeHistoryEntry;
         let recorded = match self.store.episode_history_entry() {
@@ -3152,15 +3576,27 @@ impl<B: Backend> Engine<B> {
             })
     }
 
-    fn keep_for_locate(&self, id: &str) -> Result<(), EngineError> {
+    /// Something was downloaded or found, so there are files to locate later.
+    fn has_data(&self, id: &str) -> bool {
+        let job = &self.jobs[id];
+        job.completed_at.is_some() || self.progress_of(job).iter().any(|p| *p > 0)
+    }
+
+    fn keep_for_locate(&self, id: &str, by_hand: bool) -> Result<(), EngineError> {
         let job = &self.jobs[id];
         let Some(mut resume) = self.resume_file(id, job)? else {
-            return Err(EngineError::NotReady(id.to_owned()));
+            // Nothing says where it came from. Only an episode's row offers it.
+            return if by_hand {
+                Ok(())
+            } else {
+                Err(EngineError::NotReady(id.to_owned()))
+            };
         };
         resume.output_dir = Some(self.effective_output_dir(&job.output_dir));
         resume.paused = job.state == JobState::Paused;
         resume.forced = self.forced.contains(id);
         resume.hold = None;
+        resume.unhandled = None;
         let mut tags = self.store.load_tags()?.tags_for(id);
         // An older copy is only still here when its tags were never put back.
         if let Some(older) = self.removed(id) {
@@ -3169,7 +3605,7 @@ impl<B: Backend> Engine<B> {
             tags.dedup();
         }
         let bytes = serde_json::to_vec(&Kept { resume, tags })?;
-        self.store.save_kept(id, &bytes)?;
+        self.store.save_kept(id, &bytes, by_hand)?;
         Ok(())
     }
 
@@ -3259,6 +3695,8 @@ impl<B: Backend> Engine<B> {
         Ok(())
     }
 
+    /// Only single normal relative components: never the save folder
+    /// itself ("" or "."), a parent, an absolute path or a prefix.
     fn folder_is_removable(folder: &str) -> bool {
         let mut rel = std::path::PathBuf::new();
         for comp in std::path::Path::new(folder).components() {
@@ -3374,6 +3812,7 @@ impl<B: Backend> Engine<B> {
             disk.saved = file.progress.clone();
             disk.metadata = file.metadata.clone();
             disk.protected = file.protected.clone();
+            disk.kept_seen = file.kept_seen.clone();
             disk.hold = file.hold.map(|saved| Hold {
                 bring_back: saved.bring_back,
                 ..Hold::default()
@@ -3407,6 +3846,7 @@ impl<B: Backend> Engine<B> {
                     finished_on_load: file
                         .finished
                         .unwrap_or(file.paused && file.completed_at.is_some()),
+                    unhandled: file.unhandled,
                     added_at: file.added_at,
                     disk,
                 },
@@ -3464,6 +3904,7 @@ impl<B: Backend> Engine<B> {
                     downloaded_total: 0,
                     completed_at: None,
                     finished_on_load: false,
+                    unhandled: None,
                     added_at: 0,
                 },
             );
@@ -3489,6 +3930,7 @@ impl<B: Backend> Engine<B> {
     pub fn tick_elapsed(&mut self, elapsed: u64) {
         let elapsed = elapsed.min(MAX_TICK_GAP_SECS);
         self.ticks += 1;
+        self.deleting.retain(|d| d.held.strong_count() > 0);
         // Held jobs: the files may have been put back. Others: progress must
         // not wait for a clean exit to be saved.
         if self.ticks.is_multiple_of(30) {
@@ -3522,7 +3964,9 @@ impl<B: Backend> Engine<B> {
                 } = self.backend.snapshot(&handle);
                 let session_up = self.backend.session_uploaded(&handle);
                 // A completion that waits for another move still has to run.
-                let busy = self.is_moving(&id) || self.completions.iter().any(|c| c.id == id);
+                let busy = self.is_moving(&id)
+                    || self.completions.iter().any(|c| c.id == id)
+                    || self.left_unhandled(&id);
                 let mut stop = false;
                 if !checking {
                     let mut left = self.jobs[&id].disk.protected.clone();
@@ -3597,6 +4041,13 @@ impl<B: Backend> Engine<B> {
         for (id, size_bytes, found) in finished {
             self.push_completion(&id, size_bytes, found);
         }
+        for id in self.order.clone() {
+            let job = &self.jobs[&id];
+            let ready = job.is_complete() && job.disk.hold.is_none() && !job.disk.unchecked;
+            if ready && self.left_unhandled(&id) {
+                self.push_completion(&id, job.stats.size_bytes, job.unhandled == Some(true));
+            }
+        }
         // Remove without deleting data; failures surface as job errors.
         for id in remove_ids {
             let name = self
@@ -3662,13 +4113,45 @@ impl<B: Backend> Engine<B> {
         self.admit();
     }
 
+    /// Finished in an earlier run that ended before the rest was done.
+    fn left_unhandled(&self, id: &str) -> bool {
+        !self.completions_sent.contains(id)
+            && self.jobs.get(id).is_some_and(|j| j.unhandled.is_some())
+    }
+
+    /// The completion is dealt with, so a restart does not repeat it. After an
+    /// error it is not, and the next start does it again.
+    pub fn completion_handled(&mut self, done: &CompletedJob) -> Result<(), EngineError> {
+        if self.generation(&done.id) != Some(done.generation) {
+            return Ok(());
+        }
+        let Some(job) = self.jobs.get_mut(&done.id) else {
+            return Ok(());
+        };
+        let before = job.unhandled.take();
+        let saved = self.save_job_resume(&done.id, &self.jobs[&done.id]);
+        let saved = saved.and_then(|()| Ok(self.store.sync_dirs().map_err(StoreError::Io)?));
+        if saved.is_err() {
+            if let Some(job) = self.jobs.get_mut(&done.id) {
+                job.unhandled = before;
+            }
+        }
+        saved
+    }
+
     fn push_completion(&mut self, id: &str, size_bytes: u64, history_only: bool) {
+        // A paused torrent is not open after a restart, but its files are known.
         let video_files = self
-            .file_list(id)
-            .ok()
-            .flatten()
+            .listed_files_for(id, &self.jobs[id])
             .map(|list| list.into_iter().map(|f| f.path).collect())
             .unwrap_or_default();
+        if let Some(job) = self.jobs.get_mut(id) {
+            job.unhandled = Some(history_only);
+        }
+        // Now, not with the next save: a crash must not lose it.
+        if let Err(e) = self.save_job_resume(id, &self.jobs[id]) {
+            log::error!("engine: cannot save that {id} finished: {e}");
+        }
         self.completions_sent.insert(id.to_owned());
         self.completions.push(CompletedJob {
             id: id.to_owned(),
@@ -3685,6 +4168,14 @@ impl<B: Backend> Engine<B> {
     /// Downloads that finished since the last call, oldest first.
     pub fn take_completions(&mut self) -> Vec<CompletedJob> {
         std::mem::take(&mut self.completions)
+    }
+
+    /// Jobs the user or a seeding goal removed since the last call, without
+    /// those added again meanwhile.
+    pub fn take_removed(&mut self) -> Vec<String> {
+        let mut ids = std::mem::take(&mut self.removed_ids);
+        ids.retain(|id| !self.jobs.contains_key(id));
+        ids
     }
 
     /// Hand back one that cannot be handled yet.
@@ -3791,7 +4282,8 @@ impl<B: Backend> Engine<B> {
     /// First half of moving a job's files to `new_dir`: take it out of the
     /// backend (keeping its data) and describe the move. The caller moves
     /// the files without holding the engine lock and then calls
-    /// [`Engine::relocate_finish`], whatever the outcome.
+    /// [`Engine::relocate_finish`], whatever the outcome. It calls
+    /// `reattach::settle_deletes` before.
     pub fn relocate_begin(&mut self, id: &str, new_dir: &str) -> Result<RelocatePlan, EngineError> {
         self.ensure_not_held(id)?;
         let (handle, folder, was_paused) = {
@@ -3817,6 +4309,12 @@ impl<B: Backend> Engine<B> {
                 .collect(),
             None => self.flat_entries(id)?.into_iter().map(|f| f.0).collect(),
         };
+        let have = handle.as_ref().and_then(|h| self.backend.have_pieces(h));
+        let had = match have {
+            Some(pieces) => Some(pieces.have),
+            None if self.jobs[id].completed_at.is_some() => None,
+            None => Some(Vec::new()),
+        };
         let old_base = self.content_dir(id);
         let mut new_base = std::path::PathBuf::from(new_dir);
         if !folder.is_empty() && folder != "." {
@@ -3824,6 +4322,12 @@ impl<B: Backend> Engine<B> {
         }
         if old_base == new_base {
             return Err(EngineError::Backend("already in that folder".to_owned()));
+        }
+        if self.delete_in_the_way(id, new_base.clone()) != Some(false) {
+            return Err(EngineError::Refused(
+                "files of a removed torrent are still being deleted there; try again when that is finished"
+                    .to_owned(),
+            ));
         }
         // All of them: the move first finishes a journal left behind, and that
         // reads the resumes to see which old files are in use.
@@ -3846,9 +4350,11 @@ impl<B: Backend> Engine<B> {
         let held = std::sync::Arc::new(());
         self.moves
             .insert(id.to_owned(), std::sync::Arc::downgrade(&held));
+        let mut kept = Vec::new();
         if let Some(job) = self.jobs.get_mut(id) {
             job.handle = None;
             job.state = JobState::Paused;
+            kept.extend(job.disk.protected.iter().map(|(i, _)| *i));
         }
         Ok(RelocatePlan {
             id: id.to_owned(),
@@ -3857,6 +4363,8 @@ impl<B: Backend> Engine<B> {
             files,
             new_output_dir: new_dir.to_owned(),
             was_paused,
+            kept,
+            had,
             _held: held,
         })
     }
@@ -3936,12 +4444,15 @@ impl<B: Backend> Engine<B> {
                 .and_then(|h| self.backend.current_only(h))
                 .map(|v| v.into_iter().collect())
         });
-        let files = self
-            .file_list(id)?
-            .map(|list| list.into_iter().map(|f| f.path).collect())
-            .unwrap_or_default();
+        // Also for a paused torrent that was not opened since the start.
+        let files = self.flat_entries(id).unwrap_or_default();
+        let files = files.into_iter().map(|(path, _)| path).collect();
         Ok(JobLocation {
+            never_opened: job.handle.is_none()
+                && job.completed_at.is_none()
+                && job.disk.progress.is_empty(),
             id: id.to_owned(),
+            generation: job.disk.generation,
             output_dir: job.output_dir.clone(),
             folder: job.folder.clone(),
             layout: job.layout,
@@ -3972,6 +4483,7 @@ impl<B: Backend> Engine<B> {
         })?;
         Ok(RecheckContext {
             id: id.to_owned(),
+            generation: loc.generation,
             bytes,
             content_dir: loc.content_dir,
             selected: loc.selected,
@@ -3993,6 +4505,7 @@ impl<B: Backend> Engine<B> {
         ctx: &RecheckContext,
         report: &crate::verification::VerificationReport,
     ) -> Result<bool, EngineError> {
+        self.ensure_same(&ctx.id, ctx.generation)?;
         if self.moving.contains(&ctx.id) {
             return Err(EngineError::Backend(format!(
                 "{} is being moved; try again when the move finishes",
@@ -4086,7 +4599,7 @@ impl<B: Backend> Engine<B> {
         Some(selected)
     }
 
-    /// The folders of every job except `skip`.
+    /// The folders of every job except `skip`, and those a delete still runs in.
     pub fn other_folders(&self, skip: &str) -> Vec<OtherFolder> {
         self.order
             .iter()
@@ -4108,6 +4621,7 @@ impl<B: Backend> Engine<B> {
                     files,
                 }
             })
+            .chain(self.deleting().cloned())
             .collect()
     }
 
@@ -4215,6 +4729,8 @@ impl<B: Backend> Engine<B> {
             _ => None,
         });
         let protected = protected.collect();
+        // Complete files are all protected here.
+        let seen = KeptSeen::new(&checked.root, &checked.plan, |_| false);
         // Paused in the backend: nothing runs before the save below.
         let handle = self
             .backend
@@ -4246,6 +4762,7 @@ impl<B: Backend> Engine<B> {
         }
         job.disk.hold = None;
         job.disk.protected = protected;
+        job.disk.kept_seen = Some(seen);
         job.disk.progress = checked.progress;
         job.disk.start_when_checked = true;
         job.handle = Some(handle.clone());

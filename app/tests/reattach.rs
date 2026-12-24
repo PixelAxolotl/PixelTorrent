@@ -6,7 +6,7 @@ use std::sync::{Arc, Mutex};
 
 use pixeltorrent::automation::Automation;
 use pixeltorrent::autorun::handle_completions;
-use pixeltorrent::commands::{resume_job, set_location, toggle_pause_all, LocationMode};
+use pixeltorrent::commands::{resume_job, toggle_pause_all, LocationMode};
 use pixeltorrent::engine::{
     folder_clash, AddOptions, Checked, Engine, EngineCaps, Job, JobState, OtherFolder,
 };
@@ -17,7 +17,12 @@ use pixeltorrent::store::{ContentLayout, Store};
 
 #[path = "common/disk.rs"]
 mod disk;
-use disk::{link_dir, make_unreadable, serve, snapshot, torrent_in_order, unlink_dir, wait_until};
+use disk::{
+    link_dir, make_unreadable, serve, snapshot, torrent_in_order, unlink_dir, wait_or, wait_until,
+};
+#[path = "common/location.rs"]
+mod location;
+use location::set_location;
 
 static NEXT: AtomicU64 = AtomicU64::new(0);
 
@@ -101,6 +106,11 @@ impl Case {
         }
     }
 
+    /// Not in `base`, whose every file the tests compare.
+    fn piece_lists(&self) -> PathBuf {
+        self.base.with_extension("fastresume")
+    }
+
     fn new_folder(&self) -> PathBuf {
         self.base.join("new").join("Show")
     }
@@ -122,6 +132,7 @@ impl Case {
             dht_enabled: false,
             lsd_enabled: false,
             disable_trackers: true,
+            fastresume_dir: Some(self.piece_lists()),
             ..SessionConfig::default()
         };
         let backend = PeerSession::new_with_config(self.base.join("default"), config).unwrap();
@@ -201,9 +212,28 @@ impl Case {
 
     /// Waits while ticking, like the app's worker thread.
     fn wait(&self, engine: &Mutex<Engine<PeerSession>>, what: &str, done: impl Fn() -> bool) {
-        wait_until(what, || {
-            engine.lock().unwrap().tick_elapsed(1);
+        self.wait_by(1, engine, what, done);
+    }
+
+    fn wait_by(
+        &self,
+        secs: u64,
+        engine: &Mutex<Engine<PeerSession>>,
+        what: &str,
+        done: impl Fn() -> bool,
+    ) {
+        let tick = || {
+            engine.lock().unwrap().tick_elapsed(secs);
             done()
+        };
+        wait_or(what, tick, || format!("{:?}", view(self, engine)));
+    }
+
+    /// The torrent stops because of a kept file. That can take 600 seconds of
+    /// ticks, too many to do one at a time on a slow machine.
+    fn wait_stopped(&self, engine: &Mutex<Engine<PeerSession>>) {
+        self.wait_by(10, engine, "the status", || {
+            self.state(engine) == JobState::Error
         });
     }
 
@@ -321,6 +351,116 @@ fn locate_refuses_missing_files_and_download_again_fetches_only_them() {
             "{}",
             path.display()
         );
+    }
+}
+
+/// Only a.bin is ticked. Its last piece ends in b.bin, so that file is needed.
+#[test]
+fn an_unticked_file_is_not_created_until_something_is_written_to_it() {
+    for again in [false, true] {
+        let mut files = three();
+        files.push(("sub/d.bin", content(20_000, 4)));
+        files.push(("sub/empty.bin", Vec::new()));
+        let case = Case::new(files, true);
+        let engine = if again {
+            let engine = case.held(Held {
+                selected: Some(vec![0]),
+                ..case.complete()
+            });
+            case.again(&engine).unwrap();
+            engine
+        } else {
+            let mut engine = case.engine(case.session());
+            let bytes = case.torrent.clone();
+            engine
+                .backend()
+                .remember_source(&case.hash, Source::TorrentBytes { bytes });
+            let options = AddOptions {
+                only_files: Some([0].into()),
+                layout: ContentLayout::Subfolder,
+                ..AddOptions::default()
+            };
+            let save = case.base.join("old").to_string_lossy().into_owned();
+            engine
+                .add_with_options(case.hash.clone(), "Show".to_owned(), save, options)
+                .unwrap();
+            Mutex::new(engine)
+        };
+        let there = || {
+            let files = snapshot(&case.old_folder()).into_keys();
+            let name = |p: PathBuf| p.strip_prefix(case.old_folder()).unwrap().to_path_buf();
+            files.map(name).collect::<Vec<_>>()
+        };
+        let done = |engine: &Mutex<Engine<PeerSession>>| {
+            case.wait(engine, "done", || case.state(engine) == JobState::Done);
+            assert_eq!(there(), [Path::new("a.bin"), Path::new("b.bin")]);
+            assert!(!case.old_folder().join("sub").exists());
+            let b = std::fs::read(case.old_folder().join("b.bin")).unwrap();
+            assert!(b == case.files[1].1[..9_152], "the end of piece 2");
+        };
+        done(&engine);
+        engine.lock().unwrap().save_all().unwrap();
+        drop(engine);
+        let engine = reload(&case, |_| {});
+        done(&engine);
+
+        let all = (0..5).collect();
+        engine
+            .lock()
+            .unwrap()
+            .set_only_files(&case.hash, all)
+            .unwrap();
+        case.wait(&engine, "the other files", || {
+            let whole = |(name, data): &(&str, Vec<u8>)| {
+                std::fs::read(case.old_folder().join(name)).is_ok_and(|d| d == *data)
+            };
+            case.files.iter().all(whole)
+        });
+    }
+}
+
+/// The unticked files end exactly where the ticked one starts.
+#[test]
+fn unticked_files_that_end_before_a_ticked_one_are_never_created() {
+    for again in [false, true] {
+        let files = vec![
+            ("sub/a.bin", content(16_384, 1)),
+            ("none/empty.bin", Vec::new()),
+            ("c.bin", content(20_000, 3)),
+            ("empty.bin", Vec::new()),
+        ];
+        let case = Case::new(files, true);
+        let only = vec![2, 3];
+        let engine = if again {
+            let selected = Some(only);
+            let engine = case.held(Held {
+                selected,
+                ..case.complete()
+            });
+            case.again(&engine).unwrap();
+            engine
+        } else {
+            let mut engine = case.engine(case.session());
+            let bytes = case.torrent.clone();
+            engine
+                .backend()
+                .remember_source(&case.hash, Source::TorrentBytes { bytes });
+            let options = AddOptions {
+                only_files: Some(only.into_iter().collect()),
+                layout: ContentLayout::Subfolder,
+                ..AddOptions::default()
+            };
+            let save = case.base.join("old").to_string_lossy().into_owned();
+            engine
+                .add_with_options(case.hash.clone(), "Show".to_owned(), save, options)
+                .unwrap();
+            Mutex::new(engine)
+        };
+        case.wait(&engine, "done", || case.state(&engine) == JobState::Done);
+        let at = |name: &str| case.old_folder().join(name);
+        assert!(std::fs::read(at("c.bin")).unwrap() == case.files[2].1);
+        assert_eq!(std::fs::metadata(at("empty.bin")).unwrap().len(), 0);
+        assert!(!at("sub").exists() && !at("none").exists(), "{again}");
     }
 }
 
@@ -1043,8 +1183,6 @@ fn resume_and_force_start_on_a_held_torrent_say_why_nothing_happens() {
 
 #[test]
 fn set_location_is_refused_for_a_held_torrent() {
-    use pixeltorrent::commands::{set_location, LocationMode};
-
     let case = Case::new(three(), false);
     let engine = case.held(case.complete());
     case.place(&case.new_folder());
@@ -1444,9 +1582,7 @@ fn a_kept_file_with_other_bytes_is_never_changed_and_is_named() {
         let print = || snapshot(&case.old_folder()).remove(&mine).unwrap();
         let before = print();
         let named = |engine: &Mutex<Engine<PeerSession>>| {
-            case.wait(engine, "the status", || {
-                case.state(engine) == JobState::Error
-            });
+            case.wait_stopped(engine);
             let job = view(&case, engine);
             assert!(job.error.as_ref().unwrap().contains(name), "{job:?}");
             assert!(!job.is_finished() && job.progress < 100.0, "{job:?}");
@@ -1499,9 +1635,7 @@ fn a_kept_file_that_was_moved_away_is_downloaded() {
     std::fs::remove_file(case.old_folder().join("b.bin")).unwrap();
     let engine = case.held(case.complete());
     case.again(&engine).unwrap();
-    case.wait(&engine, "the status", || {
-        case.state(&engine) == JobState::Error
-    });
+    case.wait_stopped(&engine);
     std::fs::rename(&notes, case.base.join("mine.txt")).unwrap();
     pixeltorrent::commands::recheck_job(&mut engine.lock().unwrap(), &case.hash).unwrap_err();
     assert_eq!(case.state(&engine), JobState::PartlyMissing);
@@ -1668,9 +1802,7 @@ fn a_kept_file_that_is_away_for_a_while_stays_protected() {
         std::fs::rename(&aside, &place).unwrap();
         case.wait(&engine, "back", || case.state(&engine) == JobState::Paused);
         engine.lock().unwrap().resume(&case.hash).unwrap();
-        case.wait(&engine, "the status", || {
-            case.state(&engine) == JobState::Error
-        });
+        case.wait_stopped(&engine);
         assert_eq!(std::fs::read(&notes).unwrap(), [b'x'; 900]);
     }
 }
@@ -1722,9 +1854,7 @@ fn unticked_notes(notes: &[u8]) -> (Case, Mutex<Engine<PeerSession>>, PathBuf) {
 #[test]
 fn an_unticked_kept_file_that_was_moved_away_ends_the_error() {
     let (case, engine, notes) = unticked_notes(&[b'x'; 900]);
-    case.wait(&engine, "the status", || {
-        case.state(&engine) == JobState::Error
-    });
+    case.wait_stopped(&engine);
     let aside = case.base.join("mine.txt");
     std::fs::rename(&notes, &aside).unwrap();
     pixeltorrent::commands::recheck_job(&mut engine.lock().unwrap(), &case.hash).unwrap_err();
@@ -1759,6 +1889,70 @@ fn an_unticked_kept_file_may_change_its_length() {
         assert!(note.expect("a note").contains("kept"));
         assert_eq!(std::fs::read(&notes).unwrap(), edited);
     }
+}
+
+#[test]
+fn a_kept_file_that_grew_is_hashed_again_only_when_it_changes() {
+    let right = with_notes()[2].1.clone();
+    let (case, mut engine, notes) = unticked_notes(&right);
+    let list = case.piece_lists().join(format!("{}.bitv", case.hash));
+    let written = || std::fs::metadata(&list).unwrap().modified().unwrap();
+    let mut restart = |edited: Option<&[u8]>, end: JobState| {
+        engine.lock().unwrap().save_all().unwrap();
+        *engine.lock().unwrap() = case.engine(case.session());
+        // Its writer thread may still be at work.
+        std::thread::sleep(std::time::Duration::from_millis(300));
+        if let Some(edited) = edited {
+            std::fs::write(&notes, edited).unwrap();
+        }
+        engine = reload(&case, |_| {});
+        case.wait(&engine, "the end", || case.state(&engine) == end);
+        engine.lock().unwrap().tick_elapsed(1);
+    };
+    let grown = [&right[..], b"more"].concat();
+    restart(Some(&grown), JobState::Done);
+    // b.bin was finished only now, so it is looked at in full once more.
+    restart(None, JobState::Done);
+    let first = written();
+    for _ in 0..2 {
+        restart(None, JobState::Done);
+        assert_eq!(written(), first, "not hashed from the start again");
+        assert!(saved(&case)["protected"].to_string().contains("[2,904]"));
+    }
+    // Back at its length with other bytes: the old piece list must not vouch.
+    restart(Some(&[b'x'; 900]), JobState::Error);
+    assert_ne!(written(), first);
+    assert!(saved(&case)["protected"].to_string().contains("[2,900]"));
+    assert_eq!(std::fs::read(&notes).unwrap(), [b'x'; 900]);
+}
+
+/// A kept file that never matches must not hide what happens to the others.
+#[test]
+fn a_ticked_file_edited_while_the_app_was_closed_is_not_called_complete() {
+    let right = with_notes()[2].1.clone();
+    let (case, mut engine, notes) = unticked_notes(&right);
+    let list = case.piece_lists().join(format!("{}.bitv", case.hash));
+    let written = || std::fs::metadata(&list).unwrap().modified().unwrap();
+    let a = case.old_folder().join("a.bin");
+    let mut restart = |edit: &dyn Fn()| {
+        engine.lock().unwrap().save_all().unwrap();
+        *engine.lock().unwrap() = case.engine(case.session());
+        std::thread::sleep(std::time::Duration::from_millis(300));
+        edit();
+        engine = reload(&case, |_| {});
+        case.wait(&engine, "the end", || case.state(&engine) == JobState::Done);
+        engine.lock().unwrap().tick_elapsed(1);
+    };
+    restart(&|| std::fs::write(&notes, [&right[..], b"more"].concat()).unwrap());
+    restart(&|| {});
+    let first = written();
+    restart(&|| {});
+    assert_eq!(written(), first, "not hashed from the start again");
+    // Not in the piece that is looked at in every file.
+    let mut data = case.files[0].1.clone();
+    data[40_000] ^= 1;
+    restart(&|| std::fs::write(&a, &data).unwrap());
+    assert!(std::fs::read(&a).unwrap() == case.files[0].1, "repaired");
 }
 
 /// Half of b.bin matches, and the rest is not zeros.

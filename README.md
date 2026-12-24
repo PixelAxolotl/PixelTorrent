@@ -31,6 +31,7 @@ It also works as a straightforward everyday client. You get a queue with speed l
 - **Tag torrents and shows.** Add tags to individual torrents or to a followed show so new automatic downloads inherit them. Tags filter the torrent sidebar, and show tags filter Search results.
 - **Bring your torrents over from qBittorrent.** Preview an import from qBittorrent's backup data, keep your files in place, and skip what PixelTorrent already has.
 - **Tune connections, privacy, and looks.** Control listening, UPnP, NAT-PMP, IPv4-only, uTP, DHT, LSD, tracker behavior, SOCKS/HTTP proxy routing, blocklists, and optional GeoIP country lookup. Switch between light and dark themes and follow lifetime statistics.
+- **Lock the screen.** Optionally set a PIN or password in Settings > App lock to hide the window's contents. It is a privacy screen, not encryption; downloads and feeds keep running.
 
 ---
 
@@ -118,6 +119,8 @@ The details pane sits below the torrent table and has five tabs:
 - **Rules are optional when you follow.** A followed show downloads new episodes without a rule. RSS Downloader rules are for extra control, for filtering releases, or for automatic grabs when you are not following the show individually.
 - **Search only sees cached entries.** If Search is empty, click Update all on Following to poll your feeds. Search does not contact an indexer or the open internet.
 - **Back up while closed.** Copy `%APPDATA%\pixeltorrent` with the app closed if you want a full backup of settings, feeds, tags, and resume state.
+- **Select several at once.** Ctrl+click toggles a row, Shift+click picks a range, Ctrl+A selects every shown torrent and Esc clears the selection. Toolbar and right-click actions then apply to all of them; single-torrent actions stay disabled with a reason.
+- **Forgot your app lock PIN or password.** Close PixelTorrent and delete `lock.json` from the data folder (`%APPDATA%\pixeltorrent` on Windows, `~/.local/share/pixeltorrent` on Linux, `~/Library/Application Support/pixeltorrent` on macOS). Your torrents and settings stay; only the lock is turned off.
 
 ---
 

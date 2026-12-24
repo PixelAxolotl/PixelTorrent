@@ -116,6 +116,20 @@ pub fn explain_reason(
         "avoided-group" => "Skipped: from an avoided release group.".to_owned(),
         "batch-skipped" => "Skipped: batch releases are not accepted for this show.".to_owned(),
         "single-skipped" => "Skipped: this show only accepts batch releases.".to_owned(),
+        "you-skipped" => "Skipped: you skipped this episode.".to_owned(),
+        "waiting-request" => {
+            "Waiting: you chose a release for this episode; it will be downloaded first."
+                .to_owned()
+        }
+        "explicit-choice" => {
+            "Skipped: you chose a release for this episode, so it will not be replaced automatically."
+                .to_owned()
+        }
+        "explicit-download" => "Will download: you chose this release.".to_owned(),
+        "release-gone" => {
+            "Could not download: this release is no longer available (its feed was removed)."
+                .to_owned()
+        }
         "outside-follow-start" => {
             "Skipped: earlier than where you started following this show.".to_owned()
         }

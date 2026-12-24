@@ -6,6 +6,7 @@ use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::sync::{Arc, Mutex};
 use std::time::Duration;
 
+use pixeltorrent::commands::LocationMode;
 use pixeltorrent::engine::{AddOptions, Backend, Engine, EngineCaps, Job, JobState};
 use pixeltorrent::peersession::{PeerSession, SessionConfig, Source};
 use pixeltorrent::reattach::{reattach, Action};
@@ -14,6 +15,9 @@ use pixeltorrent::store::{ContentLayout, Store};
 #[path = "common/disk.rs"]
 mod disk;
 use disk::{serve, snapshot, torrent_in_order, torrent_of, wait_until};
+#[path = "common/location.rs"]
+mod location;
+use location::set_location;
 
 static NEXT: AtomicU64 = AtomicU64::new(0);
 
@@ -684,8 +688,6 @@ fn a_held_job_that_was_force_started_comes_back_forced() {
 
 #[test]
 fn set_location_works_for_a_paused_torrent_after_a_restart() {
-    use pixeltorrent::commands::{set_location, LocationMode};
-
     let world = World::new();
     let torrent = world.torrent(1, true);
     // The files are there and the torrent was never started.
@@ -796,6 +798,40 @@ fn a_seeding_torrent_from_an_older_version_misses_its_files_too() {
             assert!(!old.join("Show").exists(), "nothing is created");
         }
     }
+}
+
+#[test]
+fn a_paused_torrent_from_an_older_version_with_a_file_ticked_later_is_not_missing() {
+    let world = World::new();
+    let t = world.torrent(1, true);
+    let old = world.save("old");
+    downloaded(&world, &t, &old);
+    let mut resume = world.resume_json(&t);
+    resume["paused"] = true.into();
+    for name in ["progress", "finished", "metadata"] {
+        resume.as_object_mut().unwrap().remove(name);
+    }
+    std::fs::write(world.resume(&t), resume.to_string()).unwrap();
+    let late = old.join("Show/b.bin");
+    std::fs::write(&late, &t.files[1].1[..16_384]).unwrap();
+
+    // Saved before the files were looked at: the next start must not guess.
+    restarted(&world, 5).save_all().unwrap();
+    for _start in 0..2 {
+        let mut engine = restarted(&world, 5);
+        run_until(&mut engine, "the check at startup", |e| {
+            e.ensure_not_held(&t.hash).is_ok()
+        });
+        let shown = job(&engine, &t);
+        assert_eq!(shown.state, JobState::Paused);
+        assert!(!shown.is_finished());
+        engine.save_all().unwrap();
+    }
+    assert_eq!(std::fs::metadata(&late).unwrap().len(), 16_384);
+    let mut engine = restarted(&world, 5);
+    engine.resume(&t.hash).unwrap();
+    reaches(&mut engine, &t, JobState::Done);
+    assert_eq!(std::fs::read(&late).unwrap(), t.files[1].1);
 }
 
 /// That version also kept `completed_at` when a file was ticked later.

@@ -8,9 +8,10 @@ use std::path::{Path, PathBuf};
 use std::sync::Mutex;
 use std::time::SystemTime;
 
-use crate::commands::{note_job_location_at, CmdError};
+use crate::commands::CmdError;
 use crate::engine::{folder_clash, Backend, Checked, Engine, OtherFolder, Placement, Removed};
 use crate::guarded_storage::{entry, file_id, folder_id, read_at, Expect, FileId};
+use crate::history::{video_file_paths, EpisodeHistory};
 use crate::lockcheck::{self, Lock, Tracked};
 use crate::rss::RealHttp;
 use crate::store::ContentLayout;
@@ -275,7 +276,12 @@ pub fn classify(
             continue;
         }
         let Some(&Seen { len, mtime, id, .. }) = found[i].as_ref() else {
-            plan.push(Expect::Absent);
+            let ticked = selected.is_none_or(|s| s.contains(&i));
+            plan.push(if ticked {
+                Expect::Absent
+            } else {
+                Expect::Unwanted
+            });
             continue;
         };
         let (mut valid, mut bad, mut excused, mut bad_alone) = (0u64, 0u64, 0u64, false);
@@ -357,10 +363,35 @@ pub fn classify(
     })
 }
 
+static SILENT_DRIVES: Mutex<Vec<PathBuf>> = Mutex::new(Vec::new());
+
+fn silent_drives() -> std::sync::MutexGuard<'static, Vec<PathBuf>> {
+    SILENT_DRIVES.lock().unwrap_or_else(|e| e.into_inner())
+}
+
+/// Test hook: looking up a path in `dir` does not return, as on a drive that
+/// does not answer, until `wake_drive_for_test`.
+#[doc(hidden)]
+pub fn silence_drive_for_test(dir: PathBuf) {
+    silent_drives().push(dir);
+}
+
+#[doc(hidden)]
+pub fn wake_drive_for_test(dir: &Path) {
+    silent_drives().retain(|d| d != dir);
+}
+
+pub(crate) fn wait_for_drive(path: &Path) {
+    while silent_drives().iter().any(|dir| path.starts_with(dir)) {
+        std::thread::sleep(std::time::Duration::from_millis(10));
+    }
+}
+
 /// Where `path` leads, also when its last parts do not exist yet. An error when
 /// that cannot be told, for example behind a link whose target is gone.
 fn resolve(path: &Path) -> io::Result<PathBuf> {
     use io::ErrorKind::{InvalidFilename, NotFound};
+    wait_for_drive(path);
     let known = real_path(path);
     // A name that cannot exist leads nowhere either.
     let absent = |e: &io::Error| matches!(e.kind(), NotFound | InvalidFilename);
@@ -393,6 +424,22 @@ fn really_at(others: &[OtherFolder]) -> Result<Vec<OtherFolder>, String> {
             resolve_all(o).map_err(|e| format!("the files of \"{}\" cannot be found ({e})", o.name))
         })
         .collect()
+}
+
+/// `place` with every link followed, if that can be told. Blocks on the disk.
+pub(crate) fn really_one(place: &OtherFolder) -> Option<OtherFolder> {
+    let found = really_at(std::slice::from_ref(place));
+    let found = found.inspect_err(|e| log::warn!("reattach: {e}"));
+    found.ok()?.pop()
+}
+
+/// Before a move: wait, with no lock held, until it is known whether a delete
+/// that still runs is in the way.
+pub(crate) fn settle_deletes<B: Backend>(engine: &Mutex<Engine<B>>, id: &str, new_dir: &str) {
+    let until = std::time::Instant::now() + crate::engine::LOOKUP_LIMIT * 2;
+    while !lock(engine).deletes_known(id, new_dir) && std::time::Instant::now() < until {
+        std::thread::sleep(std::time::Duration::from_millis(20));
+    }
 }
 
 impl Checked {
@@ -525,6 +572,17 @@ pub fn locate<B: Backend>(
     id: &str,
     chosen: &Path,
 ) -> Result<String, CmdError> {
+    locate_as(engine, backend, store, id, chosen, false)
+}
+
+fn locate_as<B: Backend>(
+    engine: &Mutex<Engine<B>>,
+    backend: &B,
+    store: &Mutex<Store>,
+    id: &str,
+    chosen: &Path,
+    pause_unfinished: bool,
+) -> Result<String, CmdError> {
     let (listed, held, dir) = {
         let engine = lock(engine);
         (
@@ -536,7 +594,7 @@ pub fn locate<B: Backend>(
     // The lock is kept until everything is written, so no removal can come
     // between and find its kept copy deleted here.
     let (said, engine) = if listed.is_none() {
-        bring_back(engine, backend, store, id, chosen)?
+        bring_back(engine, backend, store, id, chosen, pause_unfinished)?
     } else if held {
         attach(engine, id, Action::Locate(chosen))?
     } else {
@@ -568,6 +626,53 @@ pub fn locate<B: Backend>(
     Ok(said)
 }
 
+/// Locate for a torrent that is on no list: of the removed ones, the first that
+/// has its files in `chosen`. Downloads nothing: an unfinished one is paused.
+pub fn locate_removed<B: Backend>(
+    engine: &Mutex<Engine<B>>,
+    backend: &B,
+    store: &Mutex<Store>,
+    chosen: &Path,
+) -> Result<String, CmdError> {
+    let root = real_path(chosen)
+        .map_err(|e| CmdError::new("refused", format!("cannot open {}: {e}", chosen.display())))?;
+    let ids = lockcheck::lock(Lock::Store, store).list_kept();
+    let mut failed = None;
+    for id in ids {
+        let removed = {
+            let engine = lock(engine);
+            engine.removed(&id).filter(|_| !engine.has_job(&id))
+        };
+        let Some((removed, torrent)) = removed.and_then(|r| r.torrent().map(|t| (r, t))) else {
+            continue;
+        };
+        let place = lock(engine).removed_placement(&removed, torrent);
+        let files = torrent_files(&place.torrent).map_or(Vec::new(), |(_, files)| files);
+        let any_in = |dir: &PathBuf| {
+            let mut files = files.iter().filter(|f| !f.padding && f.len > 0);
+            files.any(|f| dir.join(&f.path).is_file())
+        };
+        if !candidates(root.clone(), &place).iter().any(any_in) {
+            continue;
+        }
+        let named = |text: &str| format!("{}: {text}", removed.name());
+        match locate_as(engine, backend, store, &id, chosen, true) {
+            Ok(said) => return Ok(named(&said)),
+            Err(e) => {
+                let e = CmdError::new(&e.code, named(&e.message));
+                if e.code == "unfinished" {
+                    return Err(e);
+                }
+                failed.get_or_insert(e);
+            }
+        }
+    }
+    Err(failed.unwrap_or_else(|| {
+        let text = format!("no removed torrent has its files in {}", chosen.display());
+        CmdError::new("refused", text)
+    }))
+}
+
 fn finish_locate<B: Backend>(
     engine: &Engine<B>,
     store: &Mutex<Store>,
@@ -586,7 +691,12 @@ fn finish_locate<B: Backend>(
         }
     }
     if let Some(snapshot) = engine.history_snapshot(id) {
-        note_job_location_at(&store, id, &snapshot.content_dir, &snapshot.files)?;
+        // The files of every attempt at this torrent were found there, so all
+        // its records move, unlike when a running download is moved.
+        let dir = &snapshot.content_dir;
+        let videos = video_file_paths(dir, &snapshot.files);
+        let videos = (!videos.is_empty()).then_some(videos.as_slice());
+        EpisodeHistory::note_completion(&store, id, None, Some(&dir.to_string_lossy()), videos)?;
     }
     store.remove_kept(id)?;
     Ok(())
@@ -600,9 +710,10 @@ fn bring_back<'a, B: Backend>(
     store: &Mutex<Store>,
     id: &str,
     chosen: &Path,
+    pause_unfinished: bool,
 ) -> Result<(String, Tracked<'a, Engine<B>>), CmdError> {
     let busy = lock(engine).begin_action(id)?;
-    let (removed, torrent) = removed_torrent(engine, backend, store, id)?;
+    let (mut removed, torrent) = removed_torrent(engine, backend, store, id)?;
     let (placement, others) = {
         let engine = lock(engine);
         (
@@ -612,7 +723,10 @@ fn bring_back<'a, B: Backend>(
     };
     let checked = check_folder(&placement, &others, Action::Locate(chosen))
         .map_err(|e| CmdError::new("refused", e))?;
-    let said = verified(&checked, Action::Locate(chosen));
+    let mut said = verified(&checked, Action::Locate(chosen));
+    if pause_unfinished && !checked.complete && removed.pause() {
+        said.push_str(". Not all of it is there, so it is paused");
+    }
     checked
         .recheck_others()
         .map_err(|e| CmdError::new("refused", e))?;

@@ -99,9 +99,16 @@ pub struct EpisodeRecord {
     pub video_files: Option<Vec<String>>,
     #[serde(default)]
     pub upgraded: bool,
+    /// The user removed this torrent before it finished downloading.
+    #[serde(default)]
+    pub removed_incomplete: bool,
 }
 
 impl EpisodeRecord {
+    pub(crate) fn same_download(&self, other: &Self) -> bool {
+        self.series_id == other.series_id && self.job_id == other.job_id
+    }
+
     /// Record for a matcher decision. Only real `Add`/`Upgrade` downloads
     /// with a real job id become records; holds and the already-out marker
     /// are not downloads.
@@ -136,6 +143,7 @@ impl EpisodeRecord {
             location: None,
             video_files: None,
             upgraded,
+            removed_incomplete: false,
         })
     }
 
@@ -182,19 +190,48 @@ pub struct EpisodeHistory {
 }
 
 impl EpisodeHistory {
-    /// Append a download unless this show already has a record for the job.
+    /// Record a download for this show and job; a torrent removed unfinished
+    /// and added again loses that mark.
     pub fn record_download(&mut self, record: EpisodeRecord) -> bool {
         if record.job_id.is_empty() || record.job_id == ALREADY_OUT {
             return false;
         }
-        if self
+        let mut changed = false;
+        for row in self.records.iter_mut().filter(|r| r.same_download(&record)) {
+            changed |= std::mem::take(&mut row.removed_incomplete);
+        }
+        self.add_episodes(record) | changed
+    }
+
+    /// Add the episodes this show and job have no record of yet. They join the
+    /// unfinished record: on a completed one they would count as downloaded.
+    fn add_episodes(&mut self, mut record: EpisodeRecord) -> bool {
+        let known: Vec<&EpisodeRecord> = self
             .records
             .iter()
-            .any(|r| r.series_id == record.series_id && r.job_id == record.job_id)
-        {
-            return false;
+            .filter(|r| r.same_download(&record))
+            .collect();
+        if !known.is_empty() {
+            let new = |k: &String| !known.iter().any(|r| r.episode_keys.contains(k));
+            let keys: Vec<String> = record
+                .episode_keys
+                .iter()
+                .filter(|k| new(k))
+                .cloned()
+                .collect();
+            if keys.is_empty() {
+                return false;
+            }
+            record.episode_keys = keys;
         }
-        self.records.push(record);
+        match self
+            .records
+            .iter_mut()
+            .find(|r| r.same_download(&record) && r.completed_at.is_none())
+        {
+            Some(open) => open.episode_keys.append(&mut record.episode_keys),
+            None => self.records.push(record),
+        }
         true
     }
 
@@ -229,8 +266,9 @@ impl EpisodeHistory {
                     location: None,
                     video_files: None,
                     upgraded: eps.iter().any(|(_, e)| e.upgraded),
+                    removed_incomplete: false,
                 };
-                changed |= self.record_download(record);
+                changed |= self.add_episodes(record);
             }
         }
         changed
@@ -275,6 +313,24 @@ impl EpisodeHistory {
             .any(|r| r.series_id == series_id && r.episode_keys.iter().any(|k| k == key))
     }
 
+    /// Mark one show's records for a job removed-before-finished (never
+    /// for records that already completed). Returns whether anything
+    /// changed.
+    pub fn mark_removed_incomplete(&mut self, series_id: &str, job_id: &str) -> bool {
+        let mut changed = false;
+        for record in self
+            .records
+            .iter_mut()
+            .filter(|r| r.series_id == series_id && r.job_id == job_id)
+        {
+            if record.completed_at.is_none() && !record.removed_incomplete {
+                record.removed_incomplete = true;
+                changed = true;
+            }
+        }
+        changed
+    }
+
     /// Note a download's completion time and final location. The first
     /// completion time wins. Returns whether anything changed.
     pub fn mark_completed(
@@ -292,13 +348,19 @@ impl EpisodeHistory {
                     changed = true;
                 }
             }
+            if record.completed_at.is_some() && record.removed_incomplete {
+                record.removed_incomplete = false;
+                changed = true;
+            }
             changed |= set_location_fields(record, location, video_files);
         }
         changed
     }
 
     /// Update a download's last known location without touching its
-    /// completion time. Returns whether anything changed.
+    /// completion time. A finished record stays where it is while a newer
+    /// attempt at the same torrent runs in another folder. Returns whether
+    /// anything changed.
     pub fn update_location(
         &mut self,
         job_id: &str,
@@ -306,8 +368,20 @@ impl EpisodeHistory {
         video_files: Option<&[String]>,
     ) -> bool {
         let mut changed = false;
+        let attempts: Vec<(String, Option<String>)> = self
+            .records
+            .iter()
+            .filter(|r| r.job_id == job_id && r.completed_at.is_none())
+            .map(|r| (r.series_id.clone(), r.location.clone()))
+            .collect();
         for record in self.records.iter_mut().filter(|r| r.job_id == job_id) {
-            changed |= set_location_fields(record, location, video_files);
+            let elsewhere = record.completed_at.is_some()
+                && attempts
+                    .iter()
+                    .any(|(id, at)| *id == record.series_id && *at != record.location);
+            if !elsewhere {
+                changed |= set_location_fields(record, location, video_files);
+            }
         }
         changed
     }

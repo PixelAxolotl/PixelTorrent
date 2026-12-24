@@ -18,14 +18,154 @@ fn defaults_keep_old_behaviour() {
 }
 
 #[test]
+fn assign_group_sets_existing_groups_only() {
+    let mut a = Automation::default();
+    a.groups.push(ThrottleGroup {
+        name: "Night".into(),
+        down_kbps: 100,
+        up_kbps: 50,
+    });
+    assert!(a.assign_group("torrent-a", "Night"));
+    assert_eq!(
+        a.group_of.get("torrent-a").map(String::as_str),
+        Some("Night")
+    );
+    assert!(!a.assign_group("torrent-b", "Missing"));
+    assert!(!a.group_of.contains_key("torrent-b"));
+}
+
+use std::collections::{HashMap, HashSet};
+
+#[test]
+fn pending_group_choice_stays_queued_until_save_succeeds() {
+    let mut auto = Automation::default();
+    auto.groups.push(ThrottleGroup {
+        name: "Night".into(),
+        down_kbps: 500,
+        up_kbps: 100,
+    });
+    let job_ids = HashSet::from(["torrent-a".to_owned()]);
+    let mut pending = HashMap::from([("torrent-a".to_owned(), "Night".to_owned())]);
+
+    let err = apply_group_choices(&auto, &mut pending, &job_ids, |_| {
+        Err("disk full".to_owned())
+    })
+    .unwrap_err();
+    assert_eq!(err, "disk full");
+    assert_eq!(
+        pending.get("torrent-a").map(String::as_str),
+        Some("Night"),
+        "a save failure must keep the queued choice"
+    );
+    assert!(auto.group_of.is_empty());
+
+    let mut saved = None;
+    let sync = apply_group_choices(&auto, &mut pending, &job_ids, |next| {
+        saved = Some(next.clone());
+        Ok(())
+    })
+    .unwrap();
+    assert!(pending.is_empty());
+    assert_eq!(
+        sync.updated
+            .as_ref()
+            .and_then(|a| a.group_of.get("torrent-a"))
+            .map(String::as_str),
+        Some("Night")
+    );
+    assert_eq!(saved, sync.updated);
+}
+
+#[test]
+fn pending_group_saves_despite_an_unrelated_invalid_setting() {
+    let store = Store::open(dir("group-invalid-other")).unwrap();
+    let mut auto = Automation {
+        watch_enabled: true,
+        watch_dir: "Z:\\definitely\\unplugged".into(),
+        ..Default::default()
+    };
+    auto.groups.push(ThrottleGroup {
+        name: "Night".into(),
+        down_kbps: 500,
+        up_kbps: 100,
+    });
+    assert!(auto.validate().is_err());
+    let job_ids = HashSet::from(["torrent-a".to_owned()]);
+    let mut pending = HashMap::from([("torrent-a".to_owned(), "Night".to_owned())]);
+    let sync = apply_group_choices(&auto, &mut pending, &job_ids, |next| {
+        store.save_automation(next).map_err(|e| e.to_string())
+    })
+    .unwrap();
+    assert!(pending.is_empty());
+    assert_eq!(
+        sync.updated
+            .as_ref()
+            .and_then(|a| a.group_of.get("torrent-a"))
+            .map(String::as_str),
+        Some("Night")
+    );
+    let stored = store.load_automation().unwrap();
+    assert_eq!(
+        stored.group_of.get("torrent-a").map(String::as_str),
+        Some("Night")
+    );
+    assert!(stored.watch_enabled && stored.validate().is_err());
+}
+
+#[test]
+fn none_clears_a_group_also_of_a_removed_torrent() {
+    let mut auto = Automation::default();
+    auto.groups.push(ThrottleGroup {
+        name: "Night".into(),
+        down_kbps: 500,
+        up_kbps: 100,
+    });
+    auto.group_of.insert("kept".into(), "Night".into());
+    auto.group_of.insert("removed".into(), "Night".into());
+    auto.group_of.insert("not-loaded".into(), "Night".into());
+    let job_ids = HashSet::from(["kept".to_owned()]);
+    let mut pending = HashMap::from([
+        ("kept".to_owned(), String::new()),
+        ("removed".to_owned(), String::new()),
+        ("never-added".to_owned(), "Night".to_owned()),
+    ]);
+    let mut saves = 0;
+    let sync = apply_group_choices(&auto, &mut pending, &job_ids, |_| {
+        saves += 1;
+        Ok(())
+    })
+    .unwrap();
+    assert_eq!(saves, 1);
+    assert!(
+        pending.is_empty(),
+        "a choice without a torrent must be dropped"
+    );
+    let next = sync.updated.expect("clearing changed the groups");
+    assert!(
+        !next.group_of.contains_key("kept"),
+        "None clears the old cap"
+    );
+    assert!(
+        !next.group_of.contains_key("removed"),
+        "removed job is forgotten"
+    );
+    assert!(
+        next.group_of.contains_key("not-loaded"),
+        "a torrent that is only missing from the list keeps its group"
+    );
+}
+
+#[test]
 fn store_roundtrip_and_missing_file() {
     let d = dir("store");
     let store = Store::open(&d).unwrap();
     assert_eq!(store.load_automation().unwrap(), Automation::default());
-    let mut a = Automation::default();
-    a.script_enabled = true;
-    a.script_cmd = "echo %N".into();
-    a.encryption = EncryptionMode::Require;
+    let mut a = Automation {
+        script_enabled: true,
+        script_cmd: "echo %N".into(),
+        encryption: EncryptionMode::Require,
+        ..Default::default()
+    };
     a.groups.push(ThrottleGroup {
         name: "Night".into(),
         down_kbps: 500,
@@ -52,8 +192,10 @@ fn unknown_and_missing_fields_load() {
 fn corrupt_file_falls_back_to_backup() {
     let d = dir("corrupt");
     let store = Store::open(&d).unwrap();
-    let mut a = Automation::default();
-    a.super_seed = true;
+    let a = Automation {
+        super_seed: true,
+        ..Default::default()
+    };
     store.save_automation(&a).unwrap();
     store.save_automation(&a).unwrap(); // second save leaves a .bak
     std::fs::write(d.join("automation.json"), b"{nope").unwrap();
@@ -110,13 +252,17 @@ fn schedule_caps_pick_first_match_and_manual_reduced_wins() {
     assert_eq!(schedule_caps(&rules, 2, 700), Some((99, 9)));
     assert_eq!(schedule_caps(&rules, 2, 1300), None);
 
-    let mut s = Settings::default();
-    s.down_cap_kbps = 1000;
-    s.up_cap_kbps = 200;
-    s.alt_down_cap_kbps = 10;
-    s.alt_up_cap_kbps = 1;
-    let mut a = Automation::default();
-    a.schedule = rules;
+    let mut s = Settings {
+        down_cap_kbps: 1000,
+        up_cap_kbps: 200,
+        alt_down_cap_kbps: 10,
+        alt_up_cap_kbps: 1,
+        ..Default::default()
+    };
+    let mut a = Automation {
+        schedule: rules,
+        ..Default::default()
+    };
     // Disabled schedule is ignored.
     assert_eq!(effective_caps_at(&s, &a, 2, 100), (1000, 200));
     a.schedule_enabled = true;
@@ -128,8 +274,10 @@ fn schedule_caps_pick_first_match_and_manual_reduced_wins() {
 
 #[test]
 fn validation_rejects_unworkable_settings() {
-    let mut a = Automation::default();
-    a.watch_enabled = true;
+    let mut a = Automation {
+        watch_enabled: true,
+        ..Default::default()
+    };
     assert_eq!(a.validate().unwrap_err().field, "watch_dir");
     a.watch_dir = "Z:\\definitely\\missing".into();
     assert_eq!(a.validate().unwrap_err().field, "watch_dir");

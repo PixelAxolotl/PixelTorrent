@@ -7,6 +7,11 @@
 use std::io;
 use std::sync::atomic::{AtomicBool, AtomicIsize, Ordering};
 use std::sync::{Mutex, OnceLock};
+use windows::core::HSTRING;
+use windows::Data::Xml::Dom::XmlDocument;
+use windows::Foundation::TypedEventHandler;
+use windows::Win32::System::WinRT::{RoInitialize, RO_INIT_MULTITHREADED};
+use windows::UI::Notifications::{ToastNotification, ToastNotificationManager};
 use windows_sys::Win32::Foundation::{HWND, LPARAM, LRESULT, POINT, WPARAM};
 use windows_sys::Win32::System::LibraryLoader::GetModuleHandleW;
 use windows_sys::Win32::UI::Shell::{
@@ -16,9 +21,9 @@ use windows_sys::Win32::UI::Shell::{
 use windows_sys::Win32::UI::WindowsAndMessaging::{
     AppendMenuW, CreatePopupMenu, CreateWindowExW, DefWindowProcW, DestroyMenu, DispatchMessageW,
     GetCursorPos, GetMessageW, LoadIconW, RegisterClassW, RegisterWindowMessageW, SendMessageW,
-    SetForegroundWindow, TrackPopupMenu, TranslateMessage, IDI_APPLICATION, MF_SEPARATOR,
-    MF_STRING, MSG, TPM_RETURNCMD, TPM_RIGHTBUTTON, WM_APP, WM_CLOSE, WM_DESTROY, WM_LBUTTONDBLCLK,
-    WM_LBUTTONDOWN, WM_LBUTTONUP, WM_RBUTTONUP, WM_USER, WNDCLASSW,
+    SetForegroundWindow, TrackPopupMenu, TranslateMessage, IDI_APPLICATION, MF_GRAYED,
+    MF_SEPARATOR, MF_STRING, MSG, TPM_RETURNCMD, TPM_RIGHTBUTTON, WM_APP, WM_CLOSE, WM_DESTROY,
+    WM_LBUTTONDBLCLK, WM_LBUTTONDOWN, WM_LBUTTONUP, WM_RBUTTONUP, WM_USER, WNDCLASSW,
 };
 
 const TRAY_MSG: u32 = WM_APP + 1;
@@ -50,11 +55,16 @@ pub enum TrayEvent {
 /// Which icon variant to show: the dark-tile one (resource 1) or the light-tile one (resource 2).
 static DARK: AtomicBool = AtomicBool::new(true);
 static ALL_PAUSED: AtomicBool = AtomicBool::new(false);
+static LOCKED: AtomicBool = AtomicBool::new(false);
 static HWND_CELL: AtomicIsize = AtomicIsize::new(0);
 static TASKBAR_CREATED: AtomicIsize = AtomicIsize::new(0);
 static DOUBLE_CLICK_UP: AtomicBool = AtomicBool::new(false);
 static TOOLTIP: OnceLock<Mutex<String>> = OnceLock::new();
 static CALLBACK: OnceLock<Box<dyn Fn(TrayEvent) + Send + Sync>> = OnceLock::new();
+/// Shown toasts that stay clickable.
+const MAX_LIVE_TOASTS: usize = 20;
+/// Shown toasts stay alive so Windows can deliver their Activated event.
+static LIVE_TOASTS: Mutex<Vec<ToastNotification>> = Mutex::new(Vec::new());
 
 fn tooltip_cache() -> &'static Mutex<String> {
     TOOLTIP.get_or_init(|| Mutex::new(String::new()))
@@ -132,9 +142,11 @@ pub fn set_tooltip(text: &str) {
     }
 }
 
-/// Remember whether the tray menu should offer "Pause all" or "Resume all".
-pub fn set_all_paused(paused: bool) {
+/// Remember whether the tray menu should offer "Pause all" or "Resume all", and
+/// whether the app lock greys it out.
+pub fn set_all_paused(paused: bool, locked: bool) {
     ALL_PAUSED.store(paused, Ordering::SeqCst);
+    LOCKED.store(locked, Ordering::SeqCst);
 }
 
 fn add_icon(hwnd: HWND) {
@@ -200,7 +212,12 @@ unsafe extern "system" fn wndproc(hwnd: HWND, msg: u32, wparam: WPARAM, lparam: 
                 AppendMenuW(menu, MF_STRING, MENU_ADD_FILE, add_file.as_ptr());
                 AppendMenuW(menu, MF_STRING, MENU_ADD_LINK, add_link.as_ptr());
                 AppendMenuW(menu, MF_SEPARATOR, 0, std::ptr::null());
-                AppendMenuW(menu, MF_STRING, MENU_TOGGLE_PAUSE, pause_all.as_ptr());
+                let pause_flags = if LOCKED.load(Ordering::SeqCst) {
+                    MF_STRING | MF_GRAYED
+                } else {
+                    MF_STRING
+                };
+                AppendMenuW(menu, pause_flags, MENU_TOGGLE_PAUSE, pause_all.as_ptr());
                 AppendMenuW(menu, MF_SEPARATOR, 0, std::ptr::null());
                 AppendMenuW(menu, MF_STRING, MENU_QUIT, quit.as_ptr());
                 let mut pt = POINT { x: 0, y: 0 };
@@ -311,8 +328,16 @@ impl Tray {
         Ok(Tray)
     }
 
-    /// Show a balloon/toast notice. `warning` picks the warning glyph.
+    /// Show a notice as a Windows toast so it stays in the notification list,
+    /// falling back to a tray balloon if WinRT refuses it.
     pub fn notify(&self, title: &str, body: &str, warning: bool) {
+        if let Err(e) = show_toast(title, body) {
+            log::warn!("Windows toast refused ({e}); falling back to tray balloon");
+            self.notify_balloon(title, body, warning);
+        }
+    }
+
+    fn notify_balloon(&self, title: &str, body: &str, warning: bool) {
         let hwnd = HWND_CELL.load(Ordering::SeqCst) as HWND;
         if hwnd.is_null() {
             return;
@@ -334,6 +359,65 @@ impl Tray {
             |nid| unsafe { Shell_NotifyIconW(NIM_MODIFY, nid) } != 0,
         );
     }
+}
+
+/// Escape text for the toast XML document.
+fn xml_escape(text: &str) -> String {
+    let mut out = String::with_capacity(text.len());
+    for c in text.chars() {
+        match c {
+            '&' => out.push_str("&amp;"),
+            '<' => out.push_str("&lt;"),
+            '>' => out.push_str("&gt;"),
+            '"' => out.push_str("&quot;"),
+            '\'' => out.push_str("&apos;"),
+            _ => out.push(c),
+        }
+    }
+    out
+}
+
+/// ToastGeneric XML for a title and body, escaped for an XML document.
+pub fn toast_xml(title: &str, body: &str) -> String {
+    format!(
+        r#"<toast><visual><binding template="ToastGeneric"><text>{}</text><text>{}</text></binding></visual></toast>"#,
+        xml_escape(title),
+        xml_escape(body)
+    )
+}
+
+/// Clicking a toast opens the window while the app is still running.
+fn toast_activated(
+    _sender: windows::core::Ref<'_, ToastNotification>,
+    _args: windows::core::Ref<'_, windows::core::IInspectable>,
+) -> windows::core::Result<()> {
+    emit(TrayEvent::Open);
+    Ok(())
+}
+
+/// Send a Windows toast under PixelTorrent's registered AppUserModelID.
+pub fn show_toast(title: &str, body: &str) -> windows::core::Result<()> {
+    // WinRT calls need this thread initialized; an existing STA is fine too.
+    let _ = unsafe { RoInitialize(RO_INIT_MULTITHREADED) };
+    let doc = XmlDocument::new()?;
+    doc.LoadXml(&HSTRING::from(toast_xml(title, body)))?;
+    let toast = ToastNotification::CreateToastNotification(&doc)?;
+    toast.Activated(&TypedEventHandler::new(toast_activated))?;
+    let notifier = ToastNotificationManager::CreateToastNotifierWithId(&HSTRING::from(
+        crate::winreg::active_app_id(),
+    ))?;
+    notifier.Show(&toast)?;
+    keep_newest(
+        &mut LIVE_TOASTS.lock().unwrap_or_else(|e| e.into_inner()),
+        toast,
+    );
+    Ok(())
+}
+
+fn keep_newest<T>(shown: &mut Vec<T>, new: T) {
+    shown.push(new);
+    let extra = shown.len().saturating_sub(MAX_LIVE_TOASTS);
+    shown.drain(..extra);
 }
 
 /// Windows can refuse a custom icon, and the notice still has to get through.
@@ -379,5 +463,43 @@ mod tests {
             sent.len() > 1
         });
         assert_eq!(sent, [(0x24, false), (1, true)]);
+    }
+
+    #[test]
+    fn only_the_newest_twenty_toasts_are_kept() {
+        let mut shown = Vec::new();
+        for n in 1..=25 {
+            keep_newest(&mut shown, n);
+        }
+        assert_eq!(shown, (6..=25).collect::<Vec<_>>());
+    }
+
+    #[test]
+    fn toast_xml_escapes_title_and_body() {
+        let xml = toast_xml("A & B <x>", "\"done\" 'ok'");
+        assert!(xml.contains("<text>A &amp; B &lt;x&gt;</text>"), "{xml}");
+        assert!(
+            xml.contains("<text>&quot;done&quot; &apos;ok&apos;</text>"),
+            "{xml}"
+        );
+        assert!(xml.starts_with("<toast><visual><binding template=\"ToastGeneric\">"));
+    }
+
+    #[test]
+    fn activating_a_toast_requests_opening_the_window() {
+        static OPENED: std::sync::atomic::AtomicUsize = std::sync::atomic::AtomicUsize::new(0);
+        let _ = CALLBACK.set(Box::new(|event| {
+            if event == TrayEvent::Open {
+                OPENED.fetch_add(1, Ordering::SeqCst);
+            }
+        }));
+        let doc = XmlDocument::new().unwrap();
+        doc.LoadXml(&HSTRING::from(toast_xml("Title", "Body")))
+            .unwrap();
+        let toast = ToastNotification::CreateToastNotification(&doc).unwrap();
+        let sender = windows::core::Ref::from(&toast);
+        let args = windows::core::Ref::<windows::core::IInspectable>::default();
+        toast_activated(sender, args).unwrap();
+        assert_eq!(OPENED.load(Ordering::SeqCst), 1);
     }
 }

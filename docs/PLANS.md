@@ -20,12 +20,13 @@ What was planned, what shipped, and what is still open. The detailed per-slice p
 | 2026-12-20 | Experimental Linux and macOS builds, native storage, tray, startup, notifications and Linux file associations | [Platform notes](../README.md#linux-and-macos) |
 | 2026-12-22 | Round 1: Follow customization and preview (PT-02, PT-21), why-wasn't-this-downloaded explanations (PT-05), Force recheck (PT-11), Set location with verified move and recovery journal (PT-12) | `docs/designs/pixeltorrent.md` (Round 1) |
 | 2026-12-23 | Round 2: episode download history (PT-04), reusable quality presets (PT-07), missing files ("missing files" / "partly missing" status when files moved while the app was closed, Locate, Download again, bringing back a removed episode), safer Delete data (removes only files with data this app downloaded) | `docs/designs/pixeltorrent.md` (Round 2) |
+| 2026-12-24 | Round 3: missing episodes (PT-01), app lock, selecting several torrents, speed group in the Add window, crash-safe backup restore, background Delete data with file checks, finish actions that survive a quit, Locate for hand-added torrents, Windows notices that stay in the notification list, macOS CI | `docs/designs/pixeltorrent.md` |
 
 Not wired into the UI (helpers only): `library.rs` path templating and `organize.rs` post-download organizing. The anime-automation plan's AniList/TVDB metadata lookup and per-series caps were not built.
 
 ## Open
 
-See `docs/WIP-TODO.md` for the live list. In short: VPN adapter binding, app lock, and BitTorrent v2 (waiting on upstream rqbit).
+See `docs/WIP-TODO.md` for the live list. In short: VPN adapter binding, tidy library (PT-03), and BitTorrent v2 (waiting on upstream rqbit).
 
 ## Decided against
 

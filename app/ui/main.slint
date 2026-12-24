@@ -27,6 +27,7 @@ struct JobRow {
     ratio-text: string,
     added-text: string,
     tags-text: string,
+    selected: bool,
 }
 
 struct SchedRow {
@@ -248,6 +249,30 @@ struct EpisodeHistoryRow {
     can-locate: bool,
 }
 
+// One missing episode in the Episodes dialog, with its matching releases.
+struct MissingReleaseRow {
+    feed-id: string,
+    title: string,
+    key: string,
+    note: string,
+    can-download: bool,
+}
+
+struct MissingEpisodeRow {
+    key: string,
+    label: string,
+    status: string,
+    explanation: string,
+    user-skipped: bool,
+    can-skip: bool,
+    is-pack: bool,
+    queued: bool,
+    failed-reason: string,
+    failed-job: string,
+    failed-title: string,
+    releases: [MissingReleaseRow],
+}
+
 struct FileRow {
     index: int,
     path: string,
@@ -306,6 +331,7 @@ component PtButton inherits Rectangle {
     in property <bool> compact: false;
     in property <bool> enabled: true;
     in property <bool> selected: false;
+    in property <string> reason: "";
     callback clicked();
 
     height: compact ? 28px : 32px;
@@ -354,7 +380,9 @@ component PtButton inherits Rectangle {
     accessible-role: AccessibleRole.button;
     accessible-label: root.text;
     accessible-enabled: root.enabled;
+    accessible-description: !root.enabled ? root.reason : "";
     accessible-action-default => { if (root.enabled) { root.clicked(); } }
+    if !root.enabled && root.reason != "": Tooltip { text: @markdown("\{root.reason}"); }
 }
 
 // Dark, theme-matched text field. Replaces the light Fluent LineEdit.
@@ -364,6 +392,7 @@ component PtInput inherits Rectangle {
     in property <string> input-label: "";
     in property <string> tip: "";
     in property <bool> enabled: true;
+    in property <bool> password: false;
     out property <bool> has-focus: input.has-focus;
     callback edited(string);
     callback accepted(string);
@@ -403,6 +432,7 @@ component PtInput inherits Rectangle {
         width: parent.width - 20px;
         height: parent.height;
         enabled: root.enabled;
+        input-type: root.password ? InputType.password : InputType.text;
         color: Theme.text;
         selection-background-color: Theme.accent;
         selection-foreground-color: Theme.on-accent;
@@ -1351,6 +1381,8 @@ component FilePickerList inherits VerticalLayout {
 
     Rectangle {
         vertical-stretch: 1;
+        // Two and a half rows, so that it shows that there are more.
+        min-height: 90px;
         background: Theme.surface-alt;
         border-width: 1px;
         border-color: Theme.border;
@@ -1438,6 +1470,7 @@ export component AddWindow inherits Window {
     init => { Palette.color-scheme = root.dark-theme ? ColorScheme.dark : ColorScheme.light; }
     changed dark-theme => { Palette.color-scheme = root.dark-theme ? ColorScheme.dark : ColorScheme.light; }
     title: "Add torrent — PixelTorrent";
+    icon: root.dark-theme ? @image-url("../assets/icon.png") : @image-url("../assets/icon-light.png");
     preferred-width: 600px;
     preferred-height: 580px;
     background: Theme.bg;
@@ -1446,6 +1479,8 @@ export component AddWindow inherits Window {
     in-out property <string> save-dir;
     in-out property <bool> paused;
     in-out property <string> content-layout: "subfolder";
+    in-out property <[string]> group-choices;
+    in-out property <string> speed-group: "None";
     in-out property <[FileRow]> files;
     in-out property <bool> files-visible;
     in-out property <bool> files-fetching;
@@ -1524,6 +1559,27 @@ export component AddWindow inherits Window {
                     color: Theme.text-dim;
                     wrap: word-wrap;
                 }
+                if root.group-choices.length > 1: HorizontalLayout {
+                    spacing: 8px;
+                    Text {
+                        text: "Speed group";
+                        font-size: 12px;
+                        color: Theme.text-muted;
+                        vertical-alignment: center;
+                    }
+                    ChoiceChips {
+                        options: root.group-choices;
+                        value: root.speed-group;
+                        changed(v) => { root.speed-group = v; }
+                    }
+                }
+                // The file list needs the room once it is there.
+                if root.group-choices.length > 1 && !root.files-visible: Text {
+                    text: "Downloads in a group share that group's speed cap. Groups are made in Settings, Schedule.";
+                    font-size: 11px;
+                    color: Theme.text-dim;
+                    wrap: word-wrap;
+                }
                 PtCheck {
                     text: "Start paused";
                     checked <=> root.paused;
@@ -1578,6 +1634,7 @@ export component FilesWindow inherits Window {
     init => { Palette.color-scheme = root.dark-theme ? ColorScheme.dark : ColorScheme.light; }
     changed dark-theme => { Palette.color-scheme = root.dark-theme ? ColorScheme.dark : ColorScheme.light; }
     title: "Choose files — PixelTorrent";
+    icon: root.dark-theme ? @image-url("../assets/icon.png") : @image-url("../assets/icon-light.png");
     preferred-width: 640px;
     preferred-height: 500px;
     background: Theme.bg;
@@ -1651,6 +1708,7 @@ export component DesktopTray inherits SystemTrayIcon {
     icon: @image-url("../assets/icon.png");
     in property <string> status-tip: "PixelTorrent";
     in property <bool> paused;
+    in property <bool> locked;
     tooltip: root.status-tip;
     callback toggle();
     callback add-file();
@@ -1664,7 +1722,7 @@ export component DesktopTray inherits SystemTrayIcon {
         MenuItem { title: "Open PixelTorrent"; activated => { root.reopen(); } }
         MenuItem { title: "Add torrent file"; activated => { root.add-file(); } }
         MenuItem { title: "Add magnet link"; activated => { root.add-link(); } }
-        MenuItem { title: root.paused ? "Resume all" : "Pause all"; activated => { root.toggle-pause(); } }
+        MenuItem { title: root.paused ? "Resume all" : "Pause all"; enabled: !root.locked; activated => { root.toggle-pause(); } }
         MenuItem { title: "Quit"; activated => { root.quit-app(); } }
     }
 }
@@ -1855,9 +1913,23 @@ export component Main inherits Window {
     in-out property <int> count-finished: 0;
     in-out property <int> count-attention: 0;
     in-out property <bool> selected-paused: false;
+    in-out property <int> selected-count: 0;
+    property <bool> multi-selection: root.selected-count > 1;
+    // App lock: a privacy screen over the whole window.
+    in-out property <bool> locked: false;
+    in property <bool> lock-enabled: false;
+    in property <bool> lock-damaged: false;
+    in-out property <string> lock-message: "";
+    in-out property <string> lock-current: "";
+    in-out property <string> lock-new: "";
+    in-out property <string> lock-confirm: "";
+    in-out property <string> unlock-pin: "";
+    in-out property <bool> unlock-busy: false;
     // Shared removal dialog.
     in-out property <bool> remove-open: false;
     in-out property <string> remove-title: "";
+    in property <[string]> remove-names;
+    property <length> remove-list-height: root.remove-names.length > 1 ? min(8, root.remove-names.length) * 20px : 0px;
     in-out property <bool> remove-files: false;
     in-out property <bool> remove-focus-pending: false;
 
@@ -1997,9 +2069,23 @@ export component Main inherits Window {
     callback browse-save-dir();
     callback pause-job(string);
     callback resume-job(string);
+    callback pause-selection();
+    callback resume-selection();
+    callback request-remove-selection(bool);
+    callback force-recheck-selection();
+    callback toggle-tag-selection(string);
+    callback create-tag-selection(string);
+    callback select-all-shown();
+    callback select-for-menu(string);
+    callback prepare-job-menu();
     callback request-remove(string, bool);
     callback confirm-remove();
     callback cancel-remove();
+    callback unlock-app(string);
+    callback lock-enable(string, string);
+    callback lock-change(string, string, string);
+    callback lock-disable(string);
+    callback lock-now();
     callback move-job-up(string);
     callback move-job-down(string);
     callback open-job(string);
@@ -2063,16 +2149,28 @@ export component Main inherits Window {
     // Episode download history dialog for a followed show.
     in-out property <bool> episode-history-open: false;
     in-out property <string> episode-history-title: "";
-    // The show the dialog is open for.
-    in-out property <string> episode-history-id: "";
     in-out property <[EpisodeHistoryRow]> episode-history-rows: [];
     callback open-episode-history(string);
     callback episode-history-show-in-folder(string, bool);
+    in-out property <[MissingEpisodeRow]> episode-missing-rows: [];
+    in-out property <string> episode-missing-note: "";
+    // The show the dialog is open for.
+    in-out property <string> episode-history-series-id: "";
+    in-out property <int> dl-missing-count: 0;
+    in-out property <int> dl-failed-count: 0;
+    in-out property <bool> episode-action-busy: false;
+    callback episode-dialog-closed();
+    callback missing-download(string, string, string);
+    callback missing-toggle-skip(string, bool);
+    callback missing-retry(string);
+    callback missing-resume-job(string);
     // Quality presets manager (PT-07). `qp-custom` means the form edits a new
     // preset that does not exist yet.
     in-out property <bool> qp-open: false;
+    in-out property <bool> qp-focus-pending: false;
     in-out property <[QualityPresetRow]> qp-presets: [];
     in-out property <[PresetShowRow]> qp-shows: [];
+    property <bool> qp-ticks-enabled: !root.qp-custom && root.qp-damaged-text == "" && root.qp-confirm-text == "";
     in-out property <string> qp-selected-id: "";
     in-out property <bool> qp-custom: true;
     in-out property <string> qp-name: "";
@@ -2098,6 +2196,7 @@ export component Main inherits Window {
     in-out property <string> qp-repair-text: "";
     in-out property <string> qp-error: "";
     in-out property <string> qp-note: "";
+    in-out property <bool> qp-close-ask: false;
     callback qp-open-manager();
     callback qp-save-as();
     callback qp-new();
@@ -2113,6 +2212,9 @@ export component Main inherits Window {
     callback qp-repair-ask();
     callback qp-repair-confirm();
     callback qp-repair-cancel();
+    callback qp-close();
+    callback qp-discard-close();
+    callback qp-keep-open();
     callback dl-assign-preset(string);
     callback dl-assign-preset-confirm();
     callback dl-assign-preset-cancel();
@@ -2164,7 +2266,6 @@ export component Main inherits Window {
     callback restore-settings();
     callback check-updates();
     callback force-start-job(string);
-    callback force-recheck(string);
     callback open-limits(string);
     callback save-limits(string, string, string, string);
     callback toggle-speed-mode();
@@ -2187,7 +2288,7 @@ export component Main inherits Window {
     callback search-toggle-facet(int);
     callback search(string);
     callback download-hit(string, string, string);
-    callback select-job(string);
+    callback select-job(string, bool, bool);
     callback clear-selection();
     callback toggle-file(string, int, bool);
     callback filter-changed(string);
@@ -2249,6 +2350,7 @@ export component Main inherits Window {
             episode-history-dialog.show();
         } else {
             episode-history-dialog.close();
+            root.episode-dialog-closed();
         }
     }
     changed episode-history-dialog-visible => {
@@ -2258,16 +2360,54 @@ export component Main inherits Window {
     }
     changed qp-open => {
         if (root.qp-open) {
+            root.qp-focus-pending = true;
             qp-dialog.show();
         } else {
+            root.qp-close-ask = false;
+            root.qp-focus-pending = false;
             qp-dialog.close();
             root.qp-cancel-confirm();
             root.qp-cancel-staged();
         }
     }
+    // Turning the ticks off removes the box that may have the focus; Esc needs it back.
+    changed qp-ticks-enabled => {
+        if (root.qp-open) { root.qp-focus-pending = true; }
+    }
     changed qp-dialog-visible => {
         if (!root.qp-dialog-visible && root.qp-open) {
             root.qp-open = false;
+        }
+    }
+
+    changed locked => {
+        if (root.locked) {
+            context-menu.close();
+            tags-menu.close();
+            copy-menu.close();
+            header-menu.close();
+            speed-menu.close();
+            tag-popup.close();
+            limits-popup.close();
+            status-menu.close();
+            follow-dialog.close();
+            episode-history-dialog.close();
+            qp-dialog.close();
+            location-popup.close();
+            remove-dialog.close();
+            root.remove-open = false;
+            root.follow-open = false;
+            root.episode-history-open = false;
+            root.qp-open = false;
+            root.dl-open = false;
+            root.feed-form-open = false;
+            root.open-pick-title = "";
+            root.unfollow-id = "";
+            root.picking-title = "";
+            root.show-tags-title = "";
+        } else {
+            // The lock screen had the focus; the shortcuts need it back.
+            keys.focus();
         }
     }
 
@@ -2288,16 +2428,12 @@ export component Main inherits Window {
         }
         focus-gained(reason) => { InputFocus.text-focused = false; }
         key-pressed(event) => {
+            if root.locked { return reject; }
             if event.text == Key.Escape {
                 if root.open-pick-title != "" { root.open-pick-title = ""; return accept; }
                 if root.unfollow-id != "" { root.unfollow-id = ""; return accept; }
                 if root.picking-title != "" { root.picking-title = ""; return accept; }
                 if root.episode-history-open { root.episode-history-open = false; return accept; }
-                if root.qp-open {
-                    if root.qp-confirm-text != "" { root.qp-cancel-confirm(); return accept; }
-                    if root.qp-staged-count > 0 { root.qp-cancel-staged(); return accept; }
-                    root.qp-open = false; return accept;
-                }
                 if root.dl-open { root.close-downloader(); return accept; }
                 if root.feed-form-open { root.feed-form-open = false; root.feed-form-error = ""; return accept; }
                 if root.follow-open { root.follow-cancel(); return accept; }
@@ -2312,7 +2448,14 @@ export component Main inherits Window {
                     root.filter-focus-request = 2;
                     return accept;
                 }
-                if root.active-tab == 0 && root.selected-id != "" { root.clear-selection(); return accept; }
+                if root.active-tab == 0 && root.selected-count > 0 { root.clear-selection(); return accept; }
+                return reject;
+            }
+            if event.modifiers.control && event.text == "a" {
+                if root.active-tab == 0 && !root.overlay-open && !InputFocus.text-focused {
+                    root.select-all-shown();
+                    return accept;
+                }
                 return reject;
             }
             if event.modifiers.control && event.text == "f" {
@@ -2329,23 +2472,25 @@ export component Main inherits Window {
                 }
                 return reject;
             }
-            if root.active-tab == 0 && root.selected-id != ""
+            if root.active-tab == 0 && root.selected-count > 0
                 && !root.overlay-open && !InputFocus.text-focused {
                 if event.modifiers.control && event.text == "p" {
-                    if !root.selected-paused { root.pause-job(root.selected-id); }
+                    if !root.selected-paused { root.pause-selection(); }
                     return accept;
                 }
                 if event.modifiers.control && event.text == "s" {
-                    if root.selected-paused { root.resume-job(root.selected-id); }
+                    if root.selected-paused { root.resume-selection(); }
                     return accept;
                 }
-                if event.modifiers.control && event.text == "m" {
-                    root.force-start-job(root.selected-id);
-                    return accept;
-                }
-                if event.text == Key.Return {
-                    root.open-job-smart(root.selected-id);
-                    return accept;
+                if root.selected-count == 1 && root.selected-id != "" {
+                    if event.modifiers.control && event.text == "m" {
+                        root.force-start-job(root.selected-id);
+                        return accept;
+                    }
+                    if event.text == Key.Return {
+                        root.open-job-smart(root.selected-id);
+                        return accept;
+                    }
                 }
             }
             if event.text == Key.Delete {
@@ -2353,14 +2498,14 @@ export component Main inherits Window {
                     if root.dl-selected-id != "" { root.dl-delete-rule(root.dl-selected-id); return accept; }
                     return reject;
                 }
-                if root.active-tab == 0 && root.selected-id != "" && !root.overlay-open {
-                    root.request-remove(root.selected-id, event.modifiers.shift);
+                if root.active-tab == 0 && root.selected-count > 0 && !root.overlay-open {
+                    root.request-remove-selection(event.modifiers.shift);
                     return accept;
                 }
             }
             return reject;
         }
-        VerticalLayout {
+        if !root.locked: VerticalLayout {
             spacing: 0px;
 
             // Top App Bar
@@ -2588,31 +2733,54 @@ export component Main inherits Window {
                                     text: root.selected-paused ? "Resume" : "Pause";
                                     compact: true;
                                     variant: root.selected-paused ? "primary" : "secondary";
-                                    enabled: root.selected-id != "";
+                                    enabled: root.selected-count > 0;
+                                    reason: "Select a torrent";
                                     clicked => {
                                         if root.selected-paused {
-                                            root.resume-job(root.selected-id);
+                                            root.resume-selection();
                                         } else {
-                                            root.pause-job(root.selected-id);
+                                            root.pause-selection();
                                         }
+                                    }
+                                }
+                                PtButton {
+                                    text: "Recheck";
+                                    compact: true;
+                                    enabled: root.selected-count > 0;
+                                    reason: "Select a torrent";
+                                    clicked => { root.force-recheck-selection(); }
+                                }
+                                tags-button := PtButton {
+                                    text: "Tags";
+                                    compact: true;
+                                    enabled: root.selected-count > 0;
+                                    reason: "Select a torrent";
+                                    clicked => {
+                                        root.prepare-job-menu();
+                                        root.tags-menu-x = min(tags-button.absolute-position.x - root.absolute-position.x, root.width - 236px);
+                                        root.tags-menu-y = tags-button.absolute-position.y - root.absolute-position.y + tags-button.height + 4px;
+                                        tags-menu.show();
                                     }
                                 }
                                 PtButton {
                                     text: "Files";
                                     compact: true;
-                                    enabled: root.selected-id != "";
+                                    enabled: root.selected-count == 1 && root.selected-id != "";
+                                    reason: root.multi-selection ? "Select one torrent" : "Select a torrent";
                                     clicked => { root.open-files(root.selected-id); }
                                 }
                                 PtButton {
                                     text: "▲";
                                     compact: true;
-                                    enabled: root.selected-id != "" && root.sort-by == "queue";
+                                    enabled: root.selected-count == 1 && root.selected-id != "" && root.sort-by == "queue";
+                                    reason: root.multi-selection ? "Select one torrent" : (root.selected-count == 0 ? "Select a torrent" : "Sort by Queue to reorder");
                                     clicked => { root.move-job-up(root.selected-id); }
                                 }
                                 PtButton {
                                     text: "▼";
                                     compact: true;
-                                    enabled: root.selected-id != "" && root.sort-by == "queue";
+                                    enabled: root.selected-count == 1 && root.selected-id != "" && root.sort-by == "queue";
+                                    reason: root.multi-selection ? "Select one torrent" : (root.selected-count == 0 ? "Select a torrent" : "Sort by Queue to reorder");
                                     clicked => { root.move-job-down(root.selected-id); }
                                 }
                                 Rectangle {
@@ -2628,15 +2796,17 @@ export component Main inherits Window {
                                 PtButton {
                                     text: "Remove";
                                     compact: true;
-                                    enabled: root.selected-id != "";
-                                    clicked => { root.request-remove(root.selected-id, false); }
+                                    enabled: root.selected-count > 0;
+                                    reason: "Select a torrent";
+                                    clicked => { root.request-remove-selection(false); }
                                 }
                                 PtButton {
                                     text: "Delete data";
                                     compact: true;
                                     variant: "danger";
-                                    enabled: root.selected-id != "";
-                                    clicked => { root.request-remove(root.selected-id, true); }
+                                    enabled: root.selected-count > 0;
+                                    reason: "Select a torrent";
+                                    clicked => { root.request-remove-selection(true); }
                                 }
                                 Rectangle { horizontal-stretch: 1; background: transparent; }
                                 PtButton {
@@ -2919,11 +3089,11 @@ export component Main inherits Window {
                                         content-width: root.compact-view ? torrent-table.compact-width : self.visible-width;
                                         for job in root.jobs: Rectangle {
                                             height: root.compact-view ? 30px : 68px;
-                                            background: root.selected-id == job.id
+                                            background: job.selected
                                                 ? Theme.surface-selected
                                                 : (row-ta.has-hover ? Theme.surface-hover : transparent);
 
-                                            if root.selected-id == job.id: Rectangle {
+                                            if job.selected: Rectangle {
                                                 x: 0;
                                                 y: 0;
                                                 width: 3px;
@@ -2933,16 +3103,25 @@ export component Main inherits Window {
 
                                             row-ta := TouchArea {
                                                 mouse-cursor: pointer;
-                                                clicked => { root.select-job(job.id); }
-                                                double-clicked => { root.open-job-smart(job.id); }
+                                                double-clicked => {
+                                                    if root.selected-count == 1 { root.open-job-smart(job.id); }
+                                                }
                                                 pointer-event(event) => {
+                                                    // Pressing a row, dragging off it and letting go does nothing.
+                                                    if event.button == PointerEventButton.left && event.kind == PointerEventKind.up
+                                                        && self.mouse-x >= 0px && self.mouse-x < self.width
+                                                        && self.mouse-y >= 0px && self.mouse-y < self.height {
+                                                        root.select-job(job.id, event.modifiers.control, event.modifiers.shift);
+                                                    }
                                                     if event.button == PointerEventButton.right && event.kind == PointerEventKind.down {
-                                                        root.select-job(job.id);
+                                                        // Read before selecting: that repaints, and this row can be another torrent then.
                                                         root.menu-job-id = job.id;
                                                         root.menu-job-paused = job.is-paused;
                                                         root.menu-job-state = job.state;
+                                                        root.select-for-menu(root.menu-job-id);
                                                         root.menu-x = min(max(0px, self.absolute-position.x + self.mouse-x - root.absolute-position.x), root.width - 236px);
                                                         root.menu-y = min(max(0px, self.absolute-position.y + self.mouse-y - root.absolute-position.y), root.height - root.menu-height);
+                                                        root.prepare-job-menu();
                                                         context-menu.show();
                                                     }
                                                 }
@@ -4551,7 +4730,7 @@ export component Main inherits Window {
                                                         if root.dl-series: HorizontalLayout {
                                                             alignment: start;
                                                             PtButton {
-                                                                text: "Episodes";
+                                                                text: root.dl-failed-count > 0 && root.dl-missing-count > 0 ? "Episodes · " + root.dl-missing-count + " missing · " + root.dl-failed-count + " failed" : root.dl-failed-count > 0 ? "Episodes · " + root.dl-failed-count + " failed" : root.dl-missing-count > 0 ? "Episodes · " + root.dl-missing-count + " missing" : "Episodes";
                                                                 compact: true;
                                                                 clicked => {
                                                                     root.open-episode-history(root.dl-selected-id);
@@ -5217,6 +5396,11 @@ export component Main inherits Window {
                                 clicked => { root.settings-jump = 13; }
                             }
                             NavTab {
+                                label: "App lock";
+                                active: root.settings-section == 14;
+                                clicked => { root.settings-jump = 14; }
+                            }
+                            NavTab {
                                 label: "Statistics";
                                 active: root.settings-section == 8;
                                 clicked => { root.settings-jump = 8; }
@@ -5268,6 +5452,7 @@ export component Main inherits Window {
                             : n == 5 ? sec-5.y
                             : n == 6 ? sec-6.y
                             : n == 13 ? sec-13.y
+                            : n == 14 ? sec-14.y
                             : n == 8 ? sec-8.y
                             : n == 9 ? sec-9.y
                             : n == 10 ? sec-10.y
@@ -5283,6 +5468,7 @@ export component Main inherits Window {
                             : line >= sec-10.y ? 10
                             : line >= sec-9.y ? 9
                             : line >= sec-8.y ? 8
+                            : line >= sec-14.y ? 14
                             : line >= sec-13.y ? 13
                             : line >= sec-6.y ? 6
                             : line >= sec-5.y ? 5
@@ -5395,6 +5581,22 @@ export component Main inherits Window {
                                 sec-7 := VerticalLayout {
                                     spacing: 12px;
                                     SettingsHeader { title: "Import"; }
+                                    SectionCard {
+                                        title: "Bring back a removed torrent";
+                                        Text {
+                                            text: "Choose the folder its files are in now. They are checked and nothing is downloaded: an unfinished torrent comes back paused. This works for up to 100 of the torrents you removed last while keeping their files.";
+                                            font-size: 12px;
+                                            color: Theme.text-muted;
+                                            wrap: word-wrap;
+                                        }
+                                        HorizontalLayout {
+                                            alignment: start;
+                                            PtButton {
+                                                text: "Locate files…";
+                                                clicked => { root.locate-files(""); }
+                                            }
+                                        }
+                                    }
                                     SectionCard {
                                         title: "Import from qBittorrent";
                                         Text {
@@ -5837,6 +6039,151 @@ export component Main inherits Window {
                                         }
                                         if root.q-message != "": Text {
                                             text: root.q-message;
+                                            font-size: 12px;
+                                            color: Theme.text;
+                                            wrap: word-wrap;
+                                        }
+                                    }
+                                }
+
+                                sec-14 := VerticalLayout {
+                                    spacing: 12px;
+                                    SettingsHeader { title: "App lock"; }
+                                    SectionCard {
+                                        Text {
+                                            text: "App lock hides the window's contents; it is a privacy screen, not encryption. It locks when PixelTorrent starts" + (root.tray-available ? ", when you reopen the window from the tray" : "") + " and when you choose Lock now.";
+                                            font-size: 12px;
+                                            color: Theme.text-muted;
+                                            wrap: word-wrap;
+                                        }
+                                        if root.lock-damaged: Text {
+                                            text: "The lock file is damaged, so PixelTorrent stays locked. Close the app and delete lock.json in the data folder to turn the lock off.";
+                                            font-size: 12px;
+                                            color: Theme.warning;
+                                            wrap: word-wrap;
+                                        }
+                                        if !root.lock-enabled: VerticalLayout {
+                                            spacing: 10px;
+                                            HorizontalLayout {
+                                                spacing: 10px;
+                                                Text {
+                                                    text: "New PIN or password";
+                                                    width: 240px;
+                                                    font-size: 12px;
+                                                    color: Theme.text-muted;
+                                                    vertical-alignment: center;
+                                                }
+                                                PtInput {
+                                                    password: true;
+                                                    text <=> root.lock-new;
+                                                    horizontal-stretch: 1;
+                                                    placeholder-text: "PIN or password";
+                                                    input-label: "New PIN or password";
+                                                }
+                                            }
+                                            HorizontalLayout {
+                                                spacing: 10px;
+                                                Text {
+                                                    text: "Enter it again";
+                                                    width: 240px;
+                                                    font-size: 12px;
+                                                    color: Theme.text-muted;
+                                                    vertical-alignment: center;
+                                                }
+                                                PtInput {
+                                                    password: true;
+                                                    text <=> root.lock-confirm;
+                                                    horizontal-stretch: 1;
+                                                    placeholder-text: "PIN or password again";
+                                                    input-label: "Confirm new PIN or password";
+                                                }
+                                            }
+                                            HorizontalLayout {
+                                                alignment: start;
+                                                PtButton {
+                                                    text: "Turn on app lock";
+                                                    variant: "primary";
+                                                    enabled: !root.unlock-busy && root.lock-new != "" && root.lock-new == root.lock-confirm;
+                                                    clicked => { root.lock-enable(root.lock-new, root.lock-confirm); }
+                                                }
+                                            }
+                                        }
+                                        if root.lock-enabled: VerticalLayout {
+                                            spacing: 10px;
+                                            HorizontalLayout {
+                                                spacing: 10px;
+                                                Text {
+                                                    text: "Current PIN or password";
+                                                    width: 240px;
+                                                    font-size: 12px;
+                                                    color: Theme.text-muted;
+                                                    vertical-alignment: center;
+                                                }
+                                                PtInput {
+                                                    password: true;
+                                                    text <=> root.lock-current;
+                                                    horizontal-stretch: 1;
+                                                    placeholder-text: "Current PIN or password";
+                                                    input-label: "Current PIN or password";
+                                                }
+                                            }
+                                            HorizontalLayout {
+                                                spacing: 10px;
+                                                Text {
+                                                    text: "New PIN or password";
+                                                    width: 240px;
+                                                    font-size: 12px;
+                                                    color: Theme.text-muted;
+                                                    vertical-alignment: center;
+                                                }
+                                                PtInput {
+                                                    password: true;
+                                                    text <=> root.lock-new;
+                                                    horizontal-stretch: 1;
+                                                    placeholder-text: "New PIN or password";
+                                                    input-label: "New PIN or password";
+                                                }
+                                            }
+                                            HorizontalLayout {
+                                                spacing: 10px;
+                                                Text {
+                                                    text: "Confirm new PIN or password";
+                                                    width: 240px;
+                                                    font-size: 12px;
+                                                    color: Theme.text-muted;
+                                                    vertical-alignment: center;
+                                                }
+                                                PtInput {
+                                                    password: true;
+                                                    text <=> root.lock-confirm;
+                                                    horizontal-stretch: 1;
+                                                    placeholder-text: "New PIN or password again";
+                                                    input-label: "Confirm new PIN or password";
+                                                }
+                                            }
+                                            HorizontalLayout {
+                                                alignment: start;
+                                                spacing: 8px;
+                                                PtButton {
+                                                    text: "Change PIN";
+                                                    enabled: !root.unlock-busy && root.lock-current != "" && root.lock-new != "" && root.lock-new == root.lock-confirm;
+                                                    clicked => { root.lock-change(root.lock-current, root.lock-new, root.lock-confirm); }
+                                                }
+                                                PtButton {
+                                                    text: "Turn off app lock";
+                                                    variant: "danger";
+                                                    enabled: !root.unlock-busy && root.lock-current != "";
+                                                    clicked => { root.lock-disable(root.lock-current); }
+                                                }
+                                                PtButton {
+                                                    text: "Lock now";
+                                                    variant: "primary";
+                                                    clicked => { root.lock-now(); }
+                                                }
+                                            }
+                                        }
+                                        if root.lock-message != "": Text {
+                                            text: root.lock-message;
                                             font-size: 12px;
                                             color: Theme.text;
                                             wrap: word-wrap;
@@ -6576,9 +6923,9 @@ export component Main inherits Window {
                 }
             }
 
-            // Bottom Status Bar
+            // Bottom Status Bar; grows for messages that waited while nobody could see them.
             Rectangle {
-                height: 28px;
+                height: clamp(status-text.preferred-height + 12px, 28px, root.height * 0.4);
                 background: Theme.surface-alt;
 
                 Rectangle {
@@ -6594,12 +6941,13 @@ export component Main inherits Window {
                     spacing: 12px;
                     alignment: space-between;
 
-                    Text {
+                    status-text := Text {
                         text: root.status == "" ? "Ready" : root.status;
                         font-size: 11px;
                         color: root.status == "" ? Theme.text-dim : Theme.warning;
                         horizontal-stretch: 1;
                         vertical-alignment: center;
+                        wrap: word-wrap;
                         overflow: elide;
                     }
 
@@ -6609,6 +6957,89 @@ export component Main inherits Window {
                         color: Theme.text-dim;
                         vertical-alignment: center;
                     }
+                }
+            }
+        }
+    }
+
+    // App lock screen: when locked, only this is shown.
+    if root.locked: Rectangle {
+        width: parent.width;
+        height: parent.height;
+        background: Theme.bg;
+        Timer {
+            interval: 60ms;
+            running: root.locked && lock-screen.focus-pending;
+            triggered => {
+                lock-screen.focus-pending = false;
+                lock-input.focus-input();
+            }
+        }
+        lock-screen := Rectangle {
+            property <bool> focus-pending: true;
+            // A disabled input loses the focus: give it back for the next try.
+            property <bool> may-type: !root.unlock-busy;
+            changed may-type => { self.focus-pending = self.may-type; }
+            x: (parent.width - self.width) / 2;
+            y: max(0px, (parent.height - self.height) / 2);
+            width: min(420px, parent.width - 48px);
+            height: max(312px, lock-card.preferred-height);
+            background: Theme.surface;
+            border-width: 1px;
+            border-color: Theme.border;
+            border-radius: Theme.radius-lg;
+            accessible-role: AccessibleRole.groupbox;
+            lock-card := VerticalLayout {
+                padding: 24px;
+                spacing: 12px;
+                alignment: center;
+                HorizontalLayout {
+                    alignment: center;
+                    PixelLogo {}
+                }
+                Text {
+                    text: "PixelTorrent";
+                    font-family: "DotGothic16";
+                    font-size: 20px;
+                    color: Theme.text;
+                    horizontal-alignment: center;
+                }
+                Text {
+                    text: "PixelTorrent is locked";
+                    font-size: 14px;
+                    font-weight: 700;
+                    color: Theme.text;
+                    horizontal-alignment: center;
+                }
+                Text {
+                    text: "Enter your PIN or password to see your torrents.";
+                    font-size: 12px;
+                    color: Theme.text-muted;
+                    horizontal-alignment: center;
+                    wrap: word-wrap;
+                }
+                lock-input := PtInput {
+                    password: true;
+                    text <=> root.unlock-pin;
+                    placeholder-text: "PIN or password";
+                    input-label: "PIN or password";
+                    enabled: !root.unlock-busy;
+                    accepted(text) => {
+                        if text != "" && !root.unlock-busy { root.unlock-app(text); }
+                    }
+                }
+                PtButton {
+                    text: "Unlock";
+                    variant: "primary";
+                    enabled: root.unlock-pin != "" && !root.unlock-busy;
+                    clicked => { root.unlock-app(root.unlock-pin); }
+                }
+                if root.lock-message != "": Text {
+                    text: root.lock-message;
+                    font-size: 12px;
+                    color: Theme.warning;
+                    horizontal-alignment: center;
+                    wrap: word-wrap;
                 }
             }
         }
@@ -6634,6 +7065,8 @@ export component Main inherits Window {
 
                 MenuEntry {
                     label: "Open";
+                    enabled: !root.multi-selection;
+                    reason: "Select one torrent";
                     clicked => {
                         root.open-job(root.menu-job-id);
                         context-menu.close();
@@ -6641,6 +7074,8 @@ export component Main inherits Window {
                 }
                 MenuEntry {
                     label: "Show in folder";
+                    enabled: !root.multi-selection;
+                    reason: "Select one torrent";
                     clicked => {
                         root.show-in-folder(root.menu-job-id);
                         context-menu.close();
@@ -6648,6 +7083,8 @@ export component Main inherits Window {
                 }
                 if root.menu-job-held: MenuEntry {
                     label: "Locate files…";
+                    enabled: !root.multi-selection;
+                    reason: "Select one torrent";
                     clicked => {
                         root.locate-files(root.menu-job-id);
                         context-menu.close();
@@ -6655,24 +7092,28 @@ export component Main inherits Window {
                 }
                 if root.menu-job-held: MenuEntry {
                     label: root.menu-job-state == "partly missing" ? "Download missing files" : "Download again";
+                    enabled: !root.multi-selection;
+                    reason: "Select one torrent";
                     clicked => {
                         root.download-again(root.menu-job-id);
                         context-menu.close();
                     }
                 }
                 MenuEntry {
-                    label: root.menu-job-paused ? "Resume" : "Pause";
+                    label: root.selected-paused ? "Resume" : "Pause";
                     clicked => {
-                        if root.menu-job-paused {
-                            root.resume-job(root.menu-job-id);
+                        if root.selected-paused {
+                            root.resume-selection();
                         } else {
-                            root.pause-job(root.menu-job-id);
+                            root.pause-selection();
                         }
                         context-menu.close();
                     }
                 }
                 MenuEntry {
                     label: "Force start";
+                    enabled: !root.multi-selection;
+                    reason: "Select one torrent";
                     clicked => {
                         root.force-start-job(root.menu-job-id);
                         context-menu.close();
@@ -6681,12 +7122,14 @@ export component Main inherits Window {
                 MenuEntry {
                     label: "Force recheck";
                     clicked => {
-                        root.force-recheck(root.menu-job-id);
+                        root.force-recheck-selection();
                         context-menu.close();
                     }
                 }
                 MenuEntry {
                     label: "Set location…";
+                    enabled: !root.multi-selection;
+                    reason: "Select one torrent";
                     clicked => {
                         root.open-location(root.menu-job-id);
                         context-menu.close();
@@ -6695,6 +7138,8 @@ export component Main inherits Window {
                 }
                 MenuEntry {
                     label: "Speed & ratio limits…";
+                    enabled: !root.multi-selection;
+                    reason: "Select one torrent";
                     clicked => {
                         root.open-limits(root.menu-job-id);
                         context-menu.close();
@@ -6703,6 +7148,8 @@ export component Main inherits Window {
                 }
                 MenuEntry {
                     label: "Choose files…";
+                    enabled: !root.multi-selection;
+                    reason: "Select one torrent";
                     clicked => {
                         root.open-files(root.menu-job-id);
                         context-menu.close();
@@ -6710,8 +7157,8 @@ export component Main inherits Window {
                 }
                 MenuEntry {
                     label: "Move up";
-                    enabled: root.sort-by == "queue";
-                    reason: "Sort by Queue to reorder";
+                    enabled: root.sort-by == "queue" && !root.multi-selection;
+                    reason: root.multi-selection ? "Select one torrent" : "Sort by Queue to reorder";
                     clicked => {
                         root.move-job-up(root.menu-job-id);
                         context-menu.close();
@@ -6719,8 +7166,8 @@ export component Main inherits Window {
                 }
                 MenuEntry {
                     label: "Move down";
-                    enabled: root.sort-by == "queue";
-                    reason: "Sort by Queue to reorder";
+                    enabled: root.sort-by == "queue" && !root.multi-selection;
+                    reason: root.multi-selection ? "Select one torrent" : "Sort by Queue to reorder";
                     clicked => {
                         root.move-job-down(root.menu-job-id);
                         context-menu.close();
@@ -6744,6 +7191,7 @@ export component Main inherits Window {
                         root.tags-menu-x = root.menu-x + 472px <= root.width
                             ? root.menu-x + 236px : max(0px, root.menu-x - 236px);
                         root.tags-menu-y = clamp(root.menu-y + 324px + root.menu-held-height, 0px, root.height - root.tags-menu-height);
+                        root.prepare-job-menu();
                         tags-menu.show();
                     }
                 }
@@ -6759,6 +7207,8 @@ export component Main inherits Window {
                 }
                 MenuEntry {
                     label: "Copy…";
+                    enabled: !root.multi-selection;
+                    reason: "Select one torrent";
                     clicked => {
                         root.prepare-copy(root.menu-job-id);
                         context-menu.close();
@@ -6768,18 +7218,18 @@ export component Main inherits Window {
                     }
                 }
                 MenuEntry {
-                    label: "Remove from list…";
+                    label: root.multi-selection ? "Remove from list… (\{root.selected-count})" : "Remove from list…";
                     clicked => {
                         context-menu.close();
-                        root.request-remove(root.menu-job-id, false);
+                        root.request-remove-selection(false);
                     }
                 }
                 MenuEntry {
-                    label: "Delete data…";
+                    label: root.multi-selection ? "Delete data… (\{root.selected-count})" : "Delete data…";
                     danger: true;
                     clicked => {
                         context-menu.close();
-                        root.request-remove(root.menu-job-id, true);
+                        root.request-remove-selection(true);
                     }
                 }
             }
@@ -6810,7 +7260,7 @@ export component Main inherits Window {
                             label: tag.name;
                             show-check: true;
                             checked: tag.checked;
-                            clicked => { root.toggle-tag(root.menu-job-id, tag.name); }
+                            clicked => { root.toggle-tag-selection(tag.name); }
                         }
                     }
                 }
@@ -7315,7 +7765,7 @@ export component Main inherits Window {
                     placeholder-text: "Tag name";
                     accepted => {
                         if root.tag-input != "" {
-                            root.create-tag(root.menu-job-id, root.tag-input);
+                            root.create-tag-selection(root.tag-input);
                         }
                         tag-popup.close();
                     }
@@ -7334,7 +7784,7 @@ export component Main inherits Window {
                         variant: "primary";
                         enabled: root.tag-input != "";
                         clicked => {
-                            root.create-tag(root.menu-job-id, root.tag-input);
+                            root.create-tag-selection(root.tag-input);
                             tag-popup.close();
                         }
                     }
@@ -7659,8 +8109,8 @@ export component Main inherits Window {
         }
     }
 
-    // Episode download history for a followed show. Later tasks add a
-    // missing-episodes section above this list in the same dialog.
+    // Episode download history for a followed show, with the missing
+    // episodes of the show listed above the downloaded ones.
     episode-history-dialog := PopupWindow {
         x: (root.width - self.width) / 2;
         y: (root.height - self.height) / 2;
@@ -7698,6 +8148,134 @@ export component Main inherits Window {
                     font-size: 11px;
                     color: Theme.text-dim;
                     wrap: word-wrap;
+                }
+                if root.episode-missing-note != "" || root.episode-missing-rows.length > 0: Text {
+                    text: "Missing episodes";
+                    font-size: 13px;
+                    font-weight: 700;
+                    color: Theme.text;
+                    overflow: elide;
+                }
+                if root.episode-missing-note != "": Text {
+                    text: root.episode-missing-note;
+                    font-size: 11px;
+                    color: Theme.text-dim;
+                    wrap: word-wrap;
+                }
+                if root.episode-missing-rows.length > 0: ListView {
+                    max-height: 230px;
+                    preferred-height: min(230px, root.episode-missing-rows.length * 92px);
+                    for row in root.episode-missing-rows: Rectangle {
+                            background: Theme.surface-alt;
+                            border-width: 1px;
+                            border-color: Theme.border-subtle;
+                            border-radius: Theme.radius;
+                            VerticalLayout {
+                                padding: 8px;
+                                spacing: 3px;
+                                HorizontalLayout {
+                                    spacing: 8px;
+                                    Text {
+                                        text: row.label;
+                                        font-size: 12px;
+                                        font-weight: 600;
+                                        color: Theme.text;
+                                        horizontal-stretch: 1;
+                                        overflow: elide;
+                                    }
+                                    Text {
+                                        text: row.status;
+                                        font-size: 11px;
+                                        font-weight: 600;
+                                        color: Theme.text-dim;
+                                    }
+                                }
+                                Text {
+                                    text: row.explanation;
+                                    font-size: 11px;
+                                    color: Theme.text-dim;
+                                    wrap: word-wrap;
+                                }
+                                if row.queued: Text {
+                                    text: "Queued — the next poll will download it.";
+                                    font-size: 11px;
+                                    color: Theme.text-dim;
+                                    wrap: word-wrap;
+                                }
+                                if row.failed-job != "": HorizontalLayout {
+                                    alignment: start;
+                                    PtButton {
+                                        text: "Try again";
+                                        compact: true;
+                                        enabled: !root.episode-action-busy;
+                                        accessible-label: "Try again: resume download of " + row.label + " (" + row.failed-title + ")";
+                                        clicked => {
+                                            root.missing-resume-job(row.failed-job);
+                                        }
+                                    }
+                                }
+                                if row.failed-reason != "": HorizontalLayout {
+                                    spacing: 8px;
+                                    Text {
+                                        text: "Download failed: " + row.failed-reason;
+                                        font-size: 11px;
+                                        color: Theme.text-dim;
+                                        horizontal-stretch: 1;
+                                        wrap: word-wrap;
+                                    }
+                                    PtButton {
+                                        text: "Try again";
+                                        compact: true;
+                                        enabled: !root.episode-action-busy;
+                                        accessible-label: "Try again: download " + row.label + " again (" + row.failed-title + ")";
+                                        clicked => {
+                                            root.missing-retry(row.key);
+                                        }
+                                    }
+                                }
+                                for rel in row.releases: HorizontalLayout {
+                                    spacing: 8px;
+                                    VerticalLayout {
+                                        horizontal-stretch: 1;
+                                        spacing: 2px;
+                                        Text {
+                                            text: rel.title;
+                                            font-size: 11px;
+                                            color: Theme.text;
+                                            overflow: elide;
+                                        }
+                                        if rel.note != "": Text {
+                                            text: rel.note;
+                                            font-size: 11px;
+                                            color: Theme.text-dim;
+                                            wrap: word-wrap;
+                                        }
+                                    }
+                                    if rel.can-download: PtButton {
+                                        text: "Download";
+                                        compact: true;
+                                        enabled: !root.episode-action-busy;
+                                        accessible-label: "Download " + row.label + " with " + rel.title;
+                                        clicked => {
+                                            root.missing-download(row.key, rel.feed-id, rel.key);
+                                        }
+                                    }
+                                }
+                                if row.can-skip: HorizontalLayout {
+                                    property <string> action: row.is-pack ? "Dismiss" : "Skip";
+                                    alignment: start;
+                                    PtButton {
+                                        text: row.user-skipped ? "Undo " + parent.action.to-lowercase() : parent.action;
+                                        compact: true;
+                                        enabled: !root.episode-action-busy;
+                                        accessible-label: self.text + " " + row.label;
+                                        clicked => {
+                                            root.missing-toggle-skip(row.key, !row.user-skipped);
+                                        }
+                                    }
+                                }
+                            }
+                        }
                 }
                 if root.episode-history-rows.length == 0: EmptyState {
                     title: "No downloads recorded yet";
@@ -7791,370 +8369,412 @@ export component Main inherits Window {
         y: (root.height - self.height) / 2;
         width: min(780px, root.width - 24px);
         height: min(600px, root.height - 24px);
-        close-policy: PopupClosePolicy.close-on-click-outside;
+        close-policy: PopupClosePolicy.no-auto-close;
 
-        Rectangle {
-            background: Theme.surface;
-            border-width: 1px;
-            border-color: Theme.border;
-            border-radius: Theme.radius-lg;
+        Timer {
+            interval: 50ms;
+            running: root.qp-open && root.qp-focus-pending;
+            triggered => {
+                root.qp-focus-pending = false;
+                qp-keys.focus();
+            }
+        }
 
-            VerticalLayout {
-                padding: 14px;
-                spacing: 8px;
-
-                Text {
-                    accessible-role: AccessibleRole.text;
-                    accessible-label: "Quality presets";
-                    text: "Quality presets";
-                    font-size: 13px;
-                    font-weight: 700;
-                    color: Theme.text;
-                    overflow: elide;
+        qp-keys := FocusScope {
+            key-pressed(event) => {
+                if event.text == Key.Escape {
+                    if root.qp-close-ask { root.qp-keep-open(); return accept; }
+                    if root.qp-confirm-text != "" { root.qp-cancel-confirm(); return accept; }
+                    if root.qp-staged-count > 0 { root.qp-cancel-staged(); return accept; }
+                    root.qp-close(); return accept;
                 }
-                Text {
-                    text: "A preset is a named set of quality values. Assign it to shows and they follow it: editing the preset updates every linked show. A show edited on its own becomes Custom and keeps its own values.";
-                    font-size: 11px;
-                    color: Theme.text-dim;
-                    wrap: word-wrap;
-                }
-                if root.qp-damaged-text != "": Rectangle {
-                    background: Theme.surface-alt;
-                    border-width: 1px;
-                    border-color: Theme.border;
-                    border-radius: Theme.radius;
-                    VerticalLayout {
-                        padding: 10px;
-                        spacing: 8px;
-                        Text {
-                            text: root.qp-damaged-text;
-                            font-size: 11px;
-                            color: Theme.text;
-                            wrap: word-wrap;
-                        }
-                        if root.qp-repair-text != "": Text {
-                            text: root.qp-repair-text;
-                            font-size: 11px;
-                            color: Theme.text;
-                            wrap: word-wrap;
-                        }
-                        HorizontalLayout {
-                            alignment: start;
+                return reject;
+            }
+
+            Rectangle {
+                background: Theme.surface;
+                border-width: 1px;
+                border-color: Theme.border;
+                border-radius: Theme.radius-lg;
+
+                VerticalLayout {
+                    padding: 14px;
+                    spacing: 8px;
+
+                    Text {
+                        accessible-role: AccessibleRole.text;
+                        accessible-label: "Quality presets";
+                        text: "Quality presets";
+                        font-size: 13px;
+                        font-weight: 700;
+                        color: Theme.text;
+                        overflow: elide;
+                    }
+                    Text {
+                        text: "A preset is a named set of quality values. Assign it to shows and they follow it: editing the preset updates every linked show. A show edited on its own becomes Custom and keeps its own values.";
+                        font-size: 11px;
+                        color: Theme.text-dim;
+                        wrap: word-wrap;
+                    }
+                    if root.qp-damaged-text != "": Rectangle {
+                        background: Theme.surface-alt;
+                        border-width: 1px;
+                        border-color: Theme.border;
+                        border-radius: Theme.radius;
+                        VerticalLayout {
+                            padding: 10px;
                             spacing: 8px;
-                            if root.qp-repair-text == "": PtButton {
-                                text: root.qp-damaged-recovered ? "Use the spare copy…" : "Start with no presets…";
-                                compact: true;
-                                variant: "primary";
-                                clicked => { root.qp-repair-ask(); }
+                            Text {
+                                text: root.qp-damaged-text;
+                                font-size: 11px;
+                                color: Theme.text;
+                                wrap: word-wrap;
                             }
-                            if root.qp-repair-text != "": PtButton {
-                                text: "Cancel";
-                                compact: true;
-                                clicked => { root.qp-repair-cancel(); }
+                            if root.qp-repair-text != "": Text {
+                                text: root.qp-repair-text;
+                                font-size: 11px;
+                                color: Theme.text;
+                                wrap: word-wrap;
                             }
-                            if root.qp-repair-text != "": PtButton {
-                                text: root.qp-damaged-recovered ? "Use the spare copy" : "Start with no presets";
-                                compact: true;
-                                variant: "primary";
-                                clicked => { root.qp-repair-confirm(); }
+                            HorizontalLayout {
+                                alignment: start;
+                                spacing: 8px;
+                                if root.qp-repair-text == "": PtButton {
+                                    text: root.qp-damaged-recovered ? "Use the spare copy…" : "Start with no presets…";
+                                    compact: true;
+                                    variant: "primary";
+                                    clicked => { root.qp-repair-ask(); }
+                                }
+                                if root.qp-repair-text != "": PtButton {
+                                    text: "Cancel";
+                                    compact: true;
+                                    clicked => { root.qp-repair-cancel(); }
+                                }
+                                if root.qp-repair-text != "": PtButton {
+                                    text: root.qp-damaged-recovered ? "Use the spare copy" : "Start with no presets";
+                                    compact: true;
+                                    variant: "primary";
+                                    clicked => { root.qp-repair-confirm(); }
+                                }
                             }
                         }
                     }
-                }
-                HorizontalLayout {
-                    spacing: 10px;
-                    vertical-stretch: 1;
+                    HorizontalLayout {
+                        spacing: 10px;
+                        vertical-stretch: 1;
 
-                    VerticalLayout {
-                        width: 190px;
-                        spacing: 6px;
+                        VerticalLayout {
+                            width: 190px;
+                            vertical-stretch: 1;
+                            spacing: 6px;
+                            ScrollView {
+                                vertical-stretch: 1;
+                                VerticalLayout {
+                                    spacing: 6px;
+                                    if root.qp-presets.length == 0: Text {
+                                        text: "No presets yet.";
+                                        font-size: 11px;
+                                        color: Theme.text-dim;
+                                        wrap: word-wrap;
+                                    }
+                                    for preset in root.qp-presets: PtButton {
+                                        text: preset.name + " (" + preset.shows + ")";
+                                        variant: "ghost";
+                                        enabled: root.qp-confirm-text == "";
+                                        selected: !root.qp-custom && root.qp-selected-id == preset.id;
+                                        clicked => { root.qp-select(preset.id); }
+                                    }
+                                }
+                            }
+                            PtButton {
+                                text: "New preset";
+                                compact: true;
+                                enabled: root.qp-confirm-text == "";
+                                clicked => { root.qp-new(); }
+                            }
+                        }
                         ScrollView {
+                            horizontal-stretch: 1;
                             vertical-stretch: 1;
                             VerticalLayout {
-                                spacing: 6px;
-                                if root.qp-presets.length == 0: Text {
-                                    text: "No presets yet.";
+                                spacing: 8px;
+                                padding-right: 14px;
+                                Text { text: "Name"; font-size: 11px; color: Theme.text-muted; }
+                                PtInput {
+                                    text <=> root.qp-name;
+                                    input-label: "Preset name";
+                                    enabled: root.qp-confirm-text == "";
+                                    placeholder-text: "e.g. Anime 1080p HEVC";
+                                    horizontal-stretch: 1;
+                                }
+                                HorizontalLayout {
+                                    spacing: 8px;
+                                    FormLabel { text: "Min quality"; }
+                                    ChoiceChips {
+                                        options: ["Any", "SD", "HD", "UHD"]; kind: "quality";
+                                        value: root.qp-min-quality;
+                                        enabled: root.qp-confirm-text == "";
+                                        changed(v) => { root.qp-min-quality = v; }
+                                    }
+                                }
+                                HorizontalLayout {
+                                    spacing: 8px;
+                                    FormLabel { text: "Max resolution"; }
+                                    ChoiceChips {
+                                        options: ["Any", "SD", "HD", "720p", "1080p", "2160p", "4K"]; kind: "resolution";
+                                        value: root.qp-resolution;
+                                        enabled: root.qp-confirm-text == "";
+                                        changed(v) => { root.qp-resolution = v; }
+                                    }
+                                }
+                                HorizontalLayout {
+                                    spacing: 8px;
+                                    FormLabel { text: "Source"; }
+                                    ChoiceChips {
+                                        options: ["Any", "WEB-DL", "WEBRip", "BluRay", "HDTV", "DVDRip"]; kind: "source";
+                                        value: root.qp-source;
+                                        enabled: root.qp-confirm-text == "";
+                                        changed(v) => { root.qp-source = v; }
+                                    }
+                                }
+                                HorizontalLayout {
+                                    spacing: 8px;
+                                    FormLabel { text: "Video codec"; }
+                                    ChoiceChips {
+                                        options: ["Any", "HEVC", "H.264", "AV1"]; kind: "video";
+                                        value: root.qp-video;
+                                        enabled: root.qp-confirm-text == "";
+                                        changed(v) => { root.qp-video = v; }
+                                    }
+                                }
+                                HorizontalLayout {
+                                    spacing: 8px;
+                                    FormLabel { text: "Preferred codec"; }
+                                    ChoiceChips {
+                                        options: ["Any", "HEVC", "H.264", "AV1"]; kind: "video";
+                                        value: root.qp-video-preferred;
+                                        enabled: root.qp-confirm-text == "";
+                                        changed(v) => { root.qp-video-preferred = v; }
+                                    }
+                                }
+                                HorizontalLayout {
+                                    spacing: 8px;
+                                    FormLabel { text: "Audio codec"; }
+                                    ChoiceChips {
+                                        options: ["Any", "AAC", "FLAC", "EAC3", "AC3", "DTS", "Opus"]; kind: "audio";
+                                        value: root.qp-audio;
+                                        enabled: root.qp-confirm-text == "";
+                                        changed(v) => { root.qp-audio = v; }
+                                    }
+                                }
+                                HorizontalLayout {
+                                    spacing: 8px;
+                                    FormLabel { text: "Audio channels"; }
+                                    ChoiceChips {
+                                        options: ["Any", "2.0", "5.1", "6.1", "7.1"]; kind: "audio";
+                                        value: root.qp-channels;
+                                        enabled: root.qp-confirm-text == "";
+                                        changed(v) => { root.qp-channels = v; }
+                                    }
+                                }
+                                HorizontalLayout {
+                                    spacing: 8px;
+                                    FormLabel { text: "Version"; }
+                                    ChoiceChips {
+                                        options: ["Any", "OV", "DUB", "DUAL", "MULTI"]; kind: "version";
+                                        value: root.qp-version;
+                                        enabled: root.qp-confirm-text == "";
+                                        changed(v) => { root.qp-version = v; }
+                                    }
+                                }
+                                Text { text: "Release group (optional)"; font-size: 11px; color: Theme.text-muted; }
+                                PtInput {
+                                    text <=> root.qp-group;
+                                    input-label: "Release group (optional)";
+                                    enabled: root.qp-confirm-text == "";
+                                    horizontal-stretch: 1;
+                                }
+                                Text { text: "Preferred groups (comma-separated, optional)"; font-size: 11px; color: Theme.text-muted; }
+                                PtInput {
+                                    text <=> root.qp-preferred-groups;
+                                    input-label: "Preferred groups (comma-separated, optional)";
+                                    enabled: root.qp-confirm-text == "";
+                                    placeholder-text: "e.g. SubsPlease, Erai-raws";
+                                    horizontal-stretch: 1;
+                                }
+                                Text { text: "Avoided groups (comma-separated, optional)"; font-size: 11px; color: Theme.text-muted; }
+                                PtInput {
+                                    text <=> root.qp-avoided-groups;
+                                    input-label: "Avoided groups (comma-separated, optional)";
+                                    enabled: root.qp-confirm-text == "";
+                                    horizontal-stretch: 1;
+                                }
+                                HorizontalLayout {
+                                    spacing: 8px;
+                                    FormLabel { text: "Wait hours"; }
+                                    PtInput {
+                                        text <=> root.qp-wait-hours;
+                                        input-label: "Wait hours";
+                                        enabled: root.qp-confirm-text == "";
+                                        placeholder-text: "0";
+                                        width: 80px;
+                                    }
+                                    FormLabel { text: "Batch"; }
+                                    ChoiceChips {
+                                        options: ["Prefer", "Skip", "Only"];
+                                        value: root.qp-batch;
+                                        enabled: root.qp-confirm-text == "";
+                                        changed(v) => { root.qp-batch = v; }
+                                    }
+                                }
+                                HorizontalLayout {
+                                    spacing: 8px;
+                                    alignment: start;
+                                    if root.qp-custom: PtButton {
+                                        text: "Create preset";
+                                        compact: true;
+                                        variant: "primary";
+                                        enabled: root.qp-damaged-text == "" && root.qp-confirm-text == "";
+                                        clicked => { root.qp-create(); }
+                                    }
+                                    if !root.qp-custom: PtButton {
+                                        text: "Save changes";
+                                        compact: true;
+                                        variant: "primary";
+                                        enabled: root.qp-damaged-text == "" && root.qp-confirm-text == "";
+                                        clicked => { root.qp-save(); }
+                                    }
+                                    if !root.qp-custom: PtButton {
+                                        text: "Delete preset…";
+                                        compact: true;
+                                        variant: "danger";
+                                        enabled: root.qp-damaged-text == "" && root.qp-confirm-text == "";
+                                        clicked => { root.qp-delete(); }
+                                    }
+                                }
+                                if root.qp-custom: Text {
+                                    text: "Create the preset first, then tick shows below to assign it to them.";
                                     font-size: 11px;
                                     color: Theme.text-dim;
                                     wrap: word-wrap;
                                 }
-                                for preset in root.qp-presets: PtButton {
-                                    text: preset.name + " (" + preset.shows + ")";
-                                    variant: "ghost";
-                                    enabled: root.qp-confirm-text == "";
-                                    selected: !root.qp-custom && root.qp-selected-id == preset.id;
-                                    clicked => { root.qp-select(preset.id); }
-                                }
-                            }
-                        }
-                        PtButton {
-                            text: "New preset";
-                            compact: true;
-                            enabled: root.qp-confirm-text == "";
-                            clicked => { root.qp-new(); }
-                        }
-                    }
-                    ScrollView {
-                        horizontal-stretch: 1;
-                        VerticalLayout {
-                            spacing: 8px;
-                            Text { text: "Name"; font-size: 11px; color: Theme.text-muted; }
-                            PtInput {
-                                text <=> root.qp-name;
-                                input-label: "Preset name";
-                                enabled: root.qp-confirm-text == "";
-                                placeholder-text: "e.g. Anime 1080p HEVC";
-                                horizontal-stretch: 1;
-                            }
-                            HorizontalLayout {
-                                spacing: 8px;
-                                FormLabel { text: "Min quality"; }
-                                ChoiceChips {
-                                    options: ["Any", "SD", "HD", "UHD"]; kind: "quality";
-                                    value: root.qp-min-quality;
-                                    enabled: root.qp-confirm-text == "";
-                                    changed(v) => { root.qp-min-quality = v; }
-                                }
-                            }
-                            HorizontalLayout {
-                                spacing: 8px;
-                                FormLabel { text: "Max resolution"; }
-                                ChoiceChips {
-                                    options: ["Any", "SD", "HD", "720p", "1080p", "2160p", "4K"]; kind: "resolution";
-                                    value: root.qp-resolution;
-                                    enabled: root.qp-confirm-text == "";
-                                    changed(v) => { root.qp-resolution = v; }
-                                }
-                            }
-                            HorizontalLayout {
-                                spacing: 8px;
-                                FormLabel { text: "Source"; }
-                                ChoiceChips {
-                                    options: ["Any", "WEB-DL", "WEBRip", "BluRay", "HDTV", "DVDRip"]; kind: "source";
-                                    value: root.qp-source;
-                                    enabled: root.qp-confirm-text == "";
-                                    changed(v) => { root.qp-source = v; }
-                                }
-                            }
-                            HorizontalLayout {
-                                spacing: 8px;
-                                FormLabel { text: "Video codec"; }
-                                ChoiceChips {
-                                    options: ["Any", "HEVC", "H.264", "AV1"]; kind: "video";
-                                    value: root.qp-video;
-                                    enabled: root.qp-confirm-text == "";
-                                    changed(v) => { root.qp-video = v; }
-                                }
-                            }
-                            HorizontalLayout {
-                                spacing: 8px;
-                                FormLabel { text: "Preferred codec"; }
-                                ChoiceChips {
-                                    options: ["Any", "HEVC", "H.264", "AV1"]; kind: "video";
-                                    value: root.qp-video-preferred;
-                                    enabled: root.qp-confirm-text == "";
-                                    changed(v) => { root.qp-video-preferred = v; }
-                                }
-                            }
-                            HorizontalLayout {
-                                spacing: 8px;
-                                FormLabel { text: "Audio codec"; }
-                                ChoiceChips {
-                                    options: ["Any", "AAC", "FLAC", "EAC3", "AC3", "DTS", "Opus"]; kind: "audio";
-                                    value: root.qp-audio;
-                                    enabled: root.qp-confirm-text == "";
-                                    changed(v) => { root.qp-audio = v; }
-                                }
-                            }
-                            HorizontalLayout {
-                                spacing: 8px;
-                                FormLabel { text: "Audio channels"; }
-                                ChoiceChips {
-                                    options: ["Any", "2.0", "5.1", "6.1", "7.1"]; kind: "audio";
-                                    value: root.qp-channels;
-                                    enabled: root.qp-confirm-text == "";
-                                    changed(v) => { root.qp-channels = v; }
-                                }
-                            }
-                            HorizontalLayout {
-                                spacing: 8px;
-                                FormLabel { text: "Version"; }
-                                ChoiceChips {
-                                    options: ["Any", "OV", "DUB", "DUAL", "MULTI"]; kind: "version";
-                                    value: root.qp-version;
-                                    enabled: root.qp-confirm-text == "";
-                                    changed(v) => { root.qp-version = v; }
-                                }
-                            }
-                            Text { text: "Release group (optional)"; font-size: 11px; color: Theme.text-muted; }
-                            PtInput {
-                                text <=> root.qp-group;
-                                input-label: "Release group (optional)";
-                                enabled: root.qp-confirm-text == "";
-                                horizontal-stretch: 1;
-                            }
-                            Text { text: "Preferred groups (comma-separated, optional)"; font-size: 11px; color: Theme.text-muted; }
-                            PtInput {
-                                text <=> root.qp-preferred-groups;
-                                input-label: "Preferred groups (comma-separated, optional)";
-                                enabled: root.qp-confirm-text == "";
-                                placeholder-text: "e.g. SubsPlease, Erai-raws";
-                                horizontal-stretch: 1;
-                            }
-                            Text { text: "Avoided groups (comma-separated, optional)"; font-size: 11px; color: Theme.text-muted; }
-                            PtInput {
-                                text <=> root.qp-avoided-groups;
-                                input-label: "Avoided groups (comma-separated, optional)";
-                                enabled: root.qp-confirm-text == "";
-                                horizontal-stretch: 1;
-                            }
-                            HorizontalLayout {
-                                spacing: 8px;
-                                FormLabel { text: "Wait hours"; }
-                                PtInput {
-                                    text <=> root.qp-wait-hours;
-                                    input-label: "Wait hours";
-                                    enabled: root.qp-confirm-text == "";
-                                    placeholder-text: "0";
-                                    width: 80px;
-                                }
-                                FormLabel { text: "Batch"; }
-                                ChoiceChips {
-                                    options: ["Prefer", "Skip", "Only"];
-                                    value: root.qp-batch;
-                                    enabled: root.qp-confirm-text == "";
-                                    changed(v) => { root.qp-batch = v; }
-                                }
-                            }
-                            HorizontalLayout {
-                                spacing: 8px;
-                                alignment: start;
-                                if root.qp-custom: PtButton {
-                                    text: "Create preset";
-                                    compact: true;
-                                    variant: "primary";
-                                    enabled: root.qp-damaged-text == "" && root.qp-confirm-text == "";
-                                    clicked => { root.qp-create(); }
-                                }
-                                if !root.qp-custom: PtButton {
-                                    text: "Save changes";
-                                    compact: true;
-                                    variant: "primary";
-                                    enabled: root.qp-damaged-text == "" && root.qp-confirm-text == "";
-                                    clicked => { root.qp-save(); }
-                                }
-                                if !root.qp-custom: PtButton {
-                                    text: "Delete preset…";
-                                    compact: true;
-                                    variant: "danger";
-                                    enabled: root.qp-damaged-text == "" && root.qp-confirm-text == "";
-                                    clicked => { root.qp-delete(); }
-                                }
-                            }
-                            if root.qp-custom: Text {
-                                text: "Create the preset first, then tick shows below to assign it to them.";
-                                font-size: 11px;
-                                color: Theme.text-dim;
-                                wrap: word-wrap;
-                            }
-                            Text { text: "Shows using this preset"; font-size: 11px; font-weight: 600; color: Theme.text-muted; }
-                            if root.qp-shows.length == 0: Text {
-                                text: "No followed shows yet.";
-                                font-size: 11px;
-                                color: Theme.text-dim;
-                            }
-                            for show in root.qp-shows: HorizontalLayout {
-                                spacing: 8px;
-                                PtBox {
-                                    checked: show.pending;
-                                    box-label: show.title;
-                                    keyboard: true;
-                                    tick-enabled: !root.qp-custom && root.qp-damaged-text == "" && root.qp-confirm-text == "";
-                                    y: (parent.height - self.height) / 2;
-                                    toggled(v) => { root.qp-stage-show(show.id, v); }
-                                }
-                                Text {
-                                    text: show.title;
-                                    font-size: 11px;
-                                    color: Theme.text;
-                                    vertical-alignment: center;
-                                    overflow: elide;
-                                }
-                            }
-                            if root.qp-staged-count > 0: HorizontalLayout {
-                                spacing: 8px;
-                                alignment: start;
-                                PtButton {
-                                    text: "Apply to shows";
-                                    compact: true;
-                                    variant: "primary";
-                                    clicked => { root.qp-apply-shows(); }
-                                }
-                                PtButton {
-                                    text: "Cancel";
-                                    compact: true;
-                                    clicked => { root.qp-cancel-staged(); }
-                                }
-                                Text {
-                                    text: root.qp-staged-count + " tick change(s) not saved yet";
+                                Text { text: "Shows using this preset"; font-size: 11px; font-weight: 600; color: Theme.text-muted; }
+                                if root.qp-shows.length == 0: Text {
+                                    text: "No followed shows yet.";
                                     font-size: 11px;
                                     color: Theme.text-dim;
-                                    vertical-alignment: center;
                                 }
-                            }
-                            if root.qp-confirm-text != "": Rectangle {
-                                background: Theme.surface-alt;
-                                border-width: 1px;
-                                border-color: Theme.border;
-                                border-radius: Theme.radius;
-                                VerticalLayout {
-                                    padding: 10px;
+                                for show in root.qp-shows: HorizontalLayout {
                                     spacing: 8px;
+                                    PtBox {
+                                        checked: show.pending;
+                                        box-label: show.title;
+                                        keyboard: true;
+                                        tick-enabled: root.qp-ticks-enabled;
+                                        y: (parent.height - self.height) / 2;
+                                        toggled(v) => { root.qp-stage-show(show.id, v); }
+                                    }
                                     Text {
-                                        text: root.qp-confirm-text;
+                                        text: show.title;
                                         font-size: 11px;
                                         color: Theme.text;
-                                        wrap: word-wrap;
+                                        vertical-alignment: center;
+                                        overflow: elide;
                                     }
-                                    HorizontalLayout {
-                                        alignment: end;
+                                }
+                                if root.qp-staged-count > 0: HorizontalLayout {
+                                    spacing: 8px;
+                                    alignment: start;
+                                    PtButton {
+                                        text: "Apply to shows";
+                                        compact: true;
+                                        variant: "primary";
+                                        clicked => { root.qp-apply-shows(); }
+                                    }
+                                    PtButton {
+                                        text: "Cancel";
+                                        compact: true;
+                                        clicked => { root.qp-cancel-staged(); }
+                                    }
+                                    Text {
+                                        text: root.qp-staged-count + " tick change(s) not saved yet";
+                                        font-size: 11px;
+                                        color: Theme.text-dim;
+                                        vertical-alignment: center;
+                                    }
+                                }
+                                if root.qp-confirm-text != "": Rectangle {
+                                    background: Theme.surface-alt;
+                                    border-width: 1px;
+                                    border-color: Theme.border;
+                                    border-radius: Theme.radius;
+                                    VerticalLayout {
+                                        padding: 10px;
                                         spacing: 8px;
-                                        PtButton {
-                                            text: "Cancel";
-                                            compact: true;
-                                            clicked => { root.qp-cancel-confirm(); }
+                                        Text {
+                                            text: root.qp-confirm-text;
+                                            font-size: 11px;
+                                            color: Theme.text;
+                                            wrap: word-wrap;
                                         }
-                                        PtButton {
-                                            text: root.qp-confirm-delete ? "Delete preset" : "Save changes";
-                                            compact: true;
-                                            variant: root.qp-confirm-delete ? "danger" : "primary";
-                                            clicked => { root.qp-confirm(); }
+                                        HorizontalLayout {
+                                            alignment: end;
+                                            spacing: 8px;
+                                            PtButton {
+                                                text: "Cancel";
+                                                compact: true;
+                                                clicked => { root.qp-cancel-confirm(); }
+                                            }
+                                            PtButton {
+                                                text: root.qp-confirm-delete ? "Delete preset" : "Save changes";
+                                                compact: true;
+                                                variant: root.qp-confirm-delete ? "danger" : "primary";
+                                                clicked => { root.qp-confirm(); }
+                                            }
                                         }
                                     }
                                 }
-                            }
-                            if root.qp-error != "": Text {
-                                text: root.qp-error;
-                                font-size: 11px;
-                                color: Theme.danger;
-                                wrap: word-wrap;
-                            }
-                            if root.qp-note != "": Text {
-                                text: root.qp-note;
-                                font-size: 11px;
-                                color: Theme.text-muted;
-                                wrap: word-wrap;
+                                if root.qp-error != "": Text {
+                                    text: root.qp-error;
+                                    font-size: 11px;
+                                    color: Theme.danger;
+                                    wrap: word-wrap;
+                                }
+                                if root.qp-note != "": Text {
+                                    text: root.qp-note;
+                                    font-size: 11px;
+                                    color: Theme.text-muted;
+                                    wrap: word-wrap;
+                                }
                             }
                         }
                     }
-                }
-                HorizontalLayout {
-                    alignment: end;
-                    PtButton {
-                        text: "Close";
-                        compact: true;
-                        variant: "primary";
-                        clicked => { root.qp-open = false; }
+                    HorizontalLayout {
+                        alignment: end;
+                        spacing: 8px;
+                        if root.qp-close-ask: Text {
+                            text: "Unsaved changes will be lost.";
+                            font-size: 11px;
+                            color: Theme.warning;
+                            vertical-alignment: center;
+                        }
+                        if root.qp-close-ask: PtButton {
+                            text: "Keep editing";
+                            compact: true;
+                            clicked => { root.qp-keep-open(); }
+                        }
+                        if root.qp-close-ask: PtButton {
+                            text: "Discard changes";
+                            compact: true;
+                            variant: "danger";
+                            clicked => { root.qp-discard-close(); }
+                        }
+                        if !root.qp-close-ask: PtButton {
+                            text: "Close";
+                            compact: true;
+                            variant: "primary";
+                            clicked => { root.qp-close(); }
+                        }
                     }
                 }
             }
@@ -8252,7 +8872,7 @@ export component Main inherits Window {
         x: (root.width - self.width) / 2;
         y: (root.height - self.height) / 2;
         width: 380px;
-        height: 120px;
+        height: 120px + (root.remove-list-height > 0px ? root.remove-list-height + 10px : 0px);
         close-policy: PopupClosePolicy.close-on-click-outside;
 
         Timer {
@@ -8294,6 +8914,21 @@ export component Main inherits Window {
                     color: Theme.text;
                     vertical-alignment: center;
                     overflow: elide;
+                }
+                if root.remove-list-height > 0px: ScrollView {
+                    height: root.remove-list-height;
+                    horizontal-scrollbar-policy: always-off;
+                    VerticalLayout {
+                        padding-right: 12px;
+                        for name in root.remove-names: Text {
+                            height: 20px;
+                            text: name;
+                            font-size: 12px;
+                            color: Theme.text-muted;
+                            vertical-alignment: center;
+                            overflow: elide;
+                        }
+                    }
                 }
                 PtCheck {
                     text: "Also delete files on disk";

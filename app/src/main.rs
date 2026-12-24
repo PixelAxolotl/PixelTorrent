@@ -4,15 +4,21 @@
 
 slint::include_modules!();
 
+use pixeltorrent::applock;
 use pixeltorrent::backup;
 mod automation_ui;
+#[cfg(test)]
+mod window_tests;
 
-use pixeltorrent::add_flow::{self, AddDestination, FileDialogKind, FileDialogState};
+use pixeltorrent::add_flow::{
+    self, AddChoices, AddDestination, AddItem, AddQueue, FileDialogKind, FileDialogState,
+    PendingSource,
+};
 use pixeltorrent::automation::{self, Automation};
 use pixeltorrent::autorun;
 use pixeltorrent::blocklist;
 use pixeltorrent::commands::QbPreviewRow;
-use pixeltorrent::commands::{self, CmdError, SortField, StatusCounts, StatusFilter};
+use pixeltorrent::commands::{self, CmdError, Selection, SortField, StatusCounts, StatusFilter};
 use pixeltorrent::decisions::{self, DecisionRecord};
 use pixeltorrent::engine::{AddOptions, Backend, Engine, EngineCaps, Job, JobState};
 use pixeltorrent::following;
@@ -21,7 +27,7 @@ use pixeltorrent::instance;
 use pixeltorrent::lockcheck::{self, Lock, Tracked};
 use pixeltorrent::logging;
 use pixeltorrent::net;
-use pixeltorrent::peersession::{ListedFile, PeerSession, SessionConfig, Source};
+use pixeltorrent::peersession::{own_dht_file, ListedFile, PeerSession, SessionConfig, Source};
 use pixeltorrent::quiet;
 use pixeltorrent::reattach::{self, Action};
 use pixeltorrent::release;
@@ -45,7 +51,7 @@ use std::cell::RefCell;
 use std::collections::{HashMap, HashSet};
 use std::path::{Path, PathBuf};
 use std::rc::Rc;
-use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicU32, AtomicU64, Ordering};
 use std::sync::mpsc::{self, Sender};
 use std::sync::{Arc, Mutex};
 use std::time::{Duration, SystemTime, UNIX_EPOCH};
@@ -69,17 +75,29 @@ struct Shared {
     files: Mutex<Option<FileDialogState>>,
     files_window: Mutex<Option<slint::Weak<FilesWindow>>>,
     main_window: Mutex<Option<slint::Weak<Main>>>,
-    add: Mutex<Option<PendingSource>>,
+    add: Mutex<AddQueue>,
     add_window: Mutex<Option<slint::Weak<AddWindow>>>,
+    /// Speed group chosen at add time, by torrent id; applied on the next tick.
+    pending_groups: Mutex<automation::GroupQueue>,
     view: Mutex<ViewState>,
-    selected: Mutex<Option<String>>,
+    selected: Mutex<Selection>,
     /// Jobs waiting for confirmation in the shared removal dialog.
-    pending_remove: Mutex<Vec<String>>,
+    pending_remove: Mutex<Vec<commands::ChosenJob>>,
+    /// Every thread that deletes files holds a clone until its result is saved.
+    removing: Arc<()>,
+    /// Answers later launches; leaf lock.
+    instance: Mutex<Option<instance::Guard>>,
+    /// What launches brought and the UI thread did not get to yet.
+    launched: Mutex<Vec<instance::LaunchItem>>,
     /// Cached tags.json contents; updated on every tag mutation.
     tags: Mutex<Tags>,
     refresh: Mutex<commands::RefreshStatus>,
+    /// Messages for when the window is on screen again; leaf lock.
+    held: Mutex<commands::HeldMessages>,
     /// Lifetime stats tracker; leaf lock, never held with engine or store.
     stats: Mutex<stats::StatsTracker>,
+    /// Episodes-dialog load token sequence; leaf lock.
+    dialog_guard: Mutex<pixeltorrent::missing::DialogGuard>,
     #[cfg(windows)]
     /// Tray icon (notices and "keep running in the tray"); leaf lock.
     tray: Mutex<Option<tray::Tray>>,
@@ -94,6 +112,17 @@ struct Shared {
     qp_pending: Mutex<Option<pixeltorrent::quality_presets::PendingPresetChange>>,
     /// Repair awaiting confirmation in the manager; leaf lock.
     qp_repair_pending: Mutex<Option<pixeltorrent::quality_presets::PendingRepair>>,
+    /// App lock; atomics, never held across work.
+    gate: applock::Gate,
+    /// A PIN is being hashed, or a wrong one waits.
+    unlock_busy: AtomicBool,
+    lock_failures: AtomicU32,
+}
+
+impl Shared {
+    fn is_locked(&self) -> bool {
+        self.gate.is_locked()
+    }
 }
 
 /// Live torrent-table view: persisted preferences plus the transient name
@@ -104,14 +133,6 @@ struct ViewState {
     filter: String,
     /// Torrent tag picked in the sidebar; empty shows every torrent.
     tag: String,
-}
-
-/// What the add window is adding.
-#[derive(Clone)]
-enum PendingSource {
-    Magnet(String),
-    File(String),
-    Torrent { name: String, bytes: Vec<u8> },
 }
 
 enum WorkerRequest {
@@ -196,7 +217,21 @@ fn lock_requests(shared: &Arc<Shared>) -> Tracked<'_, Option<Sender<WorkerReques
 fn fatal(msg: String) -> ! {
     log::error!("fatal: {msg}");
     eprintln!("pixeltorrent: {msg}");
+    error_box("PixelTorrent cannot start", &msg);
     std::process::exit(1);
+}
+
+/// Waits until it is closed.
+fn error_box(title: &str, msg: &str) {
+    // Nobody may be there to close it in a test or a screenshot run.
+    if cfg!(test) || instance::parse_args(std::env::args().skip(1)).screenshots {
+        return;
+    }
+    rfd::MessageDialog::new()
+        .set_level(rfd::MessageLevel::Error)
+        .set_title(title)
+        .set_description(msg)
+        .show();
 }
 
 fn report_error(window: &Main, context: &str, message: impl std::fmt::Display) {
@@ -265,7 +300,7 @@ fn state_text(state: &JobState) -> &'static str {
     }
 }
 
-fn job_row(job: &Job, tags: &Tags) -> JobRow {
+fn job_row(job: &Job, tags: &Tags, selected: bool) -> JobRow {
     let job_tags = tags.tags_for(&job.id);
     let mut parts: Vec<String> = Vec::new();
     if job.size_bytes > 0 {
@@ -337,6 +372,7 @@ fn job_row(job: &Job, tags: &Tags) -> JobRow {
         ratio_text: ratio_text.into(),
         added_text: detail_date(Some(job.added_at)).into(),
         tags_text: job_tags.join(", ").into(),
+        selected,
     }
 }
 
@@ -365,10 +401,19 @@ fn summary_text(jobs: &[Job], reduced: bool) -> String {
     }
 }
 
-fn jobs_model(jobs: &[Job], tags: &Tags) -> ModelRc<JobRow> {
-    ModelRc::new(Rc::new(VecModel::from(
-        jobs.iter().map(|j| job_row(j, tags)).collect::<Vec<_>>(),
-    )))
+/// Show `rows`. Rows stay in place when they can, so a refresh between press
+/// and release does not swallow a click.
+fn show_jobs(window: &Main, rows: Vec<JobRow>) {
+    if let Some(model) = changed_model(window.get_jobs(), rows) {
+        window.set_jobs(model);
+    }
+}
+
+/// Job rows; `selected` marks rows in the current selection.
+fn job_rows(jobs: &[Job], tags: &Tags, selection: &[String]) -> Vec<JobRow> {
+    jobs.iter()
+        .map(|j| job_row(j, tags, selection.contains(&j.id)))
+        .collect()
 }
 
 /// Snapshot the view state without holding the lock past the clone.
@@ -382,30 +427,56 @@ thread_local! {
 }
 
 #[cfg(unix)]
-fn update_tray_status(tooltip: &str, paused: bool) {
+fn update_tray(tooltip: &str, paused: bool, locked: bool) {
     TRAY.with_borrow(|tray| {
         if let Some(tray) = tray {
             tray.set_status_tip(tooltip.into());
             tray.set_paused(paused);
+            tray.set_locked(locked);
         }
     });
 }
 
 #[cfg(windows)]
-fn update_tray_status(tooltip: &str, paused: bool) {
-    tray::set_all_paused(paused);
+fn update_tray(tooltip: &str, paused: bool, locked: bool) {
+    tray::set_all_paused(paused, locked);
     tray::set_tooltip(tooltip);
+}
+
+fn update_tray_status(tooltip: &str, paused: bool) {
+    update_tray(tooltip, paused, false);
+}
+
+fn lock_tray() {
+    update_tray(commands::TRAY_TOOLTIP_LOCKED, false, true);
+}
+
+/// Keep only selected ids still shown, and keep details tied to one selection.
+fn prune_selection(shared: &Arc<Shared>, shown_ids: &[String]) -> Selection {
+    let mut sel = lock_selected(shared);
+    sel.prune(shown_ids);
+    sel.clone()
 }
 
 /// Filter/sort `jobs` for the table and push every view-dependent property to
 /// the Slint window. Callers hold the engine lock; no store lock is held.
-fn apply_view(window: &Main, jobs: &[Job], view: &ViewState, tags: &Tags, reduced: bool) {
+fn apply_view(
+    window: &Main,
+    shared: &Arc<Shared>,
+    jobs: &[Job],
+    view: &ViewState,
+    tags: &Tags,
+    reduced: bool,
+) -> Selection {
     let counts: StatusCounts = commands::status_counts(jobs);
     let status = StatusFilter::from_key(&view.prefs.status_filter);
     let sort = SortField::from_key(&view.prefs.sort_by);
     let filtered = commands::query_jobs(jobs, &view.filter, status, sort, view.prefs.sort_desc);
     let filtered = commands::jobs_with_tag(filtered, tags, &view.tag);
-    window.set_jobs(jobs_model(&filtered, tags));
+    let shown: Vec<String> = filtered.iter().map(|j| j.id.clone()).collect();
+    let selection = prune_selection(shared, &shown);
+    show_jobs(window, job_rows(&filtered, tags, &selection.ids));
+    window.set_selected_count(selection.ids.len() as i32);
     set_tag_filter_rows(window, jobs, tags, &view.tag);
     window.set_summary_text(summary_text(jobs, reduced).into());
 
@@ -460,12 +531,14 @@ fn apply_view(window: &Main, jobs: &[Job], view: &ViewState, tags: &Tags, reduce
         commands::all_jobs_paused(jobs),
     );
 
-    let selected = window.get_selected_id();
-    let paused = jobs
-        .iter()
-        .find(|j| j.id == selected.as_str())
-        .is_some_and(|j| j.state == JobState::Paused);
-    window.set_selected_paused(paused);
+    let selected_paused = !selection.ids.is_empty()
+        && selection.ids.iter().all(|id| {
+            jobs.iter()
+                .find(|j| &j.id == id)
+                .is_some_and(|j| j.state == JobState::Paused)
+        });
+    window.set_selected_paused(selected_paused);
+    selection
 }
 
 /// Rows that changed are updated in place, so a list that is being scrolled is
@@ -706,6 +779,9 @@ fn set_search_tag_options(window: &Main, store: &Store) {
 
 /// Rebuild the torrent table from engine state and the current view snapshot.
 fn recompute_jobs(window: &Main, shared: &Arc<Shared>) {
+    if shared.is_locked() {
+        return;
+    }
     let view = view_snapshot(shared);
     let jobs = lock_engine(shared).jobs();
     // Lock order stays engine-then-store: the engine guard is released above
@@ -715,7 +791,156 @@ fn recompute_jobs(window: &Main, shared: &Arc<Shared>) {
         .map(|s| s.speed_reduced)
         .unwrap_or(false);
     let tags = lock_tags(shared).clone();
-    apply_view(window, &jobs, &view, &tags, reduced);
+    let selection = apply_view(window, shared, &jobs, &view, &tags, reduced);
+    sync_details(window, shared, &selection);
+}
+
+/// The torrents that look selected right now: an action hits these and no other.
+fn selected_ids(window: &Main) -> Vec<String> {
+    let rows = window.get_jobs();
+    let selected = rows.iter().filter(|row| row.selected);
+    selected.map(|row| row.id.to_string()).collect()
+}
+
+/// Ids of the rows on screen, in their order.
+fn shown_job_ids(window: &Main) -> Vec<String> {
+    let rows = window.get_jobs();
+    rows.iter().map(|row| row.id.to_string()).collect()
+}
+
+fn apply_selection(window: &Main, shared: &Arc<Shared>, selection: Selection) {
+    *lock_selected(shared) = selection.clone();
+    match &selection.detail {
+        Some(id) => {
+            let engine = lock_engine(shared);
+            push_details(window, shared, &engine, id);
+        }
+        None => clear_details(window),
+    }
+    recompute_jobs(window, shared);
+    refresh_selection_tag_menu(window, shared);
+}
+
+fn run_selection_pause_resume(window: &Main, shared: &Arc<Shared>, pause: bool) {
+    let ids = selected_ids(window);
+    if ids.is_empty() {
+        return;
+    }
+    let mut engine = lock_engine(shared);
+    let store = lock_store(shared);
+    let outcome = if pause {
+        commands::pause_jobs(&mut engine, &ids)
+    } else {
+        commands::resume_jobs(&mut engine, &ids)
+    };
+    for e in &outcome.errors {
+        log::error!("bulk action failed: [{}] {}", e.code, e.message);
+    }
+    let summary = commands::bulk_summary(
+        if pause { "Paused" } else { "Resumed" },
+        outcome.changed,
+        &outcome.errors,
+    );
+    refresh(window, shared, &engine, &store);
+    window.set_status(summary.into());
+}
+
+fn run_selection_recheck(window: &Main, shared: &Arc<Shared>) {
+    let ids = selected_ids(window);
+    if ids.is_empty() {
+        return;
+    }
+    let label = if ids.len() == 1 {
+        "Checking torrent…".to_owned()
+    } else {
+        format!("Checking {} torrents…", ids.len())
+    };
+    window.set_status(label.into());
+    let chosen = commands::chosen_jobs(&lock_engine(shared), &ids);
+    let weak = window.as_weak();
+    let shared = shared.clone();
+    std::thread::spawn(move || {
+        let mut checked = Vec::new();
+        let mut errors: Vec<CmdError> = Vec::new();
+        for (id, generation) in chosen {
+            let ctx = {
+                let engine = lock_engine(&shared);
+                let same = engine.ensure_same(&id, generation);
+                same.and_then(|()| engine.recheck_context(&id))
+                    .map_err(CmdError::from)
+            };
+            let ctx = match ctx {
+                Ok(ctx) => ctx,
+                Err(e) => {
+                    errors.push(e);
+                    continue;
+                }
+            };
+            let report = match pixeltorrent::verification::verify_torrent(
+                &ctx.bytes,
+                &ctx.content_dir,
+                ctx.selected.as_ref(),
+            ) {
+                Ok(report) => report,
+                Err(e) => {
+                    errors.push(CmdError {
+                        code: "verify_fail".to_owned(),
+                        message: e,
+                    });
+                    continue;
+                }
+            };
+            let outcome = {
+                let mut engine = lock_engine(&shared);
+                commands::apply_recheck(&mut engine, &ctx, &report)
+            };
+            match outcome {
+                Ok(outcome) => checked.push(outcome),
+                Err(e) => errors.push(e),
+            }
+        }
+        for e in &errors {
+            log::error!("force recheck failed: [{}] {}", e.code, e.message);
+        }
+        let summary = commands::recheck_summary(&checked, &errors);
+        let _ = slint::invoke_from_event_loop(move || {
+            let Some(w) = weak.upgrade() else { return };
+            let engine = lock_engine(&shared);
+            let store = lock_store(&shared);
+            refresh(&w, &shared, &engine, &store);
+            say(&w, &shared, summary);
+        });
+    });
+}
+
+fn sync_details_with(
+    window: &Main,
+    shared: &Arc<Shared>,
+    engine: &Engine<PeerSession>,
+    selection: &Selection,
+) {
+    let wanted = selection.detail.as_deref().unwrap_or("");
+    if window.get_selected_id().as_str() == wanted {
+        return;
+    }
+    match &selection.detail {
+        Some(id) => push_details(window, shared, engine, id),
+        None => clear_details(window),
+    }
+}
+
+fn sync_details(window: &Main, shared: &Arc<Shared>, selection: &Selection) {
+    let wanted = selection.detail.as_deref().unwrap_or("");
+    if window.get_selected_id().as_str() == wanted {
+        return;
+    }
+    match &selection.detail {
+        Some(id) => {
+            let engine = lock_engine(shared);
+            push_details(window, shared, &engine, id);
+        }
+        None => clear_details(window),
+    }
 }
 
 /// Persist UI preferences after the view lock has been released.
@@ -816,7 +1041,7 @@ fn lock_main(shared: &Arc<Shared>) -> Tracked<'_, Option<slint::Weak<Main>>> {
 }
 
 #[track_caller]
-fn lock_add(shared: &Arc<Shared>) -> Tracked<'_, Option<PendingSource>> {
+fn lock_add(shared: &Arc<Shared>) -> Tracked<'_, AddQueue> {
     lockcheck::lock(Lock::Add, &shared.add)
 }
 
@@ -826,18 +1051,56 @@ fn lock_view(shared: &Arc<Shared>) -> Tracked<'_, ViewState> {
 }
 
 #[track_caller]
-fn lock_selected(shared: &Arc<Shared>) -> Tracked<'_, Option<String>> {
+fn lock_selected(shared: &Arc<Shared>) -> Tracked<'_, Selection> {
     lockcheck::lock(Lock::Selected, &shared.selected)
 }
 
 #[track_caller]
-fn lock_pending_remove(shared: &Arc<Shared>) -> Tracked<'_, Vec<String>> {
+fn lock_pending_remove(shared: &Arc<Shared>) -> Tracked<'_, Vec<commands::ChosenJob>> {
     lockcheck::lock(Lock::PendingRemove, &shared.pending_remove)
 }
 
 #[track_caller]
 fn lock_tags(shared: &Arc<Shared>) -> Tracked<'_, Tags> {
     lockcheck::lock(Lock::Tags, &shared.tags)
+}
+
+#[track_caller]
+fn lock_held(shared: &Arc<Shared>) -> Tracked<'_, commands::HeldMessages> {
+    lockcheck::lock(Lock::Held, &shared.held)
+}
+
+#[track_caller]
+fn lock_launched(shared: &Arc<Shared>) -> Tracked<'_, Vec<instance::LaunchItem>> {
+    lockcheck::lock(Lock::Launched, &shared.launched)
+}
+
+fn on_screen(window: &Main) -> bool {
+    window.window().is_visible() && !window.window().is_minimized()
+}
+
+/// Show what waited for the status bar to be on screen, if it is now.
+fn show_held(window: &Main, shared: &Arc<Shared>) {
+    let text = lock_held(shared).show(!shared.is_locked() && on_screen(window));
+    if let Some(text) = text {
+        window.set_status(text.into());
+    }
+}
+
+/// A status line for work that ended in the background: kept until it can be seen.
+fn say(window: &Main, shared: &Arc<Shared>, text: String) {
+    lock_held(shared).hold(text);
+    show_held(window, shared);
+}
+
+fn say_cmd_error(window: &Main, shared: &Arc<Shared>, context: &str, error: &CmdError) {
+    log::error!("{context}: [{}] {}", error.code, error.message);
+    say(window, shared, error.message.clone());
+}
+
+#[track_caller]
+fn lock_dialog_guard(shared: &Arc<Shared>) -> Tracked<'_, pixeltorrent::missing::DialogGuard> {
+    lockcheck::lock(Lock::DialogGuard, &shared.dialog_guard)
 }
 
 #[track_caller]
@@ -910,13 +1173,6 @@ fn save_stats_if_dirty(shared: &Arc<Shared>) {
         log::error!("cannot save lifetime stats: {e}");
         lock_stats(shared).mark_unsaved();
     }
-}
-
-// Worker-to-UI details payload for the selected torrent only.
-enum DetailUpdate {
-    None,
-    Gone,
-    Show(String, DetailView),
 }
 
 // Plain-data details for the selected torrent. None when the id is gone.
@@ -1196,22 +1452,18 @@ fn push_details(w: &Main, shared: &Arc<Shared>, engine: &Engine<PeerSession>, id
                 w.set_detail_trackers(model);
             }
             w.set_detail_files(ModelRc::new(Rc::new(VecModel::from(v.files))));
-            *lock_selected(shared) = Some(id.to_owned());
         }
-        None => {
-            clear_details(w);
-            *lock_selected(shared) = None;
-        }
+        None => clear_details(w),
     }
 }
 
-fn sync_tag_menu(window: &Main, tags: &Tags, job_id: &str) {
+fn sync_tag_menu(window: &Main, tags: &Tags, ids: &[String]) {
     let rows: Vec<TagMenuItem> = tags
         .names
         .iter()
         .map(|name| TagMenuItem {
             name: name.clone().into(),
-            checked: tags.is_assigned(job_id, name),
+            checked: !ids.is_empty() && ids.iter().all(|id| tags.is_assigned(id, name)),
         })
         .collect();
     // Update in place so the open tag menu keeps its scroll position.
@@ -1229,7 +1481,14 @@ fn sync_tag_menu(window: &Main, tags: &Tags, job_id: &str) {
 
 fn refresh_tag_menu(window: &Main, shared: &Arc<Shared>, job_id: &str) {
     let tags = lock_tags(shared).clone();
-    sync_tag_menu(window, &tags, job_id);
+    sync_tag_menu(window, &tags, &[job_id.to_owned()]);
+}
+
+/// Tag ticks for the row menu: checked when every selected torrent has the tag.
+fn refresh_selection_tag_menu(window: &Main, shared: &Arc<Shared>) {
+    let ids = selected_ids(window);
+    let tags = lock_tags(shared).clone();
+    sync_tag_menu(window, &tags, &ids);
 }
 
 fn find_video_file(dir: &Path, depth: u8) -> Option<PathBuf> {
@@ -1371,12 +1630,184 @@ fn lock_add_window(shared: &Arc<Shared>) -> Tracked<'_, Option<slint::Weak<AddWi
     lockcheck::lock(Lock::AddWindow, &shared.add_window)
 }
 
+/// Remember the speed group picked in the open Add torrent window for `id`.
+fn note_add_group(shared: &Arc<Shared>, id: &str) {
+    let group = lock_add_window(shared)
+        .clone()
+        .and_then(|a| a.upgrade())
+        .map(|a| a.get_speed_group().to_string());
+    if let Some(group) = group {
+        automation_ui::queue_group(shared, id, &group);
+    }
+}
+
+fn clear_fetch_status(window: &Main) {
+    if let Some(status) = add_flow::cleared_fetch_status(window.get_status().as_str()) {
+        window.set_status(status.into());
+    }
+}
+
+fn clear_fetch_status_from_shared(shared: &Arc<Shared>) {
+    if let Some(w) = lock_main(shared).clone().and_then(|m| m.upgrade()) {
+        clear_fetch_status(&w);
+    }
+}
+
+fn cancel_add_window(shared: &Arc<Shared>, win: &AddWindow) {
+    let _ = lock_files(shared).take();
+    let _ = win.hide();
+    *lock_add_window(shared) = None;
+    clear_fetch_status_from_shared(shared);
+    close_add(shared);
+}
+
+/// The open item was added or cancelled: go on with the next one, once the
+/// Add window's own callback has ended.
+fn close_add(shared: &Arc<Shared>) {
+    lock_add(shared).close();
+    let shared = shared.clone();
+    let _ = slint::invoke_from_event_loop(move || open_next_add(&shared));
+}
+
+/// Queue something for the Add window, which opens now if it can.
+fn offer_add(shared: &Arc<Shared>, source: PendingSource, layout: Option<ContentLayout>) {
+    if !lock_add(shared).offer(AddItem { source, layout }) {
+        return post_status(shared, add_flow::refused_text(1));
+    }
+    open_next_add(shared);
+    if shared.is_locked() {
+        return;
+    }
+    // Also for a link that is open already: otherwise nothing seems to happen.
+    if let Some(add) = lock_add_window(shared).clone().and_then(|a| a.upgrade()) {
+        add.window().set_minimized(false);
+        add.window().with_winit_window(|w| w.focus_window());
+    }
+    let waiting = lock_add(shared).waiting();
+    if waiting == 0 {
+        return;
+    }
+    if let Some(w) = lock_main(shared).clone().and_then(|w| w.upgrade()) {
+        w.set_status(format!("{waiting} more to add after the open Add window closes").into());
+    }
+}
+
+/// Open the Add window for the next item, unless one is open or the app is
+/// locked. An item that cannot be added is reported and passed over.
+fn open_next_add(shared: &Arc<Shared>) {
+    let Some(w) = lock_main(shared).clone().and_then(|w| w.upgrade()) else {
+        return;
+    };
+    let mut problems = Vec::new();
+    loop {
+        let next = lock_add(shared).open_next(shared.is_locked());
+        let Some((item, choices)) = next else { break };
+        match open_add_item(shared, &w, &item, choices) {
+            Ok(()) => break,
+            Err(e) => {
+                log::error!("cannot add: [{}] {}", e.code, e.message);
+                problems.push(e.message);
+                lock_add(shared).close();
+            }
+        }
+    }
+    let _ = save_waiting(shared);
+    for problem in problems {
+        say(&w, shared, problem);
+    }
+}
+
+/// The app can be closed before the Add window gets to these.
+fn save_waiting(shared: &Arc<Shared>) -> Result<(), String> {
+    let Some(items) = lock_add(shared).to_save() else {
+        return Ok(());
+    };
+    let saved = lock_store(shared).save_waiting_adds(&items);
+    saved.map_err(|e| {
+        let problem = format!("cannot save the links that wait to be added: {e}");
+        log::error!("{problem}");
+        lock_add(shared).save_failed();
+        problem
+    })
+}
+
+fn open_add_item(
+    shared: &Arc<Shared>,
+    w: &Main,
+    item: &AddItem,
+    choices: Option<AddChoices>,
+) -> Result<(), CmdError> {
+    item.source.check()?;
+    let AddItem {
+        source: PendingSource::Magnet(link),
+        layout: None,
+    } = item
+    else {
+        open_add_window(shared, item);
+        restore_choices(shared, w, choices);
+        return Ok(());
+    };
+    let id = commands::check_magnet_new(&*lock_engine(shared), link)?;
+    open_add_window(shared, item);
+    if restore_choices(shared, w, choices) {
+        return Ok(());
+    }
+    let engine = lock_engine(shared);
+    let store = lock_store(shared);
+    if stage_magnet(shared, w, &store, &id, link) {
+        refresh(w, shared, &engine, &store);
+    }
+    Ok(())
+}
+
+fn add_destination(win: &AddWindow) -> AddDestination {
+    AddDestination {
+        dir: win.get_save_dir().to_string(),
+        paused: win.get_paused(),
+        layout: ContentLayout::from_key(&win.get_content_layout()),
+    }
+}
+
+/// Take what is chosen in the Add window, before locking closes it.
+fn take_choices(shared: &Arc<Shared>) -> Option<AddChoices> {
+    let win = lock_add_window(shared).clone().and_then(|w| w.upgrade())?;
+    let files = lock_files(shared).take();
+    Some(AddChoices {
+        dest: add_destination(&win),
+        group: win.get_speed_group().into(),
+        files: files.filter(|s| !matches!(s.kind, FileDialogKind::Edit { .. })),
+    })
+}
+
+/// Show in the new Add window what was chosen before locking. True when that
+/// had a file list, or one was being fetched.
+fn restore_choices(shared: &Arc<Shared>, w: &Main, choices: Option<AddChoices>) -> bool {
+    let win = lock_add_window(shared).clone().and_then(|w| w.upgrade());
+    let (Some(win), Some(choices)) = (win, choices) else {
+        return false;
+    };
+    win.set_save_dir(choices.dest.dir.into());
+    win.set_paused(choices.dest.paused);
+    win.set_content_layout(choices.dest.layout.as_key().into());
+    win.set_speed_group(choices.group.into());
+    let Some(state) = choices.files else {
+        return false;
+    };
+    push_files_to_add(&win, &state);
+    if state.fetching {
+        w.set_status(add_flow::FETCHING_FILE_LIST.into());
+    }
+    *lock_files(shared) = Some(state);
+    true
+}
+
 fn hide_add_window(shared: &Arc<Shared>) {
     let win = lock_add_window(shared).clone().and_then(|w| w.upgrade());
     if let Some(win) = win {
         let _ = win.hide();
     }
     *lock_add_window(shared) = None;
+    clear_fetch_status_from_shared(shared);
 }
 
 fn confirm_add(shared: &Arc<Shared>, pending: PendingSource, dest: AddDestination) {
@@ -1439,12 +1870,13 @@ fn confirm_torrent_bytes(shared: &Arc<Shared>, w: &Main, bytes: Vec<u8>, dest: A
             w.set_status("".into());
             refresh_main(shared);
         }
-        Ok(add_flow::Confirmed::Added) => {
+        Ok(add_flow::Confirmed::Added(id)) => {
+            note_add_group(shared, &id);
             let engine = lock_engine(shared);
             let store = lock_store(shared);
             finish_add(w, &store, &dest.dir);
             hide_add_window(shared);
-            *lock_add(shared) = None;
+            close_add(shared);
             refresh(w, shared, &engine, &store);
         }
         Err(e) => report_cmd_error(w, "command failed", &e),
@@ -1487,8 +1919,7 @@ fn stage_magnet(shared: &Arc<Shared>, w: &Main, store: &Store, id: &str, source:
             return false;
         }
     }
-    w.set_magnet_link("".into());
-    w.set_status("fetching file list…".into());
+    w.set_status(add_flow::FETCHING_FILE_LIST.into());
     true
 }
 
@@ -1498,16 +1929,23 @@ fn commit_new_files(shared: &Arc<Shared>) {
     };
     // Folder, "Start paused" and layout are read from the page as it is now.
     let add = lock_add_window(shared).clone().and_then(|a| a.upgrade());
-    let page = add.map(|a| AddDestination {
-        dir: a.get_save_dir().to_string(),
-        paused: a.get_paused(),
-        layout: ContentLayout::from_key(&a.get_content_layout()),
-    });
+    let page = add.map(|a| add_destination(&a));
+    let staged_id = lock_files(shared)
+        .as_ref()
+        .and_then(|state| match &state.kind {
+            FileDialogKind::NewFile { id, .. } | FileDialogKind::NewMagnet { id, .. } => {
+                Some(id.clone())
+            }
+            FileDialogKind::Edit { .. } => None,
+        });
     match add_flow::commit_staged(&shared.engine, &shared.store, &shared.files, page) {
         Ok(Some(dir)) => {
+            if let Some(id) = &staged_id {
+                note_add_group(shared, id);
+            }
             finish_add(&w, &lock_store(shared), &dir);
             hide_add_window(shared);
-            *lock_add(shared) = None;
+            close_add(shared);
         }
         Ok(None) => return,
         Err(e) => report_cmd_error(&w, "command failed", &e),
@@ -1515,13 +1953,9 @@ fn commit_new_files(shared: &Arc<Shared>) {
     refresh_main(shared);
 }
 
-fn open_add_window(shared: &Arc<Shared>) {
-    open_add_window_with(shared, None)
-}
-
 /// Open the Add window, optionally presetting the content layout (manual
 /// feed downloads preset the matching rule's override, else the default).
-fn open_add_window_with(shared: &Arc<Shared>, layout: Option<ContentLayout>) {
+fn open_add_window(shared: &Arc<Shared>, item: &AddItem) {
     hide_add_window(shared);
     let stale = !matches!(
         lock_files(shared).as_ref(),
@@ -1530,11 +1964,10 @@ fn open_add_window_with(shared: &Arc<Shared>, layout: Option<ContentLayout>) {
     if stale {
         *lock_files(shared) = None;
     }
-    let summary = match lock_add(shared).clone() {
-        Some(PendingSource::Magnet(link)) => commands::add_summary(&link, false),
-        Some(PendingSource::File(path)) => commands::add_summary(&path, true),
-        Some(PendingSource::Torrent { name, .. }) => commands::add_summary(&name, true),
-        None => return,
+    let summary = match &item.source {
+        PendingSource::Magnet(link) => commands::add_summary(link, false),
+        PendingSource::File(path) => commands::add_summary(path, true),
+        PendingSource::Torrent { name, .. } => commands::add_summary(name, true),
     };
     let store = lock_store(shared);
     let (dir, layout, start_paused) = store
@@ -1542,7 +1975,7 @@ fn open_add_window_with(shared: &Arc<Shared>, layout: Option<ContentLayout>) {
         .map(|s| {
             (
                 commands::dialog_start_dir(&s),
-                layout.unwrap_or_else(|| s.ui.layout()),
+                item.layout.unwrap_or_else(|| s.ui.layout()),
                 s.start_paused,
             )
         })
@@ -1554,6 +1987,9 @@ fn open_add_window_with(shared: &Arc<Shared>, layout: Option<ContentLayout>) {
     win.set_save_dir(dir.into());
     win.set_content_layout(layout.as_key().into());
     win.set_paused(start_paused);
+    win.set_group_choices(ModelRc::new(VecModel::from(automation_ui::group_choices(
+        shared,
+    ))));
     win.set_files_visible(false);
     win.set_files_fetching(false);
     {
@@ -1632,10 +2068,17 @@ fn open_add_window_with(shared: &Arc<Shared>, layout: Option<ContentLayout>) {
         let shared = shared.clone();
         win.on_cancel(move || {
             let Some(w) = itself.upgrade() else { return };
-            let _ = lock_files(&shared).take();
-            let _ = w.hide();
-            *lock_add(&shared) = None;
-            *lock_add_window(&shared) = None;
+            cancel_add_window(&shared, &w);
+        });
+    }
+    {
+        let itself = win.as_weak();
+        let shared = shared.clone();
+        win.window().on_close_requested(move || {
+            if let Some(w) = itself.upgrade() {
+                cancel_add_window(&shared, &w);
+            }
+            slint::CloseRequestResponse::HideWindow
         });
     }
     {
@@ -1654,16 +2097,11 @@ fn open_add_window_with(shared: &Arc<Shared>, layout: Option<ContentLayout>) {
                 commit_new_files(&shared);
                 return;
             }
-            let dest = AddDestination {
-                dir: w.get_save_dir().to_string(),
-                paused: w.get_paused(),
-                layout: ContentLayout::from_key(&w.get_content_layout()),
+            let dest = add_destination(&w);
+            let Some(item) = lock_add(&shared).open().cloned() else {
+                return;
             };
-            let pending = match lock_add(&shared).clone() {
-                Some(v) => v,
-                None => return,
-            };
-            confirm_add(&shared, pending, dest);
+            confirm_add(&shared, item.source, dest);
         });
     }
     win.show().expect("add window show failed");
@@ -1687,6 +2125,9 @@ fn refresh_main(shared: &Arc<Shared>) {
 }
 
 fn open_files_window(shared: &Arc<Shared>) {
+    if shared.is_locked() {
+        return;
+    }
     hide_files_window(shared);
     let win = FilesWindow::new().expect("files window failed");
     win.set_dark_theme(view_snapshot(shared).prefs.dark_theme);
@@ -1774,16 +2215,14 @@ fn open_files_window(shared: &Arc<Shared>) {
             // This window only edits existing jobs now; always reapply the
             // order to clear a stale one.
             let order = commands::priority_order(&state.files, &state.checked, &state.priority);
-            let FileDialogKind::Edit { id } = state.kind else {
+            let FileDialogKind::Edit { id, generation } = state.kind else {
                 let _ = w.hide();
                 *lock_files_window(&shared) = None;
                 return;
             };
-            if let Err(e) = commands::set_only_files(
-                &mut engine,
-                &id,
-                only.map(|o| o.into_iter().collect()).unwrap_or_default(),
-            ) {
+            let only = only.map(|o| o.into_iter().collect()).unwrap_or_default();
+            let same = engine.ensure_same(&id, generation).map_err(CmdError::from);
+            if let Err(e) = same.and_then(|()| commands::set_only_files(&mut engine, &id, only)) {
                 if let Some(ref m) = main {
                     report_cmd_error(m, "command failed", &e);
                 }
@@ -1819,7 +2258,6 @@ fn finish_add(w: &Main, store: &Store, dir: &str) {
             return;
         }
     }
-    w.set_magnet_link("".into());
     w.set_status("".into());
 }
 
@@ -2593,6 +3031,302 @@ fn rebuild_dl_facets(window: &Main, store: &Store) -> Result<(), String> {
     rebuild_dl_facets_with(window, store, None)
 }
 
+/// History snapshot for the Episodes dialog, in the form the missing
+/// computation needs: records, or why they could not be read.
+enum MissingInput {
+    Records(Vec<pixeltorrent::history::EpisodeRecord>),
+    Unreadable(String),
+}
+
+fn missing_input_of(
+    entry: pixeltorrent::store::EpisodeHistoryEntry,
+    series_id: &str,
+) -> (
+    Result<Vec<pixeltorrent::history::EpisodeRecord>, commands::CmdError>,
+    MissingInput,
+) {
+    use pixeltorrent::store::EpisodeHistoryEntry;
+    match entry {
+        EpisodeHistoryEntry::Loaded(history) => {
+            let recs: Vec<pixeltorrent::history::EpisodeRecord> =
+                history.for_series(series_id).into_iter().cloned().collect();
+            (Ok(recs.clone()), MissingInput::Records(recs))
+        }
+        EpisodeHistoryEntry::Missing => (Ok(Vec::new()), MissingInput::Records(Vec::new())),
+        EpisodeHistoryEntry::Unreadable(e) => {
+            let msg = format!(
+                "Download history could not be read ({e}); missing episodes are not shown."
+            );
+            (Err(e.into()), MissingInput::Unreadable(msg))
+        }
+    }
+}
+
+/// All engine jobs with their error text when in Error, read under the
+/// engine lock by the dialog/count loaders and the poll.
+fn jobs_snapshot(engine: &Engine<PeerSession>) -> Vec<pixeltorrent::missing::JobSnap> {
+    pixeltorrent::missing::jobs_snapshot(&engine.jobs())
+}
+
+/// The only writer of the Episodes-button badge counts: applies only
+/// under the load's token while that show is still selected.
+fn apply_badge_counts(
+    w: &Main,
+    shared: &Arc<Shared>,
+    token: u64,
+    series_id: &str,
+    result: &pixeltorrent::missing::MissingResult,
+) {
+    let selected = w.get_dl_selected_id().to_string();
+    let applies = {
+        let guard = lock_dialog_guard(shared);
+        guard.badge_applies(token, selected.strip_prefix(DL_SERIES_PREFIX), series_id)
+    };
+    if applies {
+        w.set_dl_missing_count(result.count() as i32);
+        w.set_dl_failed_count(result.failed_count() as i32);
+    }
+}
+
+fn spawn_episode_dialog(
+    weak: slint::Weak<Main>,
+    shared: Arc<Shared>,
+    series_id: String,
+    open_dialog: bool,
+) {
+    // Claim this load synchronously with a fresh token from the guard:
+    // if the user opens another show's dialog or closes this one
+    // meanwhile (both bump the token), the late result below is dropped
+    // instead of overwriting the current dialog or reopening a closed one.
+    let load_token = {
+        let mut guard = lock_dialog_guard(&shared);
+        if open_dialog {
+            Some(guard.opened(&series_id))
+        } else {
+            guard.refresh(&series_id)
+        }
+    };
+    let Some(load_token) = load_token else { return };
+    if let Some(w) = weak.upgrade() {
+        w.set_episode_history_series_id(series_id.clone().into());
+    }
+    std::thread::spawn(move || {
+        // Sync and snapshots run here, never on the UI thread. Locks are
+        // released before file checks and the missing computation.
+        let (title, series_opt, feeds, caches, snapshot, missing_input, sync_warning, jobs) = {
+            let engine = lock_engine(&shared);
+            let store = lock_store(&shared);
+            let series_opt = store
+                .load_series()
+                .ok()
+                .and_then(|list| list.into_iter().find(|s| s.id == series_id));
+            let feeds = store.load_feeds().unwrap_or_default();
+            let caches = store.load_all_entry_caches().unwrap_or_default();
+            let jobs = jobs_snapshot(&engine);
+            // History part comes from the shared lib snapshot (sync +
+            // records + warnings); an unreadable file still opens the
+            // dialog with the Missing note instead of a flagged list.
+            let (title, snapshot, missing_input, sync_warning) =
+                match commands::episode_history_dialog_snapshot(&engine, &store, &series_id) {
+                    Ok(data) => {
+                        let warning = match (&data.sync_warning, &data.recovery_warning) {
+                            (Some(s), Some(r)) => Some(format!("{s} {r}")),
+                            (Some(s), None) => Some(s.clone()),
+                            (None, Some(r)) => Some(r.clone()),
+                            (None, None) => None,
+                        };
+                        (
+                            data.title,
+                            Ok(data.records.clone()),
+                            MissingInput::Records(data.records),
+                            warning,
+                        )
+                    }
+                    Err(e) => {
+                        let title = series_opt
+                            .as_ref()
+                            .map(|s| s.title.clone())
+                            .unwrap_or_else(|| series_id.clone());
+                        let msg = format!(
+                            "Download history could not be read ({}); missing episodes are not shown.",
+                            e.message
+                        );
+                        (title, Err(e), MissingInput::Unreadable(msg), None)
+                    }
+                };
+            (
+                title,
+                series_opt,
+                feeds,
+                caches,
+                snapshot,
+                missing_input,
+                sync_warning,
+                jobs,
+            )
+        };
+        let rows_result = snapshot.map(|records| commands::episode_history_rows_from(&records));
+        let missing_result = match (&series_opt, &missing_input) {
+            (Some(s), MissingInput::Records(recs)) => {
+                pixeltorrent::missing::compute_missing_with_jobs(s, &feeds, &caches, recs, &jobs)
+            }
+            (Some(_), MissingInput::Unreadable(msg)) => {
+                pixeltorrent::missing::MissingResult::Unreadable(msg.clone())
+            }
+            (None, _) => pixeltorrent::missing::MissingResult::Episodes(Vec::new(), Vec::new()),
+        };
+        let _ = slint::invoke_from_event_loop(move || {
+            let Some(w) = weak.upgrade() else { return };
+            let applies = {
+                let guard = lock_dialog_guard(&shared);
+                guard.result_applies(load_token, &series_id)
+            };
+            if !applies {
+                return;
+            }
+            use pixeltorrent::missing::{MissingResult, MissingStatus, SkipReason};
+            apply_badge_counts(&w, &shared, load_token, &series_id, &missing_result);
+            w.set_episode_history_title(title.into());
+            w.set_episode_history_series_id(series_id.into());
+            match &missing_result {
+                MissingResult::Episodes(list, notes) => {
+                    w.set_episode_missing_note(notes.join(" · ").into());
+                    let rows: Vec<MissingEpisodeRow> = list
+                        .iter()
+                        .map(|e| {
+                            let status = match e.status {
+                                MissingStatus::Available => "Available to download",
+                                MissingStatus::Unavailable => "Not in your feeds",
+                                MissingStatus::Rejected => "In your feeds but not eligible",
+                                MissingStatus::Waiting => "Waiting for a better release",
+                                MissingStatus::Failed => "Download failed",
+                                MissingStatus::FailedUpgrade => "Upgrade failed",
+                                MissingStatus::Removed => "Removed before it finished",
+                                MissingStatus::Skipped => match e.skip_reason {
+                                    Some(SkipReason::UserSkipped) if e.is_pack() => "Dismissed",
+                                    Some(SkipReason::UserSkipped) => "Skipped by you",
+                                    Some(SkipReason::BeforeFollowStart) => {
+                                        "Before your follow start"
+                                    }
+                                    _ => "Different numbering",
+                                },
+                            };
+                            let releases: Vec<MissingReleaseRow> = e
+                                .releases
+                                .iter()
+                                .map(|r| MissingReleaseRow {
+                                    feed_id: r.feed_id.clone().into(),
+                                    title: r.title.clone().into(),
+                                    key: r.key.clone().into(),
+                                    note: r.note.clone().into(),
+                                    can_download: r.can_download,
+                                })
+                                .collect();
+                            MissingEpisodeRow {
+                                key: e.key.clone().into(),
+                                label: e.label.clone().into(),
+                                status: status.into(),
+                                explanation: e.explanation.clone().into(),
+                                user_skipped: e.skip_reason == Some(SkipReason::UserSkipped),
+                                can_skip: e.can_skip(),
+                                is_pack: e.is_pack(),
+                                queued: e.queued_request,
+                                failed_reason: e.failed_request.clone().unwrap_or_default().into(),
+                                failed_job: e.failed_job.clone().unwrap_or_default().into(),
+                                failed_title: e.failed_title.clone().into(),
+                                releases: ModelRc::new(std::rc::Rc::new(VecModel::from(releases))),
+                            }
+                        })
+                        .collect();
+                    w.set_episode_missing_rows(ModelRc::new(std::rc::Rc::new(VecModel::from(
+                        rows,
+                    ))));
+                }
+                MissingResult::Unsure(msg) | MissingResult::Unreadable(msg) => {
+                    w.set_episode_missing_rows(ModelRc::new(std::rc::Rc::new(VecModel::from(
+                        Vec::new(),
+                    ))));
+                    w.set_episode_missing_note(msg.clone().into());
+                }
+            }
+            match rows_result {
+                Ok(rows) => {
+                    let rows: Vec<EpisodeHistoryRow> = rows
+                        .into_iter()
+                        .map(|r| EpisodeHistoryRow {
+                            episode: r.episode_keys.join(", ").into(),
+                            release_title: r.release_title.into(),
+                            group: r.group.into(),
+                            quality: r.quality.into(),
+                            date: detail_date(Some(r.added_at)).into(),
+                            location: r.location.into(),
+                            presence: r.presence_label.into(),
+                            can_open: r.can_open,
+                            open_path: r.open_path.into(),
+                            open_reveal: r.open_reveal,
+                            job_id: r.job_id.into(),
+                            can_locate: r.can_locate,
+                        })
+                        .collect();
+                    w.set_episode_history_rows(ModelRc::new(std::rc::Rc::new(VecModel::from(
+                        rows,
+                    ))));
+                    if open_dialog {
+                        w.set_episode_history_open(true);
+                    }
+                    if let Some(warning) = &sync_warning {
+                        say(&w, &shared, warning.clone());
+                    }
+                }
+                Err(e) => {
+                    w.set_episode_history_rows(ModelRc::new(std::rc::Rc::new(VecModel::from(
+                        Vec::new(),
+                    ))));
+                    if open_dialog {
+                        w.set_episode_history_open(true);
+                    }
+                    say_cmd_error(&w, &shared, "episode history", &e);
+                }
+            }
+        });
+    });
+}
+
+fn spawn_missing_count(weak: slint::Weak<Main>, shared: Arc<Shared>, series_id: String) {
+    let load_token = lock_dialog_guard(&shared).current();
+    std::thread::spawn(move || {
+        let snapshot = {
+            let engine = lock_engine(&shared);
+            let store = lock_store(&shared);
+            let series_opt = store
+                .load_series()
+                .ok()
+                .and_then(|list| list.into_iter().find(|s| s.id == series_id));
+            let feeds = store.load_feeds().unwrap_or_default();
+            let caches = store.load_all_entry_caches().unwrap_or_default();
+            let entry = store.episode_history_entry();
+            let (_, missing_input) = missing_input_of(entry, &series_id);
+            let jobs = jobs_snapshot(&engine);
+            (series_opt, feeds, caches, missing_input, jobs)
+        };
+        let (Some(s), feeds, caches, missing_input, jobs) = snapshot else {
+            return;
+        };
+        let result = match &missing_input {
+            MissingInput::Records(recs) => {
+                pixeltorrent::missing::compute_missing_with_jobs(&s, &feeds, &caches, recs, &jobs)
+            }
+            MissingInput::Unreadable(msg) => {
+                pixeltorrent::missing::MissingResult::Unreadable(msg.clone())
+            }
+        };
+        let _ = slint::invoke_from_event_loop(move || {
+            let Some(w) = weak.upgrade() else { return };
+            apply_badge_counts(&w, &shared, load_token, &series_id, &result);
+        });
+    });
+}
+
 /// Load a stored rule into the editor, then rebuild scope UI + preview.
 fn load_dl_editor(window: &Main, store: &Store, id: &str) -> Result<(), String> {
     if let Some(series_id) = id.strip_prefix(DL_SERIES_PREFIX) {
@@ -2600,6 +3334,8 @@ fn load_dl_editor(window: &Main, store: &Store, id: &str) -> Result<(), String> 
     }
     window.set_dl_note("".into());
     window.set_dl_series(false);
+    window.set_dl_missing_count(0);
+    window.set_dl_failed_count(0);
     let rules = store.load_rules().map_err(|e| e.to_string())?;
     let feeds = store.load_feeds().map_err(|e| e.to_string())?;
     let Some(rule) = rules.iter().find(|r| r.id == id) else {
@@ -2652,6 +3388,8 @@ fn load_series_editor(window: &Main, store: &Store, series_id: &str) -> Result<(
     };
     let p = &s.profile;
     window.set_dl_series(true);
+    window.set_dl_missing_count(0);
+    window.set_dl_failed_count(0);
     window.set_dl_selected_id(format!("{DL_SERIES_PREFIX}{}", s.id).into());
     window.set_dl_name(s.title.clone().into());
     window.set_dl_show(s.title.clone().into());
@@ -2906,6 +3644,7 @@ fn qp_profile_from_dl_editor(
 
 fn qp_new_form(window: &Main) {
     window.set_qp_custom(true);
+    window.set_qp_close_ask(false);
     window.set_qp_selected_id("".into());
     window.set_qp_name("".into());
     qp_set_fields(window, &pixeltorrent::series::QualityProfile::default());
@@ -2922,6 +3661,7 @@ fn qp_select_preset(window: &Main, store: &Store, id: &str) -> Result<(), String
         return Err("That preset no longer exists.".to_owned());
     };
     window.set_qp_custom(false);
+    window.set_qp_close_ask(false);
     window.set_qp_selected_id(id.into());
     window.set_qp_name(preset.name.clone().into());
     qp_set_fields(window, &preset.profile);
@@ -2971,7 +3711,9 @@ fn refresh_quality_presets(window: &Main, store: &Store) -> Result<(), String> {
             shows: pixeltorrent::quality_presets::linked_count(&series, &p.id) as i32,
         })
         .collect();
-    window.set_qp_presets(ModelRc::new(Rc::new(VecModel::from(rows))));
+    if let Some(model) = changed_model(window.get_qp_presets(), rows) {
+        window.set_qp_presets(model);
+    }
     let selected = window.get_qp_selected_id().to_string();
     let custom = window.get_qp_custom();
     let show_rows: Vec<PresetShowRow> = series
@@ -2986,7 +3728,11 @@ fn refresh_quality_presets(window: &Main, store: &Store) -> Result<(), String> {
             }
         })
         .collect();
-    window.set_qp_shows(ModelRc::new(Rc::new(VecModel::from(show_rows))));
+    if let Some(model) = changed_model(window.get_qp_shows(), show_rows) {
+        window.set_qp_shows(model);
+        // The old tick boxes are gone; the dialog needs the focus for Esc.
+        window.set_qp_focus_pending(window.get_qp_open());
+    }
     window.set_qp_staged_count(0);
     // Keep the followed editor's selector in step when it shows a series.
     let dl_selected = window.get_dl_selected_id().to_string();
@@ -3009,6 +3755,19 @@ fn refresh_quality_presets(window: &Main, store: &Store) -> Result<(), String> {
         }
     }
     Ok(())
+}
+
+/// Stage one show's tick; nothing is saved until Apply.
+fn qp_stage_show(window: &Main, series_id: &str, on: bool) {
+    // In place: a rebuilt list drops the tick box that has the keyboard focus.
+    let rows = window.get_qp_shows();
+    let found = rows.iter().enumerate().find(|(_, r)| r.id == series_id);
+    if let Some((i, mut row)) = found {
+        row.pending = on;
+        rows.set_row_data(i, row);
+    }
+    let count = rows.iter().filter(|r| r.pending != r.linked).count() as i32;
+    window.set_qp_staged_count(count);
 }
 
 fn qp_report(window: &Main, e: &str) {
@@ -3165,12 +3924,39 @@ fn qp_blocked(window: &Main) -> bool {
     }
 }
 
+/// Whether the open manager form holds typed or staged changes not saved yet.
+fn qp_dirty(window: &Main, store: &Store) -> bool {
+    let staged = window.get_qp_staged_count().max(0) as usize;
+    if staged > 0 {
+        return true;
+    }
+    let Ok(profile) = qp_profile_from_window(window) else {
+        return true;
+    };
+    let stored = if window.get_qp_custom() {
+        None
+    } else {
+        let id = window.get_qp_selected_id().to_string();
+        commands::list_quality_presets(store)
+            .ok()
+            .and_then(|list| list.into_iter().find(|p| p.id == id))
+    };
+    pixeltorrent::quality_presets::form_changed(
+        window.get_qp_name().as_str(),
+        &profile,
+        stored.as_ref(),
+        staged,
+    )
+}
+
 /// Linked show ids for a preset, sorted, joined for the confirmation state.
 /// Open a blank rule draft without writing it to rules.json.
 fn load_new_dl_editor(window: &Main, store: &Store) -> Result<(), String> {
     let feeds = store.load_feeds().map_err(|e| e.to_string())?;
     window.set_dl_note("".into());
     window.set_dl_series(false);
+    window.set_dl_missing_count(0);
+    window.set_dl_failed_count(0);
     window.set_dl_selected_id(DL_NEW_RULE_ID.into());
     window.set_dl_name("New rule".into());
     window.set_dl_show("".into());
@@ -3339,6 +4125,10 @@ fn reset_feed_form(window: &Main) {
 }
 
 fn refresh(window: &Main, shared: &Arc<Shared>, engine: &Engine<PeerSession>, store: &Store) {
+    if shared.is_locked() {
+        lock_tray();
+        return;
+    }
     let jobs = engine.jobs();
     let view = view_snapshot(shared);
     let tags = lock_tags(shared).clone();
@@ -3346,12 +4136,8 @@ fn refresh(window: &Main, shared: &Arc<Shared>, engine: &Engine<PeerSession>, st
         .load_settings()
         .map(|s| s.speed_reduced)
         .unwrap_or(false);
-    apply_view(window, &jobs, &view, &tags, reduced);
-    let selected = window.get_selected_id();
-    if !selected.is_empty() && !jobs.iter().any(|j| j.id == selected.as_str()) {
-        clear_details(window);
-        *lock_selected(shared) = None;
-    }
+    let selection = apply_view(window, shared, &jobs, &view, &tags, reduced);
+    sync_details_with(window, shared, engine, &selection);
     let mut problems = Vec::new();
     if let Err(e) = update_feed_panel(window, store) {
         problems.push(format!("feeds unreadable: {e}"));
@@ -3430,38 +4216,29 @@ fn push_settings_to_ui(window: &Main, settings: &Settings) {
 
 /// Open the shared removal dialog for `ids`; names come from the engine snapshot.
 fn request_remove(window: &Main, shared: &Arc<Shared>, ids: Vec<String>, delete_files: bool) {
-    if ids.is_empty() {
+    let (chosen, names) = commands::removal_choice(&lock_engine(shared), &ids);
+    if chosen.is_empty() {
         return;
     }
-    let names: Vec<String> = {
-        let engine = lock_engine(shared);
-        let jobs = engine.jobs();
-        ids.iter()
-            .map(|id| {
-                jobs.iter()
-                    .find(|j| &j.id == id)
-                    .map(|j| j.name.clone())
-                    .unwrap_or_default()
-            })
-            .collect()
-    };
-    *lock_pending_remove(shared) = ids;
+    *lock_pending_remove(shared) = chosen;
     window.set_remove_title(commands::remove_title(&names).into());
+    let names: Vec<SharedString> = names.iter().map(SharedString::from).collect();
+    window.set_remove_names(ModelRc::new(Rc::new(VecModel::from(names))));
     window.set_remove_files(delete_files);
     window.set_remove_focus_pending(true);
     window.set_remove_open(true);
 }
 
 fn confirm_remove(window: &Main, shared: &Arc<Shared>) {
-    let ids = std::mem::take(&mut *lock_pending_remove(shared));
+    let chosen = std::mem::take(&mut *lock_pending_remove(shared));
     let delete_files = window.get_remove_files();
     let mut engine = lock_engine(shared);
     let store = lock_store(shared);
     // Note history locations, then remove (or keep) in one lib call: a
     // history save failure keeps every job; unreadable history removes
     // with a warning.
-    let report = match commands::remove_jobs_with_history(&mut engine, &store, &ids, delete_files) {
-        Ok(report) => report,
+    let pending = match commands::remove_chosen_begin(&mut engine, &store, &chosen, delete_files) {
+        Ok(pending) => pending,
         Err(e) => {
             report_cmd_error(window, "cannot save episode history", &e);
             window.set_remove_open(false);
@@ -3470,38 +4247,31 @@ fn confirm_remove(window: &Main, shared: &Arc<Shared>) {
             return;
         }
     };
+    // Removed torrents no longer keep a speed group or queued choice.
+    automation_ui::queue_removed(shared, &mut engine);
     if let Ok(tags) = store.load_tags() {
         *lock_tags(shared) = tags;
     }
-    let errors = report.errors;
-    let mut notices = report.notices;
-    notices.extend(report.history_notice);
     window.set_remove_open(false);
     window.set_remove_focus_pending(false);
     refresh(window, shared, &engine, &store);
-    let mut status_text: Option<String> = None;
-    if let Some(first) = errors.first() {
-        if errors.len() == 1 {
-            report_cmd_error(window, "command failed", first);
-            status_text = Some(first.message.clone());
-        } else {
-            for e in &errors {
-                log::error!("command failed: [{}] {}", e.code, e.message);
-            }
-            let text = format!("{} removals failed: {}", errors.len(), first.message);
-            window.set_status(text.clone().into());
-            status_text = Some(text);
-        }
+    drop(engine);
+    drop(store);
+    automation_ui::apply_pending_groups(shared, Some(window));
+    if !pending.deletes_files() {
+        let report = pending.finish();
+        lock_held(shared).hold_removal(report);
+        return show_held(window, shared);
     }
-    // Kept files and the history warning must survive any removal errors.
-    if !notices.is_empty() {
-        let notices = notices.join(" ");
-        let text = match &status_text {
-            Some(base) => format!("{base} {notices}"),
-            None => notices,
-        };
-        window.set_status(text.into());
-    }
+    let main = window.as_weak();
+    let shared = shared.clone();
+    let removing = shared.removing.clone();
+    std::thread::spawn(move || {
+        let report = pending.finish();
+        lock_held(&shared).hold_removal(report);
+        drop(removing);
+        let _ = main.upgrade_in_event_loop(move |w| show_held(&w, &shared));
+    });
 }
 
 fn cancel_remove(window: &Main, shared: &Arc<Shared>) {
@@ -3777,9 +4547,10 @@ fn accept_dropped_torrents(window: &Main, shared: &Arc<Shared>) {
                     .is_some()
             {
                 let weak = weak.clone();
+                let shared = shared.clone();
                 let _ = slint::invoke_from_event_loop(move || {
                     if let Some(w) = weak.upgrade() {
-                        let _ = w.hide();
+                        hide_main_window(&w, &shared);
                     }
                 });
             }
@@ -3791,16 +4562,14 @@ fn accept_dropped_torrents(window: &Main, shared: &Arc<Shared>) {
             // Windows cannot be created from inside a window event.
             let _ = slint::invoke_from_event_loop(move || {
                 let Some(w) = weak.upgrade() else { return };
+                if shared.is_locked() {
+                    return;
+                }
                 let Some(file) = commands::dropped_torrent(&path) else {
                     w.set_status("Only .torrent files can be dropped here".into());
                     return;
                 };
-                if lock_add(&shared).is_some() {
-                    w.set_status("Finish the open Add window, then drop the next file".into());
-                    return;
-                }
-                *lock_add(&shared) = Some(PendingSource::File(file));
-                open_add_window(&shared);
+                offer_add(&shared, PendingSource::File(file), None);
             });
         }
         EventResult::Propagate
@@ -3815,11 +4584,46 @@ fn shutdown_save(shared: &Arc<Shared>) {
     } else {
         log::info!("state saved on close");
     }
+    automation_ui::save_groups_on_exit(shared);
+}
+
+/// A link opened from now on would be lost with the window.
+fn stop_answering(shared: &Arc<Shared>) {
+    let guard = shared.instance.lock().unwrap_or_else(|e| e.into_inner());
+    if let Some(guard) = guard.as_ref() {
+        guard.close();
+    }
+}
+
+/// Links that were accepted, but whose turn on the UI thread will not come.
+fn keep_launched(shared: &Arc<Shared>) {
+    let items = std::mem::take(&mut *lock_launched(shared));
+    let refused = lock_add(shared).keep(items);
+    if refused == 0 {
+        return;
+    }
+    let text = add_flow::refused_text(refused);
+    log::error!("{text}");
+    let noted = lock_store(shared).save_note(&text);
+    if let Err(e) = noted {
+        log::error!("cannot keep that message for the next start: {e}");
+    }
 }
 
 /// Leave for real: save, remove the tray icon, stop the event loop.
 fn quit_app(shared: &Arc<Shared>) {
+    stop_answering(shared);
+    keep_launched(shared);
+    let links = save_waiting(shared);
     shutdown_save(shared);
+    if let Err(problem) = links {
+        if !platform::shutting_down() {
+            error_box(
+                "PixelTorrent is closing",
+                &format!("PixelTorrent {problem}"),
+            );
+        }
+    }
     // Dropping the tray removes its icon before the process ends.
     #[cfg(windows)]
     let tray = shared.tray.lock().unwrap_or_else(|e| e.into_inner()).take();
@@ -3835,13 +4639,84 @@ fn now_ms() -> u64 {
         .unwrap_or(0)
 }
 
-/// Bring the main window back from the tray or the taskbar.
+/// Bring the main window back from the tray or the taskbar. It can come back
+/// locked: ask again before showing anything more.
 fn show_main_window(shared: &Arc<Shared>) {
     let main = lock_main(shared).clone().and_then(|w| w.upgrade());
     if let Some(w) = main {
+        if !w.window().is_visible() || w.window().is_minimized() {
+            lock_window(&w, shared);
+        }
         w.window().set_minimized(false);
         let _ = w.show();
     }
+}
+
+/// Hide to the tray: with the app lock on, a hidden window is a locked one.
+fn hide_main_window(window: &Main, shared: &Arc<Shared>) {
+    lock_window(window, shared);
+    let _ = window.hide();
+}
+
+/// With the app lock on, hide everything behind the lock screen and clear what
+/// was showing.
+fn lock_window(window: &Main, shared: &Arc<Shared>) {
+    if !shared.gate.lock() {
+        return;
+    }
+    clear_details(window);
+    *lock_selected(shared) = Selection::default();
+    lock_pending_remove(shared).clear();
+    let choices = take_choices(shared);
+    *lock_files(shared) = None;
+    lock_add(shared).put_back(choices);
+    let _ = save_waiting(shared);
+    hide_add_window(shared);
+    hide_files_window(shared);
+    // An episode history still loading must not open over the lock screen.
+    lock_dialog_guard(shared).closed();
+    if window.get_qp_open() && qp_dirty(window, &lock_store(shared)) {
+        lock_held(shared).hold("Unsaved quality preset changes were dropped when the app locked.");
+    }
+    window.set_jobs(ModelRc::new(Rc::new(VecModel::from(Vec::<JobRow>::new()))));
+    window.set_summary_text("".into());
+    window.set_count_all(0);
+    window.set_count_downloading(0);
+    window.set_count_seeding(0);
+    window.set_count_finished(0);
+    window.set_count_attention(0);
+    lock_held(shared).hold_again(&window.get_status());
+    window.set_status("".into());
+    window.set_unlock_pin("".into());
+    for clear in [
+        Main::set_lock_current,
+        Main::set_lock_new,
+        Main::set_lock_confirm,
+        Main::set_lock_message,
+    ] {
+        clear(window, "".into());
+    }
+    window.set_locked(true);
+    lock_tray();
+}
+
+/// Leave the lock screen and bring the normal view and held launch items back.
+fn unlock_window(window: &Main, shared: &Arc<Shared>) {
+    let unlocked = shared.gate.unlock(on_screen(window));
+    shared.lock_failures.store(0, Ordering::SeqCst);
+    window.set_unlock_pin("".into());
+    window.set_unlock_busy(false);
+    window.set_lock_message("".into());
+    if !unlocked {
+        return;
+    }
+    window.set_locked(false);
+    // Written while locked, so nobody saw it.
+    lock_held(shared).hold(window.get_status());
+    window.set_status("".into());
+    refresh_main(shared);
+    open_next_add(shared);
+    show_held(window, shared);
 }
 
 /// Tray icon click: hide only when the window is visible, restored and in
@@ -3854,25 +4729,75 @@ fn toggle_main_window(shared: &Arc<Shared>) {
     let lost_recently = !focused && changed > 0 && now_ms().saturating_sub(changed) < 300;
     let in_front = focused || lost_recently;
     if w.window().is_visible() && !w.window().is_minimized() && in_front {
-        let _ = w.hide();
+        hide_main_window(&w, shared);
     } else {
         show_main_window(shared);
     }
 }
 
+/// Change the app lock off the UI thread: hashing the PIN takes a while.
+fn change_lock(
+    window: &Main,
+    shared: &Arc<Shared>,
+    enabled: bool,
+    done: &'static str,
+    change: impl FnOnce(&Store) -> Result<(), CmdError> + Send + 'static,
+) {
+    if shared.unlock_busy.swap(true, Ordering::SeqCst) {
+        return;
+    }
+    window.set_unlock_busy(true);
+    window.set_lock_message("Checking…".into());
+    let store = lock_store(shared).clone();
+    let weak = window.as_weak();
+    let shared = shared.clone();
+    std::thread::spawn(move || {
+        let result = change(&store);
+        let _ = slint::invoke_from_event_loop(move || {
+            shared.unlock_busy.store(false, Ordering::SeqCst);
+            let Some(w) = weak.upgrade() else { return };
+            w.set_unlock_busy(false);
+            if let Err(e) = result {
+                w.set_lock_message(e.message.into());
+                return;
+            }
+            shared.gate.set_enabled(enabled);
+            w.set_lock_enabled(enabled);
+            w.set_lock_damaged(false);
+            w.set_lock_current("".into());
+            w.set_lock_new("".into());
+            w.set_lock_confirm("".into());
+            w.set_lock_message(done.into());
+            // The window may have been hidden while the PIN was hashed.
+            if !enabled && shared.is_locked() {
+                unlock_window(&w, &shared);
+            } else if !w.window().is_visible() {
+                lock_window(&w, &shared);
+            }
+        });
+    });
+}
+
 /// Pick a .torrent file and open the Add window (no locks held across the dialog).
 fn pick_and_open_add_file(shared: &Arc<Shared>) {
+    if shared.is_locked() {
+        show_main_window(shared);
+        return;
+    }
     let picked = rfd::FileDialog::new()
         .add_filter("Torrent", &["torrent"])
         .pick_file();
     let Some(path) = picked else { return };
-    *lock_add(shared) = Some(PendingSource::File(path.to_string_lossy().into_owned()));
-    open_add_window(shared);
+    let path = path.to_string_lossy().into_owned();
+    offer_add(shared, PendingSource::File(path), None);
 }
 
 /// Show the torrents tab and focus the magnet-link box.
 fn focus_add_link(shared: &Arc<Shared>) {
     show_main_window(shared);
+    if shared.is_locked() {
+        return;
+    }
     let main = lock_main(shared).clone().and_then(|w| w.upgrade());
     let Some(w) = main else { return };
     w.set_active_tab(0);
@@ -3886,6 +4811,9 @@ fn focus_add_link(shared: &Arc<Shared>) {
 }
 
 fn toggle_pause_all_from_tray(shared: &Arc<Shared>) {
+    if shared.is_locked() {
+        return;
+    }
     let main = lock_main(shared).clone().and_then(|w| w.upgrade());
     let Some(w) = main else { return };
     let mut engine = lock_engine(shared);
@@ -3900,12 +4828,21 @@ fn toggle_pause_all_from_tray(shared: &Arc<Shared>) {
 }
 
 #[cfg(unix)]
-fn tray_notify(_: &Arc<Shared>, title: &str, body: &str, warning: bool) {
+fn tray_notify(shared: &Arc<Shared>, title: &str, body: &str, warning: bool) {
+    if shared.is_locked() {
+        platform::notify(applock::NOTICE_TITLE, applock::NOTICE_BODY, false);
+        return;
+    }
     platform::notify(title, body, warning);
 }
 
 #[cfg(windows)]
 fn tray_notify(shared: &Arc<Shared>, title: &str, body: &str, warning: bool) {
+    let (title, body, warning) = if shared.is_locked() {
+        (applock::NOTICE_TITLE, applock::NOTICE_BODY, false)
+    } else {
+        (title, body, warning)
+    };
     if let Some(t) = shared
         .tray
         .lock()
@@ -3917,7 +4854,8 @@ fn tray_notify(shared: &Arc<Shared>, title: &str, body: &str, warning: bool) {
 }
 
 /// Put text in the status bar from any thread.
-/// Locate (with a folder picker) or Download again, all off the UI thread.
+/// Locate (with a folder picker) or Download again, all off the UI thread. No
+/// `id`: whichever removed torrent the folder belongs to.
 /// The result is a status line; nothing pops up.
 fn reattach_job(shared: &Arc<Shared>, id: String, locate: bool) {
     let shared = shared.clone();
@@ -3926,9 +4864,13 @@ fn reattach_job(shared: &Arc<Shared>, id: String, locate: bool) {
             let Some(dir) = rfd::FileDialog::new().pick_folder() else {
                 return;
             };
-            post_status(&shared, format!("Checking files in {}…", dir.display()));
+            post_progress(&shared, format!("Checking files in {}…", dir.display()));
             let backend = lock_engine(&shared).backend().clone();
-            reattach::locate(&shared.engine, &backend, &shared.store, &id, &dir)
+            if id.is_empty() {
+                reattach::locate_removed(&shared.engine, &backend, &shared.store, &dir)
+            } else {
+                reattach::locate(&shared.engine, &backend, &shared.store, &id, &dir)
+            }
         } else {
             reattach::reattach(&shared.engine, &id, Action::DownloadAgain)
         };
@@ -3950,94 +4892,32 @@ fn reattach_job(shared: &Arc<Shared>, id: String, locate: bool) {
                 refresh(&w, &shared, &engine, &store);
             }
             if w.get_episode_history_open() {
-                let series_id = w.get_episode_history_id().to_string();
-                load_episode_history(w.as_weak(), shared, series_id, true);
+                let series_id = w.get_episode_history_series_id().to_string();
+                spawn_episode_dialog(w.as_weak(), shared.clone(), series_id, false);
             }
-            w.set_status(status.into());
+            say(&w, &shared, status);
         });
     });
 }
 
-/// Whether the Episodes dialog is still open for the show that was loaded.
-fn still_shown(open: bool, shown: &str, loaded: &str) -> bool {
-    open && shown == loaded
-}
-
-/// Fill the Episodes dialog and open it; with `refresh` only fill it, and only
-/// when it is still open for this show by then.
-fn load_episode_history(
-    weak: slint::Weak<Main>,
-    shared: Arc<Shared>,
-    series_id: String,
-    refresh: bool,
-) {
-    std::thread::spawn(move || {
-        // Sync runs here, never on the UI thread. One lib call locks,
-        // snapshots, unlocks, then runs the file checks.
-        let result = commands::episode_history_dialog_rows_with_probe(
-            || {
-                let engine = lock_engine(&shared);
-                let store = lock_store(&shared);
-                commands::episode_history_dialog_snapshot(&engine, &store, &series_id)
-            },
-            &|| {},
-        );
-        let _ = slint::invoke_from_event_loop(move || {
-            let Some(w) = weak.upgrade() else { return };
-            if refresh
-                && !still_shown(
-                    w.get_episode_history_open(),
-                    &w.get_episode_history_id(),
-                    &series_id,
-                )
-            {
-                return;
-            }
-            match result {
-                Ok((data, rows)) => {
-                    let rows: Vec<EpisodeHistoryRow> = rows
-                        .into_iter()
-                        .map(|r| EpisodeHistoryRow {
-                            episode: r.episode_keys.join(", ").into(),
-                            release_title: r.release_title.into(),
-                            group: r.group.into(),
-                            quality: r.quality.into(),
-                            date: detail_date(Some(r.added_at)).into(),
-                            location: r.location.into(),
-                            presence: r.presence_label.into(),
-                            can_open: r.can_open,
-                            open_path: r.open_path.into(),
-                            open_reveal: r.open_reveal,
-                            job_id: r.job_id.into(),
-                            can_locate: r.can_locate,
-                        })
-                        .collect();
-                    w.set_episode_history_id(series_id.into());
-                    w.set_episode_history_title(data.title.into());
-                    w.set_episode_history_rows(ModelRc::new(std::rc::Rc::new(VecModel::from(
-                        rows,
-                    ))));
-                    w.set_episode_history_open(true);
-                    let warnings: Vec<&str> = data
-                        .sync_warning
-                        .iter()
-                        .chain(data.recovery_warning.iter())
-                        .map(|s| s.as_str())
-                        .collect();
-                    if !warnings.is_empty() {
-                        w.set_status(warnings.join(" ").into());
-                    }
-                }
-                Err(e) => report_cmd_error(&w, "episode history", &e),
-            }
-        });
-    });
-}
-
+/// A result or problem in the status bar, from any thread.
 fn post_status(shared: &Arc<Shared>, text: String) {
     let main = lock_main(shared).clone();
+    let shared = shared.clone();
     let _ = slint::invoke_from_event_loop(move || {
         if let Some(w) = main.and_then(|w| w.upgrade()) {
+            say(&w, &shared, text);
+        }
+    });
+}
+
+/// Like `post_status`, for work that still runs: not worth keeping.
+fn post_progress(shared: &Arc<Shared>, text: String) {
+    let main = lock_main(shared).clone();
+    let shared = shared.clone();
+    let _ = slint::invoke_from_event_loop(move || {
+        let w = main.and_then(|w| w.upgrade());
+        if let Some(w) = w.filter(|_| !shared.is_locked()) {
             w.set_status(text.into());
         }
     });
@@ -4053,32 +4933,19 @@ fn post_quiet_message(shared: &Arc<Shared>, text: String) {
     });
 }
 
-/// Start the add flow for a magnet link, the same way the link box does.
-fn begin_magnet_add(w: &Main, shared: &Arc<Shared>, link: String) {
-    let id = {
-        let engine = lock_engine(shared);
-        match commands::check_magnet_new(&engine, &link) {
-            Ok(id) => id,
-            Err(e) => {
-                report_cmd_error(w, "command failed", &e);
-                return;
-            }
-        }
-    };
-    *lock_add(shared) = Some(PendingSource::Magnet(link.clone()));
-    open_add_window(shared);
-    let engine = lock_engine(shared);
-    let store = lock_store(shared);
-    if stage_magnet(shared, w, &store, &id, &link) {
-        refresh(w, shared, &engine, &store);
-    }
-}
-
 /// Save a PNG of every screen the UI has (see `screenshot::plan`) under
 /// `<data dir>\screenshots\<time>\`, then put the window back as it was.
 /// Started by launching the app with `--screenshots`.
 fn capture_screens(shared: &Arc<Shared>) {
     show_main_window(shared);
+    if shared.is_locked() {
+        let msg = applock::SCREENSHOTS_LOCKED_MESSAGE;
+        log::warn!("{msg}");
+        if let Some(w) = lock_main(shared).clone().and_then(|w| w.upgrade()) {
+            w.set_lock_message(msg.into());
+        }
+        return;
+    }
     let main = lock_main(shared).clone().and_then(|w| w.upgrade());
     let Some(w) = main else { return };
     let plan = pixeltorrent::screenshot::plan(include_str!("../ui/main.slint"));
@@ -4096,6 +4963,29 @@ fn capture_screens(shared: &Arc<Shared>) {
         w.get_settings_section(),
         w.get_dl_open(),
     );
+    let selected_before = w.get_selected_id().to_string();
+    let mut picked = false;
+    let first_job = {
+        let engine = lock_engine(shared);
+        engine.jobs().into_iter().next().map(|j| j.id)
+    };
+    let has_torrent = if !selected_before.is_empty() {
+        true
+    } else if let Some(id) = first_job {
+        {
+            let engine = lock_engine(shared);
+            push_details(&w, shared, &engine, &id);
+        }
+        let mut sel = lock_selected(shared);
+        sel.ids = vec![id.clone()];
+        sel.anchor = Some(id.clone());
+        sel.detail = Some(id);
+        picked = true;
+        true
+    } else {
+        false
+    };
+    let (plan, skipped_details) = pixeltorrent::screenshot::plan_for(&plan, has_torrent);
     let mut saved = 0;
     let mut failure = None;
     for screen in &plan {
@@ -4137,13 +5027,25 @@ fn capture_screens(shared: &Arc<Shared>) {
     w.set_settings_jump(section);
     w.set_dl_open(dl_open);
     w.invoke_filter_feed_entries(w.get_feed_item_query());
+    if picked {
+        clear_details(&w);
+        *lock_selected(shared) = Selection::default();
+    }
     let _ = std::fs::write(
         data_dir().join("screenshots").join("latest.txt"),
         dir.display().to_string(),
     );
+    let skipped_note = if skipped_details > 0 {
+        format!(" Skipped {skipped_details} detail screenshots: no torrent to select.")
+    } else {
+        String::new()
+    };
     let note = match failure {
-        Some(f) => format!("Screenshots: {saved} saved, then {f}"),
-        None => format!("Saved {saved} screenshots to {}", dir.display()),
+        Some(f) => format!("Screenshots: {saved} saved, then {f}{skipped_note}"),
+        None => format!(
+            "Saved {saved} screenshots to {}{skipped_note}",
+            dir.display()
+        ),
     };
     log::info!("{note}");
     w.set_status(note.into());
@@ -4152,31 +5054,24 @@ fn capture_screens(shared: &Arc<Shared>) {
 /// Open links or files handed to the app on the command line or forwarded
 /// from a second launch. Runs on the UI thread. With nothing to open the
 /// window is just brought forward.
-fn handle_launch_items(shared: &Arc<Shared>, items: Vec<instance::LaunchItem>) {
+fn handle_launch_items(shared: &Arc<Shared>) {
     show_main_window(shared);
-    let main = lock_main(shared).clone().and_then(|w| w.upgrade());
-    let Some(w) = main else { return };
-    let mut items = items.into_iter();
-    let Some(first) = items.next() else { return };
-    let extra = items.count();
-    if lock_add(shared).is_some() {
-        w.set_status("Finish the open Add window, then open the link again".into());
-        return;
-    }
-    match first {
-        instance::LaunchItem::Magnet(link) => begin_magnet_add(&w, shared, link),
-        instance::LaunchItem::TorrentFile(path) => match commands::dropped_torrent(&path) {
-            Some(file) => {
-                *lock_add(shared) = Some(PendingSource::File(file));
-                open_add_window(shared);
-            }
-            None => w.set_status("That .torrent file could not be found".into()),
-        },
-    }
-    if extra > 0 {
-        w.set_status(
-            format!("{extra} more link(s) were not opened: add them one at a time").into(),
-        );
+    let items = std::mem::take(&mut *lock_launched(shared));
+    for item in items {
+        let source = match item {
+            instance::LaunchItem::Magnet(link) => PendingSource::Magnet(link),
+            instance::LaunchItem::TorrentFile(path) => match commands::dropped_torrent(&path) {
+                Some(file) => PendingSource::File(file),
+                None => {
+                    post_status(
+                        shared,
+                        format!("The .torrent file {} could not be found", path.display()),
+                    );
+                    continue;
+                }
+            },
+        };
+        offer_add(shared, source, None);
     }
 }
 
@@ -4354,6 +5249,8 @@ fn wire_quiet(window: &Main, shared: &Arc<Shared>) {
                     shared
                         .to_tray
                         .store(saved.quiet.minimize_to_tray, Ordering::Relaxed);
+                    #[cfg(windows)]
+                    sync_notice_identity(&data_dir(), &saved);
                     let mut message = "Saved.".to_owned();
                     match std::env::current_exe() {
                         Ok(exe) => {
@@ -4520,6 +5417,8 @@ fn wire_quiet(window: &Main, shared: &Arc<Shared>) {
                     shared
                         .to_tray
                         .store(backup_data.settings.quiet.minimize_to_tray, Ordering::Relaxed);
+                    #[cfg(windows)]
+                    sync_notice_identity(&data_dir(), &backup_data.settings);
                     refresh(&w, &shared, &engine, &store);
                     w.set_q_message(summary.to_string().into());
                 }
@@ -4605,6 +5504,23 @@ fn wire_quiet(window: &Main, shared: &Arc<Shared>) {
     }
 }
 
+/// Register or remove the Windows toast identity for this data folder.
+#[cfg(windows)]
+fn sync_notice_identity(dir: &Path, settings: &Settings) {
+    let app_id = desktop::active_app_id();
+    let enabled = settings.quiet.notifications_enabled();
+    let icon = dir.join("icon.ico");
+    if enabled {
+        if let Err(e) = std::fs::write(&icon, include_bytes!("../assets/icon.ico")) {
+            log::warn!("cannot write notification icon: {e}");
+        }
+    }
+    let icon = icon.exists().then_some(icon.as_path());
+    if let Err(e) = desktop::sync_toast_app_id(app_id, enabled, icon) {
+        log::warn!("cannot sync notification app id {app_id}: {e}");
+    }
+}
+
 fn main() {
     let dir = data_dir();
     #[cfg(unix)]
@@ -4641,13 +5557,16 @@ fn main() {
     // magnet link) hands its arguments to the running copy and exits.
     let raw_args: Vec<String> = std::env::args().skip(1).collect();
     let launch = instance::parse_args(&raw_args);
+    let mut _alone = None;
     let instance_listener = match instance::claim(&dir, &raw_args) {
         Ok(instance::Claim::Forwarded) => return,
         Ok(instance::Claim::Primary(l)) => Some(l),
-        Err(e) => {
-            eprintln!("pixeltorrent: single-instance check failed: {e}");
+        Ok(instance::Claim::Alone(lock, e)) => {
+            log::warn!("startup: later launches cannot reach this copy: {e}");
+            _alone = Some(lock);
             None
         }
+        Err(e) => fatal(e.to_string()),
     };
     let store = match Store::open(&dir) {
         Ok(s) => {
@@ -4656,6 +5575,12 @@ fn main() {
         }
         Err(e) => fatal(format!("cannot open store: {e}")),
     };
+    let initial_lock = commands::lock_status(&store);
+    log::info!(
+        "app lock: enabled={} damaged={}",
+        initial_lock.enabled,
+        initial_lock.damaged
+    );
     // First run with downloads already tracked: seed episode history from
     // the tracked episodes so nothing is lost. Failures are shown in the
     // window's startup problems below, not only logged.
@@ -4678,6 +5603,14 @@ fn main() {
         Ok(s) => s,
         Err(e) => fatal(format!("cannot load settings: {e}")),
     };
+    #[cfg(windows)]
+    {
+        desktop::set_active_app_id(desktop::app_id_for_data_dir(&dir));
+        sync_notice_identity(&dir, &settings);
+        if let Err(e) = desktop::remove_stale_profile_app_ids() {
+            log::warn!("cannot remove old test profile notification ids: {e}");
+        }
+    }
     if let Some(notice) = &settings_notice {
         log::warn!("startup notice: {notice}");
     }
@@ -4808,10 +5741,15 @@ fn main() {
     session_config.proxy = proxy_plan;
     session_config.geoip = geoip;
     session_config.fastresume_dir = Some(data_dir().join("fastresume"));
+    session_config.dht_file = Some(own_dht_file(&dir, platform::shared_dht_file(&dir)));
     let backend =
         match PeerSession::new_with_config(settings.save_path.clone().into(), session_config) {
             Ok(b) => {
                 log::info!("torrent session started: save_path={}", settings.save_path);
+                for problem in [b.dht_problem(), b.utp_problem()].into_iter().flatten() {
+                    log::error!("{problem}");
+                    startup_network_problems.push(problem.to_owned());
+                }
                 b
             }
             Err(e) => fatal(format!("cannot start torrent session: {e}")),
@@ -4893,6 +5831,7 @@ fn main() {
     if let Some(notice) = &tags_notice {
         log::warn!("startup notice: {notice}");
     }
+    let waiting_adds = AddQueue::restored(store.load_waiting_adds());
     let shared = Arc::new(Shared {
         engine: Mutex::new(engine),
         store: Mutex::new(store),
@@ -4902,18 +5841,24 @@ fn main() {
         files: Mutex::new(None),
         files_window: Mutex::new(None),
         main_window: Mutex::new(None),
-        add: Mutex::new(None),
+        add: Mutex::new(waiting_adds),
         add_window: Mutex::new(None),
+        pending_groups: Mutex::default(),
         view: Mutex::new(ViewState {
             prefs: settings.ui.clone(),
             filter: String::new(),
             tag: String::new(),
         }),
-        selected: Mutex::new(None),
+        selected: Mutex::new(Selection::default()),
         pending_remove: Mutex::new(Vec::new()),
+        removing: Arc::new(()),
+        instance: Mutex::new(None),
+        launched: Mutex::new(launch.items.clone()),
         tags: Mutex::new(initial_tags),
+        held: Mutex::default(),
         refresh: Mutex::default(),
         stats: Mutex::new(initial_stats),
+        dialog_guard: Mutex::new(pixeltorrent::missing::DialogGuard::new()),
         #[cfg(windows)]
         tray: Mutex::new(None),
         to_tray: AtomicBool::new(settings.quiet.minimize_to_tray),
@@ -4922,6 +5867,9 @@ fn main() {
         automation: Mutex::new(initial_automation),
         qp_pending: Mutex::new(None),
         qp_repair_pending: Mutex::new(None),
+        gate: applock::Gate::new(initial_lock.enabled),
+        unlock_busy: AtomicBool::new(false),
+        lock_failures: AtomicU32::new(0),
     });
 
     {
@@ -4939,6 +5887,12 @@ fn main() {
     #[cfg(windows)]
     tray::set_dark(settings.ui.dark_theme);
     push_settings_to_ui(&window, &settings);
+    window.set_lock_enabled(initial_lock.enabled);
+    window.set_lock_damaged(initial_lock.damaged);
+    window.set_locked(initial_lock.enabled);
+    if initial_lock.damaged {
+        window.set_lock_message(applock::DAMAGED_MESSAGE.into());
+    }
     *lock_main(&shared) = Some(window.as_weak());
     {
         let engine = lock_engine(&shared);
@@ -4947,6 +5901,7 @@ fn main() {
     }
     let mut startup_problems: Vec<String> = Vec::new();
     startup_problems.extend(startup_network_problems);
+    startup_problems.extend(lock_store(&shared).restore_notice().map(str::to_owned));
     if let Some(notice) = history_startup_notice {
         startup_problems.push(notice);
     }
@@ -4965,8 +5920,13 @@ fn main() {
     if let Some(notice) = relocation_notice {
         startup_problems.push(notice);
     }
-    if !startup_problems.is_empty() {
-        window.set_status(startup_problems.join(" | ").into());
+    {
+        let notes = lock_store(&shared).removal_notes();
+        let mut held = lock_held(&shared);
+        held.hold_notes(notes);
+        for problem in &startup_problems {
+            held.hold(problem);
+        }
     }
     log::info!(
         "main window ready; startup_problems={}",
@@ -5054,7 +6014,13 @@ fn main() {
                 w.set_status("magnet link is empty".into());
                 return;
             }
-            begin_magnet_add(&w, &shared, link);
+            // A bad link stays in the box, to be corrected.
+            if let Err(e) = commands::check_magnet_new(&*lock_engine(&shared), &link) {
+                report_cmd_error(&w, "command failed", &e);
+                return;
+            }
+            w.set_magnet_link("".into());
+            offer_add(&shared, PendingSource::Magnet(link), None);
         });
     }
 
@@ -5090,7 +6056,10 @@ fn main() {
                         _ => vec![true; files.len()],
                     };
                     *lock_files(&shared) = Some(FileDialogState {
-                        kind: FileDialogKind::Edit { id },
+                        kind: FileDialogKind::Edit {
+                            generation: engine.generation(&id).unwrap_or_default(),
+                            id,
+                        },
                         checked,
                         priority: vec![1; files.len()],
                         files,
@@ -5122,62 +6091,18 @@ fn main() {
         window.on_download_again(move |id| reattach_job(&shared, id.to_string(), false));
     }
 
-    {
-        let shared = shared.clone();
-        window.on_force_recheck(move |id| {
-            let id = id.to_string();
-            let shared = shared.clone();
-            post_status(&shared, format!("Checking {id}…"));
-            std::thread::spawn(move || {
-                let ctx = { lock_engine(&shared).recheck_context(&id) };
-                let ctx = match ctx {
-                    Ok(ctx) => ctx,
-                    Err(e) => {
-                        post_status(&shared, format!("Force recheck failed: {e}"));
-                        return;
-                    }
-                };
-                let report = match pixeltorrent::verification::verify_torrent(
-                    &ctx.bytes,
-                    &ctx.content_dir,
-                    ctx.selected.as_ref(),
-                ) {
-                    Ok(report) => report,
-                    Err(e) => {
-                        post_status(&shared, format!("Force recheck failed: {e}"));
-                        return;
-                    }
-                };
-                let outcome = {
-                    let mut engine = lock_engine(&shared);
-                    commands::apply_recheck(&mut engine, &ctx, &report)
-                };
-                let status = match outcome {
-                    Ok(outcome) => outcome.summary,
-                    Err(e) => format!("Force recheck failed: {}", e.message),
-                };
-                let main = lock_main(&shared).clone();
-                let shared = shared.clone();
-                let _ = slint::invoke_from_event_loop(move || {
-                    if let Some(w) = main.and_then(|m| m.upgrade()) {
-                        let engine = lock_engine(&shared);
-                        let store = lock_store(&shared);
-                        refresh(&w, &shared, &engine, &store);
-                        w.set_status(status.into());
-                    }
-                });
-            });
-        });
-    }
-
+    // `Engine::generation` of the torrent the location dialog is about.
+    let location_job = Rc::new(std::cell::Cell::new(0));
     {
         let weak = window.as_weak();
         let shared = shared.clone();
+        let location_job = location_job.clone();
         window.on_open_location(move |id| {
             let Some(w) = weak.upgrade() else { return };
             let engine = lock_engine(&shared);
             match engine.details(id.as_ref()) {
                 Ok(details) => {
+                    location_job.set(engine.generation(&id).unwrap_or_default());
                     w.set_location_job_id(id);
                     w.set_location_name(details.job.name.into());
                     w.set_location_dir(details.save_dir.into());
@@ -5207,6 +6132,7 @@ fn main() {
         window.on_set_location(move |job_id, dir, already_there| {
             let id = job_id.to_string();
             let dir = dir.to_string();
+            let generation = location_job.get();
             let store = lock_store(&shared).clone();
             let shared = shared.clone();
             let mode = if already_there {
@@ -5214,7 +6140,7 @@ fn main() {
             } else {
                 commands::LocationMode::Move
             };
-            post_status(
+            post_progress(
                 &shared,
                 if already_there {
                     format!("Verifying files at {dir}…")
@@ -5223,7 +6149,8 @@ fn main() {
                 },
             );
             std::thread::spawn(move || {
-                let result = commands::set_location(&shared.engine, &store, &id, &dir, mode);
+                let result =
+                    commands::set_location(&shared.engine, &store, &id, generation, &dir, mode);
                 let status = match result {
                     Ok(outcome) => outcome.message,
                     Err(e) => format!("Set location failed: {}", e.message),
@@ -5235,7 +6162,7 @@ fn main() {
                         let engine = lock_engine(&shared);
                         let store = lock_store(&shared);
                         refresh(&w, &shared, &engine, &store);
-                        w.set_status(status.into());
+                        say(&w, &shared, status);
                     }
                 });
             });
@@ -5483,6 +6410,9 @@ fn main() {
                     report_error(&w, "rules unreadable", e);
                     return;
                 }
+                if let Some(sid) = selected.strip_prefix(DL_SERIES_PREFIX) {
+                    spawn_missing_count(weak.clone(), shared.clone(), sid.to_owned());
+                }
             }
             w.set_dl_error("".into());
             w.set_dl_open(true);
@@ -5505,7 +6435,7 @@ fn main() {
                 .strip_prefix(DL_SERIES_PREFIX)
                 .unwrap_or(prefixed_id.as_str())
                 .to_owned();
-            load_episode_history(weak.clone(), shared.clone(), series_id, false);
+            spawn_episode_dialog(weak.clone(), shared.clone(), series_id, true);
         });
     }
 
@@ -5522,6 +6452,225 @@ fn main() {
             } else {
                 w.set_status("The file is no longer there".into());
             }
+        });
+    }
+
+    {
+        let shared = shared.clone();
+        window.on_episode_dialog_closed(move || {
+            let _ = lock_dialog_guard(&shared).closed();
+        });
+    }
+
+    {
+        // Missing-list actions do their disk work on a worker thread with
+        // the buttons disabled meanwhile (episode-action-busy), then
+        // refresh the dialog without reopening a closed one.
+        let weak = window.as_weak();
+        let shared = shared.clone();
+        window.on_missing_download(move |episode_key, feed_id, entry_key| {
+            let Some(w) = weak.upgrade() else { return };
+            let series_id = w.get_episode_history_series_id().to_string();
+            if series_id.is_empty() || w.get_episode_action_busy() {
+                return;
+            }
+            let token_start = lock_dialog_guard(&shared).current();
+            w.set_episode_action_busy(true);
+            let shared = shared.clone();
+            let weak = weak.clone();
+            let episode_key = episode_key.to_string();
+            let feed_id = feed_id.to_string();
+            let entry_key = entry_key.to_string();
+            std::thread::spawn(move || {
+                let result = {
+                    // One lock scope (engine, then store): the job
+                    // snapshot and the shows are read consistently.
+                    let engine = lock_engine(&shared);
+                    let jobs = jobs_snapshot(&engine);
+                    let store = lock_store(&shared);
+                    pixeltorrent::missing::queue_explicit_download(
+                        &store,
+                        &series_id,
+                        &feed_id,
+                        &entry_key,
+                        &episode_key,
+                        &jobs,
+                    )
+                };
+                let _ = slint::invoke_from_event_loop(move || {
+                    let Some(w) = weak.upgrade() else { return };
+                    w.set_episode_action_busy(false);
+                    match result {
+                        Ok(true) => {
+                            say(
+                                &w,
+                                &shared,
+                                "Queued — the next poll will download it.".to_owned(),
+                            );
+                            let may_reload = {
+                                let g = lock_dialog_guard(&shared);
+                                g.may_reload(token_start, &series_id)
+                            };
+                            if may_reload {
+                                spawn_episode_dialog(
+                                    weak.clone(),
+                                    shared.clone(),
+                                    series_id,
+                                    false,
+                                );
+                            }
+                        }
+                        Ok(false) => say(&w, &shared, "Already queued.".to_owned()),
+                        Err(e) => say_cmd_error(&w, &shared, "missing episode", &e),
+                    }
+                });
+            });
+        });
+    }
+
+    {
+        let weak = window.as_weak();
+        let shared = shared.clone();
+        window.on_missing_toggle_skip(move |episode_key, skipped| {
+            let Some(w) = weak.upgrade() else { return };
+            let series_id = w.get_episode_history_series_id().to_string();
+            if series_id.is_empty() || w.get_episode_action_busy() {
+                return;
+            }
+            let token_start = lock_dialog_guard(&shared).current();
+            w.set_episode_action_busy(true);
+            let shared = shared.clone();
+            let weak = weak.clone();
+            let episode_key = episode_key.to_string();
+            std::thread::spawn(move || {
+                let result = {
+                    let engine = lock_engine(&shared);
+                    let jobs = jobs_snapshot(&engine);
+                    let store = lock_store(&shared);
+                    pixeltorrent::missing::set_episode_skipped(
+                        &store,
+                        &series_id,
+                        &episode_key,
+                        skipped,
+                        &jobs,
+                    )
+                };
+                let _ = slint::invoke_from_event_loop(move || {
+                    let Some(w) = weak.upgrade() else { return };
+                    w.set_episode_action_busy(false);
+                    match result {
+                        Ok(()) => {
+                            let may_reload = {
+                                let g = lock_dialog_guard(&shared);
+                                g.may_reload(token_start, &series_id)
+                            };
+                            if may_reload {
+                                spawn_episode_dialog(
+                                    weak.clone(),
+                                    shared.clone(),
+                                    series_id,
+                                    false,
+                                );
+                            }
+                        }
+                        Err(e) => say_cmd_error(&w, &shared, "missing episode", &e),
+                    }
+                });
+            });
+        });
+    }
+
+    {
+        let weak = window.as_weak();
+        let shared = shared.clone();
+        window.on_missing_retry(move |episode_key| {
+            let Some(w) = weak.upgrade() else { return };
+            let series_id = w.get_episode_history_series_id().to_string();
+            if series_id.is_empty() || w.get_episode_action_busy() {
+                return;
+            }
+            let token_start = lock_dialog_guard(&shared).current();
+            w.set_episode_action_busy(true);
+            let shared = shared.clone();
+            let weak = weak.clone();
+            let episode_key = episode_key.to_string();
+            std::thread::spawn(move || {
+                let result = {
+                    let store = lock_store(&shared);
+                    pixeltorrent::missing::retry_explicit_request(&store, &series_id, &episode_key)
+                };
+                let _ = slint::invoke_from_event_loop(move || {
+                    let Some(w) = weak.upgrade() else { return };
+                    w.set_episode_action_busy(false);
+                    match result {
+                        Ok(true) => {
+                            say(
+                                &w,
+                                &shared,
+                                "Queued — the next poll will download it.".to_owned(),
+                            );
+                            let may_reload = {
+                                let g = lock_dialog_guard(&shared);
+                                g.may_reload(token_start, &series_id)
+                            };
+                            if may_reload {
+                                spawn_episode_dialog(
+                                    weak.clone(),
+                                    shared.clone(),
+                                    series_id,
+                                    false,
+                                );
+                            }
+                        }
+                        Ok(false) => say(&w, &shared, "Nothing to retry.".to_owned()),
+                        Err(e) => say_cmd_error(&w, &shared, "missing episode", &e),
+                    }
+                });
+            });
+        });
+    }
+
+    {
+        let weak = window.as_weak();
+        let shared = shared.clone();
+        window.on_missing_resume_job(move |job_id| {
+            let Some(w) = weak.upgrade() else { return };
+            let series_id = w.get_episode_history_series_id().to_string();
+            if series_id.is_empty() || w.get_episode_action_busy() {
+                return;
+            }
+            let token_start = lock_dialog_guard(&shared).current();
+            w.set_episode_action_busy(true);
+            let shared = shared.clone();
+            let weak = weak.clone();
+            let job_id = job_id.to_string();
+            std::thread::spawn(move || {
+                let result = {
+                    let mut engine = lock_engine(&shared);
+                    commands::resume_job(&mut engine, &job_id)
+                };
+                let _ = slint::invoke_from_event_loop(move || {
+                    let Some(w) = weak.upgrade() else { return };
+                    w.set_episode_action_busy(false);
+                    match result {
+                        Ok(()) => {
+                            let may_reload = {
+                                let g = lock_dialog_guard(&shared);
+                                g.may_reload(token_start, &series_id)
+                            };
+                            if may_reload {
+                                spawn_episode_dialog(
+                                    weak.clone(),
+                                    shared.clone(),
+                                    series_id,
+                                    false,
+                                );
+                            }
+                        }
+                        Err(e) => say_cmd_error(&w, &shared, "missing episode", &e),
+                    }
+                });
+            });
         });
     }
 
@@ -5545,6 +6694,8 @@ fn main() {
             let store = lock_store(&shared);
             if let Err(e) = load_dl_editor(&w, &store, id.as_ref()) {
                 report_error(&w, "rules unreadable", e);
+            } else if let Some(sid) = id.as_str().strip_prefix(DL_SERIES_PREFIX) {
+                spawn_missing_count(weak.clone(), shared.clone(), sid.to_owned());
             }
         });
     }
@@ -5673,6 +6824,7 @@ fn main() {
         let shared = shared.clone();
         window.on_qp_open_manager(move || {
             let Some(w) = weak.upgrade() else { return };
+            w.set_qp_close_ask(false);
             let store = lock_store(&shared);
             match refresh_quality_presets(&w, &store) {
                 Ok(()) => {
@@ -5699,6 +6851,41 @@ fn main() {
                 Err(e) => qp_report(&w, &e),
             }
             w.set_qp_open(true);
+        });
+    }
+
+    {
+        let weak = window.as_weak();
+        let shared = shared.clone();
+        window.on_qp_close(move || {
+            let Some(w) = weak.upgrade() else { return };
+            let dirty = {
+                let store = lock_store(&shared);
+                qp_dirty(&w, &store)
+            };
+            if dirty {
+                w.set_qp_close_ask(true);
+                return;
+            }
+            w.set_qp_close_ask(false);
+            w.set_qp_open(false);
+        });
+    }
+
+    {
+        let weak = window.as_weak();
+        window.on_qp_discard_close(move || {
+            let Some(w) = weak.upgrade() else { return };
+            w.set_qp_close_ask(false);
+            w.set_qp_open(false);
+        });
+    }
+
+    {
+        let weak = window.as_weak();
+        window.on_qp_keep_open(move || {
+            let Some(w) = weak.upgrade() else { return };
+            w.set_qp_close_ask(false);
         });
     }
 
@@ -5957,19 +7144,7 @@ fn main() {
             if w.get_qp_custom() || w.get_qp_selected_id().is_empty() {
                 return;
             }
-            let rows: Vec<PresetShowRow> = w
-                .get_qp_shows()
-                .iter()
-                .map(|mut r| {
-                    if r.id == series_id {
-                        r.pending = on;
-                    }
-                    r
-                })
-                .collect();
-            let count = rows.iter().filter(|r| r.pending != r.linked).count() as i32;
-            w.set_qp_staged_count(count);
-            w.set_qp_shows(ModelRc::new(Rc::new(VecModel::from(rows))));
+            qp_stage_show(&w, &series_id, on);
         });
     }
 
@@ -6267,13 +7442,181 @@ fn main() {
     {
         let weak = window.as_weak();
         let shared = shared.clone();
-        window.on_select_job(move |id| {
+        window.on_select_job(move |id, toggle, range| {
             let Some(w) = weak.upgrade() else { return };
-            {
-                let engine = lock_engine(&shared);
-                push_details(&w, &shared, &engine, id.as_ref());
+            if shared.is_locked() {
+                return;
             }
-            refresh_tag_menu(&w, &shared, id.as_ref());
+            let mut sel = lock_selected(&shared).clone();
+            sel.click(&shown_job_ids(&w), &id, toggle, range);
+            apply_selection(&w, &shared, sel);
+        });
+    }
+
+    {
+        let weak = window.as_weak();
+        let shared = shared.clone();
+        window.on_select_for_menu(move |id| {
+            let Some(w) = weak.upgrade() else { return };
+            if shared.is_locked() {
+                return;
+            }
+            let mut sel = lock_selected(&shared).clone();
+            sel.menu(&id);
+            apply_selection(&w, &shared, sel);
+        });
+    }
+
+    {
+        let weak = window.as_weak();
+        let shared = shared.clone();
+        window.on_select_all_shown(move || {
+            let Some(w) = weak.upgrade() else { return };
+            if shared.is_locked() {
+                return;
+            }
+            let mut sel = lock_selected(&shared).clone();
+            sel.all(&shown_job_ids(&w));
+            apply_selection(&w, &shared, sel);
+        });
+    }
+
+    {
+        let weak = window.as_weak();
+        let shared = shared.clone();
+        window.on_prepare_job_menu(move || {
+            let Some(w) = weak.upgrade() else { return };
+            refresh_selection_tag_menu(&w, &shared);
+        });
+    }
+
+    {
+        let weak = window.as_weak();
+        let shared = shared.clone();
+        window.on_pause_selection(move || {
+            let Some(w) = weak.upgrade() else { return };
+            if shared.is_locked() {
+                return;
+            }
+            run_selection_pause_resume(&w, &shared, true);
+        });
+    }
+
+    {
+        let weak = window.as_weak();
+        let shared = shared.clone();
+        window.on_resume_selection(move || {
+            let Some(w) = weak.upgrade() else { return };
+            if shared.is_locked() {
+                return;
+            }
+            run_selection_pause_resume(&w, &shared, false);
+        });
+    }
+
+    {
+        let weak = window.as_weak();
+        let shared = shared.clone();
+        window.on_request_remove_selection(move |delete_files| {
+            let Some(w) = weak.upgrade() else { return };
+            if shared.is_locked() {
+                return;
+            }
+            request_remove(&w, &shared, selected_ids(&w), delete_files);
+        });
+    }
+
+    {
+        let weak = window.as_weak();
+        let shared = shared.clone();
+        window.on_force_recheck_selection(move || {
+            let Some(w) = weak.upgrade() else { return };
+            if shared.is_locked() {
+                return;
+            }
+            run_selection_recheck(&w, &shared);
+        });
+    }
+
+    {
+        let weak = window.as_weak();
+        let shared = shared.clone();
+        window.on_toggle_tag_selection(move |tag| {
+            let Some(w) = weak.upgrade() else { return };
+            if shared.is_locked() {
+                return;
+            }
+            let ids = selected_ids(&w);
+            if ids.is_empty() {
+                return;
+            }
+            let assign = {
+                let tags = lock_tags(&shared);
+                !ids.iter().all(|id| tags.is_assigned(id, tag.as_ref()))
+            };
+            let outcome = {
+                let store = lock_store(&shared);
+                let outcome = commands::set_jobs_tag(&store, &ids, tag.as_ref(), assign);
+                if let Ok(tags) = store.load_tags() {
+                    *lock_tags(&shared) = tags;
+                }
+                outcome
+            };
+            for e in &outcome.errors {
+                log::error!("tag update failed: [{}] {}", e.code, e.message);
+            }
+            let summary = commands::bulk_summary(
+                if assign { "Tagged" } else { "Untagged" },
+                outcome.changed,
+                &outcome.errors,
+            );
+            w.set_status(summary.into());
+            refresh_selection_tag_menu(&w, &shared);
+            refresh_shows(&w, &lock_store(&shared));
+            set_search_tag_options(&w, &lock_store(&shared));
+            recompute_jobs(&w, &shared);
+        });
+    }
+
+    {
+        let weak = window.as_weak();
+        let shared = shared.clone();
+        window.on_create_tag_selection(move |tag| {
+            let Some(w) = weak.upgrade() else { return };
+            if shared.is_locked() {
+                return;
+            }
+            let ids = selected_ids(&w);
+            if ids.is_empty() {
+                return;
+            }
+            let result = {
+                let store = lock_store(&shared);
+                let result = commands::create_jobs_tag(&store, &ids, tag.as_ref());
+                if result.is_ok() {
+                    if let Ok(tags) = store.load_tags() {
+                        *lock_tags(&shared) = tags;
+                    }
+                }
+                result
+            };
+            match result {
+                Ok((name, count)) => {
+                    w.set_tag_input("".into());
+                    w.set_status(
+                        format!(
+                            "Tagged {count} torrent{} with {name}",
+                            if count == 1 { "" } else { "s" }
+                        )
+                        .into(),
+                    );
+                    refresh_selection_tag_menu(&w, &shared);
+                    refresh_shows(&w, &lock_store(&shared));
+                    set_search_tag_options(&w, &lock_store(&shared));
+                    recompute_jobs(&w, &shared);
+                }
+                Err(e) => report_cmd_error(&w, "command failed", &e),
+            }
         });
     }
 
@@ -6450,8 +7793,10 @@ fn main() {
         let shared = shared.clone();
         window.on_clear_selection(move || {
             let Some(w) = weak.upgrade() else { return };
+            *lock_selected(&shared) = Selection::default();
             clear_details(&w);
-            *lock_selected(&shared) = None;
+            recompute_jobs(&w, &shared);
+            refresh_selection_tag_menu(&w, &shared);
         });
     }
 
@@ -6725,6 +8070,109 @@ fn main() {
                 f.set_dark_theme(dark);
             }
             persist_prefs(&shared, &w, &prefs);
+        });
+    }
+
+    {
+        let weak = window.as_weak();
+        let shared = shared.clone();
+        window.on_unlock_app(move |pin| {
+            let Some(w) = weak.upgrade() else { return };
+            if !shared.is_locked() || shared.unlock_busy.swap(true, Ordering::SeqCst) {
+                return;
+            }
+            let pin = pin.to_string();
+            let store = lock_store(&shared).clone();
+            w.set_unlock_busy(true);
+            w.set_lock_message("Unlocking…".into());
+            let weak = w.as_weak();
+            let shared = shared.clone();
+            std::thread::spawn(move || {
+                let result = commands::lock_verify(&store, &pin);
+                match result {
+                    commands::UnlockResult::WrongPin => {
+                        let failures = shared.lock_failures.fetch_add(1, Ordering::SeqCst) + 1;
+                        let delay = applock::unlock_delay(failures);
+                        let msg = applock::wrong_try_text(delay);
+                        let weak_msg = weak.clone();
+                        let _ = slint::invoke_from_event_loop(move || {
+                            if let Some(w) = weak_msg.upgrade() {
+                                w.set_unlock_pin("".into());
+                                w.set_lock_message(msg.into());
+                            }
+                        });
+                        if !delay.is_zero() {
+                            std::thread::sleep(delay);
+                        }
+                        let _ = slint::invoke_from_event_loop(move || {
+                            shared.unlock_busy.store(false, Ordering::SeqCst);
+                            if let Some(w) = weak.upgrade() {
+                                w.set_unlock_busy(false);
+                                w.set_lock_message(applock::wrong_try_text(Duration::ZERO).into());
+                            }
+                        });
+                    }
+                    commands::UnlockResult::Unlocked | commands::UnlockResult::NotEnabled => {
+                        let _ = slint::invoke_from_event_loop(move || {
+                            shared.unlock_busy.store(false, Ordering::SeqCst);
+                            let Some(w) = weak.upgrade() else { return };
+                            unlock_window(&w, &shared);
+                        });
+                    }
+                    commands::UnlockResult::Damaged => {
+                        let _ = slint::invoke_from_event_loop(move || {
+                            shared.unlock_busy.store(false, Ordering::SeqCst);
+                            if let Some(w) = weak.upgrade() {
+                                w.set_unlock_busy(false);
+                                w.set_unlock_pin("".into());
+                                w.set_lock_message(applock::DAMAGED_MESSAGE.into());
+                            }
+                        });
+                    }
+                }
+            });
+        });
+    }
+
+    {
+        let weak = window.as_weak();
+        let shared = shared.clone();
+        window.on_lock_enable(move |pin, confirm| {
+            let Some(w) = weak.upgrade() else { return };
+            change_lock(&w, &shared, true, "App lock is on.", move |store| {
+                commands::lock_enable(store, &pin, &confirm)
+            });
+        });
+    }
+
+    {
+        let weak = window.as_weak();
+        let shared = shared.clone();
+        window.on_lock_change(move |current, new, confirm| {
+            let Some(w) = weak.upgrade() else { return };
+            change_lock(&w, &shared, true, "PIN changed.", move |store| {
+                commands::lock_change(store, &current, &new, &confirm)
+            });
+        });
+    }
+
+    {
+        let weak = window.as_weak();
+        let shared = shared.clone();
+        window.on_lock_disable(move |current| {
+            let Some(w) = weak.upgrade() else { return };
+            change_lock(&w, &shared, false, "App lock is off.", move |store| {
+                commands::lock_disable(store, &current)
+            });
+        });
+    }
+
+    {
+        let weak = window.as_weak();
+        let shared = shared.clone();
+        window.on_lock_now(move || {
+            let Some(w) = weak.upgrade() else { return };
+            lock_window(&w, &shared);
         });
     }
 
@@ -7110,8 +8558,7 @@ fn main() {
                 }
             };
             if link.starts_with("magnet:") {
-                *lock_add(&shared) = Some(PendingSource::Magnet(link));
-                open_add_window_with(&shared, Some(layout));
+                offer_add(&shared, PendingSource::Magnet(link), Some(layout));
                 return;
             }
             if !(link.starts_with("http://") || link.starts_with("https://")) {
@@ -7240,14 +8687,10 @@ fn main() {
                         } => match result {
                             Ok(bytes) => {
                                 let name = commands::torrent_name_from_url(&link);
-                                let weak = weak.clone();
-                                let shared2 = shared.clone();
+                                let shared = shared.clone();
                                 let _ = slint::invoke_from_event_loop(move || {
-                                    if weak.upgrade().is_some() {
-                                        *lock_add(&shared2) =
-                                            Some(PendingSource::Torrent { name, bytes });
-                                        open_add_window_with(&shared2, Some(layout));
-                                    }
+                                    let source = PendingSource::Torrent { name, bytes };
+                                    offer_add(&shared, source, Some(layout));
                                 });
                             }
                             Err(e) => {
@@ -7257,46 +8700,35 @@ fn main() {
                         },
                     }
                 }
-                let (rows, summary, counts, tags, stat_lines, tray_tip, all_paused) = {
+                let stat_lines = {
                     let mut engine = lock_engine(&shared);
                     engine.tick();
+                    automation_ui::queue_removed(&shared, &mut engine);
                     let all_jobs = engine.jobs();
-                    let view = view_snapshot(&shared);
-                    let (reduced, save_path) = lock_store(&shared)
+                    let save_path = lock_store(&shared)
                         .load_settings()
-                        .map(|s| (s.speed_reduced, s.save_path))
-                        .unwrap_or((false, String::new()));
+                        .map(|s| s.save_path)
+                        .unwrap_or_default();
                     let now = std::time::Instant::now();
                     let elapsed = ((now.duration_since(last_stats_at).as_millis() as u64 + 500)
                         / 1000)
                         .min(30);
                     last_stats_at = now;
-                    let stat_lines = update_stats(&shared, &all_jobs, elapsed, &save_path);
-                    let summary = summary_text(&all_jobs, reduced);
-                    let counts = commands::status_counts(&all_jobs);
-                    let filtered = commands::query_jobs(
-                        &all_jobs,
-                        &view.filter,
-                        StatusFilter::from_key(&view.prefs.status_filter),
-                        SortField::from_key(&view.prefs.sort_by),
-                        view.prefs.sort_desc,
-                    );
-                    let tags = lock_tags(&shared).clone();
-                    let filtered = commands::jobs_with_tag(filtered, &tags, &view.tag);
-                    let rows = filtered
-                        .iter()
-                        .map(|j| job_row(j, &tags))
-                        .collect::<Vec<_>>();
-                    let tray_tip = commands::tray_tooltip(&all_jobs);
-                    let all_paused = commands::all_jobs_paused(&all_jobs);
-                    (
-                        rows, summary, counts, tags, stat_lines, tray_tip, all_paused,
-                    )
+                    update_stats(&shared, &all_jobs, elapsed, &save_path)
                 };
                 // Automation: speed schedule, speed groups, post-completion
                 // actions and the watch folder. No lock is held here; each
                 // helper takes the locks it needs, briefly.
                 {
+                    // UI thread serializes this with form edits so neither
+                    // overwrites the other's automation settings.
+                    let ui_weak = weak.clone();
+                    let ui_shared = shared.clone();
+                    let _ = slint::invoke_from_event_loop(move || {
+                        if let Some(w) = ui_weak.upgrade() {
+                            automation_ui::apply_pending_groups(&ui_shared, Some(&w));
+                        }
+                    });
                     let auto = automation_ui::current(&shared);
                     if auto.schedule_enabled || sched_on {
                         let settings = lock_store(&shared).load_settings();
@@ -7352,18 +8784,6 @@ fn main() {
                     save_stats_if_dirty(&shared);
                 }
                 quiet_tick(&shared, &mut quiet_state, tick);
-                // Details for the selected id only: peer snapshots stay bounded.
-                let detail = {
-                    let engine = lock_engine(&shared);
-                    let sel = lock_selected(&shared).clone();
-                    match sel {
-                        Some(id) => match detail_view(&engine, &tags, &id) {
-                            Some(v) => DetailUpdate::Show(id, v),
-                            None => DetailUpdate::Gone,
-                        },
-                        None => DetailUpdate::None,
-                    }
-                };
                 let poll_secs = lock_store(&shared)
                     .load_settings()
                     .map(|s| s.poll_secs)
@@ -7503,7 +8923,7 @@ fn main() {
                     let now = rss::now_unix();
                     // Migrate legacy per-feed fields before matching, so the
                     // legacy fallback only ever sees converted feeds.
-                    let (feeds, mut rules, rules_ok): (
+                    let (feeds, fetch_rules, rules_ok): (
                         Vec<Feed>,
                         Vec<pixeltorrent::rules::DownloadRule>,
                         bool,
@@ -7526,7 +8946,13 @@ fn main() {
                     // and the legacy feed fields must not decide alone.
                     let followed = lock_store(&shared).load_series().unwrap_or_default();
                     let results = if rules_ok {
-                        rss::fetch_all_following(&*shared.http, &feeds, &rules, &followed, now)
+                        rss::fetch_all_following(
+                            &*shared.http,
+                            &feeds,
+                            &fetch_rules,
+                            &followed,
+                            now,
+                        )
                     } else {
                         Vec::new()
                     };
@@ -7539,10 +8965,20 @@ fn main() {
                         snapshot,
                         failed_early_ids,
                         mut decision_log,
+                        follow_only_keys,
+                        scanned_ids,
+                        backfill_keys,
+                        live_keys,
                     ) = {
                         let store = lock_store(&shared);
                         let (mut pending, fetch_errors) =
                             rss::commit_results(&store, &feeds, results);
+                        // Live feed items, remembered before queue and
+                        // backfill items are added to pending.
+                        let live_keys: HashSet<(String, String)> = pending
+                            .iter()
+                            .map(|l| (l.feed_id.clone(), l.key.clone()))
+                            .collect();
                         let mut series_list = store.load_series().unwrap_or_default();
                         let before_early = series_list.clone();
                         let mut failed_early_ids: Vec<String> = Vec::new();
@@ -7555,25 +8991,46 @@ fn main() {
                         // Just-followed shows also take the cached releases
                         // (the followed episode and earlier ones).
                         let caches = store.load_all_entry_caches().unwrap_or_default();
+                        // The backfill flag is not cleared or saved here:
+                        // it clears in the locked phase for every scanned
+                        // show, so a failed load under the lock loses nothing.
                         let (extra, cleared) = series_poll::backfill_links(
                             &mut series_list,
                             &feeds,
                             &caches,
                             &pending,
                         );
-                        for i in cleared {
-                            if let Err(e) = store.upsert_series(&series_list[i]) {
-                                problems.push(format!("series backfill: {e}"));
-                                if !failed_early_ids.contains(&series_list[i].id) {
-                                    failed_early_ids.push(series_list[i].id.clone());
-                                }
-                            }
-                        }
+                        // One Follow means one scan: remember the scanned
+                        // shows and the exact cache items offered.
+                        let scanned_ids: Vec<String> =
+                            cleared.iter().map(|&i| series_list[i].id.clone()).collect();
+                        let backfill_keys: HashSet<(String, String, String, String)> = extra
+                            .iter()
+                            .map(|it| {
+                                (
+                                    it.feed_id.clone(),
+                                    it.key.clone(),
+                                    it.link.clone(),
+                                    it.title.clone(),
+                                )
+                            })
+                            .collect();
                         // Two values: the baseline snapshot is what is
                         // really on disk after the early saves, while
                         // `series_list` (the working copy) keeps the queue
                         // and backfill changes; the final merge then retries
                         // whatever the early save did not write, this poll.
+                        // Work existing purely because of Follow (queue and
+                        // backfill items), for the unowned-item decision.
+                        let mut follow_only_keys: HashSet<(String, String)> = HashSet::new();
+                        for s in &before_early {
+                            for p in &s.follow_queue {
+                                follow_only_keys.insert((p.feed_id.clone(), p.key.clone()));
+                            }
+                        }
+                        for it in &extra {
+                            follow_only_keys.insert((it.feed_id.clone(), it.key.clone()));
+                        }
                         let snapshot = series_poll::reload_poll_snapshot(&store, before_early);
                         pending.extend(extra);
                         pending.extend(series_poll::follow_queue_links(&series_list, &feeds));
@@ -7594,6 +9051,10 @@ fn main() {
                             snapshot,
                             failed_early_ids,
                             decision_log,
+                            follow_only_keys,
+                            scanned_ids,
+                            backfill_keys,
+                            live_keys,
                         )
                     };
                     let failed_feeds: HashSet<&str> =
@@ -7675,11 +9136,67 @@ fn main() {
                             Err(e) => problems.push(format!("series hold: {e}")),
                         }
                     }
+                    // Prefetch torrent bytes for explicit requests (snapshot
+                    // for fetch only; re-decided under the lock below).
+                    let mut explicit_bytes: HashMap<String, Vec<u8>> = HashMap::new();
+                    let mut explicit_failed_links: HashMap<String, bool> = HashMap::new();
+                    let mut explicit_links: Vec<String> = Vec::new();
+                    let early_jobs = {
+                        let engine = lock_engine(&shared);
+                        jobs_snapshot(&engine)
+                    };
+                    let early_records: Vec<pixeltorrent::history::EpisodeRecord> = {
+                        let store = lock_store(&shared);
+                        match store.episode_history_entry() {
+                            pixeltorrent::store::EpisodeHistoryEntry::Loaded(h) => h.records,
+                            _ => Vec::new(),
+                        }
+                    };
+                    for s in &series_list {
+                        for r in &s.explicit_requests {
+                            if matches!(r.state, pixeltorrent::series::ExplicitState::Queued)
+                                && !r.link.starts_with("magnet:")
+                                && (r.failed_job_id.is_empty()
+                                    || pixeltorrent::missing::saved_job_action(
+                                        &r.failed_job_id,
+                                        &early_jobs,
+                                    ) == pixeltorrent::missing::SavedJobAction::Readd)
+                                && !matches!(
+                                    pixeltorrent::missing::episode_coverage(
+                                        s,
+                                        &early_records,
+                                        &early_jobs,
+                                        &r.episode_key,
+                                    ),
+                                    pixeltorrent::missing::EpisodeCoverage::Downloaded
+                                        | pixeltorrent::missing::EpisodeCoverage::InProgress
+                                )
+                                && !explicit_links.contains(&r.link)
+                            {
+                                explicit_links.push(r.link.clone());
+                            }
+                        }
+                    }
+                    for link in &explicit_links {
+                        match shared.http.fetch_torrent(link) {
+                            Ok(bytes) => {
+                                explicit_bytes.insert(link.clone(), bytes);
+                            }
+                            Err(e) => {
+                                problems.push(format!("series explicit download: {}", e.message));
+                                explicit_failed_links.insert(link.clone(), e.is_permanent());
+                            }
+                        }
+                    }
                     // Best release of an episode first, so it is the one taken.
                     ready.sort_by_key(|(item, _)| {
                         std::cmp::Reverse(following::release_rank(&item.title))
                     });
-                    let ready_or_holds = !ready.is_empty() || !expired_holds.is_empty();
+                    let has_explicit = series_poll::requests_pending_phase(&series_list);
+                    let ready_or_holds = !ready.is_empty()
+                        || !expired_holds.is_empty()
+                        || has_explicit
+                        || snapshot.iter().any(|s| s.backfill);
                     let enter_final = ready_or_holds
                         || !series_poll::final_save_ids(&failed_early_ids, &[], ready_or_holds)
                             .is_empty();
@@ -7710,119 +9227,350 @@ fn main() {
                                     Err(e) => problems.push(format!("rule save: {e}")),
                                 }
                             };
-                        let (feeds, snapshot, mut working) =
-                            match series_poll::reload_current(&store, &snapshot, &series_list) {
-                                Ok(now) => {
-                                    ready.retain(|(item, _)| now.has_feed(&item.feed_id));
-                                    (now.feeds, now.snapshot, now.working)
-                                }
-                                Err(e) => {
-                                    problems.push(format!("feeds and shows: {e}"));
-                                    (feeds, snapshot, series_list)
-                                }
-                            };
-                        let mut poll_history_records: Vec<pixeltorrent::history::EpisodeRecord> =
-                            Vec::new();
-                        let mut poll_history_notes: Vec<pixeltorrent::history::HistoryNote> =
-                            Vec::new();
-                        let mut dirty: HashSet<usize> = HashSet::new();
-                        let mut fired_rules: HashSet<String> = HashSet::new();
-                        let mut handled: HashSet<(String, String)> = HashSet::new();
-                        for (item, bytes) in &ready {
-                            let matched = pixeltorrent::rules::matching_rule_available(
-                                &rules,
-                                &item.feed_id,
-                                &item.title,
-                                now,
-                                &fired_rules,
-                            )
-                            .cloned();
-                            let Some(plan) =
-                                series_poll::plan_for_item(&working, &feeds, item, now)
-                            else {
-                                // No owning series: rule-filtered path. The
-                                // matched rule's dir/layout wins over global.
-                                if matched.is_none()
-                                    && pixeltorrent::rules::has_applicable_rule(
-                                        &rules,
-                                        &item.feed_id,
-                                    )
+                        // One version from here on: freshly loaded feeds, rules and shows,
+                        // with only this poll's failed early saves
+                        // reapplied. The locks stay held until after the
+                        // final save, so nothing changes underneath.
+                        let current = series_poll::reload_current(
+                            &store,
+                            &snapshot,
+                            &series_list,
+                            &failed_early_ids,
+                            rules_ok,
+                        );
+                        if let Err(e) = &current {
+                            problems.push(format!("feeds, rules and shows: {e}"));
+                            for item in &pending {
+                                failed.push((item.feed_id.clone(), item.key.clone()));
+                            }
+                        }
+                        if let Ok(current) = current {
+                            let fetch_feeds = &feeds;
+                            ready.retain(|(item, _)| current.has_feed(&item.feed_id));
+                            let series_poll::Current {
+                                feeds,
+                                mut rules,
+                                mut working,
+                                early_changed,
+                            } = current;
+                            let mut poll_history_records: Vec<
+                                pixeltorrent::history::EpisodeRecord,
+                            > = Vec::new();
+                            let mut poll_history_notes: Vec<pixeltorrent::history::HistoryNote> =
+                                Vec::new();
+                            let mut dirty: HashSet<usize> = HashSet::new();
+                            // One Follow means one scan: clear the flag on
+                            // the freshly loaded shows before any intake.
+                            for idx in series_poll::clear_scanned_backfill(
+                                &mut working,
+                                &snapshot,
+                                &scanned_ids,
+                            ) {
+                                dirty.insert(idx);
+                            }
+                            let mut fired_rules: HashSet<String> = HashSet::new();
+                            let mut handled: HashSet<(String, String)> = HashSet::new();
+                            // Explicit requests first, with their stored links,
+                            // so a better automatic release in this same poll
+                            // cannot take a chosen episode's place. All request
+                            // decisions live in
+                            // series_poll::process_explicit_requests; the worker
+                            // only adds through the intake and maps the outcome
+                            // onto history records and decision records.
+                            let mut processed_requests: HashSet<(String, String, String, String)> =
+                                HashSet::new();
+                            let mut explicit_covered: HashSet<(String, String)> = HashSet::new();
+                            let mut waiting_keys: HashSet<(String, String)> = HashSet::new();
+
+                            {
+                                let jobs_now = jobs_snapshot(&engine);
+                                dirty.extend(pixeltorrent::missing::drop_unneeded_batches(
+                                    &store,
+                                    &mut working,
+                                    &jobs_now,
+                                ));
+                                let history_records: Vec<pixeltorrent::history::EpisodeRecord> =
+                                    match store.episode_history_entry() {
+                                        pixeltorrent::store::EpisodeHistoryEntry::Loaded(h) => {
+                                            h.records
+                                        }
+                                        _ => Vec::new(),
+                                    };
+                                let mut add_explicit = |series: &pixeltorrent::series::Series,
+                                                    req: &pixeltorrent::series::ExplicitRequest,
+                                                    bytes: Option<&[u8]>|
+                             -> Result<series_poll::AddedJob, String> {
+                                let dir = commands::resolve_save_dir(
+                                    &settings,
+                                    if series.folder.trim().is_empty() {
+                                        None
+                                    } else {
+                                        Some(series.folder.as_str())
+                                    },
+                                );
+                                // A request left Failed with a job resumes
+                                // that same torrent first; only a gone job
+                                // falls through to adding the link again.
+                                // A saved job in Error resumes first (no
+                                // fetch, no re-add); any resume error fails
+                                // the request with that reason, keeping the
+                                // job id. Gone jobs fall through to the link.
+                                if pixeltorrent::missing::saved_job_action(
+                                    &req.failed_job_id,
+                                    &jobs_now,
+                                ) == pixeltorrent::missing::SavedJobAction::Resume
                                 {
-                                    // The matching rule cooled earlier this
-                                    // poll; unstage so a later poll can take it.
-                                    if let Err(e) = pixeltorrent::rss::unstage_key(
-                                        &store,
-                                        &item.feed_id,
-                                        &item.key,
-                                    ) {
-                                        problems
-                                            .push(format!("feed {}: unstage: {e}", item.feed_id));
-                                    }
-                                    push_record(
-                                        item,
-                                        "skipped",
-                                        "ignore",
-                                        "rule-cooldown",
-                                        decisions::explain_reason(
-                                            "rule-cooldown",
-                                            &item.title,
-                                            None,
-                                            None,
+                                    // Resume, then read the job again: a job
+                                    // straight back in Error is a failure.
+                                    let resume_result = commands::resume_job(
+                                        &mut engine,
+                                        &req.failed_job_id,
+                                    )
+                                    .map_err(|e| e.message);
+                                    let after = jobs_snapshot(&engine);
+                                    return Ok(series_poll::AddedJob {
+                                        job_id: req.failed_job_id.clone(),
+                                        immediate_error: pixeltorrent::missing::resume_immediate_error(
+                                            resume_result,
+                                            after.iter().find(|j| j.id == req.failed_job_id),
                                         ),
-                                        None,
-                                        None,
-                                    );
-                                    continue;
+                                    });
                                 }
-                                if matched.is_none() {
-                                    push_record(
-                                        item,
-                                        "not-followed",
-                                        "ignore",
-                                        "no-rule",
-                                        decisions::explain_reason(
-                                            "no-rule",
-                                            &item.title,
-                                            None,
-                                            None,
-                                        ),
-                                        None,
-                                        None,
-                                    );
-                                    handled.insert((item.feed_id.clone(), item.key.clone()));
-                                    continue;
-                                }
-                                let dir = commands::rule_save_dir(&settings, matched.as_ref());
-                                let layout = matched
-                                    .as_ref()
-                                    .map(|r| r.layout.resolve(default_layout))
-                                    .unwrap_or(default_layout);
                                 let out = match bytes {
                                     None => apply_magnet(
                                         &mut engine,
-                                        &item.link,
+                                        &req.link,
                                         &dir,
-                                        layout,
+                                        default_layout,
                                         start_paused,
                                     ),
                                     Some(b) => apply_torrent_bytes(
                                         &mut engine,
                                         b,
                                         &dir,
-                                        layout,
+                                        default_layout,
                                         start_paused,
                                     ),
                                 };
-                                match out {
-                                    Ok(_) => {
-                                        handled.insert((item.feed_id.clone(), item.key.clone()));
+                                out.map(|id| {
+                                    let immediate_error = engine
+                                        .jobs()
+                                        .iter()
+                                        .find(|j| {
+                                            j.id == id
+                                                && j.state == pixeltorrent::engine::JobState::Error
+                                        })
+                                        .and_then(|j| j.error.clone());
+                                    series_poll::AddedJob {
+                                        job_id: id,
+                                        immediate_error,
+                                    }
+                                })
+                            };
+                                let outcome = series_poll::process_explicit_requests(
+                                    &mut working,
+                                    &explicit_bytes,
+                                    &explicit_failed_links,
+                                    &history_records,
+                                    &jobs_now,
+                                    now,
+                                    &mut add_explicit,
+                                );
+                                processed_requests.extend(outcome.consumed.iter().cloned());
+                                dirty.extend(outcome.dirty.iter().copied());
+                                for added in &outcome.added {
+                                    let idx = added.series_index;
+                                    explicit_covered.extend(
+                                        added
+                                            .decision
+                                            .keys
+                                            .iter()
+                                            .map(|k| (working[idx].id.clone(), k.clone())),
+                                    );
+                                    if let Some(rec) =
+                                        pixeltorrent::history::EpisodeRecord::from_match(
+                                            &working[idx],
+                                            &added.decision,
+                                            &added.job_id,
+                                            &added.title,
+                                            now,
+                                        )
+                                    {
+                                        poll_history_records.push(rec);
+                                    }
+                                    {
+                                        let (loc, files, completed_at) =
+                                            history_snapshot(&engine, &added.job_id);
+                                        poll_history_notes.push(
+                                            pixeltorrent::history::HistoryNote {
+                                                job_id: added.job_id.clone(),
+                                                location: loc,
+                                                files,
+                                                completed_at,
+                                            },
+                                        );
+                                    }
+                                    let view = NewLink {
+                                        feed_id: added.feed_id.clone(),
+                                        link: added.link.clone(),
+                                        title: added.title.clone(),
+                                        key: added.link.clone(),
+                                        time: 0,
+                                    };
+                                    push_record(
+                                        &view,
+                                        "download",
+                                        decisions::action_label(added.decision.action),
+                                        &added.decision.reason,
+                                        decisions::explain_reason(
+                                            &added.decision.reason,
+                                            &added.title,
+                                            None,
+                                            Some(&working[idx].title),
+                                        ),
+                                        Some((&working[idx].id, &working[idx].title)),
+                                        None,
+                                    );
+                                    if let Err(e) = commands::copy_show_tags(
+                                        &store,
+                                        &working[idx].title,
+                                        &added.job_id,
+                                    ) {
+                                        problems.push(e.message);
+                                    } else if let Ok(tags) = store.load_tags() {
+                                        *lock_tags(&shared) = tags;
+                                    }
+                                }
+                                for failed in &outcome.failed {
+                                    let idx = failed.series_index;
+                                    let view = NewLink {
+                                        feed_id: failed.feed_id.clone(),
+                                        link: failed.link.clone(),
+                                        title: failed.title.clone(),
+                                        key: failed.link.clone(),
+                                        time: 0,
+                                    };
+                                    problems.push(format!(
+                                        "series {}: {}",
+                                        working[idx].title, failed.reason_text
+                                    ));
+                                    push_record(
+                                        &view,
+                                        "failed",
+                                        "error",
+                                        &failed.reason_code,
+                                        failed.reason_text.clone(),
+                                        Some((&working[idx].id, &working[idx].title)),
+                                        None,
+                                    );
+                                }
+                                explicit_covered.extend(outcome.deferred.iter().cloned());
+                                waiting_keys.extend(outcome.deferred.iter().cloned());
+                                // Still-queued requests also hold back automatic
+                                // releases covering their episodes this poll.
+                                for s in &working {
+                                    for r in &s.explicit_requests {
+                                        if r.state == pixeltorrent::series::ExplicitState::Queued {
+                                            waiting_keys
+                                                .insert((s.id.clone(), r.episode_key.clone()));
+                                        }
+                                    }
+                                }
+                            }
+                            for (item, bytes) in &ready {
+                                let matched = pixeltorrent::rules::matching_rule_available(
+                                    &rules,
+                                    &item.feed_id,
+                                    &item.title,
+                                    now,
+                                    &fired_rules,
+                                )
+                                .cloned();
+                                let Some(mut plan) =
+                                    series_poll::plan_for_item(&working, &feeds, item, now)
+                                else {
+                                    // A show removed, paused, or out of
+                                    // scope during the fetch: rules still
+                                    // apply as for any unowned item; only
+                                    // Follow-only work without a rule
+                                    // drops, and a live item is left unseen.
+                                    match series_poll::unowned_action_for(
+                                        &followed,
+                                        fetch_feeds,
+                                        item,
+                                        &live_keys,
+                                        &follow_only_keys,
+                                        matched.is_some(),
+                                    ) {
+                                        series_poll::UnownedAction::DropHandled => {
+                                            handled
+                                                .insert((item.feed_id.clone(), item.key.clone()));
+                                            push_record(
+                                                item,
+                                                "not-followed",
+                                                "ignore",
+                                                "no-rule",
+                                                decisions::explain_reason(
+                                                    "no-rule",
+                                                    &item.title,
+                                                    None,
+                                                    None,
+                                                ),
+                                                None,
+                                                None,
+                                            );
+                                            continue;
+                                        }
+                                        series_poll::UnownedAction::DropUnstaged => {
+                                            failed.push((item.feed_id.clone(), item.key.clone()));
+                                            push_record(
+                                                item,
+                                                "skipped",
+                                                "ignore",
+                                                "no-rule",
+                                                decisions::explain_reason(
+                                                    "no-rule",
+                                                    &item.title,
+                                                    None,
+                                                    None,
+                                                ),
+                                                None,
+                                                None,
+                                            );
+                                            continue;
+                                        }
+                                        series_poll::UnownedAction::LegacyRules => {}
+                                    }
+                                    // No owning series: rule-filtered path. The
+                                    // matched rule's dir/layout wins over global.
+                                    if matched.is_none() {
+                                        use pixeltorrent::rules::Unmatched;
+                                        let why = pixeltorrent::rules::why_unmatched(
+                                            &fetch_rules,
+                                            &rules,
+                                            &item.feed_id,
+                                            &item.title,
+                                            now,
+                                        );
+                                        let (outcome, reason) = match why {
+                                            Unmatched::Cooldown => ("skipped", "rule-cooldown"),
+                                            Unmatched::RuleChanged => ("skipped", "no-rule"),
+                                            Unmatched::NoRule => ("not-followed", "no-rule"),
+                                        };
+                                        if why == Unmatched::NoRule {
+                                            handled
+                                                .insert((item.feed_id.clone(), item.key.clone()));
+                                        } else {
+                                            // Unstage so a later poll can take it.
+                                            failed.push((item.feed_id.clone(), item.key.clone()));
+                                        }
                                         push_record(
                                             item,
-                                            "rule",
-                                            "add",
-                                            "rule",
+                                            outcome,
+                                            "ignore",
+                                            reason,
                                             decisions::explain_reason(
-                                                "rule",
+                                                reason,
                                                 &item.title,
                                                 None,
                                                 None,
@@ -7830,61 +9578,108 @@ fn main() {
                                             None,
                                             None,
                                         );
-                                        // Cooldown bookkeeping: later items
-                                        // this poll and the next poll skip it.
-                                        fire_rule(
-                                            &mut rules,
-                                            &mut fired_rules,
-                                            matched.as_ref(),
-                                            &mut problems,
-                                        );
+                                        continue;
                                     }
-                                    Err(e) => {
-                                        problems.push(format!("feed {}: {}", item.feed_id, e));
-                                        failed.push((item.feed_id.clone(), item.key.clone()));
-                                        push_record(
+                                    let dir = commands::rule_save_dir(&settings, matched.as_ref());
+                                    let layout = matched
+                                        .as_ref()
+                                        .map(|r| r.layout.resolve(default_layout))
+                                        .unwrap_or(default_layout);
+                                    let out = match bytes {
+                                        None => apply_magnet(
+                                            &mut engine,
+                                            &item.link,
+                                            &dir,
+                                            layout,
+                                            start_paused,
+                                        ),
+                                        Some(b) => apply_torrent_bytes(
+                                            &mut engine,
+                                            b,
+                                            &dir,
+                                            layout,
+                                            start_paused,
+                                        ),
+                                    };
+                                    match out {
+                                        Ok(_) => {
+                                            handled
+                                                .insert((item.feed_id.clone(), item.key.clone()));
+                                            push_record(
+                                                item,
+                                                "rule",
+                                                "add",
+                                                "rule",
+                                                decisions::explain_reason(
+                                                    "rule",
+                                                    &item.title,
+                                                    None,
+                                                    None,
+                                                ),
+                                                None,
+                                                None,
+                                            );
+                                            // Cooldown bookkeeping: later items
+                                            // this poll and the next poll skip it.
+                                            fire_rule(
+                                                &mut rules,
+                                                &mut fired_rules,
+                                                matched.as_ref(),
+                                                &mut problems,
+                                            );
+                                        }
+                                        Err(e) => {
+                                            problems.push(format!("feed {}: {}", item.feed_id, e));
+                                            failed.push((item.feed_id.clone(), item.key.clone()));
+                                            push_record(
+                                                item,
+                                                "failed",
+                                                "error",
+                                                "add-failed",
+                                                format!("Could not add this release: {e}"),
+                                                None,
+                                                None,
+                                            );
+                                        }
+                                    }
+                                    continue;
+                                };
+                                // A release covering any episode with a waiting
+                                // explicit request is held back unconsumed.
+                                if series_poll::release_covers_waiting(
+                                    &plan.decision.parsed,
+                                    &plan.series_id,
+                                    &waiting_keys,
+                                ) {
+                                    // A held-back backfill item is queued
+                                    // exact for the next poll; live feed
+                                    // items just come again when unstaged.
+                                    // A live item is never queued as
+                                    // Follow-only work, even when a cache
+                                    // copy shares its exact identity.
+                                    let is_backfill_item = backfill_keys.contains(&(
+                                        item.feed_id.clone(),
+                                        item.key.clone(),
+                                        item.link.clone(),
+                                        item.title.clone(),
+                                    )) && !live_keys
+                                        .contains(&(item.feed_id.clone(), item.key.clone()));
+                                    if is_backfill_item
+                                        && series_poll::queue_held_back_item(
+                                            &mut working[plan.series_index],
                                             item,
-                                            "failed",
-                                            "error",
-                                            "add-failed",
-                                            format!("Could not add this release: {e}"),
-                                            None,
-                                            None,
-                                        );
+                                        )
+                                    {
+                                        dirty.insert(plan.series_index);
                                     }
-                                }
-                                continue;
-                            };
-                            let idx = plan.series_index;
-                            let winner_title = plan
-                                .decision
-                                .keys
-                                .iter()
-                                .find_map(|k| working[idx].episodes.get(k))
-                                .map(|st| st.title.clone())
-                                .filter(|t| t != &item.title);
-                            match plan.decision.action {
-                                // Owned but waiting: record provisionally, no
-                                // download. The feed key stays staged.
-                                JobAction::Hold => {
-                                    record_episode(
-                                        &mut working[idx],
-                                        &plan.decision,
-                                        "",
-                                        &item.title,
-                                        &item.link,
-                                        now,
-                                    );
-                                    dirty.insert(idx);
-                                    handled.insert((item.feed_id.clone(), item.key.clone()));
-                                    let reason = plan.decision.reason.clone();
+                                    failed.push((item.feed_id.clone(), item.key.clone()));
                                     push_record(
                                         item,
                                         "waiting",
-                                        "hold",
-                                        &reason,
+                                        "ignore",
+                                        "waiting-request",
                                         decisions::explain_reason(
-                                            &reason,
+                                            "waiting-request",
                                             &item.title,
                                             None,
                                             Some(&plan.series_title),
@@ -7892,71 +9687,241 @@ fn main() {
                                         Some((&plan.series_id, &plan.series_title)),
                                         None,
                                     );
+                                    continue;
                                 }
-                                // Owned and rejected: stay staged, no download.
-                                JobAction::Ignore => {
-                                    handled.insert((item.feed_id.clone(), item.key.clone()));
-                                    let reason = plan.decision.reason.clone();
-                                    push_record(
-                                        item,
-                                        "skipped",
-                                        "ignore",
-                                        &reason,
-                                        decisions::explain_reason(
-                                            &reason,
+                                // An explicit choice made earlier in this poll
+                                // wins over even a better automatic release.
+                                if series_poll::decision_covered_by(
+                                    &plan.decision,
+                                    &plan.series_id,
+                                    &explicit_covered,
+                                ) {
+                                    plan.decision.action = JobAction::Ignore;
+                                    plan.decision.reason = "duplicate".to_owned();
+                                }
+                                let idx = plan.series_index;
+                                let winner_title = plan
+                                    .decision
+                                    .keys
+                                    .iter()
+                                    .find_map(|k| working[idx].episodes.get(k))
+                                    .map(|st| st.title.clone())
+                                    .filter(|t| t != &item.title);
+                                match plan.decision.action {
+                                    // Owned but waiting: record provisionally, no
+                                    // download. The feed key stays staged.
+                                    JobAction::Hold => {
+                                        record_episode(
+                                            &mut working[idx],
+                                            &plan.decision,
+                                            "",
                                             &item.title,
-                                            winner_title.as_deref(),
-                                            Some(&plan.series_title),
-                                        ),
-                                        Some((&plan.series_id, &plan.series_title)),
-                                        winner_title.as_deref(),
-                                    );
-                                }
-                                JobAction::Add | JobAction::Upgrade => {
-                                    // Series folder wins over the matched
-                                    // rule's dir; empty falls back as usual.
-                                    let folder = if plan.folder.trim().is_empty() {
-                                        matched.as_ref().map(|r| r.rule_dir.clone())
-                                    } else {
-                                        Some(plan.folder.clone())
-                                    };
-                                    let dir =
-                                        commands::resolve_save_dir(&settings, folder.as_deref());
-                                    let out = match bytes {
-                                        None => apply_magnet(
-                                            &mut engine,
                                             &item.link,
-                                            &dir,
-                                            default_layout,
-                                            start_paused,
-                                        ),
-                                        Some(b) => apply_torrent_bytes(
-                                            &mut engine,
-                                            b,
-                                            &dir,
-                                            default_layout,
-                                            start_paused,
-                                        ),
-                                    };
-                                    match out {
-                                        Ok(id) => {
-                                            let action =
-                                                decisions::action_label(plan.decision.action);
-                                            let reason = plan.decision.reason.clone();
-                                            record_episode(
-                                                &mut working[idx],
-                                                &plan.decision,
-                                                &id,
+                                            now,
+                                        );
+                                        dirty.insert(idx);
+                                        handled.insert((item.feed_id.clone(), item.key.clone()));
+                                        let reason = plan.decision.reason.clone();
+                                        push_record(
+                                            item,
+                                            "waiting",
+                                            "hold",
+                                            &reason,
+                                            decisions::explain_reason(
+                                                &reason,
                                                 &item.title,
+                                                None,
+                                                Some(&plan.series_title),
+                                            ),
+                                            Some((&plan.series_id, &plan.series_title)),
+                                            None,
+                                        );
+                                    }
+                                    // Owned and rejected: stay staged, no download.
+                                    JobAction::Ignore => {
+                                        handled.insert((item.feed_id.clone(), item.key.clone()));
+                                        let reason = plan.decision.reason.clone();
+                                        push_record(
+                                            item,
+                                            "skipped",
+                                            "ignore",
+                                            &reason,
+                                            decisions::explain_reason(
+                                                &reason,
+                                                &item.title,
+                                                winner_title.as_deref(),
+                                                Some(&plan.series_title),
+                                            ),
+                                            Some((&plan.series_id, &plan.series_title)),
+                                            winner_title.as_deref(),
+                                        );
+                                    }
+                                    JobAction::Add | JobAction::Upgrade => {
+                                        // Series folder wins over the matched
+                                        // rule's dir; empty falls back as usual.
+                                        let folder = if plan.folder.trim().is_empty() {
+                                            matched.as_ref().map(|r| r.rule_dir.clone())
+                                        } else {
+                                            Some(plan.folder.clone())
+                                        };
+                                        let dir = commands::resolve_save_dir(
+                                            &settings,
+                                            folder.as_deref(),
+                                        );
+                                        let out = match bytes {
+                                            None => apply_magnet(
+                                                &mut engine,
                                                 &item.link,
+                                                &dir,
+                                                default_layout,
+                                                start_paused,
+                                            ),
+                                            Some(b) => apply_torrent_bytes(
+                                                &mut engine,
+                                                b,
+                                                &dir,
+                                                default_layout,
+                                                start_paused,
+                                            ),
+                                        };
+                                        match out {
+                                            Ok(id) => {
+                                                let action =
+                                                    decisions::action_label(plan.decision.action);
+                                                let reason = plan.decision.reason.clone();
+                                                record_episode(
+                                                    &mut working[idx],
+                                                    &plan.decision,
+                                                    &id,
+                                                    &item.title,
+                                                    &item.link,
+                                                    now,
+                                                );
+                                                if let Some(rec) =
+                                                    pixeltorrent::history::EpisodeRecord::from_match(
+                                                        &working[idx],
+                                                        &plan.decision,
+                                                        &id,
+                                                        &item.title,
+                                                        now,
+                                                    )
+                                                {
+                                                    poll_history_records.push(rec);
+                                                }
+                                                {
+                                                    let (loc, files, completed_at) =
+                                                        history_snapshot(&engine, &id);
+                                                    poll_history_notes.push(
+                                                        pixeltorrent::history::HistoryNote {
+                                                            job_id: id.clone(),
+                                                            location: loc,
+                                                            files,
+                                                            completed_at,
+                                                        },
+                                                    );
+                                                }
+                                                dirty.insert(idx);
+                                                handled.insert((
+                                                    item.feed_id.clone(),
+                                                    item.key.clone(),
+                                                ));
+                                                push_record(
+                                                    item,
+                                                    "download",
+                                                    action,
+                                                    &reason,
+                                                    decisions::explain_reason(
+                                                        &reason,
+                                                        &item.title,
+                                                        None,
+                                                        Some(&plan.series_title),
+                                                    ),
+                                                    Some((&plan.series_id, &plan.series_title)),
+                                                    None,
+                                                );
+                                                fire_rule(
+                                                    &mut rules,
+                                                    &mut fired_rules,
+                                                    matched.as_ref(),
+                                                    &mut problems,
+                                                );
+                                                if let Err(e) = commands::copy_show_tags(
+                                                    &store,
+                                                    &plan.series_title,
+                                                    &id,
+                                                ) {
+                                                    problems.push(e.message);
+                                                } else if let Ok(tags) = store.load_tags() {
+                                                    *lock_tags(&shared) = tags;
+                                                }
+                                            }
+                                            Err(e) => {
+                                                problems.push(format!(
+                                                    "series {}: {}",
+                                                    plan.series_title, e
+                                                ));
+                                                failed
+                                                    .push((item.feed_id.clone(), item.key.clone()));
+                                                push_record(
+                                                    item,
+                                                    "failed",
+                                                    "error",
+                                                    "add-failed",
+                                                    format!("Could not add this release: {e}"),
+                                                    Some((&plan.series_id, &plan.series_title)),
+                                                    None,
+                                                );
+                                            }
+                                        }
+                                    }
+                                }
+                            }
+                            // Expired holds download even with no fresh feed item.
+                            // Recomputed against the working copy so items handled
+                            // above win over the stored held link.
+                            for hp in series_poll::expired_hold_plans(&working, now) {
+                                // A waiting explicit request holds back holds too.
+                                if series_poll::release_covers_waiting(
+                                    &hp.decision.parsed,
+                                    &working[hp.series_index].id,
+                                    &waiting_keys,
+                                ) || series_poll::decision_covered_by(
+                                    &hp.decision,
+                                    &working[hp.series_index].id,
+                                    &explicit_covered,
+                                ) {
+                                    continue;
+                                }
+                                if hp.link.starts_with("magnet:") {
+                                    match apply_magnet(
+                                        &mut engine,
+                                        &hp.link,
+                                        &commands::resolve_save_dir(
+                                            &settings,
+                                            if hp.folder.trim().is_empty() {
+                                                None
+                                            } else {
+                                                Some(hp.folder.as_str())
+                                            },
+                                        ),
+                                        default_layout,
+                                        start_paused,
+                                    ) {
+                                        Ok(id) => {
+                                            series_poll::complete_hold_download(
+                                                &mut working[hp.series_index],
+                                                &hp.decision,
+                                                &id,
+                                                &hp.title,
+                                                &hp.link,
                                                 now,
                                             );
                                             if let Some(rec) =
                                                 pixeltorrent::history::EpisodeRecord::from_match(
-                                                    &working[idx],
-                                                    &plan.decision,
+                                                    &working[hp.series_index],
+                                                    &hp.decision,
                                                     &id,
-                                                    &item.title,
+                                                    &hp.title,
                                                     now,
                                                 )
                                             {
@@ -7974,75 +9939,31 @@ fn main() {
                                                     },
                                                 );
                                             }
-                                            dirty.insert(idx);
-                                            handled
-                                                .insert((item.feed_id.clone(), item.key.clone()));
-                                            push_record(
-                                                item,
-                                                "download",
-                                                action,
-                                                &reason,
-                                                decisions::explain_reason(
-                                                    &reason,
-                                                    &item.title,
-                                                    None,
-                                                    Some(&plan.series_title),
-                                                ),
-                                                Some((&plan.series_id, &plan.series_title)),
-                                                None,
-                                            );
-                                            fire_rule(
-                                                &mut rules,
-                                                &mut fired_rules,
-                                                matched.as_ref(),
-                                                &mut problems,
-                                            );
-                                            if let Err(e) = commands::copy_show_tags(
-                                                &store,
-                                                &plan.series_title,
-                                                &id,
-                                            ) {
-                                                problems.push(e.message);
-                                            } else if let Ok(tags) = store.load_tags() {
-                                                *lock_tags(&shared) = tags;
-                                            }
+                                            dirty.insert(hp.series_index);
                                         }
-                                        Err(e) => {
-                                            problems.push(format!(
-                                                "series {}: {}",
-                                                plan.series_title, e
-                                            ));
-                                            failed.push((item.feed_id.clone(), item.key.clone()));
-                                            push_record(
-                                                item,
-                                                "failed",
-                                                "error",
-                                                "add-failed",
-                                                format!("Could not add this release: {e}"),
-                                                Some((&plan.series_id, &plan.series_title)),
-                                                None,
-                                            );
-                                        }
+                                        Err(e) => problems
+                                            .push(format!("series {}: {e}", hp.series_title)),
                                     }
+                                    continue;
                                 }
-                            }
-                        }
-                        // Expired holds download even with no fresh feed item.
-                        // Recomputed against the working copy so items handled
-                        // above win over the stored held link.
-                        for hp in series_poll::expired_hold_plans(&working, now) {
-                            if hp.link.starts_with("magnet:") {
-                                match apply_magnet(
+                                let Some(bytes) = hold_bytes.get(&hp.link) else {
+                                    // Fetch already failed (or the hold is new this
+                                    // tick): the state is untouched, retry next tick.
+                                    continue;
+                                };
+                                // Series folder wins; empty falls back to global.
+                                let dir = commands::resolve_save_dir(
+                                    &settings,
+                                    if hp.folder.trim().is_empty() {
+                                        None
+                                    } else {
+                                        Some(hp.folder.as_str())
+                                    },
+                                );
+                                match apply_torrent_bytes(
                                     &mut engine,
-                                    &hp.link,
-                                    &commands::resolve_save_dir(
-                                        &settings,
-                                        if hp.folder.trim().is_empty() {
-                                            None
-                                        } else {
-                                            Some(hp.folder.as_str())
-                                        },
-                                    ),
+                                    bytes,
+                                    &dir,
                                     default_layout,
                                     start_paused,
                                 ) {
@@ -8081,111 +10002,52 @@ fn main() {
                                         dirty.insert(hp.series_index);
                                     }
                                     Err(e) => {
-                                        problems.push(format!("series {}: {e}", hp.series_title))
+                                        problems.push(format!("series {}: {e}", hp.series_title));
                                     }
                                 }
-                                continue;
                             }
-                            let Some(bytes) = hold_bytes.get(&hp.link) else {
-                                // Fetch already failed (or the hold is new this
-                                // tick): the state is untouched, retry next tick.
-                                continue;
-                            };
-                            // Series folder wins; empty falls back to global.
-                            let dir = commands::resolve_save_dir(
-                                &settings,
-                                if hp.folder.trim().is_empty() {
-                                    None
-                                } else {
-                                    Some(hp.folder.as_str())
-                                },
-                            );
-                            match apply_torrent_bytes(
-                                &mut engine,
-                                bytes,
-                                &dir,
-                                default_layout,
-                                start_paused,
+                            // Consume approved Follow selections once handled,
+                            // exact entries only; failures (and replacements
+                            // made during the fetch) stay queued.
+                            let handled_exact: HashSet<(String, String, String, String)> = ready
+                                .iter()
+                                .filter(|(item, _)| {
+                                    handled.contains(&(item.feed_id.clone(), item.key.clone()))
+                                })
+                                .map(|(item, _)| {
+                                    (
+                                        item.feed_id.clone(),
+                                        item.key.clone(),
+                                        item.link.clone(),
+                                        item.title.clone(),
+                                    )
+                                })
+                                .collect();
+                            for idx in
+                                series_poll::clear_follow_queue_exact(&mut working, &handled_exact)
+                            {
+                                dirty.insert(idx);
+                            }
+                            // Save every changed show as it is, plus the shows
+                            // whose failed early saves were reapplied at the
+                            // start of this phase. No second load, no merge.
+                            dirty.extend(early_changed.iter().copied());
+                            let save_idx: Vec<usize> = dirty.iter().copied().collect();
+                            problems
+                                .extend(series_poll::save_poll_shows(&store, &working, &save_idx));
+                            // Apply only this poll's own records and notes onto
+                            // the latest stored history (no seeding from the
+                            // poll-start snapshot, which a restore during the
+                            // fetch may have replaced). An unreadable history
+                            // reports a problem but never stops the downloads.
+                            if let Err(e) = commands::apply_poll_episode_history(
+                                &store,
+                                &poll_history_records,
+                                &poll_history_notes,
                             ) {
-                                Ok(id) => {
-                                    series_poll::complete_hold_download(
-                                        &mut working[hp.series_index],
-                                        &hp.decision,
-                                        &id,
-                                        &hp.title,
-                                        &hp.link,
-                                        now,
-                                    );
-                                    if let Some(rec) =
-                                        pixeltorrent::history::EpisodeRecord::from_match(
-                                            &working[hp.series_index],
-                                            &hp.decision,
-                                            &id,
-                                            &hp.title,
-                                            now,
-                                        )
-                                    {
-                                        poll_history_records.push(rec);
-                                    }
-                                    {
-                                        let (loc, files, completed_at) =
-                                            history_snapshot(&engine, &id);
-                                        poll_history_notes.push(
-                                            pixeltorrent::history::HistoryNote {
-                                                job_id: id.clone(),
-                                                location: loc,
-                                                files,
-                                                completed_at,
-                                            },
-                                        );
-                                    }
-                                    dirty.insert(hp.series_index);
-                                }
-                                Err(e) => {
-                                    problems.push(format!("series {}: {e}", hp.series_title));
-                                }
+                                problems.push(format!("episode history: {}", e.message));
                             }
-                        }
-                        // Consume approved Follow selections once handled;
-                        // failures stay queued for the next poll.
-                        for idx in series_poll::clear_follow_queue(&mut working, &handled) {
-                            dirty.insert(idx);
-                        }
-                        // Persist each dirty show onto its latest stored
-                        // state (poll-owned fields only); a show deleted
-                        // meanwhile (e.g. by a restore) is skipped.
-                        let latest = store.load_series().unwrap_or_default();
-                        let dirty_ids: Vec<String> =
-                            dirty.iter().map(|idx| working[*idx].id.clone()).collect();
-                        let save_ids =
-                            series_poll::final_save_ids(&failed_early_ids, &dirty_ids, true);
-                        for id in &save_ids {
-                            let Some(widx) = working.iter().position(|s| &s.id == id) else {
-                                continue;
-                            };
-                            let stored = latest.iter().find(|s| &s.id == id);
-                            let snap = snapshot.iter().find(|s| &s.id == id);
-                            let merged = snap.and_then(|snap| {
-                                series_poll::poll_save_series(snap, stored, &working[widx])
-                            });
-                            if let Some(merged) = merged {
-                                if let Err(e) = store.upsert_series(&merged) {
-                                    problems.push(format!("series: save: {e}"));
-                                }
-                            }
-                        }
-                        // Apply only this poll's own records and notes onto
-                        // the latest stored history (no seeding from the
-                        // poll-start snapshot, which a restore during the
-                        // fetch may have replaced). An unreadable history
-                        // reports a problem but never stops the downloads.
-                        if let Err(e) = commands::apply_poll_episode_history(
-                            &store,
-                            &poll_history_records,
-                            &poll_history_notes,
-                        ) {
-                            problems.push(format!("episode history: {}", e.message));
-                        }
+                        } // end of the successful-load phase
                     }
                     if !poll_records.is_empty() {
                         for record in poll_records {
@@ -8208,10 +10070,32 @@ fn main() {
                     let weak = weak.clone();
                     let shared = shared.clone();
                     let _ = slint::invoke_from_event_loop(move || {
+                        if shared.is_locked() {
+                            return;
+                        }
                         if let Some(w) = weak.upgrade() {
                             let engine = lock_engine(&shared);
                             let store = lock_store(&shared);
                             refresh(&w, &shared, &engine, &store);
+                            drop(store);
+                            drop(engine);
+                            // The poll may have changed the selected show's
+                            // missing count (downloads, failures).
+                            let selected = w.get_dl_selected_id().to_string();
+                            if let Some(sid) = selected.strip_prefix(DL_SERIES_PREFIX) {
+                                spawn_missing_count(weak.clone(), shared.clone(), sid.to_owned());
+                                // An open dialog for that show refreshes too.
+                                if w.get_episode_history_open()
+                                    && w.get_episode_history_series_id().as_str() == sid
+                                {
+                                    spawn_episode_dialog(
+                                        weak.clone(),
+                                        shared.clone(),
+                                        sid.to_owned(),
+                                        false,
+                                    );
+                                }
+                            }
                         }
                     });
                 }
@@ -8219,12 +10103,70 @@ fn main() {
                     log_worker_notice(problem);
                 }
                 let poll_errors = problems.split_off(before_poll);
+                // Taken last: the network work above can take seconds.
+                let (mut rows, paused, summary, counts, tray_tip, all_paused, detail) = {
+                    let engine = lock_engine(&shared);
+                    let all_jobs = engine.jobs();
+                    let reduced = lock_store(&shared)
+                        .load_settings()
+                        .is_ok_and(|s| s.speed_reduced);
+                    let view = view_snapshot(&shared);
+                    let filtered = commands::query_jobs(
+                        &all_jobs,
+                        &view.filter,
+                        StatusFilter::from_key(&view.prefs.status_filter),
+                        SortField::from_key(&view.prefs.sort_by),
+                        view.prefs.sort_desc,
+                    );
+                    let tags = lock_tags(&shared).clone();
+                    let filtered = commands::jobs_with_tag(filtered, &tags, &view.tag);
+                    let paused: Vec<bool> = filtered
+                        .iter()
+                        .map(|j| j.state == JobState::Paused)
+                        .collect();
+                    // Details for the selected id only: peer snapshots stay bounded.
+                    let detail = lock_selected(&shared).detail.clone();
+                    let detail =
+                        detail.and_then(|id| Some((detail_view(&engine, &tags, &id)?, id)));
+                    (
+                        job_rows(&filtered, &tags, &[]),
+                        paused,
+                        summary_text(&all_jobs, reduced),
+                        commands::status_counts(&all_jobs),
+                        commands::tray_tooltip(&all_jobs),
+                        commands::all_jobs_paused(&all_jobs),
+                        detail,
+                    )
+                };
                 let weak = weak.clone();
                 let shared = shared.clone();
                 let _ = slint::invoke_from_event_loop(move || {
-                    if let Some(w) = weak.upgrade() {
-                        w.set_jobs(ModelRc::new(Rc::new(VecModel::from(rows))));
+                    let Some(w) = weak.upgrade() else { return };
+                    let (mut poll_errors, mut problems) = (poll_errors, problems);
+                    if shared.is_locked() || !on_screen(&w) {
+                        let mut held = lock_held(&shared);
+                        for text in problems.drain(..).chain(poll_errors.drain(..)) {
+                            held.hold(text);
+                        }
+                    }
+                    if shared.is_locked() {
+                        lock_tray();
+                        return;
+                    }
+                    {
+                        // The user may have clicked since the rows were made.
+                        let shown: Vec<String> = rows.iter().map(|r| r.id.to_string()).collect();
+                        let selection = prune_selection(&shared, &shown);
+                        for (row, id) in rows.iter_mut().zip(&shown) {
+                            row.selected = selection.ids.contains(id);
+                        }
+                        let mut selected = rows.iter().zip(&paused).filter(|(r, _)| r.selected);
+                        let selected_paused =
+                            !selection.ids.is_empty() && selected.all(|(_, paused)| *paused);
+                        show_jobs(&w, rows);
                         w.set_summary_text(summary.into());
+                        w.set_selected_count(selection.ids.len() as i32);
+                        w.set_selected_paused(selected_paused);
                         update_tray_status(&tray_tip, all_paused);
                         w.set_stats_headline(stat_rows(stat_lines.0));
                         w.set_stats_rows(stat_rows(stat_lines.1));
@@ -8233,33 +10175,25 @@ fn main() {
                         w.set_count_seeding(counts.seeding as i32);
                         w.set_count_finished(counts.finished as i32);
                         w.set_count_attention(counts.attention as i32);
-                        match detail {
-                            DetailUpdate::Show(id, v) => {
-                                w.set_selected_id(id.into());
-                                w.set_selected_paused(v.paused);
-                                w.set_detail_general(v.general.into());
-                                w.set_detail_progress(v.progress);
-                                w.set_detail_pieces(ModelRc::new(Rc::new(VecModel::from(
-                                    v.pieces,
-                                ))));
-                                w.set_detail_bar(ModelRc::new(Rc::new(VecModel::from(v.bar))));
-                                w.set_detail_pieces_text(v.pieces_text.into());
-                                if let Some(model) = changed_model(w.get_detail_peers(), v.peers) {
-                                    w.set_detail_peers(model);
-                                }
-                                if let Some(model) =
-                                    changed_model(w.get_detail_trackers(), v.trackers)
-                                {
-                                    w.set_detail_trackers(model);
-                                }
-                                w.set_detail_files(ModelRc::new(Rc::new(VecModel::from(v.files))));
+                        if let Some((v, id)) =
+                            detail.filter(|(_, id)| selection.detail.as_ref() == Some(id))
+                        {
+                            w.set_selected_id(id.into());
+                            w.set_detail_general(v.general.into());
+                            w.set_detail_progress(v.progress);
+                            w.set_detail_pieces(ModelRc::new(Rc::new(VecModel::from(v.pieces))));
+                            w.set_detail_bar(ModelRc::new(Rc::new(VecModel::from(v.bar))));
+                            w.set_detail_pieces_text(v.pieces_text.into());
+                            if let Some(model) = changed_model(w.get_detail_peers(), v.peers) {
+                                w.set_detail_peers(model);
                             }
-                            DetailUpdate::Gone => {
-                                clear_details(&w);
-                                *lock_selected(&shared) = None;
+                            if let Some(model) = changed_model(w.get_detail_trackers(), v.trackers)
+                            {
+                                w.set_detail_trackers(model);
                             }
-                            DetailUpdate::None => {}
+                            w.set_detail_files(ModelRc::new(Rc::new(VecModel::from(v.files))));
                         }
+                        sync_details(&w, &shared, &selection);
                         if files_ready {
                             let aw = lock_add_window(&shared).clone().and_then(|aw| aw.upgrade());
                             if let Some(aw) = aw {
@@ -8284,6 +10218,9 @@ fn main() {
                                 }
                             }
                         }
+                        if files_ready {
+                            clear_fetch_status(&w);
+                        }
                         let line = lock_refresh(&shared).after_poll(
                             &w.get_status(),
                             answers,
@@ -8294,6 +10231,7 @@ fn main() {
                         if let Some(line) = line {
                             w.set_status(line.into());
                         }
+                        show_held(&w, &shared);
                     }
                 });
             }
@@ -8357,11 +10295,15 @@ fn main() {
     window.set_can_register(!cfg!(target_os = "macos"));
 
     {
+        let weak = window.as_weak();
         let shared = shared.clone();
         window.window().on_close_requested(move || {
             if shared.to_tray.load(Ordering::Relaxed) && has_tray {
                 // Keep running in the tray; save now in case of a crash later.
                 save_stats_if_dirty(&shared);
+                if let Some(w) = weak.upgrade() {
+                    lock_window(&w, &shared);
+                }
                 return slint::CloseRequestResponse::HideWindow;
             }
             quit_app(&shared);
@@ -8370,20 +10312,22 @@ fn main() {
     }
 
     // Links forwarded by later launches, and the ones this launch carries.
-    let _instance_guard = instance_listener.map(|listener| {
+    let guard = instance_listener.map(|listener| {
         let shared = shared.clone();
         listener.serve(move |args| {
             let parsed = instance::parse_args(&args);
-            let (items, screenshots) = (parsed.items, parsed.screenshots);
+            let screenshots = parsed.screenshots;
+            lock_launched(&shared).extend(parsed.items);
             let shared = shared.clone();
             let _ = slint::invoke_from_event_loop(move || {
                 if screenshots {
                     capture_screens(&shared);
                 }
-                handle_launch_items(&shared, items)
+                handle_launch_items(&shared)
             });
         })
     });
+    *shared.instance.lock().unwrap_or_else(|e| e.into_inner()) = guard;
     if launch.screenshots {
         // Give the window a moment to open and load its data first.
         let shared = shared.clone();
@@ -8391,29 +10335,47 @@ fn main() {
             capture_screens(&shared)
         });
     }
-    if !launch.items.is_empty() {
+    {
+        // First what still waited when the app was closed.
         let shared = shared.clone();
-        let items = launch.items.clone();
-        let _ = slint::invoke_from_event_loop(move || handle_launch_items(&shared, items));
+        let _ = slint::invoke_from_event_loop(move || {
+            open_next_add(&shared);
+            let none = lock_launched(&shared).is_empty();
+            if !none {
+                handle_launch_items(&shared);
+            }
+        });
     }
 
     // Started at login: stay in the tray until the user opens us.
     if !(launch.minimized && has_tray) {
         window.show().expect("window failed to open");
+        show_held(&window, &shared);
     }
     slint::run_event_loop_until_quit().expect("slint event loop failed");
+    stop_answering(&shared);
+    // Let a delete finish, but not hang on a drive that is gone.
+    let quitting = std::time::Instant::now();
+    while Arc::strong_count(&shared.removing) > 1 {
+        if quitting.elapsed() > instance::CLOSE_WAIT {
+            log::warn!("quit while files were still being deleted");
+            break;
+        }
+        std::thread::sleep(Duration::from_millis(50));
+    }
+    let guard = shared
+        .instance
+        .lock()
+        .unwrap_or_else(|e| e.into_inner())
+        .take();
+    if let Some(guard) = guard {
+        guard.lock_until_exit();
+    }
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
-
-    #[test]
-    fn the_episodes_dialog_is_refreshed_only_while_it_shows_that_show() {
-        assert!(still_shown(true, "a", "a"));
-        assert!(!still_shown(false, "a", "a"), "closed meanwhile");
-        assert!(!still_shown(true, "b", "a"), "open for another show");
-    }
 
     #[test]
     fn limit_conversion_uses_1024() {

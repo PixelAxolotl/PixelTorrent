@@ -342,6 +342,23 @@ fn preset_id(name: &str, presets: &[QualityPreset]) -> String {
     id
 }
 
+/// Whether the manager form holds edits not saved into `stored` yet.
+/// `stored` is `None` while creating a new preset.
+pub fn form_changed(
+    name: &str,
+    profile: &QualityProfile,
+    stored: Option<&QualityPreset>,
+    staged: usize,
+) -> bool {
+    if staged > 0 {
+        return true;
+    }
+    match stored {
+        Some(preset) => name.trim() != preset.name || *profile != preset.profile,
+        None => !name.trim().is_empty() || *profile != QualityProfile::default(),
+    }
+}
+
 /// Titles of shows linked to `preset_id`, sorted by title.
 pub fn linked_titles(series: &[Series], preset_id: &str) -> Vec<String> {
     let mut titles: Vec<String> = series
@@ -669,7 +686,7 @@ pub fn confirm_preset_change(
             let renamed = pending
                 .original
                 .as_ref()
-                .map_or(false, |o| o.name != current.name);
+                .is_some_and(|o| o.name != current.name);
             if renamed {
                 PresetChangeKind::Renamed
             } else {

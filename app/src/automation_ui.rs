@@ -3,21 +3,112 @@
 //! moves values between the window and them.
 
 use crate::{lock_engine, lock_store, GroupAssignRow, GroupRow, Main, SchedRow, Shared};
-use pixeltorrent::automation::{self, Automation, ScheduleRule, ThrottleGroup};
+use pixeltorrent::automation::{self, Automation, GroupQueue, ScheduleRule, ThrottleGroup};
 use pixeltorrent::commands;
 use pixeltorrent::create::{self, CreateInput};
-use pixeltorrent::engine::{Backend, EngineCaps, Job};
+use pixeltorrent::engine::{Backend, Engine, EngineCaps, Job};
 use pixeltorrent::lockcheck::{self, Lock, Tracked};
 use pixeltorrent::store::Store;
 use slint::{ComponentHandle, Model, ModelRc, SharedString, VecModel};
 use std::rc::Rc;
 use std::sync::Arc;
+use std::time::Instant;
 
 const NO_GROUP: &str = "None";
 
 #[track_caller]
 fn lock_auto(shared: &Arc<Shared>) -> Tracked<'_, Automation> {
     lockcheck::lock(Lock::Automation, &shared.automation)
+}
+
+fn lock_groups(shared: &Arc<Shared>) -> std::sync::MutexGuard<'_, GroupQueue> {
+    shared
+        .pending_groups
+        .lock()
+        .unwrap_or_else(|e| e.into_inner())
+}
+
+/// Remember the speed group chosen in the Add torrent window for `id`,
+/// including "None" as empty; the UI sync tick applies it once the job exists.
+pub fn queue_group(shared: &Arc<Shared>, id: &str, group: &str) {
+    let choice = if group == NO_GROUP || group.is_empty() {
+        ""
+    } else {
+        group
+    };
+    lock_groups(shared).push(id, choice);
+}
+
+/// Queue clearing the speed group of every torrent removed since the last
+/// call; `apply_pending_groups` saves it. Call with the engine lock held.
+pub fn queue_removed<B: Backend>(shared: &Arc<Shared>, engine: &mut Engine<B>) {
+    for id in engine.take_removed() {
+        queue_group(shared, &id, "");
+    }
+}
+
+/// Group names offered in the Add torrent window (first entry is "none").
+pub fn group_choices(shared: &Arc<Shared>) -> Vec<SharedString> {
+    let auto = current(shared);
+    let mut choices: Vec<SharedString> = vec![NO_GROUP.into()];
+    choices.extend(
+        auto.groups
+            .iter()
+            .map(|g| SharedString::from(g.name.as_str())),
+    );
+    choices
+}
+
+/// Apply queued add-window speed choices for jobs that exist now.
+pub fn apply_pending_groups(shared: &Arc<Shared>, window: Option<&Main>) {
+    let Some(queued) = lock_groups(shared).due(Instant::now()) else {
+        return;
+    };
+    let job_ids: std::collections::HashSet<String> = lock_engine(shared)
+        .jobs()
+        .into_iter()
+        .map(|j| j.id)
+        .collect();
+    let auto = current(shared);
+    let result = automation::apply_group_choices(&auto, &mut queued.clone(), &job_ids, |next| {
+        persist(shared, next.clone())
+    });
+    match result {
+        Ok(sync) => {
+            lock_groups(shared).saved(&queued);
+            if sync.updated.is_some() {
+                if let Some(w) = window {
+                    let engine = lock_engine(shared);
+                    let store = lock_store(shared);
+                    crate::refresh(w, shared, &engine, &store);
+                }
+            }
+            for message in sync.rejected {
+                report_group_error(shared, window, &message);
+            }
+        }
+        Err(e) => {
+            if lock_groups(shared).failed(Instant::now()) {
+                report_group_error(shared, window, &e);
+            }
+        }
+    }
+}
+
+/// Last attempt before the app quits: one small file write, no waiting.
+pub fn save_groups_on_exit(shared: &Arc<Shared>) {
+    lock_groups(shared).retry_now();
+    apply_pending_groups(shared, None);
+}
+
+fn report_group_error(shared: &Arc<Shared>, window: Option<&Main>, message: &str) {
+    log::error!("automation: speed group not saved: {message}");
+    let text = format!("Speed group not saved: {message}");
+    if let Some(w) = window {
+        crate::say(w, shared, text);
+    } else {
+        crate::post_status(shared, text);
+    }
 }
 
 /// Cached automation settings (leaf lock, never held with engine or store).
@@ -29,6 +120,12 @@ pub fn current(shared: &Arc<Shared>) -> Automation {
 /// re-derived so a schedule change takes effect straight away.
 fn commit(shared: &Arc<Shared>, next: Automation) -> Result<(), String> {
     next.validate().map_err(|e| e.to_string())?;
+    persist(shared, next)
+}
+
+/// Save settings without full validation, so an unrelated stale value (for
+/// example an unplugged watch folder) cannot block a group change.
+fn persist(shared: &Arc<Shared>, next: Automation) -> Result<(), String> {
     let settings = {
         let store = lock_store(shared);
         store.save_automation(&next).map_err(|e| e.to_string())?;
@@ -387,6 +484,7 @@ pub fn wire(window: &Main, shared: &Arc<Shared>) {
             }
             match commit(&shared, next.clone()) {
                 Ok(()) => {
+                    lock_groups(&shared).superseded(id.as_str());
                     let jobs = lock_engine(&shared).jobs();
                     set_group_rows(&w, &next, &jobs);
                 }

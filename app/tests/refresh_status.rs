@@ -1,6 +1,39 @@
 //! What the status line reads after a feed poll.
 
-use pixeltorrent::commands::{RefreshStatus, REFRESHING_FEEDS};
+use pixeltorrent::commands::{HeldMessages, RefreshStatus, REFRESHING_FEEDS};
+
+#[test]
+fn messages_wait_for_a_window_that_can_be_seen() {
+    let mut held = HeldMessages::default();
+    held.hold("first");
+    held.hold("feed x: timed out");
+    held.hold("feed x: timed out");
+    assert_eq!(held.show(false), None);
+    assert_eq!(held.show(true).unwrap(), "first\nfeed x: timed out");
+    assert_eq!(held.show(true), None, "shown once");
+
+    // A long time locked: the newest stay, and it says that some are missing.
+    for n in 0..11 {
+        held.hold(format!("message {n}"));
+    }
+    let text = held.show(true).unwrap();
+    assert!(!text.contains("message 2\n") && text.contains("message 3\n"));
+    assert!(text.ends_with("message 10\n3 older messages are not shown."));
+}
+
+#[test]
+fn a_message_that_came_up_just_before_the_window_locked_comes_back() {
+    let mut held = HeldMessages::default();
+    held.hold("could not delete 1 file");
+    let status = held.show(true).unwrap();
+    held.hold_again(&status);
+    assert_eq!(held.show(false), None);
+    assert_eq!(held.show(true).unwrap(), "could not delete 1 file");
+
+    // Progress of work that has ended by the time of unlocking.
+    held.hold_again("Checking files");
+    assert_eq!(held.show(true), None);
+}
 
 fn lines(texts: &[&str]) -> Vec<String> {
     texts.iter().map(|t| (*t).to_owned()).collect()

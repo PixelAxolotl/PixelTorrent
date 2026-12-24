@@ -158,10 +158,21 @@ pub fn unlink_dir(link: &Path) {
     std::fs::remove_dir(link).unwrap();
 }
 
-pub fn wait_until(what: &str, mut done: impl FnMut() -> bool) {
+pub fn wait_until(what: &str, done: impl FnMut() -> bool) {
+    wait_or(what, done, String::new);
+}
+
+/// `wait_until` that says with `last` how things stood when time ran out.
+pub fn wait_or(what: &str, mut done: impl FnMut() -> bool, last: impl Fn() -> String) {
     let deadline = Instant::now() + Duration::from_secs(30);
+    let mut tries = 0;
     while !done() {
-        assert!(Instant::now() < deadline, "timed out waiting for {what}");
+        tries += 1;
+        assert!(
+            Instant::now() < deadline,
+            "timed out waiting for {what} after {tries} tries; {}",
+            last()
+        );
         std::thread::sleep(Duration::from_millis(30));
     }
 }

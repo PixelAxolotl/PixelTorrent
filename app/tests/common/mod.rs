@@ -1,5 +1,9 @@
 #![allow(dead_code)]
 
+mod location;
+#[allow(unused_imports)]
+pub use location::set_location;
+
 use pixeltorrent::create::{create, CreateInput};
 use pixeltorrent::engine::{
     AddSpec, Backend, Engine, EngineCaps, EngineError, PeerRow, PieceBitfield, TorrentStats,

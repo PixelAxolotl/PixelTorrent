@@ -52,6 +52,11 @@ impl QuietPrefs {
             self.notify_complete = false;
         }
     }
+
+    /// True while any desktop notice may be sent, low-disk and update ones too.
+    pub fn notifications_enabled(&self) -> bool {
+        self.notify_complete || self.notify_errors || self.disk_guard || self.update_check
+    }
 }
 
 impl Default for QuietPrefs {
@@ -388,5 +393,28 @@ mod tests {
         assert!(is_newer("0.9.0", "0.10.0"));
         assert!(!is_newer("0.2.0", "v0.2"));
         assert!(!is_newer("1.0.0", "garbage"));
+    }
+
+    #[test]
+    fn every_kind_of_notice_enables_notifications() {
+        assert!(QuietPrefs::default().notifications_enabled());
+        let off = QuietPrefs {
+            notify_complete: false,
+            notify_errors: false,
+            disk_guard: false,
+            update_check: false,
+            ..Default::default()
+        };
+        assert!(!off.notifications_enabled());
+        for turn_on in [
+            (|q| q.notify_complete = true) as fn(&mut QuietPrefs),
+            |q| q.notify_errors = true,
+            |q| q.disk_guard = true,
+            |q| q.update_check = true,
+        ] {
+            let mut q = off.clone();
+            turn_on(&mut q);
+            assert!(q.notifications_enabled(), "{q:?}");
+        }
     }
 }

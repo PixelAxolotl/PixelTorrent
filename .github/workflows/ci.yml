@@ -54,6 +54,26 @@ jobs:
       - name: Test offline
         run: cargo test --locked --no-fail-fast
 
+  macos:
+    runs-on: macos-latest
+    defaults:
+      run:
+        working-directory: app
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          submodules: recursive
+      - uses: dtolnay/rust-toolchain@stable
+      - uses: Swatinem/rust-cache@v2
+        with:
+          workspaces: app
+      - name: Install macOS build dependencies
+        run: brew install cmake # builds aws-lc-sys
+      - name: Build
+        run: cargo build --all-targets --locked
+      - name: Test offline
+        run: cargo test --locked --no-fail-fast
+
   # Style checks are reported but do not block until the tree is clean.
   lint:
     runs-on: windows-latest

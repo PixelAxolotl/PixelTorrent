@@ -5,11 +5,13 @@ mod common;
 
 use common::{fresh_dir, make_torrent, pattern};
 use pixeltorrent::add_flow::{
-    add_single, apply_resolved, commit_staged, confirm_torrent, next_generation, AddDestination,
-    Confirmed, FileDialogKind, FileDialogState, Resolved,
+    add_single, apply_resolved, commit_staged, confirm_torrent, next_generation, refused_text,
+    AddChoices, AddDestination, AddItem, AddQueue, Confirmed, FileDialogKind, FileDialogState,
+    PendingSource, Resolved, MAX_WAITING,
 };
 use pixeltorrent::commands::add_magnet_with;
 use pixeltorrent::engine::{AddOptions, Backend, Engine, EngineCaps, JobState};
+use pixeltorrent::instance::LaunchItem;
 use pixeltorrent::peersession::{decode_source, PeerSession, Source};
 use pixeltorrent::store::{ContentLayout, Store};
 use std::path::{Path, PathBuf};
@@ -47,6 +49,200 @@ fn two_files(base: &Path) -> Vec<u8> {
     make_torrent(&content)
 }
 
+fn magnet(n: u8) -> AddItem {
+    AddItem {
+        source: PendingSource::Magnet(format!("magnet:?xt=urn:btih:{n}")),
+        layout: None,
+    }
+}
+
+#[test]
+fn links_opened_while_locked_all_come_after_unlocking_one_at_a_time() {
+    let mut queue = AddQueue::default();
+    for n in [1, 2, 2, 3] {
+        queue.offer(magnet(n));
+        assert!(queue.open_next(true).is_none(), "nothing opens unseen");
+    }
+    for n in 1..=3 {
+        assert_eq!(queue.open_next(false).unwrap().0, magnet(n));
+        assert!(queue.open_next(false).is_none(), "one Add window at a time");
+        queue.close();
+    }
+    assert!(queue.open_next(false).is_none(), "none comes twice");
+}
+
+#[test]
+fn locking_puts_the_open_link_back_in_front() {
+    let mut queue = AddQueue::default();
+    queue.offer(magnet(1));
+    queue.offer(magnet(2));
+    assert_eq!(queue.open_next(false).unwrap().0, magnet(1));
+    queue.put_back(None);
+    assert_eq!(queue.open(), None);
+    // The same link once more, and a download that finished while locked.
+    queue.offer(magnet(1));
+    queue.offer(magnet(3));
+    assert_eq!(queue.waiting(), 3);
+    let mut seen = Vec::new();
+    while let Some((item, _)) = queue.open_next(false) {
+        seen.push(item);
+        queue.close();
+    }
+    assert_eq!(seen, [magnet(1), magnet(2), magnet(3)]);
+}
+
+#[test]
+fn links_that_still_wait_when_the_app_closes_open_once_at_the_next_start() {
+    let dir = fresh_dir("add-waiting");
+    let store = Store::open(&dir).unwrap();
+    let start = || AddQueue::restored(Store::open(&dir).unwrap().load_waiting_adds());
+    let gone = AddItem {
+        source: PendingSource::File(dir.join("gone.torrent").to_string_lossy().into_owned()),
+        layout: None,
+    };
+    let feed = AddItem {
+        source: PendingSource::Torrent {
+            name: "Show".to_owned(),
+            bytes: vec![1, 2, 3],
+        },
+        layout: Some(ContentLayout::NoSubfolder),
+    };
+
+    let mut queue = start();
+    assert_eq!(queue.to_save(), None, "nothing changed");
+    for item in [magnet(1), gone.clone(), feed.clone()] {
+        assert!(queue.offer(item));
+        store.save_waiting_adds(&queue.to_save().unwrap()).unwrap();
+    }
+    drop(queue);
+    let backup = pixeltorrent::backup::create(&store, 0).unwrap();
+    let backup = serde_json::to_string(&backup).unwrap();
+    assert!(!backup.contains("urn:btih"), "not part of a backup");
+
+    let mut queue = start();
+    for want in [magnet(1), gone, feed] {
+        let (next, _) = queue.open_next(false).unwrap();
+        assert_eq!(next, want);
+        let there = !matches!(next.source, PendingSource::File(_));
+        assert_eq!(next.source.check().is_ok(), there);
+        store.save_waiting_adds(&queue.to_save().unwrap()).unwrap();
+        assert_eq!(start().waiting(), queue.waiting(), "each opens once");
+        queue.close();
+    }
+    assert!(!dir.join("waiting-adds.json").exists());
+
+    std::fs::write(dir.join("waiting-adds.json"), b"[{").unwrap();
+    assert_eq!(start().waiting(), 0, "damaged");
+    assert_eq!(start().waiting(), 0);
+}
+
+#[test]
+fn locking_keeps_what_was_chosen_for_the_open_link() {
+    let f = fixture("add-choices");
+    stage(&f);
+    let mut queue = AddQueue::default();
+    queue.offer(magnet(1));
+    queue.offer(magnet(2));
+    queue.open_next(false).unwrap();
+    let mine = f.base.join("mine");
+    queue.put_back(Some(AddChoices {
+        dest: page(&mine).unwrap(),
+        group: "Night".to_owned(),
+        files: f.files.lock().unwrap().take(),
+    }));
+    queue.offer(magnet(3));
+    assert!(queue.open_next(true).is_none());
+
+    let (item, choices) = queue.open_next(false).unwrap();
+    assert_eq!(item, magnet(1));
+    let choices = choices.unwrap();
+    assert_eq!(choices.group, "Night");
+    assert_eq!(choices.files.as_ref().unwrap().checked, [true, false]);
+    // It is added as it was chosen.
+    *f.files.lock().unwrap() = choices.files;
+    let added = commit(&f, Some(choices.dest)).unwrap();
+    assert_eq!(added, Some(mine.to_string_lossy().into_owned()));
+
+    queue.close();
+    let (item, choices) = queue.open_next(false).unwrap();
+    assert!(
+        item == magnet(2) && choices.is_none(),
+        "not for the next one"
+    );
+}
+
+#[test]
+fn only_so_many_links_wait() {
+    let mut queue = AddQueue::default();
+    let link = |n| AddItem {
+        source: PendingSource::Magnet(format!("magnet:?xt=urn:btih:{n}")),
+        layout: None,
+    };
+    for n in 0..MAX_WAITING {
+        assert!(queue.offer(link(n)));
+    }
+    assert!(queue.offer(link(0)), "it waits already");
+    assert!(
+        !queue.offer(link(MAX_WAITING)),
+        "said, not dropped silently"
+    );
+}
+
+/// What was taken is never dropped: not by locking, nor by the restart after.
+#[test]
+fn the_open_link_counts_so_that_locking_and_restarting_lose_none() {
+    let link = |n| AddItem {
+        source: PendingSource::Magnet(format!("magnet:?xt=urn:btih:{n}")),
+        layout: None,
+    };
+    let mut queue = AddQueue::default();
+    let mut taken = vec![link(0)];
+    assert!(queue.offer(link(0)));
+    queue.open_next(false).unwrap();
+    for n in 1..=MAX_WAITING {
+        if queue.offer(link(n)) {
+            taken.push(link(n));
+        }
+    }
+    assert_eq!(taken.len(), MAX_WAITING, "the last one was refused");
+    queue.put_back(None);
+    assert!(!queue.offer(link(MAX_WAITING)));
+
+    let mut next = AddQueue::restored(queue.to_save().unwrap());
+    let mut back = Vec::new();
+    while let Some((item, _)) = next.open_next(false) {
+        back.push(item);
+        next.close();
+    }
+    assert_eq!(back, taken);
+    // Saved by a version that let one more in.
+    taken.push(link(MAX_WAITING));
+    let more = AddQueue::restored(taken);
+    assert_eq!(more.waiting(), MAX_WAITING + 1);
+}
+
+/// The app quits with one link open, and before its window got to links that
+/// another launch handed over.
+#[test]
+fn links_accepted_just_before_quitting_are_saved_for_the_next_start() {
+    let mut queue = AddQueue::default();
+    queue.offer(magnet(1));
+    queue.open_next(false).unwrap();
+    let link = |n: usize| format!("magnet:?xt=urn:btih:{n}");
+    let path = PathBuf::from("gone.torrent");
+    let mut items = vec![LaunchItem::TorrentFile(path), LaunchItem::Magnet(link(2))];
+    assert_eq!(queue.keep(items.clone()), 0);
+    let sources: Vec<_> = queue.to_save().unwrap();
+    let sources: Vec<_> = sources.into_iter().map(|item| item.source).collect();
+    let file = PendingSource::File("gone.torrent".to_owned());
+    let open = magnet(1).source;
+    assert_eq!(sources, [open, file, PendingSource::Magnet(link(2))]);
+
+    items.extend((3..MAX_WAITING + 3).map(|n| LaunchItem::Magnet(link(n))));
+    assert_eq!(queue.keep(items), 3, "said at the next start");
+    assert!(refused_text(3).ends_with("so 3 more were not kept"));
+}
+
 /// The first confirmation of a two-file .torrent, then untick its second file.
 fn stage(f: &Fixture) {
     let bytes = two_files(&f.base);
@@ -70,6 +266,14 @@ fn page(dir: &Path) -> Option<AddDestination> {
 
 fn commit(f: &Fixture, page: Option<AddDestination>) -> Result<Option<String>, String> {
     commit_staged(&f.engine, &f.store, &f.files, page).map_err(|e| e.message)
+}
+
+#[test]
+fn fetch_status_clears_only_its_own_message() {
+    use pixeltorrent::add_flow::{cleared_fetch_status, FETCHING_FILE_LIST};
+    assert_eq!(cleared_fetch_status(FETCHING_FILE_LIST), Some(""));
+    assert_eq!(cleared_fetch_status("Settings saved"), None);
+    assert_eq!(cleared_fetch_status(""), None);
 }
 
 #[test]
@@ -240,7 +444,10 @@ fn confirming_a_single_file_torrent_adds_it_at_once() {
 
     let confirmed = confirm_torrent(&f.engine, &f.store, &f.files, &bytes, &dest).unwrap();
 
-    assert_eq!(confirmed, Confirmed::Added);
+    let Confirmed::Added(id) = confirmed else {
+        panic!("expected the single-file torrent to be added");
+    };
+    assert_eq!(f.engine.lock().unwrap().jobs()[0].id, id);
     assert_eq!(f.engine.lock().unwrap().jobs().len(), 1);
     assert!(f.files.lock().unwrap().is_none());
 }

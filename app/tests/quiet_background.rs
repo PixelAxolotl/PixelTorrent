@@ -308,7 +308,7 @@ fn second_launch_forwards_its_arguments_to_the_first() {
     let dir = fresh_dir();
     let primary = match instance::claim(&dir, &[]).unwrap() {
         Claim::Primary(l) => l,
-        Claim::Forwarded => panic!("nothing was running"),
+        _ => panic!("nothing was running"),
     };
     let (tx, rx) = mpsc::channel();
     let _guard = primary.serve(move |args| {
@@ -320,7 +320,7 @@ fn second_launch_forwards_its_arguments_to_the_first() {
     ];
     match instance::claim(&dir, &args).unwrap() {
         Claim::Forwarded => {}
-        Claim::Primary(_) => panic!("a second primary started"),
+        _ => panic!("a second primary started"),
     }
     assert_eq!(rx.recv_timeout(Duration::from_secs(5)).unwrap(), args);
 }
@@ -331,7 +331,7 @@ fn forwarding_rejects_a_wrong_token() {
     let dir = fresh_dir();
     let primary = match instance::claim(&dir, &[]).unwrap() {
         Claim::Primary(l) => l,
-        Claim::Forwarded => panic!(),
+        _ => panic!(),
     };
     let (tx, rx) = mpsc::channel();
     let _guard = primary.serve(move |args| {
@@ -350,6 +350,135 @@ fn forwarding_rejects_a_wrong_token() {
     let _ = s.read_to_string(&mut reply);
     assert!(!reply.contains("OK"));
     assert!(rx.recv_timeout(Duration::from_millis(300)).is_err());
+}
+
+/// Its window is gone, and it still deletes files for some seconds.
+#[test]
+fn a_link_opened_while_the_first_copy_closes_goes_to_the_next_one() {
+    let dir = fresh_dir();
+    let Claim::Primary(first) = instance::claim(&dir, &[]).unwrap() else {
+        panic!();
+    };
+    let (tx, rx) = mpsc::channel();
+    let guard = first.serve(move |args| {
+        let _ = tx.send(args);
+    });
+    guard.close();
+    let ended = std::thread::spawn(move || {
+        std::thread::sleep(Duration::from_secs(8));
+        drop(guard);
+        std::time::Instant::now()
+    });
+    let link = ["magnet:?xt=urn:btih:abc".to_owned()];
+    let next = instance::claim(&dir, &link).unwrap();
+    let started = std::time::Instant::now();
+    assert!(
+        matches!(next, Claim::Primary(_)),
+        "it opens the link itself"
+    );
+    assert!(ended.join().unwrap() <= started, "not beside the first");
+    assert!(rx.try_recv().is_err(), "nobody would see it there");
+}
+
+/// The first copy still loads its torrents: it listens, but answers later.
+#[test]
+fn a_link_waits_for_a_first_copy_that_is_still_starting() {
+    let dir = fresh_dir();
+    let Claim::Primary(first) = instance::claim(&dir, &[]).unwrap() else {
+        panic!();
+    };
+    let (tx, rx) = mpsc::channel();
+    let started = std::thread::spawn(move || {
+        std::thread::sleep(Duration::from_secs(5));
+        first.serve(move |args| {
+            let _ = tx.send(args);
+        })
+    });
+    let link = ["magnet:?xt=urn:btih:abc".to_owned()];
+    let second = instance::claim(&dir, &link);
+    let _guard = started.join().unwrap();
+    assert!(matches!(second.unwrap(), Claim::Forwarded));
+    assert_eq!(rx.recv_timeout(Duration::from_secs(5)).unwrap(), link);
+    assert!(rx.recv_timeout(Duration::from_secs(1)).is_err(), "once");
+}
+
+/// It closes right after the answer: what it said OK to has to be there by then.
+#[test]
+fn a_link_is_passed_on_before_the_launch_that_brought_it_gets_its_ok() {
+    let dir = fresh_dir();
+    let Claim::Primary(first) = instance::claim(&dir, &[]).unwrap() else {
+        panic!();
+    };
+    let inbox = std::sync::Arc::new(std::sync::Mutex::new(Vec::new()));
+    let taken = inbox.clone();
+    let _guard = first.serve(move |args| {
+        std::thread::sleep(Duration::from_millis(300));
+        taken.lock().unwrap().extend(args);
+    });
+    let link = ["magnet:?xt=urn:btih:abc".to_owned()];
+    let second = instance::claim(&dir, &link).unwrap();
+    assert!(matches!(second, Claim::Forwarded));
+    assert_eq!(*inbox.lock().unwrap(), link);
+}
+
+/// The first copy hangs. Two copies would write the same files.
+#[test]
+fn a_second_copy_never_starts_beside_one_that_does_not_answer() {
+    let dir = fresh_dir();
+    let first = instance::claim(&dir, &[]).unwrap();
+    let port = std::fs::read(dir.join("instance.port")).unwrap();
+    let link = ["magnet:?xt=urn:btih:abc".to_owned()];
+    let refused = instance::claim(&dir, &link).err().unwrap().to_string();
+    assert!(refused.contains("still starting"), "{refused}");
+    assert_eq!(std::fs::read(dir.join("instance.port")).unwrap(), port);
+    // It wakes up: the user was told to try again, so the link must not open now.
+    let Claim::Primary(listener) = first else {
+        panic!();
+    };
+    let (tx, rx) = mpsc::channel();
+    let guard = listener.serve(move |args| {
+        let _ = tx.send(args);
+    });
+    let late = rx.recv_timeout(Duration::from_secs(1));
+    assert!(late.is_err(), "it would open twice");
+    drop(guard);
+
+    // One that cannot listen keeps others out as well.
+    std::fs::create_dir(dir.join("instance.port")).unwrap();
+    let first = instance::claim(&dir, &[]).unwrap();
+    assert!(matches!(first, Claim::Alone(..)));
+    assert!(instance::claim(&dir, &[]).is_err());
+}
+
+/// Its last threads can still save until the process is gone.
+#[test]
+fn the_lock_outlives_the_guard_until_the_process_ends() {
+    let dir = fresh_dir();
+    let Claim::Primary(first) = instance::claim(&dir, &[]).unwrap() else {
+        panic!();
+    };
+    first.serve(|_| {}).lock_until_exit();
+    assert!(!dir.join("instance.port").exists());
+    let lock = std::fs::File::options()
+        .write(true)
+        .open(dir.join("instance.lock"))
+        .unwrap();
+    assert!(matches!(
+        lock.try_lock(),
+        Err(std::fs::TryLockError::WouldBlock)
+    ));
+}
+
+/// Some network drives have no file locks. The connection still tells that a
+/// copy runs there.
+#[test]
+fn without_file_locks_a_copy_that_took_the_message_keeps_others_out() {
+    let dir = fresh_dir();
+    std::fs::create_dir(dir.join("instance.lock")).unwrap();
+    let first = instance::claim(&dir, &[]).unwrap();
+    assert!(matches!(first, Claim::Primary(_)));
+    let second = instance::claim(&dir, &[]);
+    assert!(second.is_err(), "it started beside the first");
 }
 
 #[test]

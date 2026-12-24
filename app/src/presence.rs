@@ -25,6 +25,8 @@ pub struct Found {
     pub missing: Vec<String>,
     /// How many files had been downloaded at all; `None` when unknown.
     pub expected: Option<usize>,
+    /// A ticked file is shorter than it will be: not all was downloaded.
+    pub short: bool,
 }
 
 pub(crate) fn look(check: &Check) -> Found {
@@ -44,6 +46,7 @@ pub(crate) fn look(check: &Check) -> Found {
         expected += 1;
         // Links are followed: a setup that did not change must not be held.
         let there = std::fs::metadata(check.root.join(&file.path)).is_ok_and(|m| {
+            found.short |= selected && m.len() < file.len;
             m.is_file()
                 && if read_only {
                     true

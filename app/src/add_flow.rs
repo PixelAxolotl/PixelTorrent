@@ -3,11 +3,161 @@
 
 use crate::commands::{self, CmdError, StagedAdd};
 use crate::engine::{AddOptions, Engine};
+use crate::instance::LaunchItem;
 use crate::lockcheck::{self, Lock};
 use crate::peersession::{ListedFile, PeerSession, Source};
 use crate::store::{ContentLayout, Store};
+use serde::{Deserialize, Serialize};
+use std::collections::VecDeque;
+use std::path::Path;
 use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::Mutex;
+
+/// What the Add window is adding.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub enum PendingSource {
+    Magnet(String),
+    File(String),
+    Torrent { name: String, bytes: Vec<u8> },
+}
+
+impl PendingSource {
+    /// A .torrent file can be gone by the time its turn comes.
+    pub fn check(&self) -> Result<(), CmdError> {
+        match self {
+            Self::File(path) if !Path::new(path).is_file() => Err(refused(format!(
+                "The .torrent file {path} is no longer there"
+            ))),
+            _ => Ok(()),
+        }
+    }
+}
+
+/// One thing for the Add window.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct AddItem {
+    pub source: PendingSource,
+    /// Preset content layout of a feed or search download, whose file list is
+    /// fetched only after the first Add.
+    pub layout: Option<ContentLayout>,
+}
+
+/// How many items the queue takes, the open one included. They are saved, so
+/// there has to be a limit; what was taken is never dropped again.
+pub const MAX_WAITING: usize = 100;
+
+pub fn refused_text(count: usize) -> String {
+    let refused = match count {
+        1 => "one more was".to_owned(),
+        n => format!("{n} more were"),
+    };
+    format!("{MAX_WAITING} links wait to be added already, so {refused} not kept")
+}
+
+/// The Add window shows one item at a time; the others wait here, in order.
+#[derive(Default)]
+pub struct AddQueue {
+    open: Option<AddItem>,
+    waiting: VecDeque<AddItem>,
+    /// For the first waiting item, when locking closed its window.
+    choices: Option<AddChoices>,
+    unsaved: bool,
+}
+
+impl AddQueue {
+    /// What still waited when the app was closed.
+    pub fn restored(items: Vec<AddItem>) -> Self {
+        Self {
+            waiting: items.into(),
+            ..Self::default()
+        }
+    }
+
+    /// Take an item, unless it is open or waits already. False: too many wait.
+    pub fn offer(&mut self, item: AddItem) -> bool {
+        if self.open.as_ref() == Some(&item) || self.waiting.contains(&item) {
+            return true;
+        }
+        if self.waiting.len() + usize::from(self.open.is_some()) >= MAX_WAITING {
+            return false;
+        }
+        self.waiting.push_back(item);
+        self.unsaved = true;
+        true
+    }
+
+    /// The app closes before it could open these: they wait for the next start,
+    /// after the item that is open now. Returns how many did not fit.
+    pub fn keep(&mut self, launched: Vec<LaunchItem>) -> usize {
+        self.put_back(None);
+        let sources = launched.into_iter().map(|item| match item {
+            LaunchItem::Magnet(link) => PendingSource::Magnet(link),
+            LaunchItem::TorrentFile(path) => {
+                PendingSource::File(path.to_string_lossy().into_owned())
+            }
+        });
+        sources
+            .filter(|source| {
+                let source = source.clone();
+                !self.offer(AddItem {
+                    source,
+                    layout: None,
+                })
+            })
+            .count()
+    }
+
+    /// The items to save for the next start, if they changed since the last call.
+    pub fn to_save(&mut self) -> Option<Vec<AddItem>> {
+        std::mem::take(&mut self.unsaved).then(|| self.waiting.iter().cloned().collect())
+    }
+
+    pub fn save_failed(&mut self) {
+        self.unsaved = true;
+    }
+
+    /// The item to open now, if any, with what was already chosen for it: only
+    /// one is open, and none while locked.
+    pub fn open_next(&mut self, locked: bool) -> Option<(AddItem, Option<AddChoices>)> {
+        if locked || self.open.is_some() {
+            return None;
+        }
+        let item = self.waiting.pop_front()?;
+        self.unsaved = true;
+        self.open = Some(item.clone());
+        Some((item, self.choices.take()))
+    }
+
+    pub fn open(&self) -> Option<&AddItem> {
+        self.open.as_ref()
+    }
+
+    pub fn waiting(&self) -> usize {
+        self.waiting.len()
+    }
+
+    /// The open item was added or cancelled.
+    pub fn close(&mut self) {
+        self.open = None;
+    }
+
+    /// The app gets locked: the open item comes first again after unlocking.
+    pub fn put_back(&mut self, choices: Option<AddChoices>) {
+        if let Some(item) = self.open.take() {
+            self.waiting.push_front(item);
+            self.choices = choices;
+            self.unsaved = true;
+        }
+    }
+}
+
+/// What the user had already chosen in the Add window.
+pub struct AddChoices {
+    pub dest: AddDestination,
+    pub group: String,
+    /// The file list with its ticks, once there is one.
+    pub files: Option<FileDialogState>,
+}
 
 /// Destination and start choices read from the Add window at confirm time.
 pub struct AddDestination {
@@ -35,6 +185,8 @@ pub enum FileDialogKind {
     },
     Edit {
         id: String,
+        /// `Engine::generation` when the window opened.
+        generation: u64,
     },
 }
 
@@ -45,6 +197,13 @@ pub struct FileDialogState {
     // Per-file download class: 2 = high (first), 1 = normal, 0 = low (last).
     pub priority: Vec<u8>,
     pub fetching: bool,
+}
+
+pub const FETCHING_FILE_LIST: &str = "fetching file list…";
+
+/// Status line after the file list finishes, unless another message replaced it.
+pub fn cleared_fetch_status(current: &str) -> Option<&'static str> {
+    (current == FETCHING_FILE_LIST).then_some("")
 }
 
 pub fn next_generation() -> u64 {
@@ -140,7 +299,7 @@ pub fn add_single(
 pub enum Confirmed {
     /// Staged until its files are chosen.
     PickFiles,
-    Added,
+    Added(String),
 }
 
 /// First confirmation of a .torrent. It takes every lock it needs itself, so the
@@ -156,7 +315,7 @@ pub fn confirm_torrent(
         StagedAdd::PickFiles { .. } => Ok(Confirmed::PickFiles),
         StagedAdd::Single { id } => {
             add_single(engine, &id, bytes, dest)?;
-            Ok(Confirmed::Added)
+            Ok(Confirmed::Added(id))
         }
     }
 }

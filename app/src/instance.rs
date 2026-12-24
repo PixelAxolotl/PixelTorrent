@@ -8,15 +8,32 @@
 //! user's data folder.
 
 use std::collections::hash_map::RandomState;
+use std::fs::{File, TryLockError};
 use std::hash::{BuildHasher, Hasher};
-use std::io::{self, BufRead, BufReader, Read, Write};
+use std::io::{self, BufRead, BufReader, ErrorKind, Read, Write};
 use std::net::{Ipv4Addr, SocketAddr, TcpListener, TcpStream};
 use std::path::{Path, PathBuf};
-use std::time::Duration;
+use std::sync::{Arc, Mutex, MutexGuard};
+use std::time::{Duration, Instant};
 
 const PORT_FILE: &str = "instance.port";
 const TOKEN_FILE: &str = "instance.token";
+/// Locked for as long as a copy runs; empty, so it can still be copied.
+const LOCK_FILE: &str = "instance.lock";
 const GREETING: &str = "PIXELTORRENT 1";
+const CLOSING: &str = "CLOSING";
+/// How long a starting copy may need to answer: it can first load a blocklist and
+/// every torrent, and recover a move.
+const REPLY_WAIT: Duration = Duration::from_secs(30);
+/// How long a copy that closes waits for its deletes.
+pub const CLOSE_WAIT: Duration = Duration::from_secs(10);
+const PROGRAM_LIST: &str = if cfg!(windows) {
+    "Task Manager"
+} else if cfg!(target_os = "macos") {
+    "Activity Monitor"
+} else {
+    "the system monitor"
+};
 const MAX_LINES: usize = 64;
 const MAX_LINE_BYTES: usize = 8 * 1024;
 
@@ -106,21 +123,72 @@ pub struct Listener {
     token: String,
     port_file: PathBuf,
     token_file: PathBuf,
+    lock: Option<File>,
 }
 
 /// Outcome of starting up.
 pub enum Claim {
     /// No other copy is running; this one is primary.
     Primary(Listener),
+    /// The same, but it cannot be reached by later launches. Hold on to the
+    /// file: it keeps them out.
+    Alone(File, io::Error),
     /// Another copy accepted the arguments; this one should exit.
     Forwarded,
 }
 
-/// Become the primary instance, or hand `args` to the running one.
+/// Become the primary instance, or hand `args` to the running one. After an
+/// error another copy may be running: nothing in `data_dir` may be opened.
 pub fn claim(data_dir: &Path, args: &[String]) -> io::Result<Claim> {
-    if forward(data_dir, args).is_ok() {
-        return Ok(Claim::Forwarded);
+    let try_lock = || -> Result<File, TryLockError> {
+        let mut options = File::options();
+        let options = options.create(true).truncate(false).write(true);
+        let file = options.open(data_dir.join(LOCK_FILE));
+        let file = file.map_err(TryLockError::Error)?;
+        file.try_lock()?;
+        Ok(file)
+    };
+    // Another copy may be starting and not listen yet, or be closing.
+    let until = Instant::now() + CLOSE_WAIT + Duration::from_secs(5);
+    let lock = loop {
+        let answer = match forward(data_dir, args) {
+            Ok(()) => return Ok(Claim::Forwarded),
+            Err(e) => e.kind(),
+        };
+        // One that took the message but is slow gets to it later: sending
+        // again would open it twice.
+        let slow = matches!(answer, ErrorKind::TimedOut | ErrorKind::WouldBlock);
+        match try_lock() {
+            Ok(file) => break Some(file),
+            Err(TryLockError::WouldBlock) => {}
+            Err(TryLockError::Error(_)) if slow || answer == ErrorKind::ResourceBusy => {}
+            // Some network drives have no locks; the port is what is left then.
+            Err(TryLockError::Error(e)) => {
+                log::warn!("instance: cannot lock {}: {e}", data_dir.display());
+                break None;
+            }
+        }
+        if slow || Instant::now() > until {
+            return Err(io::Error::other(format!(
+                "PixelTorrent is already running, but it is still starting or does not \
+                 answer. Wait a moment and try again, or close it in {PROGRAM_LIST} first."
+            )));
+        }
+        std::thread::sleep(Duration::from_millis(250));
+    };
+    match listen(data_dir) {
+        Ok(listener) => Ok(Claim::Primary(Listener { lock, ..listener })),
+        Err(e) => match lock {
+            Some(lock) => Ok(Claim::Alone(lock, e)),
+            None => Err(io::Error::new(
+                e.kind(),
+                format!("cannot listen for later launches: {e}"),
+            )),
+        },
     }
+}
+
+fn listen(data_dir: &Path) -> io::Result<Listener> {
     let listener = TcpListener::bind((Ipv4Addr::LOCALHOST, 0))?;
     let port = listener.local_addr()?.port();
     let token = random_token();
@@ -128,12 +196,13 @@ pub fn claim(data_dir: &Path, args: &[String]) -> io::Result<Claim> {
     let token_file = data_dir.join(TOKEN_FILE);
     std::fs::write(&token_file, &token)?;
     std::fs::write(&port_file, port.to_string())?;
-    Ok(Claim::Primary(Listener {
+    Ok(Listener {
         listener,
         token,
         port_file,
         token_file,
-    }))
+        lock: None,
+    })
 }
 
 fn forward(data_dir: &Path, args: &[String]) -> io::Result<()> {
@@ -143,8 +212,10 @@ fn forward(data_dir: &Path, args: &[String]) -> io::Result<()> {
         .map_err(|_| io::Error::new(io::ErrorKind::InvalidData, "bad port file"))?;
     let token = std::fs::read_to_string(data_dir.join(TOKEN_FILE))?;
     let addr = SocketAddr::from((Ipv4Addr::LOCALHOST, port));
-    let mut stream = TcpStream::connect_timeout(&addr, Duration::from_millis(800))?;
-    stream.set_read_timeout(Some(Duration::from_secs(3)))?;
+    // Not `TimedOut`: that is for a copy that took the message.
+    let mut stream = TcpStream::connect_timeout(&addr, Duration::from_millis(800))
+        .map_err(|e| io::Error::new(ErrorKind::NotConnected, e))?;
+    stream.set_read_timeout(Some(REPLY_WAIT))?;
     stream.set_write_timeout(Some(Duration::from_secs(3)))?;
     let mut msg = format!("{GREETING} {}\n", token.trim());
     for a in args.iter().take(MAX_LINES) {
@@ -158,10 +229,10 @@ fn forward(data_dir: &Path, args: &[String]) -> io::Result<()> {
     stream.write_all(msg.as_bytes())?;
     let mut reply = String::new();
     BufReader::new(stream).read_line(&mut reply)?;
-    if reply.trim() == "OK" {
-        Ok(())
-    } else {
-        Err(io::Error::other("not acknowledged"))
+    match reply.trim() {
+        "OK" => Ok(()),
+        CLOSING => Err(ErrorKind::ResourceBusy.into()),
+        _ => Err(io::Error::other("not acknowledged")),
     }
 }
 
@@ -170,6 +241,25 @@ fn forward(data_dir: &Path, args: &[String]) -> io::Result<()> {
 pub struct Guard {
     port_file: PathBuf,
     token_file: PathBuf,
+    closing: Arc<Mutex<bool>>,
+    lock: Option<File>,
+}
+
+impl Guard {
+    /// Take nothing more: later launches wait until this copy is gone.
+    pub fn close(&self) {
+        *lock_closing(&self.closing) = true;
+    }
+
+    /// The end of `main`: other threads can still save until the process is
+    /// gone, so only its end may release the lock.
+    pub fn lock_until_exit(mut self) {
+        std::mem::forget(self.lock.take());
+    }
+}
+
+fn lock_closing(closing: &Mutex<bool>) -> MutexGuard<'_, bool> {
+    closing.lock().unwrap_or_else(|e| e.into_inner())
 }
 
 impl Drop for Guard {
@@ -179,34 +269,61 @@ impl Drop for Guard {
     }
 }
 
+/// The other launch stopped waiting and told the user to try again.
+fn gave_up(stream: &TcpStream) -> bool {
+    let _ = stream.set_nonblocking(true);
+    let gone = match stream.peek(&mut [0]) {
+        Ok(read) => read == 0,
+        Err(e) => e.kind() != ErrorKind::WouldBlock,
+    };
+    let _ = stream.set_nonblocking(false);
+    gone
+}
+
 impl Listener {
     /// Serve forwarded arguments on a background thread until the process
-    /// ends. `on_args` receives the raw argument lines of each forward.
-    pub fn serve<F>(self, on_args: F) -> Guard
+    /// ends. `on_args` receives the raw argument lines of each forward, before
+    /// that launch gets its OK: it must have them safe when it returns, and not
+    /// wait for the thread that calls `close`.
+    pub fn serve<F>(mut self, on_args: F) -> Guard
     where
         F: Fn(Vec<String>) + Send + 'static,
     {
+        let closing = Arc::new(Mutex::new(false));
         let guard = Guard {
             port_file: self.port_file.clone(),
             token_file: self.token_file.clone(),
+            closing: closing.clone(),
+            lock: self.lock.take(),
         };
         std::thread::spawn(move || {
             for stream in self.listener.incoming() {
-                let Ok(stream) = stream else { continue };
-                if let Some(args) = self.read_request(stream) {
+                let Ok(mut stream) = stream else { continue };
+                let Some(args) = self.read_request(&stream) else {
+                    continue;
+                };
+                if gave_up(&stream) {
+                    continue;
+                }
+                // Held over both: what got an OK is passed on before `close`.
+                let closing = lock_closing(&closing);
+                if *closing {
+                    let _ = writeln!(stream, "{CLOSING}");
+                } else {
                     on_args(args);
+                    let _ = stream.write_all(b"OK\n");
                 }
             }
         });
         guard
     }
 
-    fn read_request(&self, mut stream: TcpStream) -> Option<Vec<String>> {
+    fn read_request(&self, stream: &TcpStream) -> Option<Vec<String>> {
         stream.set_read_timeout(Some(Duration::from_secs(3))).ok()?;
         stream
             .set_write_timeout(Some(Duration::from_secs(3)))
             .ok()?;
-        let mut reader = BufReader::new((&stream).take(((MAX_LINES + 2) * MAX_LINE_BYTES) as u64));
+        let mut reader = BufReader::new(stream.take(((MAX_LINES + 2) * MAX_LINE_BYTES) as u64));
         let mut first = String::new();
         reader.read_line(&mut first).ok()?;
         if first.trim() != format!("{GREETING} {}", self.token) {
@@ -225,7 +342,6 @@ impl Listener {
             }
             args.push(line.to_owned());
         }
-        stream.write_all(b"OK\n").ok()?;
         Some(args)
     }
 }

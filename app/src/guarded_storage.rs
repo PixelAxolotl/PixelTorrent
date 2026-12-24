@@ -8,7 +8,7 @@ use std::collections::{BTreeSet, HashMap};
 use std::fs::{File, Metadata, OpenOptions};
 use std::io;
 use std::path::{Component, Path, PathBuf};
-use std::sync::{Arc, Mutex, RwLock};
+use std::sync::{Arc, Mutex, OnceLock, RwLock};
 use std::time::SystemTime;
 
 use librqbit::storage::{BoxStorageFactory, StorageFactory, StorageFactoryExt, TorrentStorage};
@@ -57,11 +57,97 @@ pub fn folder_id(path: &Path) -> io::Result<FileId> {
     }
 }
 
+/// Which file is at a path, and how it was then.
+#[derive(Debug, Clone, Copy)]
+pub(crate) struct Stamp {
+    id: FileId,
+    len: u64,
+    mtime: SystemTime,
+    /// Last change of any kind; putting the file there by a rename counts.
+    pub changed: SystemTime,
+}
+
+impl Stamp {
+    /// Blocks on the disk. A link is not followed on Unix.
+    #[cfg(unix)]
+    pub fn of(path: &Path) -> io::Result<Self> {
+        use std::os::unix::fs::MetadataExt;
+        let meta = std::fs::symlink_metadata(path)?;
+        let changed = unix_time(meta.ctime(), meta.ctime_nsec());
+        Ok(Self {
+            id: (meta.ino() != 0).then(|| (meta.dev(), meta.ino())),
+            len: meta.len(),
+            mtime: meta.modified()?,
+            changed: changed.ok_or(io::ErrorKind::InvalidData)?,
+        })
+    }
+
+    #[cfg(windows)]
+    pub fn of(path: &Path) -> io::Result<Self> {
+        use std::os::windows::fs::OpenOptionsExt;
+        use std::os::windows::io::AsRawHandle;
+        use windows_sys::Win32::Storage::FileSystem::{
+            FileBasicInfo, GetFileInformationByHandleEx, FILE_BASIC_INFO, FILE_READ_ATTRIBUTES,
+        };
+        // Also works while another program has the file open for itself.
+        let file = OpenOptions::new()
+            .access_mode(FILE_READ_ATTRIBUTES)
+            .open(path)?;
+        let meta = file.metadata()?;
+        // SAFETY: a plain C struct, filled in by the call on a handle that is open.
+        let mut info: FILE_BASIC_INFO = unsafe { std::mem::zeroed() };
+        let size = std::mem::size_of::<FILE_BASIC_INFO>() as u32;
+        let handle = file.as_raw_handle() as _;
+        let out = std::ptr::from_mut(&mut info).cast();
+        if unsafe { GetFileInformationByHandleEx(handle, FileBasicInfo, out, size) } == 0 {
+            return Err(io::Error::last_os_error());
+        }
+        // 100 ns steps from 1601 to 1970. FAT and exFAT have no change time.
+        const UNIX_START: i64 = 116_444_736_000_000_000;
+        let changed = match u64::try_from(info.ChangeTime - UNIX_START) {
+            Ok(steps) => SystemTime::UNIX_EPOCH + std::time::Duration::from_nanos(steps * 100),
+            Err(_) => meta.modified()?.max(meta.created()?),
+        };
+        Ok(Self {
+            id: file_id(&file)?,
+            len: meta.len(),
+            mtime: meta.modified()?,
+            changed,
+        })
+    }
+
+    pub fn still_at(&self, path: &Path) -> bool {
+        self.still(|| Self::of(path))
+    }
+
+    fn still(&self, look: impl Fn() -> io::Result<Self>) -> bool {
+        let like = |now: &Self| (self.len, self.mtime) == (now.len, now.mtime);
+        let Some(now) = look().ok().filter(like) else {
+            return false;
+        };
+        // Some network drives number a file anew at every look.
+        now.id == self.id || look().is_ok_and(|again| again.id != now.id && like(&again))
+    }
+}
+
+/// `nanos` count up from `secs`, also before 1970.
+#[cfg(any(unix, test))]
+fn unix_time(secs: i64, nanos: i64) -> Option<SystemTime> {
+    let whole = std::time::Duration::from_secs(secs.unsigned_abs());
+    let time = match secs < 0 {
+        true => SystemTime::UNIX_EPOCH.checked_sub(whole),
+        false => SystemTime::UNIX_EPOCH.checked_add(whole),
+    };
+    time?.checked_add(std::time::Duration::from_nanos(nanos.try_into().ok()?))
+}
+
 /// What the caller saw at one file of the torrent.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum Expect {
     Padding,
     Absent,
+    /// Absent and not ticked: created only when a piece it shares is written.
+    Unwanted,
     Protected {
         len: u64,
         mtime: SystemTime,
@@ -182,9 +268,11 @@ fn write_at(file: &File, mut offset: u64, mut buf: &[u8]) -> io::Result<()> {
 }
 
 struct Slot {
-    /// `None` for padding.
-    file: Option<File>,
+    /// Empty for padding, and for an unwanted file nothing was written to.
+    file: OnceLock<File>,
     writable: bool,
+    /// Held while an unwanted file is created.
+    unwanted: Option<(PathBuf, Mutex<()>)>,
 }
 
 #[derive(Clone)]
@@ -251,7 +339,7 @@ impl GuardedStorageFactory {
             let (id, kept) = match *expect {
                 Expect::Protected { id, .. } => (id, true),
                 Expect::Writable { id, .. } => (id, false),
-                Expect::Padding | Expect::Absent => continue,
+                Expect::Padding | Expect::Absent | Expect::Unwanted => continue,
             };
             let Some(id) = id else { continue };
             if let Some((first, first_kept)) = seen.insert(id, (i, kept)) {
@@ -274,7 +362,7 @@ impl GuardedStorageFactory {
             }
             let found = entry(&self.root, relative).map_err(|why| refuse(&why))?;
             let same = match (expect, &found) {
-                (Expect::Absent, None) => true,
+                (Expect::Absent | Expect::Unwanted, None) => true,
                 (
                     Expect::Protected { len, mtime, .. } | Expect::Writable { len, mtime, .. },
                     Some(meta),
@@ -288,6 +376,29 @@ impl GuardedStorageFactory {
         Ok(())
     }
 
+    /// A new file where none is, with the folders on the way.
+    fn create(&self, relative: &Path, created: &mut Vec<PathBuf>) -> Result<File, String> {
+        let path = self.root.join(relative);
+        let io_error = |e: io::Error| format!("cannot be opened ({e})");
+        if let Some(parent) = path.parent() {
+            let first_missing = parent.ancestors().take_while(|a| !a.exists()).last();
+            let first_missing = first_missing.map(Path::to_path_buf);
+            std::fs::create_dir_all(parent).map_err(io_error)?;
+            created.extend(first_missing);
+        }
+        if entry(&self.root, relative)?.is_some() {
+            return Err("changed since it was checked".to_owned());
+        }
+        let file = OpenOptions::new()
+            .read(true)
+            .write(true)
+            .create_new(true)
+            .open(&path)
+            .map_err(io_error)?;
+        created.push(path);
+        Ok(file)
+    }
+
     fn open_one(
         &self,
         relative: &Path,
@@ -297,31 +408,15 @@ impl GuardedStorageFactory {
         let path = self.root.join(relative);
         let io_error = |e: io::Error| format!("cannot be opened ({e})");
         let (file, writable) = match expect {
-            Expect::Padding => {
+            Expect::Padding | Expect::Unwanted => {
+                let unwanted = expect == Expect::Unwanted;
                 return Ok(Slot {
-                    file: None,
-                    writable: false,
-                })
+                    file: OnceLock::new(),
+                    writable: unwanted,
+                    unwanted: unwanted.then(|| (relative.to_path_buf(), Mutex::default())),
+                });
             }
-            Expect::Absent => {
-                if let Some(parent) = path.parent() {
-                    let first_missing = parent.ancestors().take_while(|a| !a.exists()).last();
-                    let first_missing = first_missing.map(Path::to_path_buf);
-                    std::fs::create_dir_all(parent).map_err(io_error)?;
-                    created.extend(first_missing);
-                }
-                if entry(&self.root, relative)?.is_some() {
-                    return Err("changed since it was checked".to_owned());
-                }
-                let file = OpenOptions::new()
-                    .read(true)
-                    .write(true)
-                    .create_new(true)
-                    .open(&path)
-                    .map_err(io_error)?;
-                created.push(path.clone());
-                (file, true)
-            }
+            Expect::Absent => (self.create(relative, created)?, true),
             Expect::Protected { .. } => (File::open(&path).map_err(io_error)?, false),
             Expect::Writable { .. } => (
                 OpenOptions::new()
@@ -342,8 +437,9 @@ impl GuardedStorageFactory {
             }
         }
         Ok(Slot {
-            file: Some(file),
+            file: file.into(),
             writable,
+            unwanted: None,
         })
     }
 
@@ -411,9 +507,25 @@ impl GuardedStorage {
             .ok_or_else(|| anyhow::anyhow!("no such file"))?;
         let file = slot
             .file
-            .as_ref()
-            .ok_or_else(|| anyhow::anyhow!("padding has no file"))?;
+            .get()
+            .ok_or_else(|| anyhow::anyhow!("there is no file"))?;
         Ok(run(file, slot.writable)?)
+    }
+
+    fn create_unwanted(&self, file_id: usize) -> anyhow::Result<()> {
+        let slots = self.slots.read().unwrap_or_else(|e| e.into_inner());
+        let slot = slots.as_ref().and_then(|s| s.get(file_id));
+        let Some((slot, (relative, making))) = slot.and_then(|s| Some((s, s.unwanted.as_ref()?)))
+        else {
+            return Ok(());
+        };
+        let _making = making.lock().unwrap_or_else(|e| e.into_inner());
+        if slot.file.get().is_none() {
+            let file = self.factory.create(relative, &mut Vec::new());
+            let file = file.map_err(|why| anyhow::anyhow!("{}: {why}", relative.display()))?;
+            let _ = slot.file.set(file);
+        }
+        Ok(())
     }
 }
 
@@ -448,6 +560,7 @@ impl TorrentStorage for GuardedStorage {
     }
 
     fn pwrite_all(&self, file_id: usize, offset: u64, buf: &[u8]) -> anyhow::Result<()> {
+        self.create_unwanted(file_id)?;
         // Kept files swallow the write; the piece hash reads what is on disk.
         self.with_file(file_id, |file, writable| {
             if writable {
@@ -467,7 +580,11 @@ impl TorrentStorage for GuardedStorage {
     }
 
     /// Never resizes; a write past the end extends the file by itself.
-    fn ensure_file_length(&self, _file_id: usize, _length: u64) -> anyhow::Result<()> {
+    fn ensure_file_length(&self, file_id: usize, length: u64) -> anyhow::Result<()> {
+        // Nothing is ever written to such a file, and it is ticked now.
+        if length == 0 {
+            self.create_unwanted(file_id)?;
+        }
         Ok(())
     }
 
@@ -492,6 +609,41 @@ impl TorrentStorage for GuardedStorage {
 
 #[cfg(test)]
 mod tests {
+    use super::{unix_time, FileId, Stamp};
+    use std::cell::Cell;
+    use std::time::{Duration, SystemTime};
+
+    #[test]
+    fn a_drive_that_numbers_files_anew_does_not_make_them_strangers() {
+        let stamp = |id: FileId, len| Stamp {
+            id,
+            len,
+            mtime: SystemTime::UNIX_EPOCH,
+            changed: SystemTime::UNIX_EPOCH,
+        };
+        let was = stamp(Some((1, 1)), 5);
+        assert!(was.still(|| Ok(stamp(Some((1, 1)), 5))));
+        assert!(!was.still(|| Ok(stamp(Some((1, 2)), 5))), "another file");
+        let looks = Cell::new(1);
+        let anew = |len| {
+            looks.set(looks.get() + 1);
+            Ok(stamp(Some((1, looks.get())), len))
+        };
+        assert!(was.still(|| anew(5)));
+        assert!(!was.still(|| anew(6)), "the length still has to match");
+        assert!(!was.still(|| Err(std::io::ErrorKind::NotFound.into())));
+    }
+
+    #[test]
+    fn a_change_time_before_1970_or_out_of_range_is_no_panic() {
+        let epoch = SystemTime::UNIX_EPOCH;
+        assert_eq!(unix_time(2, 5), Some(epoch + Duration::new(2, 5)));
+        let before = epoch - Duration::from_secs(2) + Duration::from_nanos(5);
+        assert_eq!(unix_time(-2, 5), Some(before));
+        assert_eq!(unix_time(0, -1), None);
+        let _ = (unix_time(i64::MIN, 0), unix_time(i64::MAX, 999_999_999));
+    }
+
     #[test]
     fn a_path_that_leaves_the_folder_is_refused() {
         let out = std::path::Path::new("../x");

@@ -6,7 +6,7 @@ use pixeltorrent::commands::{
 };
 use pixeltorrent::engine::{Engine, JobState, TorrentStats};
 use pixeltorrent::quiet::{NoticeTracker, QuietPrefs};
-use pixeltorrent::stats::StatsTracker;
+use pixeltorrent::stats::{LifetimeStats, StatsTracker};
 use std::path::Path;
 
 fn backend(downloaded: u64) -> Fake {
@@ -21,12 +21,14 @@ fn backend(downloaded: u64) -> Fake {
     }
 }
 
-/// One finished, seeding job "aa" with its completion already taken.
+/// One finished, seeding job "aa" with its completion already handled.
 fn seeding(dir: &Path, max_active: u32) -> Engine<Fake> {
     let mut engine = engine_with(dir, backend(1000), max_active);
     engine.add("aa".into(), "a".into(), String::new()).unwrap();
     engine.tick_elapsed(1);
-    assert_eq!(engine.take_completions().len(), 1);
+    let done = engine.take_completions();
+    assert_eq!(done.len(), 1);
+    engine.completion_handled(&done[0]).unwrap();
     engine
 }
 
@@ -56,6 +58,33 @@ fn pausing_a_finished_torrent_stops_seeding_and_resume_skips_the_queue() {
     assert_eq!(state(&engine, "bb"), JobState::Active);
     engine.tick_elapsed(1);
     assert!(engine.take_completions().iter().all(|c| c.id != "aa"));
+}
+
+#[test]
+fn seeding_and_paused_finished_count_the_same_in_sidebar_and_statistics() {
+    let dir = fresh_dir("status-counts-engine");
+    let mut engine = seeding(&dir, 5);
+    let groups = |engine: &Engine<Fake>| {
+        let jobs = engine.jobs();
+        let counts = status_counts(&jobs);
+        let tracker = StatsTracker::new(LifetimeStats::default(), 1);
+        let lines = pixeltorrent::stats::detail_lines(&tracker, &jobs, None);
+        let value = |label: &str| {
+            lines
+                .iter()
+                .find(|l| l.label == label)
+                .map(|l| l.value.parse::<usize>().unwrap())
+                .unwrap()
+        };
+        assert_eq!(value("Seeding"), counts.seeding);
+        assert_eq!(value("Finished"), counts.finished);
+        (counts.seeding, counts.finished)
+    };
+    assert_eq!(groups(&engine), (1, 0), "a seeding Done job is Seeding");
+    engine.pause("aa").unwrap();
+    assert_eq!(engine.jobs()[0].state, JobState::Paused);
+    assert_eq!(engine.jobs()[0].progress, 100.0);
+    assert_eq!(groups(&engine), (0, 1), "a finished paused job is Finished");
 }
 
 #[test]

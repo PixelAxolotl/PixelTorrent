@@ -15,12 +15,14 @@ bytes = "1"
 log = "0.4"
 feed-rs = "2"
 librqbit = "9"
+librqbit-dualstack-sockets = "0.7"
 anyhow = "1"
 reqwest = { version = "0.13", features = ["cookies"] }
 slint = { version = "1", features = ["unstable-winit-030"] }
 rfd = "0.15"
 url = "2"
 flate2 = "1"
+ring = "0.17"
 
 [target.'cfg(unix)'.dependencies]
 libc = "0.2"
@@ -33,7 +35,8 @@ slint-build = "1"
 librqbit = { path = "../third-party/rqbit/crates/librqbit" }
 
 [target.'cfg(windows)'.dependencies]
-windows-sys = { version = "0.59", features = ["Win32_Foundation", "Win32_Storage_FileSystem", "Win32_NetworkManagement_IpHelper", "Win32_NetworkManagement_Ndis", "Win32_Networking_WinSock", "Win32_System_Registry", "Win32_System_LibraryLoader", "Win32_System_DataExchange", "Win32_System_Memory", "Win32_UI_Shell", "Win32_UI_WindowsAndMessaging", "Win32_Security", "Win32_Graphics_Gdi", "Win32_System_SystemInformation", "Win32_System_Time"] }
+windows-sys = { version = "0.59", features = ["Win32_Foundation", "Win32_Storage_FileSystem", "Win32_NetworkManagement_IpHelper", "Win32_NetworkManagement_Ndis", "Win32_Networking_WinSock", "Win32_System_Registry", "Win32_System_LibraryLoader", "Win32_System_DataExchange", "Win32_System_Memory", "Win32_System_Com", "Win32_UI_Shell", "Win32_UI_WindowsAndMessaging", "Win32_Security", "Win32_Graphics_Gdi", "Win32_System_SystemInformation", "Win32_System_Time"] }
+windows = { version = "0.62", features = ["Data_Xml_Dom", "UI_Notifications", "Win32_System_WinRT"] }
 
 # Everyday release build: tuned for compile speed with a reasonably small exe.
 # No LTO, many codegen units, incremental. Debug info goes to the .pdb on MSVC.

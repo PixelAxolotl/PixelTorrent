@@ -8,9 +8,9 @@ use crate::guarded_storage::{file_id, FileId};
 use crate::store::{Store, StoreError};
 use crate::verification;
 use serde::{Deserialize, Serialize};
-use std::collections::HashSet;
+use std::collections::{HashMap, HashSet};
 use std::fs;
-use std::io::{self, Read, Write};
+use std::io::{self, Read, Seek, Write};
 use std::path::{Component, Path, PathBuf};
 use std::sync::{Mutex, MutexGuard, TryLockError};
 
@@ -42,10 +42,22 @@ pub struct RelocationJournal {
     /// Every file this move made; `None` in the journal of an older version.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub created: Option<Vec<Created>>,
+    /// Unticked files that go with the originals; see `leftovers`.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub leftovers: Vec<(String, Stamp)>,
+}
+
+impl RelocationJournal {
+    /// The old folder holds this torrent only: it is not the save folder.
+    fn own_folder(&self) -> bool {
+        !self.new_output_dir.is_empty()
+            && normalize_path(Path::new(&self.new_base))
+                != normalize_path(Path::new(&self.new_output_dir))
+    }
 }
 
 /// Length and modified time (nanoseconds since 1970).
-type Stamp = (u64, Option<u64>);
+pub type Stamp = (u64, Option<u64>);
 
 /// A file made by a move. Only what still is that file is removed again.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
@@ -99,6 +111,113 @@ pub fn try_move_guard() -> Option<MutexGuard<'static, ()>> {
 pub struct VerifySource<'a> {
     pub bytes: &'a [u8],
     pub selected: Option<&'a HashSet<usize>>,
+    /// Files that were there before the torrent was.
+    pub kept: &'a [usize],
+    /// See `RelocatePlan::had`.
+    pub had: Option<&'a [bool]>,
+}
+
+impl VerifySource<'_> {
+    /// How many pieces the copy at fault lost: those the torrent has, or whose
+    /// original at `old_base` verifies. The others were never downloaded.
+    fn lost(
+        &self,
+        copy: &verification::VerificationReport,
+        old_base: &Path,
+    ) -> Result<usize, String> {
+        use verification::PieceOutcome::{Damaged, Missing, Verified};
+        let bad = |p: &&verification::PieceReport| matches!(p.outcome, Damaged | Missing);
+        let bad: HashSet<u64> = copy
+            .pieces
+            .iter()
+            .filter(bad)
+            .map(|p| p.index.into())
+            .collect();
+        let Some(had) = self.had else {
+            return Ok(bad.len());
+        };
+        let lost = bad.iter().filter(|p| had.get(**p as usize) == Some(&true));
+        let lost = lost.count();
+        if lost > 0 || bad.is_empty() {
+            return Ok(lost);
+        }
+        let starts = copy.files.iter().scan(0, |end, file| {
+            let start = *end;
+            *end += file.len;
+            Some(start)
+        });
+        let starts: Vec<u64> = starts.collect();
+        let piece_len = u64::from(copy.piece_length);
+        let mut unreadable = None;
+        let originals =
+            verification::verify_with(self.bytes, self.selected, |i, path, at, buf| {
+                if !bad.contains(&((starts[i] + at) / piece_len)) {
+                    return Ok(false);
+                }
+                let path = old_base.join(path);
+                // A ticked file was there to be copied, so it counts when it is gone.
+                let there = match self.selected.is_none_or(|set| set.contains(&i)) {
+                    true => fs::metadata(&path).map(|_| ()),
+                    false => Ok(()),
+                };
+                let read = there.and_then(|()| verification::read_exact_at(&path, at, buf));
+                if let Err(e) = &read {
+                    unreadable
+                        .get_or_insert_with(|| format!("cannot read {}: {e}", path.display()));
+                }
+                read
+            })?;
+        if let Some(e) = unreadable {
+            return Err(e);
+        }
+        let verified = originals.pieces.iter().filter(|p| p.outcome == Verified);
+        Ok(verified.count())
+    }
+}
+
+/// A piece shared with an unticked file cannot be hashed at the new place, as
+/// that file is not copied: there the copy has to equal the original.
+fn compare_unchecked(
+    copy: &verification::VerificationReport,
+    old_base: &Path,
+    new_base: &Path,
+) -> Result<(), String> {
+    let piece_len = u64::from(copy.piece_length);
+    let mut start = 0;
+    for file in &copy.files {
+        let end = start + file.len;
+        if file.outcome != verification::FileOutcome::Skipped {
+            for piece in start / piece_len..end.div_ceil(piece_len) {
+                if copy.pieces[piece as usize].outcome != verification::PieceOutcome::Skipped {
+                    continue;
+                }
+                let from = start.max(piece * piece_len);
+                let len = end.min((piece + 1) * piece_len) - from;
+                let read = |base: &Path| {
+                    let path = base.join(&file.path);
+                    read_part(&path, from - start, len)
+                        .map_err(|e| format!("cannot read {}: {e}", path.display()))
+                };
+                if read(old_base)? != read(new_base)? {
+                    return Err(format!(
+                        "the copy of {} differs from the original",
+                        file.path
+                    ));
+                }
+            }
+        }
+        start = end;
+    }
+    Ok(())
+}
+
+/// Fewer than `len` bytes when the file ends before that.
+fn read_part(path: &Path, at: u64, len: u64) -> io::Result<Vec<u8>> {
+    let mut file = fs::File::open(path)?;
+    file.seek(io::SeekFrom::Start(at))?;
+    let mut part = Vec::new();
+    file.take(len).read_to_end(&mut part)?;
+    Ok(part)
 }
 
 /// Normalize a path to an absolute, case-folded form for overlap checks.
@@ -344,6 +463,87 @@ pub fn roll_back(store: &Store, journal: &RelocationJournal) {
     }
 }
 
+/// Unticked files at the old place that hold nothing but the end of a piece the
+/// torrent needed for a ticked file, or nothing at all. Only the piece hash and
+/// zeros prove that; a complete file, or one with other bytes, is not listed.
+fn leftovers(source: &VerifySource<'_>, old_base: &Path, own_folder: bool) -> Vec<(String, Stamp)> {
+    let (Some(ticked), Ok((piece_len, files))) = (
+        source.selected,
+        crate::reattach::torrent_files(source.bytes),
+    ) else {
+        return Vec::new();
+    };
+    let (mut starts, mut shared, mut start) = (Vec::new(), HashSet::new(), 0);
+    for (i, file) in files.iter().enumerate() {
+        starts.push(start);
+        if file.len > 0 && !file.padding && ticked.contains(&i) {
+            shared.extend([start / piece_len, (start + file.len - 1) / piece_len]);
+        }
+        start += file.len;
+    }
+    let mut empty = Vec::new();
+    let mut maybe: HashMap<usize, Stamp> = HashMap::new();
+    for (i, file) in files.iter().enumerate() {
+        if file.padding || file.len == 0 || ticked.contains(&i) || source.kept.contains(&i) {
+            continue;
+        }
+        let Ok(Some(meta)) = crate::guarded_storage::entry(old_base, &file.path) else {
+            continue;
+        };
+        if meta.len() == 0 && own_folder {
+            empty.push((i, stamp(&meta)));
+        } else if (1..=file.len).contains(&meta.len()) {
+            maybe.insert(i, stamp(&meta));
+        }
+    }
+    // The pieces each file has bytes in; `None` once there are bytes of its own.
+    let mut filled: HashMap<usize, Option<HashSet<u64>>> =
+        maybe.keys().map(|i| (*i, Some(HashSet::new()))).collect();
+    let wanted: HashSet<usize> = maybe.keys().copied().collect();
+    let report = verification::verify_with(source.bytes, Some(&wanted), |i, path, offset, buf| {
+        let piece = (starts[i] + offset) / piece_len;
+        if filled.get(&i).is_some_and(Option::is_none) {
+            return Ok(false);
+        }
+        let mut file = fs::File::open(old_base.join(path))?;
+        file.seek(io::SeekFrom::Start(offset))?;
+        let mut read = 0;
+        while read < buf.len() {
+            match file.read(&mut buf[read..])? {
+                0 => break,
+                n => read += n,
+            }
+        }
+        if let Some(pieces) = filled.get_mut(&i) {
+            if buf[..read].iter().any(|b| *b != 0) {
+                match pieces {
+                    Some(pieces) if shared.contains(&piece) => {
+                        pieces.insert(piece);
+                    }
+                    _ => *pieces = None,
+                }
+            }
+        }
+        Ok(read == buf.len())
+    });
+    let Ok(report) = report else {
+        return Vec::new();
+    };
+    let verified = |piece: &u64| {
+        let piece = report.pieces.get(*piece as usize);
+        piece.is_some_and(|p| p.outcome == verification::PieceOutcome::Verified)
+    };
+    maybe.retain(|i, _| {
+        let pieces = filled.get(i).and_then(Option::as_ref);
+        report.files[*i].outcome != verification::FileOutcome::Ok
+            && pieces.is_some_and(|p| !p.is_empty() && p.iter().all(verified))
+    });
+    let names = maybe.into_iter().chain(empty);
+    names
+        .map(|(i, stamp)| (files[i].path.to_string_lossy().into_owned(), stamp))
+        .collect()
+}
+
 /// Delete the originals of files that are at the new place. One that changed
 /// since it was copied stays; the returned text names those.
 fn cleanup_originals(journal: &RelocationJournal) -> Option<String> {
@@ -365,16 +565,31 @@ fn cleanup_originals(journal: &RelocationJournal) -> Option<String> {
             }
         }
     }
-    // Remove now-empty directories below old_base (never old_base itself).
+    for (rel, seen) in &journal.leftovers {
+        if let Ok(relative) = safe_relative(rel) {
+            let src = old_base.join(relative);
+            if stamp_at(&src) == Some(*seen) {
+                let _ = fs::remove_file(&src);
+            }
+        }
+    }
+    // Remove now-empty directories, old_base only when it is the torrent's own.
+    let own_folder = journal.own_folder();
     let mut dirs: Vec<PathBuf> = files
         .iter()
+        .chain(journal.leftovers.iter().map(|(rel, _)| rel))
         .filter_map(|rel| safe_relative(rel).ok())
-        .filter_map(|rel| old_base.join(rel).parent().map(Path::to_path_buf))
+        .flat_map(|rel| {
+            let above = rel.ancestors().skip(1);
+            above.map(|dir| old_base.join(dir)).collect::<Vec<_>>()
+        })
         .collect();
     dirs.sort_by_key(|p| (std::cmp::Reverse(p.components().count()), p.clone()));
     dirs.dedup();
     for dir in dirs {
-        if dir != old_base && dir.starts_with(old_base) {
+        // `remove_dir` takes only an empty folder, but also a link to a full one.
+        let folder = fs::symlink_metadata(&dir).is_ok_and(|m| m.is_dir());
+        if folder && (dir != old_base || own_folder) {
             let _ = fs::remove_dir(&dir);
         }
     }
@@ -500,6 +715,7 @@ pub fn copy_and_verify(
         created_dirs: Vec::new(),
         new_output_dir: new_output_dir.to_owned(),
         created: Some(Vec::new()),
+        leftovers: Vec::new(),
     };
     save_journal(store, &journal)?;
     let copy_result = (|| -> Result<(), String> {
@@ -571,15 +787,20 @@ pub fn copy_and_verify(
         let checked = verification::verify_torrent(source.bytes, new_base, source.selected)
             .and_then(|r| {
                 safe_to_open(&r, &padding, new_base)?;
-                Ok(r)
+                compare_unchecked(&r, old_base, new_base)?;
+                let lost = source.lost(&r, old_base)?;
+                Ok((r, lost))
             });
         match checked {
-            Ok(report) if report.complete => {}
-            Ok(report) => {
-                let msg = format!(
-                    "destination verification failed: {}. Original files were kept.",
+            Ok((_, 0)) => {}
+            Ok((report, lost)) => {
+                let what = if lost == report.damaged_or_missing_pieces() {
                     report.summary()
-                );
+                } else {
+                    format!("{lost} of the downloaded pieces do not match, Force recheck gets them again")
+                };
+                let msg =
+                    format!("destination verification failed: {what}. Original files were kept.");
                 cleanup_destination(&journal);
                 let _ = store.clear_relocation_journal();
                 return Err(msg);
@@ -592,6 +813,7 @@ pub fn copy_and_verify(
                 ));
             }
         }
+        journal.leftovers = leftovers(source, old_base, journal.own_folder());
     }
     journal.phase = RelocationPhase::Verified;
     save_journal(store, &journal)?;
@@ -660,6 +882,10 @@ pub fn commit_and_cleanup(store: &Store, mut journal: RelocationJournal) -> Resu
     // location; unselected files there are left untouched.
     sync_move(store, &journal)
         .map_err(|e| format!("the old files were kept until the next start: {e}"))?;
+    // Another torrent may still want those, or already write to them.
+    if !journal.leftovers.is_empty() && originals_in_use(store, &journal).unwrap_or(true) {
+        journal.leftovers.clear();
+    }
     let left = cleanup_originals(&journal);
     let forced = FAIL_JOURNAL_CLEAR
         .lock()
@@ -703,8 +929,9 @@ fn originals_in_use(store: &Store, journal: &RelocationJournal) -> Result<bool, 
         Err(e) if e.kind() == io::ErrorKind::NotFound => Ok(None),
         Err(e) => Err(e),
     };
-    let copied = journal.copied.iter();
-    let originals = copied.map(|rel| at(&Path::new(&journal.old_base).join(rel)));
+    let leftovers = journal.leftovers.iter().map(|(rel, _)| rel);
+    let files = journal.copied.iter().chain(leftovers);
+    let originals = files.map(|rel| at(&Path::new(&journal.old_base).join(rel)));
     let Ok(originals) = originals.collect::<io::Result<HashSet<_>>>() else {
         return Ok(true);
     };
@@ -796,6 +1023,58 @@ mod tests {
         let mut file = publish(&part, &dest, none).unwrap().expect("a new file");
         copy_into(&part, &mut file).unwrap();
         assert_eq!(fs::read(&dest).unwrap(), b"new");
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn a_copy_must_have_what_the_original_has() {
+        let dir = std::env::temp_dir().join(format!("pt-lost-{}", std::process::id()));
+        let _ = fs::remove_dir_all(&dir);
+        let (old, new) = (dir.join("old"), dir.join("new"));
+        fs::create_dir_all(&old).unwrap();
+        fs::create_dir_all(&new).unwrap();
+        let whole = [[1u8; 16384], [2u8; 16384]].concat();
+        let mut bytes =
+            b"d4:infod6:lengthi32768e4:name1:f12:piece lengthi16384e6:pieces40:".to_vec();
+        for piece in whole.chunks(16384) {
+            bytes.extend(verification::sha1(piece));
+        }
+        bytes.extend(b"ee");
+        let half = [[1u8; 16384], [0u8; 16384]].concat();
+        let lost = |original: &[u8], copy: &[u8], had: Option<&[bool]>| {
+            fs::write(old.join("f"), original).unwrap();
+            fs::write(new.join("f"), copy).unwrap();
+            let report = verification::verify_torrent(&bytes, &new, None).unwrap();
+            let source = VerifySource {
+                bytes: &bytes,
+                selected: None,
+                kept: &[],
+                had,
+            };
+            source.lost(&report, &old).unwrap()
+        };
+        assert_eq!(lost(&whole, &whole, Some(&[])), 0);
+        assert_eq!(lost(&half, &half, Some(&[true, false])), 0);
+        assert_eq!(lost(&half, &half, Some(&[])), 0);
+        assert_eq!(lost(&half, &half, Some(&[true, true])), 1);
+        assert_eq!(lost(&half, &half, None), 1, "it has to be complete");
+        assert_eq!(lost(&whole, &half, Some(&[])), 1, "the copy went wrong");
+        assert_eq!(lost(&whole, &half, Some(&[true, false])), 1);
+
+        // Nobody knows what an original held that cannot be read now.
+        fs::write(new.join("f"), &half).unwrap();
+        let report = verification::verify_torrent(&bytes, &new, None).unwrap();
+        let source = VerifySource {
+            bytes: &bytes,
+            selected: None,
+            kept: &[],
+            had: Some(&[]),
+        };
+        fs::remove_file(old.join("f")).unwrap();
+        source.lost(&report, &old).unwrap_err();
+        // A folder cannot be read as a file.
+        fs::create_dir(old.join("f")).unwrap();
+        source.lost(&report, &old).unwrap_err();
         let _ = fs::remove_dir_all(&dir);
     }
 

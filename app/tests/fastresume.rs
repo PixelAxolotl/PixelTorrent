@@ -125,6 +125,46 @@ fn restart_reuses_bitfield_and_seeds() {
     let _ = std::fs::remove_dir_all(&f.base);
 }
 
+/// Backup programs and media libraries go by that time.
+#[test]
+fn opening_complete_files_keeps_their_modified_time() {
+    let f = fixture("mtime");
+    let old = std::time::UNIX_EPOCH + Duration::from_secs(1_500_000_000);
+    let files = ["a.bin", "b.bin"].map(|name| f.base.join("out").join("Show").join(name));
+    for file in &files {
+        let file = std::fs::File::options().write(true).open(file).unwrap();
+        file.set_modified(old).unwrap();
+    }
+    // The first look at imported files, then a normal start.
+    for _ in 0..2 {
+        let mut s = session(&f.base);
+        assert!(add_and_check(&mut s, &f).0);
+        drop(s);
+        for file in &files {
+            assert_eq!(std::fs::metadata(file).unwrap().modified().unwrap(), old);
+        }
+    }
+    let _ = std::fs::remove_dir_all(&f.base);
+}
+
+/// Edited at the same length while the app was closed.
+#[test]
+fn an_edited_file_forces_a_full_recheck() {
+    let f = fixture("edited");
+    assert!(add_and_check(&mut session(&f.base), &f).0);
+    let path = f.base.join("out").join("Show").join("a.bin");
+    let mut data = std::fs::read(&path).unwrap();
+    // One piece that is always looked at, and one that is not.
+    for at in [0, 60_000] {
+        data[at] ^= 1;
+    }
+    std::fs::write(&path, data).unwrap();
+    let (finished, progress, total) = add_and_check(&mut session(&f.base), &f);
+    assert!(!finished);
+    assert_eq!(progress, total - 2 * 16_384);
+    let _ = std::fs::remove_dir_all(&f.base);
+}
+
 #[test]
 fn deleted_data_file_forces_full_recheck() {
     let f = fixture("deleted");

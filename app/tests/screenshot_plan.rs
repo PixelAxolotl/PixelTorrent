@@ -31,6 +31,20 @@ fn every_tab_section_and_view_in_the_ui_is_captured() {
     assert_eq!(names.len(), before);
 }
 
+#[test]
+fn details_are_skipped_only_when_no_torrent_is_available() {
+    let screens = screenshot::plan(UI);
+    let details = screens.iter().filter(|s| s.detail_tab.is_some()).count();
+    assert!(details >= 5);
+    let (kept, skipped) = screenshot::plan_for(&screens, false);
+    assert_eq!(skipped, details);
+    assert!(kept.iter().all(|s| s.detail_tab.is_none()));
+    assert_eq!(kept.len(), screens.len() - details);
+    let (all, none) = screenshot::plan_for(&screens, true);
+    assert_eq!(all, screens);
+    assert_eq!(none, 0);
+}
+
 /// A new tab/section/view property in the UI must be wired into the plan.
 #[test]
 fn new_tab_properties_are_not_forgotten() {

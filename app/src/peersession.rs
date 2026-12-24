@@ -26,6 +26,10 @@ pub struct SessionConfig {
     pub utp_enabled: bool,
     /// Enable DHT peer discovery.
     pub dht_enabled: bool,
+    /// Where the DHT keeps its nodes and its port; `None` keeps nothing.
+    pub dht_file: Option<PathBuf>,
+    /// First nodes to ask; `None` means librqbit's list.
+    pub dht_bootstrap: Option<Vec<String>>,
     /// Enable local service discovery.
     pub lsd_enabled: bool,
     /// Never contact trackers for new adds.
@@ -53,6 +57,8 @@ impl Default for SessionConfig {
             ipv4_only: false,
             utp_enabled: false,
             dht_enabled: true,
+            dht_file: None,
+            dht_bootstrap: None,
             lsd_enabled: true,
             disable_trackers: false,
             tracker_interval_secs: 0,
@@ -77,6 +83,8 @@ impl SessionConfig {
             ipv4_only: settings.ipv4_only,
             utp_enabled: settings.utp_enabled,
             dht_enabled: settings.dht_enabled,
+            dht_file: None,
+            dht_bootstrap: None,
             lsd_enabled: settings.lsd_enabled,
             disable_trackers: settings.disable_trackers,
             tracker_interval_secs: settings.tracker_interval_secs,
@@ -243,6 +251,8 @@ pub struct PeerSession {
     default_output: Arc<PathBuf>,
     geoip: Option<Arc<GeoIp>>,
     fastresume_dir: Option<PathBuf>,
+    dht_problem: Option<String>,
+    utp_problem: Option<String>,
     /// What the guarded storage of each torrent saw since its last start.
     differing: Arc<Mutex<HashMap<String, Differing>>>,
     natpmp: Arc<Mutex<Option<NatPmpHandle>>>,
@@ -260,7 +270,17 @@ const CONCURRENT_CHECKS: usize = 20;
 fn build_options(config: &SessionConfig) -> librqbit::SessionOptions {
     use std::net::Ipv6Addr;
     let mut opts = librqbit::SessionOptions {
-        dht: config.dht_enabled.then(librqbit::DhtSessionConfig::default),
+        dht: config.dht_enabled.then(|| librqbit::DhtSessionConfig {
+            bootstrap_addrs: config.dht_bootstrap.clone(),
+            port: None,
+            persistence: config
+                .dht_file
+                .clone()
+                .map(|file| librqbit::dht::DhtPersistenceConfig {
+                    config_filename: Some(file),
+                    ..Default::default()
+                }),
+        }),
         disable_trackers: config.disable_trackers,
         peer_limit: Some(config.per_torrent_cap.max(1) as usize),
         // How many torrents may be checked at once. The session's blocking
@@ -320,6 +340,35 @@ pub fn session_options_from(settings: &crate::store::Settings) -> librqbit::Sess
     opts
 }
 
+/// The DHT file in the app's own folder. Older versions used the one of librqbit,
+/// which every copy shares; `shared` is that one, taken over once.
+pub fn own_dht_file(data_dir: &Path, shared: Option<PathBuf>) -> PathBuf {
+    let own = data_dir.join("dht.json");
+    if let Some(shared) = shared.filter(|shared| shared.exists() && !own.exists()) {
+        if let Err(e) = std::fs::copy(&shared, &own) {
+            log::warn!("dht: cannot take over {}: {e}", shared.display());
+        }
+    }
+    own
+}
+
+/// Whether uTP can have this port. Asked in the way of librqbit: on Windows a
+/// plain socket does not notice one that is open for IPv4 and IPv6 at once.
+pub fn udp_free(rt: &tokio::runtime::Runtime, port: u16, ipv4_only: bool) -> bool {
+    use std::net::{IpAddr, Ipv4Addr, Ipv6Addr};
+    let ip: IpAddr = match ipv4_only {
+        true => Ipv4Addr::UNSPECIFIED.into(),
+        false => Ipv6Addr::UNSPECIFIED.into(),
+    };
+    let _in_runtime = rt.enter();
+    librqbit_dualstack_sockets::UdpSocket::bind_udp((ip, port).into(), Default::default()).is_ok()
+}
+
+fn is_dht_trouble(e: &anyhow::Error) -> bool {
+    let what = e.to_string();
+    what.starts_with("error initializing") && what.ends_with("DHT")
+}
+
 #[derive(Default)]
 struct PreparedTargets {
     files: Vec<PathBuf>,
@@ -361,13 +410,18 @@ fn rollback_targets(targets: &PreparedTargets) {
 
 /// Create missing target files with `create_new`, recording ownership so a
 /// failed add can roll back without deleting files another process created.
-/// Existing files are left for librqbit to hash-check/adopt.
-fn prepare_targets(root: &Path, bytes: &[u8]) -> Result<PreparedTargets, String> {
+/// Existing files are left for librqbit to hash-check/adopt. An unticked file is
+/// created by librqbit when a piece it shares is written.
+fn prepare_targets(
+    root: &Path,
+    bytes: &[u8],
+    only_files: Option<&[usize]>,
+) -> Result<PreparedTargets, String> {
     let meta = librqbit::torrent_from_bytes(bytes).map_err(|e| e.to_string())?;
     let validated = meta.info.data.validate().map_err(|e| e.to_string())?;
     let mut prepared = PreparedTargets::default();
-    for fd in validated.iter_file_details() {
-        if fd.attrs().padding {
+    for (i, fd) in validated.iter_file_details().enumerate() {
+        if fd.attrs().padding || only_files.is_some_and(|only| !only.contains(&i)) {
             continue;
         }
         let relative = fd.filename.to_pathbuf();
@@ -410,21 +464,61 @@ impl PeerSession {
             .build()
             .map_err(|e| e.to_string())?;
         let strict = config.proxy.strict;
-        let mut opts = build_options(&config);
+        let mut bitv_factory: Option<Arc<dyn librqbit::BitVFactory>> = None;
         if let Some(dir) = config.fastresume_dir.clone() {
             // A store that cannot be created only costs the speedup.
             match rt.block_on(librqbit::DirBitVFactory::new(dir, CONCURRENT_CHECKS)) {
-                Ok(f) => opts.bitv_factory = Some(Arc::new(f)),
+                Ok(f) => bitv_factory = Some(Arc::new(f)),
                 Err(e) => log::warn!("fast resume unavailable (continuing without it): {e:#}"),
             }
         }
-        let session = rt
-            .block_on(librqbit::Session::new_with_opts(
-                default_output_folder.clone(),
-                opts,
-            ))
-            .map_err(|e| e.to_string())?;
+        let start = |dht: bool, dht_port: Option<u16>| {
+            let mut opts = build_options(&config);
+            opts.bitv_factory = bitv_factory.clone();
+            opts.dht = opts.dht.take().filter(|_| dht);
+            if let Some(dht) = &mut opts.dht {
+                dht.port = dht_port;
+            }
+            let stop = opts.cancellation_token.insert(Default::default()).clone();
+            let folder = default_output_folder.clone();
+            let session = rt.block_on(librqbit::Session::new_with_opts(folder, opts));
+            // What it had opened must not stand in the way of the next try.
+            session.inspect_err(|_| stop.cancel())
+        };
+        let utp = config.enable_incoming && config.utp_enabled && !strict;
+        let utp_port = Some(config.listen_port).filter(|port| utp && *port != 0);
+        let mut utp_problem = None;
+        // The uTP socket of the start before is closed a moment after it is
+        // stopped, and librqbit goes on without uTP when the port is taken.
+        let mut start_again = |dht: bool, dht_port: Option<u16>| {
+            let taken = utp_port.filter(|port| {
+                let mut tries = 0..50;
+                !tries.any(|_| {
+                    let free = udp_free(&rt, *port, config.ipv4_only);
+                    if !free {
+                        std::thread::sleep(std::time::Duration::from_millis(20));
+                    }
+                    free
+                })
+            });
+            utp_problem = taken
+                .map(|port| format!("uTP is off until the next start: UDP port {port} is in use"));
+            start(dht, dht_port)
+        };
+        let mut dht_problem = None;
+        let mut session = start(true, None);
+        if let Some(e) = session.as_ref().err().filter(|e| is_dht_trouble(e)) {
+            log::warn!("dht: trying a free port: {e:#}");
+            session = start_again(true, Some(0));
+        }
+        if let Some(e) = session.as_ref().err().filter(|e| is_dht_trouble(e)) {
+            dht_problem = Some(format!("DHT is off until the next start: {e:#}"));
+            session = start_again(false, None);
+        }
+        let session = session.map_err(|e| format!("{e:#}"))?;
         let mut backend = Self::wrap(rt, session, default_output_folder);
+        backend.dht_problem = dht_problem;
+        backend.utp_problem = utp_problem;
         backend.geoip = config.geoip;
         backend.fastresume_dir = config.fastresume_dir;
         backend.set_tracker_add_options(config.disable_trackers, config.tracker_interval_secs);
@@ -451,6 +545,21 @@ impl PeerSession {
     /// e.g. under a strict proxy).
     pub fn listen_port(&self) -> Option<u16> {
         self.session.announce_port()
+    }
+
+    /// Port of the DHT; `None` while it is off.
+    pub fn dht_port(&self) -> Option<u16> {
+        self.session.get_dht().map(|dht| dht.listen_addr().port())
+    }
+
+    /// Why this session runs without the DHT that the settings ask for.
+    pub fn dht_problem(&self) -> Option<&str> {
+        self.dht_problem.as_deref()
+    }
+
+    /// Why a start that had to be tried again runs without uTP.
+    pub fn utp_problem(&self) -> Option<&str> {
+        self.utp_problem.as_deref()
     }
 
     /// In-order piece fetching (true) or random-start (false), session-wide.
@@ -544,6 +653,8 @@ impl PeerSession {
             default_output: Arc::new(default_output),
             geoip: None,
             fastresume_dir: None,
+            dht_problem: None,
+            utp_problem: None,
             differing: Arc::default(),
             natpmp: Arc::new(Mutex::new(None)),
         }
@@ -628,7 +739,7 @@ impl PeerSession {
         // A guarded open creates its own files, after comparing every path.
         let prepared = match &guarded {
             Some(_) => PreparedTargets::default(),
-            None => prepare_targets(&root, &torrent_bytes)
+            None => prepare_targets(&root, &torrent_bytes, only_files.as_deref())
                 .map_err(|e| EngineError::Backend(format!("add {infohash}: {e}")))?,
         };
         let (output_folder, storage_factory) = match guarded {
@@ -704,6 +815,22 @@ impl PeerSession {
 impl PeerSession {
     /// A failed or timed-out add must not leave something in the session that
     /// blocks every retry; another owner's entry stays. Names what is left.
+    fn open_guarded(
+        &mut self,
+        infohash: &str,
+        root: &Path,
+        guarded: GuardedStorageFactory,
+    ) -> Result<<Self as Backend>::Handle, EngineError> {
+        let Some(source) = guard(&self.sources).get(infohash).cloned() else {
+            return Err(EngineError::Backend(format!(
+                "no remembered source for {infohash}"
+            )));
+        };
+        let added = self.add_with_source(infohash, &source, true, Some((root, guarded.clone())));
+        guard(&self.differing).insert(infohash.to_owned(), guarded.differing());
+        added.map_err(|e| self.undo_guarded(infohash, &guarded, e))
+    }
+
     fn undo_guarded(
         &self,
         infohash: &str,
@@ -809,21 +936,24 @@ impl Backend for PeerSession {
         root_id: FileId,
         plan: Vec<Expect>,
     ) -> Result<Self::Handle, EngineError> {
-        let Some(source) = guard(&self.sources).get(infohash).cloned() else {
-            return Err(EngineError::Backend(format!(
-                "no remembered source for {infohash}"
-            )));
-        };
-
         // A have-list saved for the old place must not be trusted here.
         let stale = self
             .fastresume_dir
             .as_ref()
             .map(|dir| dir.join(format!("{infohash}.bitv")));
         let guarded = GuardedStorageFactory::new(root.to_path_buf(), root_id, plan, stale);
-        let added = self.add_with_source(infohash, &source, true, Some((root, guarded.clone())));
-        guard(&self.differing).insert(infohash.to_owned(), guarded.differing());
-        added.map_err(|e| self.undo_guarded(infohash, &guarded, e))
+        self.open_guarded(infohash, root, guarded)
+    }
+
+    fn reopen_guarded(
+        &mut self,
+        infohash: &str,
+        root: &Path,
+        root_id: FileId,
+        plan: Vec<Expect>,
+    ) -> Result<Self::Handle, EngineError> {
+        let guarded = GuardedStorageFactory::new(root.to_path_buf(), root_id, plan, None);
+        self.open_guarded(infohash, root, guarded)
     }
 
     fn differing(&self, infohash: &str) -> Vec<(usize, u64)> {
@@ -1276,7 +1406,7 @@ mod partial_add_tests {
         let mut torrent = b"d8:announce0:4:infod5:filesld6:lengthi20e4:pathl5:a.txteed6:lengthi30e4:pathl5:b.txteee4:name4:Show12:piece lengthi16384e6:pieces20:".to_vec();
         torrent.extend_from_slice(&[0u8; 20]);
         torrent.extend_from_slice(b"ee");
-        let prepared = prepare_targets(&root, &torrent).unwrap();
+        let prepared = prepare_targets(&root, &torrent, None).unwrap();
         assert!(root.join("a.txt").exists());
         assert!(root.join("b.txt").exists());
         assert_eq!(prepared.files, vec![root.join("a.txt"), root.join("b.txt")]);

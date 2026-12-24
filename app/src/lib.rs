@@ -1,4 +1,5 @@
 pub mod add_flow;
+pub mod applock;
 pub mod automation;
 pub mod autorun;
 pub mod backup;
@@ -19,6 +20,7 @@ pub mod instance;
 pub mod library;
 pub mod lockcheck;
 pub mod logging;
+pub mod missing;
 pub mod net;
 pub mod organize;
 pub mod peersession;

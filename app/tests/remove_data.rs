@@ -6,14 +6,22 @@ use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::Mutex;
 
-use pixeltorrent::commands::{remove_jobs_with_history, set_location, LocationMode};
+use pixeltorrent::commands::{
+    removal_choice, remove_chosen_begin, remove_jobs_begin, remove_jobs_with_history, HeldMessages,
+    LocationMode,
+};
 use pixeltorrent::engine::{AddOptions, Engine, EngineCaps, JobState};
 use pixeltorrent::peersession::{PeerSession, SessionConfig, Source};
+use pixeltorrent::reattach::{silence_drive_for_test, wake_drive_for_test};
 use pixeltorrent::store::{ContentLayout, Store};
+use pixeltorrent::verification;
 
 #[path = "common/disk.rs"]
 mod disk;
 use disk::{link_dir, torrent_in_order, wait_until};
+#[path = "common/location.rs"]
+mod location;
+use location::set_location;
 
 static NEXT: AtomicU64 = AtomicU64::new(0);
 
@@ -161,36 +169,111 @@ fn a_file_that_is_already_gone_is_not_an_error() {
     assert!(!world.show().exists());
 }
 
+/// Nothing can delete the file until this is dropped.
+struct Undeletable {
+    #[cfg(windows)]
+    _open: std::fs::File,
+    #[cfg(unix)]
+    folder: PathBuf,
+}
+
+impl Undeletable {
+    #[cfg(windows)]
+    fn new(file: &Path) -> Self {
+        use std::os::windows::fs::OpenOptionsExt;
+        // Shared for reading and writing, not for deleting.
+        let open = std::fs::OpenOptions::new()
+            .read(true)
+            .share_mode(3)
+            .open(file);
+        Self {
+            _open: open.unwrap(),
+        }
+    }
+
+    #[cfg(unix)]
+    fn new(file: &Path) -> Self {
+        use std::os::unix::fs::PermissionsExt;
+        let folder = file.parent().unwrap().to_path_buf();
+        std::fs::set_permissions(&folder, std::fs::Permissions::from_mode(0o555)).unwrap();
+        Self { folder }
+    }
+}
+
+#[cfg(unix)]
+impl Drop for Undeletable {
+    fn drop(&mut self) {
+        use std::os::unix::fs::PermissionsExt;
+        std::fs::set_permissions(&self.folder, std::fs::Permissions::from_mode(0o755)).unwrap();
+    }
+}
+
+#[test]
+fn a_file_that_stays_behind_does_not_count_as_a_torrent_that_stayed() {
+    let mut world = World::new();
+    let first = world.add(&two(), None);
+    let files = [("e.bin", content(20_000, 5))];
+    write(&world.base.join("free/Show/e.bin"), &files[0].1);
+    let (bytes, second) = torrent_in_order(&files, None);
+    world
+        .engine
+        .backend()
+        .remember_source(&second, Source::TorrentBytes { bytes });
+    let dir = world.base.join("free").to_string_lossy().into_owned();
+    world
+        .engine
+        .add(second.clone(), "Show".to_owned(), dir)
+        .unwrap();
+    let engine = &mut world.engine;
+    wait_until("checked", || {
+        engine.tick_elapsed(1);
+        engine.jobs().iter().all(|j| j.state == JobState::Done)
+    });
+
+    let held = Undeletable::new(&world.show().join("a.bin"));
+    let ids = [first, second];
+    let report = remove_jobs_with_history(&mut world.engine, &world.store, &ids, true).unwrap();
+    drop(held);
+    assert!(world.engine.jobs().is_empty());
+    let text = report.text().unwrap();
+    let start = "Removed 2 torrents, but could not delete 1 file(s) in ";
+    assert!(text.starts_with(start), "{text}");
+
+    // One torrent, and one that was not in the list.
+    let again = world.add(&two(), None);
+    let held = Undeletable::new(&world.show().join("a.bin"));
+    let ids = [again, "nosuch".to_owned()];
+    let report = remove_jobs_with_history(&mut world.engine, &world.store, &ids, true).unwrap();
+    drop(held);
+    let text = report.text().unwrap();
+    assert!(text.starts_with("Removed 1 of 2; 1 failed: "), "{text}");
+    assert!(
+        text.contains(". Also: could not delete 1 file(s)"),
+        "{text}"
+    );
+
+    let again = world.add(&two(), None);
+    let held = Undeletable::new(&world.show().join("a.bin"));
+    let ids = [again];
+    let report = remove_jobs_with_history(&mut world.engine, &world.store, &ids, true).unwrap();
+    drop(held);
+    let text = report.text().unwrap();
+    assert!(
+        text.starts_with("Removed, but could not delete 1 file(s)"),
+        "{text}"
+    );
+}
+
 #[test]
 fn a_file_that_cannot_be_deleted_is_counted_and_the_rest_still_go() {
     let mut world = World::new();
     let hash = world.add(&two(), None);
     let stuck = world.show().join("a.bin");
-    #[cfg(windows)]
-    let held = {
-        use std::os::windows::fs::OpenOptionsExt;
-        // Shared for reading and writing, not for deleting.
-        std::fs::OpenOptions::new()
-            .read(true)
-            .share_mode(3)
-            .open(&stuck)
-            .unwrap()
-    };
-    #[cfg(unix)]
-    {
-        use std::os::unix::fs::PermissionsExt;
-        std::fs::set_permissions(world.show(), std::fs::Permissions::from_mode(0o555)).unwrap();
-    }
+    let held = Undeletable::new(&stuck);
 
     let err = world.engine.remove(&hash, true).unwrap_err().to_string();
 
-    #[cfg(windows)]
     drop(held);
-    #[cfg(unix)]
-    {
-        use std::os::unix::fs::PermissionsExt;
-        std::fs::set_permissions(world.show(), std::fs::Permissions::from_mode(0o755)).unwrap();
-    }
     assert!(err.contains("could not delete 1 file"), "{err}");
     assert!(world.gone(&hash));
     assert!(stuck.exists());
@@ -467,6 +550,486 @@ fn a_padding_entry_is_not_a_file_to_delete() {
 
     assert!(!world.show().join("a.bin").exists());
     assert_eq!(std::fs::read(mine).unwrap(), b"keep me");
+}
+
+/// The message lock is taken by Lock now and by every status update.
+#[cfg(debug_assertions)]
+#[test]
+fn files_are_never_deleted_while_a_lock_is_held() {
+    use pixeltorrent::lockcheck::{lock, Lock};
+    let mut world = World::new();
+    let hash = world.add(&two(), None);
+    let pending = remove_jobs_begin(&mut world.engine, &world.store, &[hash], true).unwrap();
+    let held = Mutex::new(HeldMessages::default());
+    let run = || lock(Lock::Held, &held).hold_removal(pending.finish());
+    let panic = std::panic::catch_unwind(std::panic::AssertUnwindSafe(run)).expect_err("refused");
+    let text = panic.downcast_ref::<String>().unwrap();
+    assert!(text.contains("Held is held"), "{text}");
+    assert!(world.show().join("a.bin").exists());
+}
+
+/// While the question is open the torrent is removed and added again, now over
+/// files in another folder.
+#[test]
+fn a_torrent_added_again_while_the_question_is_open_is_left_alone() {
+    for delete in [true, false] {
+        let mut world = World::new();
+        let hash = world.add(&two(), None);
+        let other = world.base.join("other/Show");
+        for (name, data) in two() {
+            write(&other.join(name), &data);
+        }
+        let ids = std::slice::from_ref(&hash);
+        let (chosen, names) = removal_choice(&world.engine, ids);
+        assert_eq!(names, ["Show"]);
+        let ctx = world.engine.recheck_context(&hash).unwrap();
+
+        world.engine.remove(&hash, false).unwrap();
+        let (torrent, _) = torrent_in_order(&two(), None);
+        let source = Source::TorrentBytes { bytes: torrent };
+        world.engine.backend().remember_source(&hash, source);
+        let dir = other.parent().unwrap().to_string_lossy().into_owned();
+        world
+            .engine
+            .add(hash.clone(), "Show".to_owned(), dir)
+            .unwrap();
+        wait_until("checked", || {
+            world.engine.tick_elapsed(1);
+            world.engine.jobs()[0].state == JobState::Done
+        });
+
+        let pending =
+            remove_chosen_begin(&mut world.engine, &world.store, &chosen, delete).unwrap();
+        let report = pending.finish();
+        assert_eq!(report.removed, 0);
+        let text = report.text().unwrap();
+        assert!(
+            text.contains("\"Show\" was removed and added again"),
+            "{text}"
+        );
+        assert!(!world.gone(&hash));
+        for (name, data) in two() {
+            assert_eq!(std::fs::read(other.join(name)).unwrap(), data);
+        }
+
+        // The same for a recheck that started before.
+        let report =
+            verification::verify_torrent(&ctx.bytes, &ctx.content_dir, ctx.selected.as_ref());
+        let late = world.engine.apply_recheck(&ctx, &report.unwrap());
+        assert!(late.unwrap_err().to_string().contains("added again"));
+
+        let (chosen, _) = removal_choice(&world.engine, ids);
+        let pending =
+            remove_chosen_begin(&mut world.engine, &world.store, &chosen, delete).unwrap();
+        assert_eq!(pending.finish().removed, 1);
+        assert_eq!(other.join("a.bin").exists(), !delete);
+    }
+}
+
+/// The first drive takes long, and meanwhile someone puts files of their own
+/// where the second torrent had its files.
+#[test]
+fn files_that_come_in_place_of_the_torrents_are_left() {
+    let mut world = World::new();
+    let first = world.add(&two(), None);
+    let files = [
+        ("moved.bin", content(20_000, 5)),
+        ("written.bin", content(20_000, 6)),
+        ("left.bin", content(20_000, 7)),
+    ];
+    let free = world.base.join("free");
+    for (name, data) in &files {
+        write(&free.join("Show").join(name), data);
+    }
+    let (torrent, second) = torrent_in_order(&files, None);
+    let source = Source::TorrentBytes { bytes: torrent };
+    world.engine.backend().remember_source(&second, source);
+    let dir = free.to_string_lossy().into_owned();
+    world
+        .engine
+        .add(second.clone(), "Show".to_owned(), dir)
+        .unwrap();
+    wait_until("checked", || {
+        world.engine.tick_elapsed(1);
+        let jobs = world.engine.jobs();
+        jobs.iter().all(|j| j.state == JobState::Done)
+    });
+
+    silence_drive_for_test(world.save());
+    let ids = [first, second];
+    let pending = remove_jobs_begin(&mut world.engine, &world.store, &ids, true).unwrap();
+    wait_until("the free drive answers", || pending.noted_for_test() == 1);
+    let delete = std::thread::spawn(|| pending.finish());
+    let show = free.join("Show");
+    let mine = content(20_000, 9);
+    write(&free.join("mine.bin"), &mine);
+    std::fs::rename(free.join("mine.bin"), show.join("moved.bin")).unwrap();
+    write(&show.join("written.bin"), b"my own notes");
+    wake_drive_for_test(&world.save());
+
+    let text = delete.join().unwrap().text().unwrap();
+    assert!(text.contains("not the ones the torrent had"), "{text}");
+    assert!(text.contains(&*show.to_string_lossy()), "{text}");
+    assert!(std::fs::read(show.join("moved.bin")).unwrap() == mine);
+    let written = std::fs::read(show.join("written.bin")).unwrap();
+    assert_eq!(written, b"my own notes");
+    assert!(!show.join("left.bin").exists());
+    assert!(!world.show().exists());
+}
+
+/// Nobody can say which files were there before a drive answered; one that was
+/// put there since the removal is left, even if the file itself is old.
+#[test]
+fn a_file_put_there_before_a_slow_drive_answers_is_left() {
+    let mut world = World::new();
+    let mine = world.save().join("mine.bin");
+    write(&mine, b"old, and mine");
+    let hash = world.add(&two(), None);
+    silence_drive_for_test(world.save());
+    let pending = remove_jobs_begin(&mut world.engine, &world.store, &[hash], true).unwrap();
+    std::thread::sleep(std::time::Duration::from_millis(2_200));
+    std::fs::rename(&mine, world.show().join("a.bin")).unwrap();
+    wake_drive_for_test(&world.save());
+
+    let text = pending.finish().text().unwrap();
+    assert!(text.contains("not the ones the torrent had"), "{text}");
+    let kept = std::fs::read(world.show().join("a.bin")).unwrap();
+    assert_eq!(kept, b"old, and mine");
+    assert!(!world.show().join("sub").exists());
+}
+
+#[test]
+fn files_still_being_written_at_the_removal_are_deleted_also_on_a_slow_drive() {
+    let mut world = World::new();
+    let host = world.base.join("host");
+    let files = [
+        ("a.bin", content(24 << 20, 1)),
+        ("sub/b.bin", content(20_000, 2)),
+    ];
+    for (name, data) in &files {
+        write(&host.join("Show").join(name), data);
+    }
+    let url = format!("http://127.0.0.1:{}/", disk::serve(host));
+    world.engine.backend().set_web_seeds(true);
+    let (torrent, hash) = torrent_in_order(&files, Some(&url));
+    let source = Source::TorrentBytes { bytes: torrent };
+    world.engine.backend().remember_source(&hash, source);
+    let dir = world.save().to_string_lossy().into_owned();
+    world
+        .engine
+        .add(hash.clone(), "Show".to_owned(), dir)
+        .unwrap();
+    wait_until("part of it is here", || {
+        world.engine.tick_elapsed(1);
+        let job = &world.engine.jobs()[0];
+        job.state == JobState::Active && job.downloaded_bytes > 0
+    });
+
+    silence_drive_for_test(world.save());
+    let pending = remove_jobs_begin(&mut world.engine, &world.store, &[hash], true).unwrap();
+    std::thread::sleep(std::time::Duration::from_millis(2_200));
+    wake_drive_for_test(&world.save());
+    assert_eq!(pending.finish().text(), None);
+    assert!(!world.show().exists());
+}
+
+/// The app can close before the result of a delete is on screen.
+#[test]
+fn a_delete_the_user_saw_no_result_of_is_told_at_the_next_start() {
+    let mut world = World::new();
+    // What the next start tells, once the window can be seen.
+    let told = |world: &World| {
+        let store = Store::open(world.base.join("store")).unwrap();
+        let mut held = HeldMessages::default();
+        held.hold_notes(store.removal_notes());
+        assert_eq!(held.show(false), None, "locked, or in the tray");
+        let shown = held.show(true).unwrap_or_default();
+        assert!(store.removal_notes().is_empty(), "told once");
+        shown
+    };
+
+    // It closes, or is killed, before the delete is done.
+    let hash = world.add(&two(), None);
+    let ids = std::slice::from_ref(&hash);
+    drop(remove_jobs_begin(&mut world.engine, &world.store, ids, true).unwrap());
+    let note = told(&world);
+    assert_eq!(note.lines().count(), 1);
+    assert!(note.contains("Show") && note.contains("still being deleted"));
+
+    // The delete is done, but leaves something and nobody has seen that.
+    let hash = world.add(&two(), None);
+    let mine = world.show().join("mine.txt");
+    write(&mine, b"keep me");
+    let ids = std::slice::from_ref(&hash);
+    let begin = |world: &mut World, ids| {
+        remove_jobs_begin(&mut world.engine, &world.store, ids, true).unwrap()
+    };
+    let report = begin(&mut world, ids).finish();
+    assert_eq!(told(&world), report.text().unwrap());
+
+    // Held while locked: closing the app now must not lose it.
+    let hash = world.add(&two(), None);
+    let report = begin(&mut world, std::slice::from_ref(&hash)).finish();
+    let text = report.text();
+    let mut held = HeldMessages::default();
+    held.hold_removal(report);
+    assert_eq!(held.show(false), None);
+    assert_eq!(world.store.removal_notes().len(), 1);
+    // Seen, or nothing to see.
+    assert_eq!(held.show(true), text);
+    assert!(told(&world).is_empty());
+    std::fs::remove_file(mine).unwrap();
+    let hash = world.add(&two(), None);
+    let report = begin(&mut world, std::slice::from_ref(&hash)).finish();
+    assert_eq!(report.text(), None);
+    assert!(told(&world).is_empty());
+}
+
+/// The drive can take for ever, so files go after the locks are free. Until then
+/// nothing may put new files in the same place.
+#[test]
+fn a_torrent_added_again_waits_for_the_delete_of_its_old_files() {
+    let mut world = World::new();
+    let host = world.base.join("host");
+    for (name, data) in two() {
+        write(&host.join("Show").join(name), &data);
+    }
+    let url = format!("http://127.0.0.1:{}/", disk::serve(host));
+    world.engine.backend().set_web_seeds(true);
+    let hash = world.add(&two(), None);
+    let ids = std::slice::from_ref(&hash);
+    let pending = remove_jobs_begin(&mut world.engine, &world.store, ids, true).unwrap();
+    assert!(world.gone(&hash) && world.engine.is_deleting());
+    assert!(world.show().join("a.bin").exists());
+
+    let (torrent, _) = torrent_in_order(&two(), Some(&url));
+    world
+        .engine
+        .backend()
+        .remember_source(&hash, Source::TorrentBytes { bytes: torrent });
+    let save = world.save().to_string_lossy().into_owned();
+    world
+        .engine
+        .add(hash.clone(), "Show".to_owned(), save)
+        .unwrap();
+    for _ in 0..20 {
+        world.engine.tick_elapsed(1);
+        std::thread::sleep(std::time::Duration::from_millis(10));
+    }
+    assert_eq!(world.engine.jobs()[0].state, JobState::Queued);
+    // Locate and moves see the place as taken too.
+    let taken = world.engine.other_folders(&hash);
+    assert_eq!(taken[0].dir, world.show());
+
+    let report = pending.finish();
+    assert_eq!(report.text(), None);
+    assert!(!world.show().exists() && !world.engine.is_deleting());
+    let engine = &mut world.engine;
+    wait_until("downloaded again", || {
+        engine.tick_elapsed(1);
+        engine.jobs()[0].state == JobState::Done
+    });
+    for (name, data) in two() {
+        assert_eq!(std::fs::read(world.show().join(name)).unwrap(), data);
+    }
+}
+
+/// The same folder by another name: `alias` leads to the save folder.
+#[test]
+fn a_torrent_added_through_a_link_waits_for_the_delete_of_the_files_there() {
+    let mut world = World::new();
+    let alias = world.base.join("alias");
+    link_dir(&world.save(), &alias);
+    let host = world.base.join("host");
+    let mine = [("a.bin", two()[0].1.clone())];
+    write(&host.join("Show/a.bin"), &mine[0].1);
+    let url = format!("http://127.0.0.1:{}/", disk::serve(host));
+    world.engine.backend().set_web_seeds(true);
+    let first = world.add(&two(), None);
+    let ids = std::slice::from_ref(&first);
+    let pending = remove_jobs_begin(&mut world.engine, &world.store, ids, true).unwrap();
+
+    let (torrent, second) = torrent_in_order(&mine, Some(&url));
+    let elsewhere = [("e.bin", content(20_000, 5))];
+    write(&world.base.join("free/Show/e.bin"), &elsewhere[0].1);
+    let (other, third) = torrent_in_order(&elsewhere, None);
+    for (hash, bytes, dir) in [
+        (&second, torrent, alias.clone()),
+        (&third, other, world.base.join("free")),
+    ] {
+        world
+            .engine
+            .backend()
+            .remember_source(hash, Source::TorrentBytes { bytes });
+        let dir = dir.to_string_lossy().into_owned();
+        let options = AddOptions {
+            layout: ContentLayout::Subfolder,
+            ..Default::default()
+        };
+        world
+            .engine
+            .add_with_options(hash.clone(), "Show".to_owned(), dir, options)
+            .unwrap();
+    }
+    let state = |engine: &Engine<PeerSession>, hash: &str| {
+        let jobs = engine.jobs();
+        jobs.iter().find(|j| j.id == hash).unwrap().state
+    };
+    let engine = &mut world.engine;
+    wait_until("a torrent in another place starts anyway", || {
+        engine.tick_elapsed(1);
+        state(engine, &third) == JobState::Done
+    });
+    for _ in 0..20 {
+        engine.tick_elapsed(1);
+        std::thread::sleep(std::time::Duration::from_millis(10));
+    }
+    assert_eq!(state(engine, &second), JobState::Queued);
+
+    assert_eq!(pending.finish().text(), None);
+    wait_until("downloaded", || {
+        engine.tick_elapsed(1);
+        state(engine, &second) == JobState::Done
+    });
+    assert!(std::fs::read(world.show().join("a.bin")).unwrap() == mine[0].1);
+    disk::unlink_dir(&alias);
+}
+
+/// Deleting from a drive that is offline must not hold up the other drives.
+#[test]
+fn a_delete_on_a_drive_that_does_not_answer_stops_no_torrent_elsewhere() {
+    let mut world = World::new();
+    let first = world.add(&two(), None);
+    silence_drive_for_test(world.save());
+    let ids = std::slice::from_ref(&first);
+    let _pending = remove_jobs_begin(&mut world.engine, &world.store, ids, true).unwrap();
+
+    let files = [("e.bin", content(20_000, 5))];
+    write(&world.base.join("free/Show/e.bin"), &files[0].1);
+    let (torrent, second) = torrent_in_order(&files, None);
+    let engine = &mut world.engine;
+    engine
+        .backend()
+        .remember_source(&second, Source::TorrentBytes { bytes: torrent });
+    let free = world.base.join("free").to_string_lossy().into_owned();
+    engine.add(second.clone(), "Show".to_owned(), free).unwrap();
+    wait_until("a torrent on another drive starts", || {
+        engine.tick_elapsed(1);
+        engine.jobs()[0].state == JobState::Done
+    });
+    let save = world.save();
+    let engine = Mutex::new(world.engine);
+    let to = |dir: PathBuf| {
+        let dir = dir.to_string_lossy().into_owned();
+        set_location(&engine, &world.store, &second, &dir, LocationMode::Move)
+    };
+    to(world.base.join("moved")).unwrap();
+    // By its name the place is still taken.
+    let refused = to(save).unwrap_err().message;
+    assert!(refused.contains("still being deleted"), "{refused}");
+}
+
+/// Its folder could be the one being deleted, by another name.
+#[test]
+fn a_torrent_whose_own_drive_does_not_answer_waits_for_the_delete() {
+    let mut world = World::new();
+    let first = world.add(&two(), None);
+    let ids = std::slice::from_ref(&first);
+    let _pending = remove_jobs_begin(&mut world.engine, &world.store, ids, true).unwrap();
+
+    let dead = world.base.join("dead");
+    silence_drive_for_test(dead.clone());
+    let engine = &mut world.engine;
+    let mut hashes = Vec::new();
+    for (dir, seed) in [(dead, 6), (world.base.join("free"), 7)] {
+        let files = [("e.bin", content(20_000, seed))];
+        write(&dir.join("Show/e.bin"), &files[0].1);
+        let (torrent, hash) = torrent_in_order(&files, None);
+        engine
+            .backend()
+            .remember_source(&hash, Source::TorrentBytes { bytes: torrent });
+        let dir = dir.to_string_lossy().into_owned();
+        engine.add(hash.clone(), "Show".to_owned(), dir).unwrap();
+        hashes.push(hash);
+    }
+    let state = |engine: &Engine<PeerSession>, hash: &str| {
+        let jobs = engine.jobs();
+        jobs.iter().find(|j| j.id == hash).unwrap().state
+    };
+    wait_until("the other drive goes on", || {
+        engine.tick_elapsed(1);
+        state(engine, &hashes[1]) == JobState::Done
+    });
+    // Longer than a lookup may take.
+    for _ in 0..120 {
+        engine.tick_elapsed(1);
+        std::thread::sleep(std::time::Duration::from_millis(100));
+    }
+    assert_eq!(state(engine, &hashes[0]), JobState::Queued);
+}
+
+#[test]
+fn a_move_through_a_link_into_a_folder_that_is_being_deleted_is_refused() {
+    let mut world = World::new();
+    let alias = world.base.join("alias");
+    link_dir(&world.save(), &alias);
+    let first = world.add(&two(), None);
+    let removal = world.engine.remove_begin(&first, true).unwrap();
+    let files = [("c.bin", content(20_000, 3))];
+    let from = world.base.join("elsewhere");
+    write(&from.join("Show/c.bin"), &files[0].1);
+    let (torrent, second) = torrent_in_order(&files, None);
+    world
+        .engine
+        .backend()
+        .remember_source(&second, Source::TorrentBytes { bytes: torrent });
+    let from = from.to_string_lossy().into_owned();
+    world
+        .engine
+        .add(second.clone(), "Show".to_owned(), from)
+        .unwrap();
+    wait_until("open", || {
+        world.engine.tick_elapsed(1);
+        world.engine.jobs()[0].state == JobState::Done
+    });
+    let engine = Mutex::new(world.engine);
+    let to = |dir: PathBuf| {
+        let dir = dir.to_string_lossy().into_owned();
+        set_location(&engine, &world.store, &second, &dir, LocationMode::Move)
+    };
+    let refused = to(alias.clone()).unwrap_err().message;
+    assert!(refused.contains("still being deleted"), "{refused}");
+    to(world.base.join("free")).unwrap();
+    assert_eq!(removal.finish().unwrap(), None);
+    to(alias.clone()).unwrap();
+    disk::unlink_dir(&alias);
+}
+
+#[test]
+fn a_move_into_a_folder_that_is_being_deleted_is_refused() {
+    let mut world = World::new();
+    let first = world.add(&two(), None);
+    let removal = world.engine.remove_begin(&first, true).unwrap();
+
+    let elsewhere = world.base.join("elsewhere");
+    let files = [("c.bin", content(20_000, 3))];
+    write(&elsewhere.join("Show/c.bin"), &files[0].1);
+    let (torrent, second) = torrent_in_order(&files, None);
+    world
+        .engine
+        .backend()
+        .remember_source(&second, Source::TorrentBytes { bytes: torrent });
+    let from = elsewhere.to_string_lossy().into_owned();
+    world
+        .engine
+        .add(second.clone(), "Show".to_owned(), from)
+        .unwrap();
+    let save = world.save().to_string_lossy().into_owned();
+    let refused = world.engine.relocate_begin(&second, &save).unwrap_err();
+    assert!(refused.to_string().contains("still being deleted"));
+
+    assert_eq!(removal.finish().unwrap(), None);
+    world.engine.relocate_begin(&second, &save).unwrap();
 }
 
 /// A magnet that never got its metadata, saving into `dir`.

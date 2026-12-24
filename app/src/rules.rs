@@ -497,6 +497,36 @@ pub fn matching_rule_available<'a>(
     matching_rule_due(rules, feed_id, title, now).filter(|r| !fired.contains(&r.id))
 }
 
+/// Why no rule takes an item now that one found it when the feed was fetched.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum Unmatched {
+    Cooldown,
+    /// The rule was deleted, turned off or edited since: not to be marked
+    /// seen, so it is found again if the rule comes back.
+    RuleChanged,
+    NoRule,
+}
+
+pub fn why_unmatched(
+    at_fetch: &[DownloadRule],
+    rules: &[DownloadRule],
+    feed_id: &str,
+    title: &str,
+    now: u64,
+) -> Unmatched {
+    let hits =
+        |r: &DownloadRule| r.enabled && r.applies_to(feed_id) && title_matches_rule(r, title);
+    if rules.iter().any(hits) {
+        Unmatched::Cooldown
+    } else if has_applicable_rule(rules, feed_id)
+        || matching_rule_due(at_fetch, feed_id, title, now).is_some()
+    {
+        Unmatched::RuleChanged
+    } else {
+        Unmatched::NoRule
+    }
+}
+
 /// Record a match for `ignore_days`: updates the working rule list and
 /// marks it fired for the rest of this poll. Returns true when cooled.
 pub fn mark_rule_fired(

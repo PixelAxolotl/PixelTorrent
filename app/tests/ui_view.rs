@@ -210,6 +210,29 @@ fn text_filter_combines_with_status_and_numeric_sorts() {
 }
 
 #[test]
+fn every_app_window_sets_the_theme_icon() {
+    let ui = include_str!("../ui/main.slint");
+    let mut windows = 0;
+    for (at, _) in ui.match_indices("inherits Window {") {
+        let before = &ui[..at];
+        let name = before
+            .rsplit("component ")
+            .next()
+            .and_then(|s| s.split_whitespace().next())
+            .unwrap_or("?");
+        let block = &ui[at..(at + 1200).min(ui.len())];
+        assert!(
+            block.contains(
+                "icon: root.dark-theme ? @image-url(\"../assets/icon.png\") : @image-url(\"../assets/icon-light.png\");"
+            ),
+            "{name} has no window icon"
+        );
+        windows += 1;
+    }
+    assert_eq!(windows, 3, "expected Main, AddWindow and FilesWindow");
+}
+
+#[test]
 fn every_job_lands_in_one_sidebar_group() {
     let mut complete = job("a", "Alpha", JobState::Paused);
     complete.progress = 100.0;
@@ -221,6 +244,9 @@ fn every_job_lands_in_one_sidebar_group() {
         StatusFilter::of(&job("c", "Gamma", JobState::Done)),
         StatusFilter::Seeding
     );
+    let mut seeding = job("s", "Seeding", JobState::Active);
+    seeding.progress = 100.0;
+    assert_eq!(StatusFilter::of(&seeding), StatusFilter::Seeding);
     assert_eq!(
         StatusFilter::of(&job("d", "Delta", JobState::Error)),
         StatusFilter::Attention
@@ -404,12 +430,14 @@ fn last_visible_column_cannot_be_hidden() {
 
 #[test]
 fn column_widths_resolve_clamp_autofit_and_reset() {
-    let mut prefs = UiPrefs::default();
-    prefs.col_widths = BTreeMap::from([
-        ("status".to_owned(), 999),
-        ("progress".to_owned(), 10),
-        ("unknown".to_owned(), 50),
-    ]);
+    let mut prefs = UiPrefs {
+        col_widths: BTreeMap::from([
+            ("status".to_owned(), 999),
+            ("progress".to_owned(), 10),
+            ("unknown".to_owned(), 50),
+        ]),
+        ..Default::default()
+    };
     let widths = resolve_column_widths(&prefs);
     assert_eq!(widths["status"], 110);
     assert_eq!(widths["progress"], 88);

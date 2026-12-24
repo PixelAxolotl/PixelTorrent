@@ -360,6 +360,7 @@ pub fn restore(store: &Store, backup: &Backup) -> Result<RestoreSummary, BackupE
             match e {
                 EpisodeHistoryRestoreError::History(he) => Err(he.into()),
                 EpisodeHistoryRestoreError::Snapshot(se) => Err(BackupError::Store(se)),
+                EpisodeHistoryRestoreError::Journal(_) => Err(BackupError::Invalid(msg)),
                 _ => Err(BackupError::HistoryRollback(msg)),
             }
         }

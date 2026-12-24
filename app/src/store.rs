@@ -457,6 +457,18 @@ fn check_infohash(infohash: &str) -> Result<(), StoreError> {
     }
 }
 
+/// The JSON files in `dir`, the one changed last first.
+fn newest_first(dir: &Path) -> Vec<PathBuf> {
+    let files = fs::read_dir(dir).into_iter().flatten().flatten();
+    let mut files: Vec<_> = files
+        .map(|entry| entry.path())
+        .filter(|path| path.extension().is_some_and(|e| e == "json"))
+        .map(|path| (fs::metadata(&path).and_then(|m| m.modified()).ok(), path))
+        .collect();
+    files.sort();
+    files.into_iter().rev().map(|(_, path)| path).collect()
+}
+
 fn feed_id(url: &str) -> String {
     let mut hash: u64 = 0xcbf29ce484222325;
     for b in url.bytes() {
@@ -474,6 +486,31 @@ pub struct Store {
     resumes: PathBuf,
     history_lock: Arc<Mutex<()>>,
     quality_lock: Arc<Mutex<()>>,
+    restore_notice: Option<String>,
+}
+
+/// Written before a restore changes the first file and removed after the last:
+/// while it is there, startup puts every file back to these bytes.
+#[derive(Serialize, Deserialize)]
+struct RestoreJournal {
+    files: Vec<JournalFile>,
+}
+
+#[derive(Serialize, Deserialize)]
+struct JournalFile {
+    name: String,
+    main: Option<Vec<u8>>,
+    bak: Option<Vec<u8>>,
+}
+
+/// A file a failed restore could not put back. The app goes on after that, so
+/// once such a list is there it counts instead of the marker: only a file that
+/// is still as the restore left it is put back.
+#[derive(Serialize, Deserialize)]
+struct LeftFile {
+    name: String,
+    old: Option<Vec<u8>>,
+    now: Option<Vec<u8>>,
 }
 
 /// The three states episode history can be in. Missing and unreadable are
@@ -629,6 +666,8 @@ pub enum EpisodeHistoryRestoreError<E> {
     History(EpisodeHistoryWriteError),
     Step(E),
     Snapshot(StoreError),
+    /// The marker of the restore could not be written or removed.
+    Journal(StoreError),
     Rollback {
         step: String,
         failures: Vec<String>,
@@ -644,6 +683,7 @@ impl<E: fmt::Display> fmt::Display for EpisodeHistoryRestoreError<E> {
             Self::Snapshot(e) => {
                 write!(f, "before restoring, a file could not be read: {e}")
             }
+            Self::Journal(e) => write!(f, "nothing was restored, the restore marker failed: {e}"),
             Self::Rollback {
                 step,
                 failures,
@@ -664,7 +704,8 @@ impl<E: fmt::Display> fmt::Display for EpisodeHistoryRestoreError<E> {
                 write!(
                     f,
                     "restore failed ({step}) and some files could not be put back: {}.{kept} \
-                     Check the files before continuing.",
+                     Check the files before continuing; the next start tries again with \
+                     what it can, except for files saved again by then.",
                     failures.join("; ")
                 )
             }
@@ -678,12 +719,345 @@ impl Store {
         fs::create_dir_all(&dir)?;
         let resumes = dir.join("resumes");
         fs::create_dir_all(&resumes)?;
-        Ok(Self {
+        let mut store = Self {
             dir,
             resumes,
             history_lock: Arc::new(Mutex::new(())),
             quality_lock: Arc::new(Mutex::new(())),
+            restore_notice: None,
+        };
+        store.restore_notice = if store.restore_left_path().exists() {
+            store.recover_left()?
+        } else {
+            store.recover_restore()?
+        };
+        if let Some(notice) = &store.restore_notice {
+            log::warn!("store: {notice}");
+        }
+        Ok(store)
+    }
+
+    /// What `open` did about a restore that was cut off, for the user.
+    pub fn restore_notice(&self) -> Option<&str> {
+        self.restore_notice.as_deref()
+    }
+
+    /// Keep what the user should know, mostly about a delete, until it was on screen.
+    pub fn save_note(&self, text: &str) -> Result<PathBuf, StoreError> {
+        let now = std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH);
+        let nanos = now.unwrap_or_default().as_nanos();
+        let path = self.dir.join(format!("removal-{nanos}.note"));
+        Self::write_synced(&path, text.as_bytes())?;
+        Ok(path)
+    }
+
+    /// Notes (see `save_note`) that were never on screen. They come again at
+    /// each start until their file is removed.
+    pub fn removal_notes(&self) -> Vec<(PathBuf, String)> {
+        let files = fs::read_dir(&self.dir).into_iter().flatten().flatten();
+        let mut files: Vec<PathBuf> = files.map(|f| f.path()).collect();
+        files.retain(|p| {
+            p.extension().is_some_and(|e| e == "note") && Self::file_name(p).starts_with("removal-")
+        });
+        files.sort();
+        let mut notes = Vec::new();
+        for path in files {
+            match fs::read_to_string(&path) {
+                Ok(text) => notes.push((path, text)),
+                Err(e) => log::warn!("store: cannot read {}: {e}", path.display()),
+            }
+        }
+        notes
+    }
+
+    fn waiting_adds_path(&self) -> PathBuf {
+        self.dir.join("waiting-adds.json")
+    }
+
+    /// Keep what waits for the Add window for the next start. No spare copy: an
+    /// old one would open links again.
+    pub fn save_waiting_adds(&self, items: &[crate::add_flow::AddItem]) -> Result<(), StoreError> {
+        let path = self.waiting_adds_path();
+        if !items.is_empty() {
+            return Self::write_synced(&path, &serde_json::to_vec(items)?);
+        }
+        match fs::remove_file(&path) {
+            Err(e) if e.kind() != io::ErrorKind::NotFound => Err(e.into()),
+            _ => Ok(()),
+        }
+    }
+
+    /// Nothing in there is worth stopping the start for.
+    pub fn load_waiting_adds(&self) -> Vec<crate::add_flow::AddItem> {
+        let path = self.waiting_adds_path();
+        let Ok(Some(bytes)) = Self::read_optional(&path) else {
+            return Vec::new();
+        };
+        serde_json::from_slice(&bytes).unwrap_or_else(|e| {
+            log::warn!("store: {} is damaged, ignored: {e}", path.display());
+            let _ = fs::remove_file(&path);
+            Vec::new()
         })
+    }
+
+    fn restore_journal_path(&self) -> PathBuf {
+        self.dir.join("restore-journal.json")
+    }
+
+    fn restore_left_path(&self) -> PathBuf {
+        self.dir.join("restore-left.json")
+    }
+
+    fn file_name(path: &Path) -> String {
+        let name = path.file_name().unwrap_or_default();
+        name.to_string_lossy().into_owned()
+    }
+
+    fn begin_restore(&self, snapshot: &RestoreFilesSnapshot) -> Result<(), StoreError> {
+        let files = snapshot.files.iter().map(|f| JournalFile {
+            name: Self::file_name(&f.path),
+            main: f.orig_main.clone(),
+            bak: f.orig_bak.clone(),
+        });
+        let bytes = serde_json::to_vec(&RestoreJournal {
+            files: files.collect(),
+        })?;
+        let path = self.restore_journal_path();
+        // The spare copy first: the marker counts from when the main file is there.
+        Self::write_synced(&Self::backup_path(&path), &bytes)?;
+        Self::write_synced(&path, &bytes)?;
+        Ok(self.sync_dirs()?)
+    }
+
+    fn end_restore(&self) -> Result<(), StoreError> {
+        self.sync_dirs()?;
+        Self::remove_with_backup(&self.restore_journal_path())?;
+        self.sync_dirs()?;
+        // Last: while the marker is there, this says not to go by it.
+        Self::remove_with_backup(&self.restore_left_path())
+    }
+
+    /// Put everything back after a restore that failed.
+    fn undo_restore(&self, snapshot: &RestoreFilesSnapshot) -> Result<(), RestorePutBackError> {
+        let marker = self.restore_journal_path();
+        let mut failures = snapshot
+            .restore_all()
+            .err()
+            .map_or(Vec::new(), |e| e.failures);
+        if failures.is_empty() {
+            match self.end_restore() {
+                Ok(()) => return Ok(()),
+                Err(e) => failures.push(format!("restore marker ({}): {e}", marker.display())),
+            }
+        }
+        failures.extend(self.leave_restore(snapshot));
+        Err(RestorePutBackError { failures })
+    }
+
+    /// Prepare the next start to try again; what it will not do is returned.
+    fn leave_restore(&self, snapshot: &RestoreFilesSnapshot) -> Option<String> {
+        let files = snapshot.files.iter();
+        let files = files.flat_map(|f| [(&f.path, &f.orig_main), (&f.bak_path, &f.orig_bak)]);
+        let (mut left, mut unreadable) = (Vec::new(), Vec::new());
+        for (path, old) in files {
+            let name = Self::file_name(path);
+            match Self::read_optional(path) {
+                Ok(now) if now == *old => {}
+                Ok(now) => left.push(LeftFile {
+                    name,
+                    old: old.clone(),
+                    now,
+                }),
+                // Later it could not be told from one that was saved again.
+                Err(_) => unreadable.push(name),
+            }
+        }
+        let marker = self.restore_journal_path();
+        let saved = self.save_left(&left);
+        if saved.is_ok() && unreadable.is_empty() {
+            if let Err(e) = Self::remove_with_backup(&marker) {
+                log::warn!("store: cannot remove {}: {e}", marker.display());
+            }
+            return None;
+        }
+        let kept = self.keep_marker();
+        let kept = match &kept {
+            Ok((kept, replaced)) => {
+                let kept = format!("what was there before is kept in {}", kept.display());
+                match replaced {
+                    false => kept,
+                    true => format!("{kept}, which replaces an earlier copy"),
+                }
+            }
+            Err(e) => format!("what was there before could not be kept ({e})"),
+        };
+        Some(match saved {
+            Ok(()) => format!(
+                "{} cannot be read, so the next start leaves it alone; {kept}",
+                unreadable.join(", ")
+            ),
+            Err(e) if marker.exists() => format!(
+                "close the app and delete {}, or the next start undoes what is saved from now on ({e})",
+                marker.display()
+            ),
+            Err(e) => format!("the next start cannot put anything back ({e}); {kept}"),
+        })
+    }
+
+    /// Set the marker aside for the user: nothing reads it from there. The oldest
+    /// copies stay, as the later ones can hold what a failed restore left; true
+    /// when the last place was taken and its copy was replaced.
+    fn keep_marker(&self) -> Result<(PathBuf, bool), StoreError> {
+        const COPIES: usize = 5;
+        let marker = self.restore_journal_path();
+        let first = marker.with_extension("kept");
+        let more = (2..=COPIES).map(|n| self.dir.join(format!("restore-journal-{n}.kept")));
+        let mut places: Vec<PathBuf> = std::iter::once(first).chain(more).collect();
+        let free = places.iter().position(|p| fs::symlink_metadata(p).is_err());
+        let kept = places.swap_remove(free.unwrap_or(COPIES - 1));
+        // Renaming works on a full disk, copying while another program reads it.
+        fs::rename(&marker, &kept).or_else(|_| fs::copy(&marker, &kept).map(drop))?;
+        if let Err(e) = Self::remove_with_backup(&marker) {
+            log::warn!("store: cannot remove {}: {e}", marker.display());
+        }
+        Ok((kept, free.is_none()))
+    }
+
+    fn save_left(&self, left: &[LeftFile]) -> Result<(), StoreError> {
+        Self::write_synced(&self.restore_left_path(), &serde_json::to_vec(left)?)?;
+        Ok(self.sync_dirs()?)
+    }
+
+    /// Put back what an earlier restore left, except for what was saved since.
+    fn recover_left(&self) -> Result<Option<String>, StoreError> {
+        let path = self.restore_left_path();
+        let bytes = match Self::read_optional(&path) {
+            Ok(Some(bytes)) => bytes,
+            Ok(None) => return Ok(None),
+            Err(e) => {
+                return Ok(Some(format!(
+                    "a backup restore had failed, and {} cannot be read ({e}); \
+                     the next start tries again",
+                    path.display()
+                )))
+            }
+        };
+        let mut said = Vec::new();
+        let left: Vec<LeftFile> = serde_json::from_slice(&bytes).unwrap_or_else(|e| {
+            said.push(format!(
+                "the list of files to put back is damaged ({e}), so settings, feeds, rules and \
+                 shows may be partly from the backup; check them or restore the backup again"
+            ));
+            Vec::new()
+        });
+        let known = self.restore_file_paths().into_iter();
+        let known: Vec<PathBuf> = known
+            .flat_map(|(_, path)| [Self::backup_path(&path), path])
+            .collect();
+        let (mut back, mut newer, mut failed) = (Vec::new(), Vec::new(), Vec::new());
+        for file in left {
+            let Some(path) = known.iter().find(|p| Self::file_name(p) == file.name) else {
+                continue;
+            };
+            match Self::read_optional(path) {
+                Ok(is) if is == file.old => {}
+                Ok(is) if is != file.now => newer.push(file.name),
+                _ => match Self::put_back_file(path, &file.old) {
+                    Ok(()) => back.push(file.name),
+                    Err(e) => {
+                        log::error!("store: cannot put back {}: {e}", path.display());
+                        failed.push(file);
+                    }
+                },
+            }
+        }
+        if !back.is_empty() {
+            said.push(format!("{} put back as before", back.join(", ")));
+        }
+        if !newer.is_empty() {
+            let names = newer.join(", ");
+            said.push(format!("{names} saved again since, so not put back"));
+        }
+        if !failed.is_empty() {
+            // The longer list is still right: it skips what is back already.
+            if let Err(e) = self.save_left(&failed) {
+                log::warn!("store: cannot shorten the list of a failed restore: {e}");
+            }
+            let names: Vec<_> = failed.into_iter().map(|f| f.name).collect();
+            let names = names.join(", ");
+            said.push(format!(
+                "{names} could not be put back; the next start tries again"
+            ));
+        } else if let Err(e) = self.end_restore() {
+            let marker = self.restore_journal_path();
+            said.push(format!(
+                "{} cannot be removed ({e}); no backup can be restored until it is gone",
+                marker.display()
+            ));
+        }
+        Ok((!said.is_empty()).then(|| format!("a backup restore had failed: {}", said.join("; "))))
+    }
+
+    /// Put back what a cut off restore replaced. The restore is never finished
+    /// instead: the backup file it came from may be gone.
+    fn recover_restore(&self) -> Result<Option<String>, StoreError> {
+        let path = self.restore_journal_path();
+        let journal = match Self::read_json_with_backup::<RestoreJournal>(&path) {
+            Ok(Some(journal)) => journal,
+            Ok(None) => {
+                Self::remove_with_backup(&path)?;
+                return Ok(None);
+            }
+            Err(StoreError::Corrupt { .. }) => {
+                let bytes = Self::read_optional(&path)?.unwrap_or_default();
+                let kept = self.keep_damaged_copy("restore-journal", &bytes)?;
+                self.end_restore()?;
+                return Ok(Some(format!(
+                    "restoring a backup was interrupted and could not be undone: settings, feeds, \
+                     rules and shows may be partly old and partly new; restore the backup again \
+                     (damaged marker kept at {})",
+                    kept.display()
+                )));
+            }
+            Err(e) => return Err(e),
+        };
+        let named = |f: JournalFile| {
+            let known = self.restore_file_paths();
+            let found = known
+                .into_iter()
+                .find(|(_, p)| p.file_name() == Some(f.name.as_ref()));
+            found.map(|(label, path)| RestoreFileSnapshot {
+                label,
+                bak_path: Self::backup_path(&path),
+                path,
+                orig_main: f.main,
+                orig_bak: f.bak,
+            })
+        };
+        let files = journal.files.into_iter().filter_map(named).collect();
+        RestoreFilesSnapshot { files }.restore_all().map_err(|e| {
+            let text = format!("an interrupted backup restore {e}");
+            StoreError::Io(io::Error::other(text))
+        })?;
+        self.end_restore()?;
+        Ok(Some(
+            "restoring a backup was interrupted, so everything was put back as it was before"
+                .to_owned(),
+        ))
+    }
+
+    fn remove_with_backup(path: &Path) -> Result<(), StoreError> {
+        for file in [path, &Self::backup_path(path)] {
+            match fs::remove_file(file) {
+                Err(e) if e.kind() != io::ErrorKind::NotFound => return Err(e.into()),
+                _ => {}
+            }
+        }
+        Ok(())
+    }
+
+    pub fn lock_file_path(&self) -> PathBuf {
+        self.dir.join(crate::applock::LOCK_FILE)
     }
 
     fn settings_path(&self) -> PathBuf {
@@ -1178,20 +1552,79 @@ impl Store {
         Ok(self.dir.join("kept").join(format!("{infohash}.json")))
     }
 
-    pub fn save_kept(&self, infohash: &str, data: &[u8]) -> Result<(), StoreError> {
-        let path = self.kept_path(infohash)?;
-        fs::create_dir_all(self.dir.join("kept"))?;
-        Self::write_synced(&path, data)
+    /// Torrents in no episode history: nothing refers to them, so only the
+    /// newest stay.
+    fn by_hand_path(&self, infohash: &str) -> Result<PathBuf, StoreError> {
+        check_infohash(infohash)?;
+        let dir = self.dir.join("kept").join("by_hand");
+        Ok(dir.join(format!("{infohash}.json")))
+    }
+
+    pub fn save_kept(&self, infohash: &str, data: &[u8], by_hand: bool) -> Result<(), StoreError> {
+        let (mut path, mut other) = (self.kept_path(infohash)?, self.by_hand_path(infohash)?);
+        if by_hand {
+            std::mem::swap(&mut path, &mut other);
+        }
+        fs::create_dir_all(path.parent().unwrap_or(&self.dir))?;
+        Self::write_synced(&path, data)?;
+        let _ = fs::remove_file(other);
+        if by_hand {
+            self.prune_by_hand(&path);
+        }
+        Ok(())
+    }
+
+    fn prune_by_hand(&self, newest: &Path) {
+        const COUNT: usize = 100;
+        const BYTES: u64 = 64 << 20;
+        let len = |path: &Path| fs::metadata(path).map_or(0, |m| m.len());
+        let (mut count, mut bytes) = (1, len(newest));
+        for path in newest_first(&self.dir.join("kept").join("by_hand")) {
+            if path == newest {
+                continue;
+            }
+            let size = len(&path);
+            if count >= COUNT || bytes + size > BYTES {
+                let _ = fs::remove_file(path);
+            } else {
+                count += 1;
+                bytes += size;
+            }
+        }
+    }
+
+    /// Every removed torrent something is kept for.
+    pub fn list_kept(&self) -> Vec<String> {
+        let kept = self.dir.join("kept");
+        let files = newest_first(&kept)
+            .into_iter()
+            .chain(newest_first(&kept.join("by_hand")));
+        files
+            .filter_map(|path| Some(path.file_stem()?.to_str()?.to_owned()))
+            .collect()
     }
 
     pub fn load_kept(&self, infohash: &str) -> Option<Vec<u8>> {
-        fs::read(self.kept_path(infohash).ok()?).ok()
+        let by_hand = || fs::read(self.by_hand_path(infohash).ok()?).ok();
+        fs::read(self.kept_path(infohash).ok()?)
+            .ok()
+            .or_else(by_hand)
     }
 
     pub fn remove_kept(&self, infohash: &str) -> Result<(), StoreError> {
-        match fs::remove_file(self.kept_path(infohash)?) {
-            Err(e) if e.kind() != io::ErrorKind::NotFound => Err(e.into()),
-            _ => Ok(()),
+        for path in [self.kept_path(infohash)?, self.by_hand_path(infohash)?] {
+            match fs::remove_file(path) {
+                Err(e) if e.kind() != io::ErrorKind::NotFound => return Err(e.into()),
+                _ => {}
+            }
+        }
+        Ok(())
+    }
+
+    /// It is added anew, so nothing of the removed one counts any more.
+    pub fn forget_by_hand(&self, infohash: &str) {
+        if let Ok(path) = self.by_hand_path(infohash) {
+            let _ = fs::remove_file(path);
         }
     }
 
@@ -1656,6 +2089,16 @@ impl Store {
         rest: impl FnOnce(&mut Vec<PathBuf>) -> Result<(), E>,
     ) -> Result<EpisodeHistoryRestoreOutcome, EpisodeHistoryRestoreError<E>> {
         let _guard = self.lock_history();
+        // One that could not be undone earlier still has the only good copy.
+        self.recover_left()
+            .map_err(EpisodeHistoryRestoreError::Journal)?;
+        for path in [self.restore_left_path(), self.restore_journal_path()] {
+            if path.exists() {
+                let text = format!("{} of an earlier restore is still there", path.display());
+                let e = StoreError::Io(io::Error::other(text));
+                return Err(EpisodeHistoryRestoreError::Journal(e));
+            }
+        }
         let snapshot = self
             .snapshot_restore_files()
             .map_err(EpisodeHistoryRestoreError::Snapshot)?;
@@ -1691,6 +2134,17 @@ impl Store {
         } else {
             None
         };
+        let undo = || self.undo_restore(&snapshot);
+        if let Err(e) = self.begin_restore(&snapshot) {
+            return Err(match undo() {
+                Ok(()) => EpisodeHistoryRestoreError::Journal(e),
+                Err(re) => EpisodeHistoryRestoreError::Rollback {
+                    step: e.to_string(),
+                    failures: re.failures,
+                    preserved: preserved.into_iter().collect(),
+                },
+            });
+        }
         let mut touched = false;
         let step3: Result<(), EpisodeHistoryWriteError> = (|| {
             match from_backup {
@@ -1727,7 +2181,7 @@ impl Store {
             v
         };
         if let Err(he) = step3 {
-            return match snapshot.restore_all() {
+            return match undo() {
                 Ok(()) => Err(EpisodeHistoryRestoreError::History(he)),
                 Err(re) => Err(EpisodeHistoryRestoreError::Rollback {
                     step: he.to_string(),
@@ -1738,12 +2192,23 @@ impl Store {
         }
         let mut kept_copies: Vec<PathBuf> = Vec::new();
         match rest(&mut kept_copies) {
-            Ok(()) => Ok(EpisodeHistoryRestoreOutcome {
-                replaced: from_backup.is_some(),
-                unreadable,
-                preserved,
-            }),
-            Err(e) => match snapshot.restore_all() {
+            Ok(()) => match self.end_restore() {
+                Ok(()) => Ok(EpisodeHistoryRestoreOutcome {
+                    replaced: from_backup.is_some(),
+                    unreadable,
+                    preserved,
+                }),
+                // The next start would undo it, so undo it now.
+                Err(e) => match undo() {
+                    Ok(()) => Err(EpisodeHistoryRestoreError::Journal(e)),
+                    Err(re) => Err(EpisodeHistoryRestoreError::Rollback {
+                        step: e.to_string(),
+                        failures: re.failures,
+                        preserved: preserved_copies(&kept_copies),
+                    }),
+                },
+            },
+            Err(e) => match undo() {
                 Ok(()) => Err(EpisodeHistoryRestoreError::Step(e)),
                 Err(re) => Err(EpisodeHistoryRestoreError::Rollback {
                     step: e.to_string(),
@@ -1906,16 +2371,7 @@ impl Store {
     }
 
     pub fn clear_relocation_journal(&self) -> Result<(), StoreError> {
-        let path = self.relocation_journal_path();
-        let bak = Self::backup_path(&path);
-        for file in [path, bak] {
-            match fs::remove_file(&file) {
-                Ok(()) => {}
-                Err(e) if e.kind() == io::ErrorKind::NotFound => {}
-                Err(e) => return Err(StoreError::Io(e)),
-            }
-        }
-        Ok(())
+        Self::remove_with_backup(&self.relocation_journal_path())
     }
 
     pub fn load_tags(&self) -> Result<crate::tags::Tags, StoreError> {

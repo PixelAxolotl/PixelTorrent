@@ -135,7 +135,13 @@ pub fn handle_completions<B: Backend>(
             match e.location_context(&job.id) {
                 Ok(loc) if same => {
                     dir = loc.content_dir.to_string_lossy().into_owned();
-                    crate::history::video_file_paths(&loc.content_dir, &loc.files)
+                    // Not open since a restart: the list made with the completion.
+                    let files = if loc.files.is_empty() {
+                        &job.video_files
+                    } else {
+                        &loc.files
+                    };
+                    crate::history::video_file_paths(&loc.content_dir, files)
                         .iter()
                         .filter_map(|p| {
                             std::path::Path::new(p)
@@ -159,6 +165,7 @@ pub fn handle_completions<B: Backend>(
             // Snapshot the torrent metadata and take the job offline under a
             // single short engine lock, then copy/verify/journal without any
             // lock held, then reattach under a short lock.
+            crate::reattach::settle_deletes(engine, &job.id, auto.move_dir.trim());
             let prepared = {
                 let mut e = lock(engine);
                 match e.location_context(&job.id) {
@@ -179,6 +186,8 @@ pub fn handle_completions<B: Backend>(
                     let source = crate::relocation::VerifySource {
                         bytes: &bytes,
                         selected: selected.as_ref(),
+                        kept: &plan.kept,
+                        had: None,
                     };
                     let copied = crate::relocation::copy_and_verify(
                         store,
@@ -258,7 +267,20 @@ pub fn handle_completions<B: Backend>(
         ) {
             notes.push(format!("history for {} failed: {e}", job.name));
         }
+        // Before the command starts: it must never run twice.
+        let handled = lock(engine).completion_handled(&job);
+        if let Err(e) = &handled {
+            log::error!("autorun: cannot save that {} is dealt with: {e}", job.id);
+        }
         if !job.history_only && auto.script_enabled && !auto.script_cmd.trim().is_empty() {
+            if let Err(e) = handled {
+                notes.push(format!(
+                    "the command for {} was not started, because it could run twice ({e}); \
+                     the next start tries again",
+                    job.name
+                ));
+                continue;
+            }
             let vars = ScriptVars {
                 name: &job.name,
                 path: &dir,

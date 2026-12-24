@@ -770,7 +770,8 @@ impl StatusFilter {
         match job.state {
             JobState::Error | JobState::Missing | JobState::PartlyMissing => Self::Attention,
             JobState::Done => Self::Seeding,
-            _ if job.progress >= 100.0 => Self::Finished,
+            JobState::Active if job.progress >= 100.0 => Self::Seeding,
+            _ if job.is_finished() => Self::Finished,
             _ => Self::Downloading,
         }
     }
@@ -1008,6 +1009,77 @@ impl RefreshStatus {
             self.written = text.clone();
         }
         Some(text)
+    }
+}
+
+/// How many messages without a saved note wait at most.
+const HELD_MAX: usize = 8;
+
+/// Status lines for a window nobody can see now: locked, minimised or in the
+/// tray. They wait until it is on screen.
+#[derive(Default)]
+pub struct HeldMessages {
+    /// Each with the saved note that tells it again at the next start.
+    messages: Vec<(String, Option<PathBuf>)>,
+    dropped: usize,
+    /// What `show` gave last.
+    shown: String,
+}
+
+impl HeldMessages {
+    pub fn hold(&mut self, text: impl Into<String>) {
+        let text = text.into();
+        if text.is_empty() || self.messages.iter().any(|(held, _)| *held == text) {
+            return;
+        }
+        self.messages.push((text, None));
+        let mut plain = self
+            .messages
+            .iter()
+            .enumerate()
+            .filter(|(_, m)| m.1.is_none());
+        let oldest = plain.next().map(|(at, _)| at);
+        if let (Some(at), true) = (oldest, plain.count() >= HELD_MAX) {
+            self.messages.remove(at);
+            self.dropped += 1;
+        }
+    }
+
+    pub fn hold_removal(&mut self, report: RemovalReport) {
+        if let Some(text) = report.text() {
+            self.messages.push((text, report.note));
+        }
+    }
+
+    pub fn hold_notes(&mut self, notes: Vec<(PathBuf, String)>) {
+        let notes = notes.into_iter().map(|(path, text)| (text, Some(path)));
+        self.messages.extend(notes);
+    }
+
+    /// The window locks and its status line is cleared: a message still there may
+    /// have come up just now, so it waits again.
+    pub fn hold_again(&mut self, status: &str) {
+        if status == self.shown {
+            self.hold(status);
+        }
+    }
+
+    /// All of it, once `on_screen`: only then the saved notes are done with.
+    pub fn show(&mut self, on_screen: bool) -> Option<String> {
+        if !on_screen || self.messages.is_empty() {
+            return None;
+        }
+        let mut lines = Vec::new();
+        for (text, note) in self.messages.drain(..) {
+            forget_note(note.as_deref());
+            lines.push(text);
+        }
+        match std::mem::take(&mut self.dropped) {
+            0 => {}
+            n => lines.push(format!("{n} older messages are not shown.")),
+        }
+        self.shown = lines.join("\n");
+        Some(self.shown.clone())
     }
 }
 
@@ -1480,11 +1552,22 @@ pub fn episode_history_rows_from_with_probe(
     records: &[crate::history::EpisodeRecord],
     probe: &(dyn Fn() + Send + Sync),
 ) -> Vec<EpisodeHistoryRow> {
+    use crate::history::Presence;
     let rows = records
         .iter()
         .map(|record| {
             probe();
-            let presence = record.presence();
+            let mut presence = record.presence();
+            // The file found may be the one an unfinished attempt is writing.
+            if matches!(presence, Presence::Found | Presence::PartiallyFound)
+                && records.iter().any(|r| {
+                    r.completed_at.is_none()
+                        && r.same_download(record)
+                        && r.location == record.location
+                })
+            {
+                presence = Presence::Unknown;
+            }
             let mut open_path = record.location.clone().unwrap_or_default();
             let mut open_reveal = false;
             if let Some(files) = &record.video_files {
@@ -1503,16 +1586,13 @@ pub fn episode_history_rows_from_with_probe(
                 location: record.location.clone().unwrap_or_default(),
                 presence_label: presence.label().to_owned(),
                 presence_key: presence.key().to_owned(),
-                can_open: matches!(
-                    presence,
-                    crate::history::Presence::Found | crate::history::Presence::PartiallyFound
-                ) && !open_path.is_empty(),
+                can_open: matches!(presence, Presence::Found | Presence::PartiallyFound)
+                    && !open_path.is_empty(),
                 open_path,
                 open_reveal,
                 job_id: record.job_id.clone(),
                 upgraded: record.upgraded,
-                can_locate: presence == crate::history::Presence::NotFound
-                    && !record.job_id.is_empty(),
+                can_locate: presence == Presence::NotFound && !record.job_id.is_empty(),
             }
         })
         .collect();
@@ -1588,11 +1668,101 @@ pub fn note_locations_before_removal<B: crate::engine::Backend>(
             video_files: crate::history::video_file_paths(&snap.content_dir, &snap.files),
         });
     }
-    if snapshots.is_empty() {
+    // Torrents removed before finishing are marked in the same
+    // transaction, so the Missing list can tell them from old downloads
+    // whose completion was simply never recorded.
+    let mut incomplete: Vec<String> = Vec::new();
+    for id in ids {
+        let done = snapshots
+            .iter()
+            .find(|s| &s.id == id)
+            .map(|s| s.done)
+            .or_else(|| {
+                engine
+                    .jobs()
+                    .iter()
+                    .find(|j| &j.id == id)
+                    .map(|j| j.state == JobState::Done)
+            });
+        if done == Some(false) {
+            incomplete.push(id.clone());
+        }
+    }
+    if snapshots.is_empty() && incomplete.is_empty() {
         return Ok(PreRemovalHistory::Noted);
+    }
+    // Unfinished tracked torrents may have no unfinished history row yet:
+    // record their tracked episodes per show and job so the mark has
+    // somewhere to live (one torrent can serve several shows). The mark
+    // covers the union of tracking shows and shows with an unfinished
+    // history row for the job.
+    let mut seeds: Vec<crate::history::EpisodeRecord> = Vec::new();
+    let mut incomplete_pairs: Vec<(String, String)> = Vec::new();
+    if !incomplete.is_empty() {
+        let series_list = store.load_series().unwrap_or_default();
+        let history_pairs: Vec<(String, String)> = match store.episode_history_entry() {
+            crate::store::EpisodeHistoryEntry::Loaded(h) => h
+                .records
+                .iter()
+                .filter(|r| r.completed_at.is_none() && incomplete.contains(&r.job_id))
+                .map(|r| (r.series_id.clone(), r.job_id.clone()))
+                .collect(),
+            _ => Vec::new(),
+        };
+        for s in &series_list {
+            for id in &incomplete {
+                let mut keys = Vec::new();
+                let mut seed: Option<crate::history::EpisodeRecord> = None;
+                for (k, st) in &s.episodes {
+                    if &st.job_id == id {
+                        keys.push(k.clone());
+                        if seed.is_none() {
+                            let snap = snapshots.iter().find(|sn| &sn.id == id);
+                            seed = Some(crate::history::EpisodeRecord {
+                                series_id: s.id.clone(),
+                                series_title: s.title.clone(),
+                                episode_keys: Vec::new(),
+                                job_id: id.clone(),
+                                release_title: st.title.clone(),
+                                group: st.group.clone(),
+                                resolution: st.resolution.clone(),
+                                quality_rank: st.quality_rank,
+                                video_codec: st.video_codec.clone(),
+                                added_at: st.added_at,
+                                completed_at: None,
+                                location: snap.map(|sn| sn.content_dir.clone()),
+                                video_files: snap.and_then(|sn| {
+                                    (!sn.video_files.is_empty()).then(|| sn.video_files.clone())
+                                }),
+                                upgraded: st.upgraded,
+                                removed_incomplete: true,
+                            });
+                        } else if let Some(sd) = &mut seed {
+                            sd.upgraded |= st.upgraded;
+                        }
+                    }
+                }
+                if keys.is_empty() {
+                    continue;
+                }
+                incomplete_pairs.push((s.id.clone(), id.clone()));
+                if let Some(mut sd) = seed {
+                    sd.episode_keys = keys;
+                    seeds.push(sd);
+                }
+            }
+        }
+        for pair in history_pairs {
+            if !incomplete_pairs.contains(&pair) {
+                incomplete_pairs.push(pair);
+            }
+        }
     }
     match crate::history::EpisodeHistory::transact_history(store, |history| {
         let mut changed = false;
+        for seed in &seeds {
+            changed |= history.record_download(seed.clone());
+        }
         for snap in &snapshots {
             let video_ref = if snap.video_files.is_empty() {
                 None
@@ -1609,6 +1779,9 @@ pub fn note_locations_before_removal<B: crate::engine::Backend>(
             } else {
                 history.update_location(&snap.id, Some(&snap.content_dir), video_ref)
             };
+        }
+        for (series_id, id) in &incomplete_pairs {
+            changed |= history.mark_removed_incomplete(series_id, id);
         }
         changed
     }) {
@@ -1816,10 +1989,124 @@ pub fn episode_history_dialog_rows_with_probe(
 /// removes with a warning. Per-job removal errors are collected.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct RemovalReport {
+    /// How many torrents left the list.
+    pub removed: usize,
+    /// One for each torrent that is still in the list.
     pub errors: Vec<CmdError>,
+    /// What went wrong for torrents that did leave it.
+    pub problems: Vec<CmdError>,
     pub history_notice: Option<String>,
     /// What stayed on disk although its torrent was removed with its data.
     pub notices: Vec<String>,
+    /// Says the same at the next start, until it was on screen.
+    note: Option<std::path::PathBuf>,
+}
+
+impl RemovalReport {
+    /// What the user should know, if anything.
+    pub fn text(&self) -> Option<String> {
+        let mut summary = match self.errors.first() {
+            _ if self.removed + self.errors.len() > 1 => {
+                Some(bulk_summary("Removed", self.removed, &self.errors))
+            }
+            Some(e) => Some(format!("Not removed: {}", e.message)),
+            None => (!self.problems.is_empty()).then(|| "Removed".to_owned()),
+        };
+        if let (Some(text), Some(first)) = (&mut summary, self.problems.first()) {
+            let but = if self.errors.is_empty() {
+                ", but"
+            } else {
+                ". Also:"
+            };
+            text.push_str(&format!("{but} {}", first.message));
+            if self.problems.len() > 1 {
+                let more = self.problems.len() - 1;
+                text.push_str(&format!(" ({more} more in the log)"));
+            }
+        }
+        // Kept files and the history warning must survive any removal errors.
+        let parts = summary.iter().chain(&self.notices);
+        let parts: Vec<&str> = parts
+            .chain(&self.history_notice)
+            .map(String::as_str)
+            .collect();
+        (!parts.is_empty()).then(|| parts.join(" "))
+    }
+}
+
+fn forget_note(note: Option<&Path>) {
+    if let Some(Err(e)) = note.map(std::fs::remove_file) {
+        log::warn!("cannot remove the note about a delete: {e}");
+    }
+}
+
+/// Jobs that left the list; `finish` deletes their files.
+#[must_use]
+pub struct PendingRemoval {
+    removals: Vec<crate::engine::Removal>,
+    errors: Vec<CmdError>,
+    problems: Vec<CmdError>,
+    history_notice: Option<String>,
+    note: Option<std::path::PathBuf>,
+}
+
+impl PendingRemoval {
+    pub fn deletes_files(&self) -> bool {
+        self.removals.iter().any(|r| r.deletes_files())
+    }
+
+    /// How many torrents have had their files noted (see `Removal::note_files`).
+    #[doc(hidden)]
+    pub fn noted_for_test(&self) -> usize {
+        self.removals.iter().filter(|r| r.files_noted()).count()
+    }
+
+    /// Blocks for as long as the drive does: call it with no lock held.
+    #[track_caller]
+    pub fn finish(self) -> RemovalReport {
+        crate::lockcheck::none_held();
+        let removed = self.removals.len();
+        let errors = self.errors;
+        let mut problems = self.problems;
+        let mut notices = Vec::new();
+        for removal in self.removals {
+            match removal.finish() {
+                Ok(note) => notices.extend(note),
+                Err(e) => problems.push(e.into()),
+            }
+        }
+        for e in &errors {
+            log::error!("removal failed: [{}] {}", e.code, e.message);
+        }
+        for e in &problems {
+            log::error!("removed, but: [{}] {}", e.code, e.message);
+        }
+        for notice in &notices {
+            log::warn!("removal: {notice}");
+        }
+        let went_well = errors.is_empty()
+            && problems.is_empty()
+            && notices.is_empty()
+            && self.history_notice.is_none();
+        let mut report = RemovalReport {
+            removed,
+            errors,
+            problems,
+            history_notice: self.history_notice,
+            notices,
+            note: self.note,
+        };
+        match (&report.note, report.text()) {
+            _ if went_well => forget_note(report.note.take().as_deref()),
+            (Some(note), Some(text)) => {
+                if let Err(e) = std::fs::write(note, text) {
+                    log::warn!("cannot note how a delete ended: {e}");
+                }
+            }
+            _ => {}
+        }
+        report
+    }
 }
 
 pub fn remove_jobs_with_history<B: crate::engine::Backend>(
@@ -1828,25 +2115,83 @@ pub fn remove_jobs_with_history<B: crate::engine::Backend>(
     ids: &[String],
     delete_files: bool,
 ) -> Result<RemovalReport, CmdError> {
+    Ok(remove_jobs_begin(engine, store, ids, delete_files)?.finish())
+}
+
+/// `remove_jobs_begin` for the torrents a `removal_choice` was about. One that
+/// is another by now stays, with its files, and is reported.
+pub fn remove_chosen_begin<B: crate::engine::Backend>(
+    engine: &mut Engine<B>,
+    store: &Store,
+    chosen: &[ChosenJob],
+    delete_files: bool,
+) -> Result<PendingRemoval, CmdError> {
+    let (mut ids, mut changed) = (Vec::new(), Vec::new());
+    for (id, generation) in chosen {
+        match engine.ensure_same(id, *generation) {
+            Ok(()) => ids.push(id.clone()),
+            Err(e) => changed.push(e.into()),
+        }
+    }
+    let mut pending = remove_jobs_begin(engine, store, &ids, delete_files)?;
+    pending.errors.extend(changed);
+    Ok(pending)
+}
+
+pub fn remove_jobs_begin<B: crate::engine::Backend>(
+    engine: &mut Engine<B>,
+    store: &Store,
+    ids: &[String],
+    delete_files: bool,
+) -> Result<PendingRemoval, CmdError> {
     let history_notice =
         pre_removal_history_notice(&note_locations_before_removal(engine, store, ids)?);
     let mut errors = Vec::new();
-    let mut notices = Vec::new();
+    let mut problems = Vec::new();
+    let mut removals = Vec::new();
+    let mut names: Vec<String> = engine
+        .jobs()
+        .into_iter()
+        .filter(|j| ids.contains(&j.id))
+        .map(|j| j.name)
+        .collect();
     for id in ids {
-        match engine.remove(id, delete_files) {
-            Ok(note) => notices.extend(note),
+        match engine.remove_begin(id, delete_files) {
+            Ok(removal) => removals.push(removal),
             Err(e) => errors.push(e.into()),
         }
         // An error can come after the job itself is gone.
         if !engine.has_job(id) {
-            errors.extend(forget_job_tags(store, id).err());
+            problems.extend(forget_job_tags(store, id).err());
         }
     }
-    Ok(RemovalReport {
+    crate::engine::Removal::note_files(&mut removals);
+    let mut pending = PendingRemoval {
+        removals,
         errors,
+        problems,
         history_notice,
-        notices,
-    })
+        note: None,
+    };
+    if pending.deletes_files() {
+        let more = names.len().saturating_sub(3);
+        names.truncate(3);
+        let more = if more > 0 {
+            format!(" and {more} more")
+        } else {
+            String::new()
+        };
+        let text = format!(
+            "The app closed while the files of {}{more} were still being deleted; \
+             some may be left on the disk.",
+            names.join(", ")
+        );
+        match store.save_note(&text) {
+            Ok(note) => pending.note = Some(note),
+            Err(e) => log::warn!("cannot note that a delete runs: {e}"),
+        }
+    }
+    Ok(pending)
 }
 
 /// Pick this job's playable video from its own file list, so flat layouts
@@ -3474,11 +3819,12 @@ fn lock_engine<B: crate::engine::Backend>(
 /// Set a job's location safely (PT-12). Copies and verifies without holding
 /// any lock; the engine mutex is taken only for short context/plan/commit
 /// steps. `store` may be a cheap clone so callers do not hold the store lock
-/// during long I/O.
+/// during long I/O. `generation` says which torrent with that id was meant.
 pub fn set_location<B: crate::engine::Backend>(
     engine: &std::sync::Mutex<Engine<B>>,
     store: &Store,
     id: &str,
+    generation: u64,
     new_dir: &str,
     mode: LocationMode,
 ) -> Result<LocationOutcome, CmdError> {
@@ -3488,6 +3834,7 @@ pub fn set_location<B: crate::engine::Backend>(
     }
     let loc = {
         let engine = lock_engine(engine);
+        engine.ensure_same(id, generation)?;
         engine.ensure_not_held(id)?;
         engine.location_context(id)?
     };
@@ -3501,10 +3848,22 @@ pub fn set_location<B: crate::engine::Backend>(
     } else {
         std::path::PathBuf::from(new_dir).join(&loc.folder)
     };
+    let begin = || {
+        let mut engine = lock_engine(engine);
+        engine.ensure_same(id, generation)?;
+        engine.relocate_begin(id, new_dir)
+    };
     match mode {
         LocationMode::Move => {
             let _guard = crate::relocation::move_guard();
-            if loc.files.is_empty() {
+            let mut ticked = loc
+                .files
+                .iter()
+                .enumerate()
+                .filter(|(i, _)| selected.is_none_or(|set| set.contains(i)));
+            if loc.files.is_empty()
+                || loc.never_opened && !ticked.any(|(_, file)| loc.content_dir.join(file).exists())
+            {
                 return Err(CmdError::new(
                     "bad_location",
                     "this torrent has no local files to move yet",
@@ -3538,8 +3897,14 @@ pub fn set_location<B: crate::engine::Backend>(
                 Some(&padding),
             )
             .map_err(|e| CmdError::new("bad_location", e))?;
-            let plan = { lock_engine(engine).relocate_begin(id, new_dir)? };
-            let source = crate::relocation::VerifySource { bytes, selected };
+            crate::reattach::settle_deletes(engine, id, new_dir);
+            let plan = begin()?;
+            let source = crate::relocation::VerifySource {
+                bytes,
+                selected,
+                kept: &plan.kept,
+                had: plan.had.as_deref(),
+            };
             let mut journal = match crate::relocation::copy_and_verify(
                 store,
                 id,
@@ -3630,7 +3995,8 @@ pub fn set_location<B: crate::engine::Backend>(
             let padding = crate::relocation::padding_indexes(bytes);
             crate::relocation::safe_to_open(&report, &padding, &target_content)
                 .map_err(|e| CmdError::new("verify_fail", e))?;
-            let plan = { lock_engine(engine).relocate_begin(id, new_dir)? };
+            crate::reattach::settle_deletes(engine, id, new_dir);
+            let plan = begin()?;
             let finish = { lock_engine(engine).relocate_finish(&plan, Ok(())) };
             match finish {
                 None => {
@@ -3663,4 +4029,288 @@ pub fn set_location<B: crate::engine::Backend>(
 /// Finish or roll back a relocation interrupted by a crash.
 pub fn recover_relocation(store: &Store) -> Result<Option<String>, CmdError> {
     Ok(crate::relocation::recover_pending(store)?)
+}
+
+pub const TRAY_TOOLTIP_LOCKED: &str = "PixelTorrent — Locked";
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct LockInfo {
+    pub enabled: bool,
+    pub damaged: bool,
+}
+
+fn lock_cmd_error(e: crate::applock::LockError) -> CmdError {
+    let code = match &e {
+        crate::applock::LockError::PinEmpty => "pin_empty",
+        crate::applock::LockError::PinMismatch => "pin_mismatch",
+        crate::applock::LockError::WrongPin => "wrong_pin",
+        crate::applock::LockError::AlreadyEnabled | crate::applock::LockError::NotEnabled => {
+            "lock_state"
+        }
+        crate::applock::LockError::Damaged(_) => "lock_damaged",
+        crate::applock::LockError::Io(_) => "lock_io",
+    };
+    CmdError::new(code, e.to_string())
+}
+
+pub fn lock_status(store: &Store) -> LockInfo {
+    let status = crate::applock::read_status(&store.lock_file_path());
+    LockInfo {
+        enabled: status.enabled(),
+        damaged: status.damaged(),
+    }
+}
+
+pub fn lock_enable(store: &Store, pin: &str, confirm: &str) -> Result<(), CmdError> {
+    crate::applock::enable(&store.lock_file_path(), pin, confirm).map_err(lock_cmd_error)
+}
+
+pub fn lock_change(store: &Store, current: &str, new: &str, confirm: &str) -> Result<(), CmdError> {
+    crate::applock::change(&store.lock_file_path(), current, new, confirm).map_err(lock_cmd_error)
+}
+
+pub fn lock_disable(store: &Store, current: &str) -> Result<(), CmdError> {
+    crate::applock::disable(&store.lock_file_path(), current).map_err(lock_cmd_error)
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum UnlockResult {
+    Unlocked,
+    WrongPin,
+    Damaged,
+    NotEnabled,
+}
+
+pub fn lock_verify(store: &Store, pin: &str) -> UnlockResult {
+    match crate::applock::read_status(&store.lock_file_path()) {
+        crate::applock::LockStatus::Absent => UnlockResult::NotEnabled,
+        crate::applock::LockStatus::Damaged => UnlockResult::Damaged,
+        crate::applock::LockStatus::Locked(rec) => {
+            if crate::applock::verify(&rec, pin) {
+                UnlockResult::Unlocked
+            } else {
+                UnlockResult::WrongPin
+            }
+        }
+    }
+}
+
+/// Plain click: select only `id`.
+pub fn selection_plain(id: &str) -> Vec<String> {
+    if id.is_empty() {
+        Vec::new()
+    } else {
+        vec![id.to_owned()]
+    }
+}
+
+/// Ctrl+click: toggle `id` in the selection.
+pub fn selection_toggle(ids: &[String], id: &str) -> Vec<String> {
+    if id.is_empty() {
+        return ids.to_vec();
+    }
+    let mut out: Vec<String> = ids.to_vec();
+    if let Some(pos) = out.iter().position(|x| x == id) {
+        out.remove(pos);
+    } else {
+        out.push(id.to_owned());
+    }
+    out
+}
+
+/// Shift+click: every id between `anchor` and `target` in the shown order.
+pub fn selection_range(shown: &[String], anchor: &str, target: &str) -> Vec<String> {
+    let (Some(a), Some(b)) = (
+        shown.iter().position(|x| x == anchor),
+        shown.iter().position(|x| x == target),
+    ) else {
+        return selection_plain(target);
+    };
+    let (lo, hi) = if a <= b { (a, b) } else { (b, a) };
+    shown[lo..=hi].to_vec()
+}
+
+/// Ctrl+A: every shown id.
+pub fn selection_all(shown: &[String]) -> Vec<String> {
+    shown.to_vec()
+}
+
+/// Keep only selected ids that are still shown and present.
+pub fn selection_retain(ids: &[String], shown: &[String]) -> Vec<String> {
+    ids.iter()
+        .filter(|id| shown.iter().any(|s| s == *id))
+        .cloned()
+        .collect()
+}
+
+/// Torrent table selection: stable ids, the shift-range anchor, and the id
+/// whose details are shown (only when exactly one torrent is selected).
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
+pub struct Selection {
+    pub ids: Vec<String>,
+    pub anchor: Option<String>,
+    pub detail: Option<String>,
+}
+
+impl Selection {
+    /// Left click on the row `id`; `shown` are the rows on screen, in order.
+    pub fn click(&mut self, shown: &[String], id: &str, toggle: bool, range: bool) {
+        if range {
+            let anchor = self.anchor.get_or_insert_with(|| id.to_owned());
+            self.ids = selection_range(shown, anchor, id);
+        } else {
+            self.ids = if toggle {
+                selection_toggle(&self.ids, id)
+            } else {
+                selection_plain(id)
+            };
+            self.anchor = Some(id.to_owned());
+        }
+        self.set_detail();
+    }
+
+    /// Right click: a row outside the selection becomes the selection, however
+    /// the row looked.
+    pub fn menu(&mut self, id: &str) {
+        if !self.ids.iter().any(|selected| selected == id) {
+            self.click(&[], id, false, false);
+        }
+    }
+
+    pub fn all(&mut self, shown: &[String]) {
+        self.ids = selection_all(shown);
+        if !self.anchor.as_ref().is_some_and(|a| self.ids.contains(a)) {
+            self.anchor = self.ids.first().cloned();
+        }
+        self.set_detail();
+    }
+
+    /// Drop what is not on screen any more.
+    pub fn prune(&mut self, shown: &[String]) {
+        let kept = selection_retain(&self.ids, shown);
+        if kept != self.ids {
+            self.ids = kept;
+            if !self.anchor.as_ref().is_some_and(|a| self.ids.contains(a)) {
+                self.anchor = self.ids.last().cloned();
+            }
+        }
+        self.set_detail();
+    }
+
+    fn set_detail(&mut self) {
+        self.detail = (self.ids.len() == 1).then(|| self.ids[0].clone());
+    }
+}
+
+/// A torrent the user chose, by id and `Engine::generation`.
+pub type ChosenJob = (String, u64);
+
+/// `ids` as they are in the list now, for work that is done later.
+pub fn chosen_jobs<B: crate::engine::Backend>(
+    engine: &Engine<B>,
+    ids: &[String],
+) -> Vec<ChosenJob> {
+    ids.iter()
+        .filter_map(|id| Some((id.clone(), engine.generation(id)?)))
+        .collect()
+}
+
+/// The torrents to ask about before a removal, with the names to list. One that
+/// left the list meanwhile is not asked about.
+pub fn removal_choice<B: crate::engine::Backend>(
+    engine: &Engine<B>,
+    ids: &[String],
+) -> (Vec<ChosenJob>, Vec<String>) {
+    let jobs = engine.jobs();
+    let chosen = chosen_jobs(engine, ids);
+    let name = |(id, _): &ChosenJob| jobs.iter().find(|j| &j.id == id).map(|j| j.name.clone());
+    let names = chosen.iter().filter_map(name).collect();
+    (chosen, names)
+}
+
+/// Status line after Recheck: a single torrent shows its own result.
+pub fn recheck_summary(checked: &[RecheckOutcome], errors: &[CmdError]) -> String {
+    match (checked, errors) {
+        ([one], []) => one.summary.clone(),
+        ([], [error]) => format!("Force recheck failed: {}", error.message),
+        _ => bulk_summary("Rechecked", checked.len(), errors),
+    }
+}
+
+/// Summary line for a bulk action that kept going after failures.
+pub fn bulk_summary(verb: &str, changed: usize, errors: &[CmdError]) -> String {
+    let total = changed + errors.len();
+    if errors.is_empty() {
+        format!(
+            "{verb} {total} torrent{}",
+            if total == 1 { "" } else { "s" }
+        )
+    } else {
+        let first = errors
+            .first()
+            .map(|e| e.message.as_str())
+            .unwrap_or_default();
+        format!(
+            "{verb} {changed} of {total}; {} failed: {first}",
+            errors.len()
+        )
+    }
+}
+
+/// Assign or remove one tag on every selected torrent in one save.
+pub fn set_jobs_tag(store: &Store, ids: &[String], tag: &str, assign: bool) -> BulkOutcome {
+    // Nothing is tagged unless it is saved, so one failure counts for all.
+    let all_failed = |error: CmdError| BulkOutcome {
+        changed: 0,
+        errors: vec![error; ids.len()],
+    };
+    let mut tags = match store.load_tags() {
+        Ok(tags) => tags,
+        Err(e) => return all_failed(e.into()),
+    };
+    let mut outcome = BulkOutcome::default();
+    if assign {
+        let name = match tags.create(tag) {
+            Ok(name) => name,
+            Err(e) => return all_failed(CmdError::new("bad_tag", e.to_string())),
+        };
+        for id in ids {
+            match tags.assign(id, &name) {
+                Ok(_) => outcome.changed += 1,
+                Err(e) => outcome.errors.push(CmdError::new("bad_tag", e.to_string())),
+            }
+        }
+    } else {
+        for id in ids {
+            if tags.unassign(id, tag) {
+                outcome.changed += 1;
+            }
+        }
+    }
+    if outcome.changed > 0 {
+        if let Err(e) = store.save_tags(&tags) {
+            return all_failed(e.into());
+        }
+    }
+    outcome
+}
+
+/// Create a tag if needed and assign it to every selected torrent.
+pub fn create_jobs_tag(
+    store: &Store,
+    ids: &[String],
+    tag: &str,
+) -> Result<(String, usize), CmdError> {
+    let mut tags = store.load_tags()?;
+    let name = tags
+        .create(tag)
+        .map_err(|e| CmdError::new("bad_tag", e.to_string()))?;
+    let mut assigned = 0;
+    for id in ids {
+        tags.assign(id, &name)
+            .map_err(|e| CmdError::new("bad_tag", e.to_string()))?;
+        assigned += 1;
+    }
+    store.save_tags(&tags)?;
+    Ok((name, assigned))
 }

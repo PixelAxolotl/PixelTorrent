@@ -25,6 +25,9 @@ pub enum Lock {
     PresetPending,
     PresetRepair,
     Refresh,
+    Held,
+    DialogGuard,
+    Launched,
 }
 
 pub struct Tracked<'a, T> {
@@ -56,6 +59,12 @@ impl<T> DerefMut for Tracked<'_, T> {
     }
 }
 
+/// Before work that can wait on a drive: this thread may hold no lock.
+#[track_caller]
+pub fn none_held() {
+    held::none();
+}
+
 #[cfg(debug_assertions)]
 mod held {
     use super::Lock;
@@ -73,6 +82,14 @@ mod held {
             Lock::Engine => 0,
             Lock::Store => 1,
             _ => 2,
+        }
+    }
+
+    #[track_caller]
+    pub fn none() {
+        let caller = Location::caller();
+        if let Some((h, at)) = HELD.with_borrow(|held| held.first().copied()) {
+            panic!("slow work at {caller} while {h:?} is held (taken at {at})");
         }
     }
 
@@ -116,6 +133,8 @@ mod held {
 
 #[cfg(not(debug_assertions))]
 mod held {
+    pub fn none() {}
+
     pub struct Held;
 
     impl Held {

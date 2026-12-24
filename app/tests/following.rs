@@ -117,6 +117,25 @@ fn shows_are_grouped_and_leftovers_can_be_picked() {
 }
 
 #[test]
+fn show_episode_summary_lists_only_real_ranges() {
+    use following::episode_summary;
+    assert_eq!(
+        episode_summary(&[(Some(1), 1), (Some(1), 2), (Some(1), 3), (Some(1), 5)]),
+        "Season 1, episodes 1 to 3, 5"
+    );
+    assert_eq!(
+        episode_summary(&[(None, 5), (None, 1), (None, 2), (None, 2), (None, 3)]),
+        "Episodes 1 to 3, 5"
+    );
+    assert_eq!(
+        episode_summary(&[(None, 1), (None, 2), (None, 4), (None, 5), (None, 7)]),
+        "Episodes 1 to 2, 4 to 5, 7"
+    );
+    assert_eq!(episode_summary(&[(None, 5)]), "Episode 5");
+    assert_eq!(episode_summary(&[(Some(2), 3)]), "Season 2, episode 3");
+}
+
+#[test]
 fn unfollow_keeps_the_show_but_stops_it() {
     let (store, id) = store();
     let series = following::follow(&store, &id, "Quiet Harbor", 1).unwrap();

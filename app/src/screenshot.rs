@@ -144,6 +144,20 @@ pub fn plan(src: &str) -> Vec<Screen> {
     screens
 }
 
+/// Drop the details shots when no torrent can be shown in them.
+pub fn plan_for(plan: &[Screen], has_torrent: bool) -> (Vec<Screen>, usize) {
+    if has_torrent {
+        return (plan.to_vec(), 0);
+    }
+    let kept: Vec<Screen> = plan
+        .iter()
+        .filter(|s| s.detail_tab.is_none())
+        .cloned()
+        .collect();
+    let skipped = plan.len() - kept.len();
+    (kept, skipped)
+}
+
 /// Names of every `property <int> ...-tab|-section|-view` the UI declares.
 pub fn declared_index_properties(src: &str) -> BTreeSet<String> {
     let mut out = BTreeSet::new();

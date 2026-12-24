@@ -71,6 +71,39 @@ pub struct PendingRelease {
     pub time: u64,
 }
 
+/// One release the user explicitly chose for a missing episode. Kept apart
+/// from `follow_queue` so re-following a show cannot drop it; the poll
+/// processes these through the same intake as everything else.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct ExplicitRequest {
+    pub episode_key: String,
+    pub feed_id: String,
+    pub link: String,
+    pub title: String,
+    #[serde(default)]
+    pub time: u64,
+    #[serde(default)]
+    pub attempts: u8,
+    /// Job left in Error by the last attempt, so Try again resumes that
+    /// same torrent instead of adding the link again. Empty when none.
+    #[serde(default)]
+    pub failed_job_id: String,
+    #[serde(default)]
+    pub state: ExplicitState,
+    /// Its episode was skipped since: the batch is wanted only for as long as
+    /// it brings another missing one.
+    #[serde(default)]
+    pub for_others: bool,
+}
+
+#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
+pub enum ExplicitState {
+    #[default]
+    Queued,
+    /// Download failed for good (until the user retries): plain reason.
+    Failed(String),
+}
+
 /// Structured acceptance rule for one series. All fields `serde(default)` so
 /// old files without them still load.
 #[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
@@ -137,6 +170,10 @@ pub struct EpisodeState {
     pub upgraded: bool,
     #[serde(default)]
     pub pending_upgrade_until: Option<u64>,
+    /// The user picked this release by hand: automatic upgrades must
+    /// leave this episode alone.
+    #[serde(default)]
+    pub explicit_choice: bool,
     #[serde(default)]
     pub held_title: Option<String>,
     #[serde(default)]
@@ -185,6 +222,14 @@ pub struct Series {
     /// Releases approved in the Follow preview, consumed by the poll worker.
     #[serde(default)]
     pub follow_queue: Vec<PendingRelease>,
+    /// Episode keys (e.g. "S01E03") the user skipped in the Missing list.
+    /// Blocks single-episode releases for later polls; batches/packs still
+    /// download. Explicit downloads bypass it for one release only.
+    #[serde(default)]
+    pub skipped_episodes: Vec<String>,
+    /// Releases chosen by hand from the Missing list, waiting for intake.
+    #[serde(default)]
+    pub explicit_requests: Vec<ExplicitRequest>,
 }
 
 impl Series {
@@ -206,6 +251,8 @@ impl Series {
             follow_from: None,
             follow_after: None,
             follow_queue: Vec::new(),
+            skipped_episodes: Vec::new(),
+            explicit_requests: Vec::new(),
         }
     }
 }
@@ -473,6 +520,46 @@ fn profile_allows(
 /// Add; the worker re-evaluates the stored `held_title` after the deadline so
 /// the held link still downloads.
 pub fn evaluate_candidate(series: &Series, title: &str, now: u64) -> CandidateMatch {
+    evaluate_candidate_inner(series, title, now, None, false, false, &|_| false)
+}
+
+/// Like [`evaluate_candidate`], for one episode the user explicitly chose:
+/// only the follow boundary, a user skip, and the wait hold are lifted for
+/// that episode (a pack season covering it counts). Profile, duplicate,
+/// pack-covered and upgrade rules still apply, so batches keep their
+/// unseen-only split and never overwrite downloaded episodes.
+/// `pack_removed`: the season's recorded pack was removed unfinished, so it
+/// no longer covers any episode of that season. `covered`: the episode of that
+/// key is here or on its way, so a batch does not take it over.
+pub fn evaluate_candidate_explicit(
+    series: &Series,
+    title: &str,
+    now: u64,
+    explicit: (Option<u32>, u32),
+    replaceable: bool,
+    pack_removed: bool,
+    covered: &dyn Fn(&str) -> bool,
+) -> CandidateMatch {
+    evaluate_candidate_inner(
+        series,
+        title,
+        now,
+        Some(explicit),
+        replaceable,
+        pack_removed,
+        covered,
+    )
+}
+
+fn evaluate_candidate_inner(
+    series: &Series,
+    title: &str,
+    now: u64,
+    explicit: Option<(Option<u32>, u32)>,
+    replaceable: bool,
+    pack_removed: bool,
+    covered: &dyn Fn(&str) -> bool,
+) -> CandidateMatch {
     let parsed = crate::release::parse(title);
     let mk = |action: JobAction,
               reason: &str,
@@ -494,7 +581,7 @@ pub fn evaluate_candidate(series: &Series, title: &str, now: u64) -> CandidateMa
         if let Some(reason) = profile_allows(&series.profile, &parsed) {
             return mk(JobAction::Ignore, &reason, Vec::new(), Vec::new());
         }
-        return evaluate_season_pack(series, &parsed, mk);
+        return evaluate_season_pack(series, &parsed, mk, explicit, replaceable);
     }
     if let Some(reason) = profile_allows(&series.profile, &parsed) {
         return mk(JobAction::Ignore, &reason, Vec::new(), Vec::new());
@@ -510,6 +597,10 @@ pub fn evaluate_candidate(series: &Series, title: &str, now: u64) -> CandidateMa
         .map(|&(season, e)| {
             if season.is_some() {
                 (season, e)
+            } else if explicit == Some((season, e)) {
+                // The requested episode keeps the numbering it was saved
+                // with; the season hint must not retarget it.
+                (season, e)
             } else {
                 let hint = match last {
                     Some((s, last_ep)) if e == last_ep + 1 => s,
@@ -522,22 +613,40 @@ pub fn evaluate_candidate(series: &Series, title: &str, now: u64) -> CandidateMa
     episodes.sort();
     episodes.dedup();
     let keys: Vec<String> = episodes.iter().map(|&(s, e)| episode_key(s, e)).collect();
+    // A user skip blocks this episode's single releases (batches and packs
+    // still download); an explicit queue entry bypasses it in plan_for_item.
+    if episodes.len() == 1
+        && explicit != Some(episodes[0])
+        && series.skipped_episodes.iter().any(|k| k == &keys[0])
+    {
+        return mk(JobAction::Ignore, "you-skipped", keys, episodes);
+    }
     if let Err(reason) = follow_boundary_allows(series, &episodes) {
-        return mk(JobAction::Ignore, reason, keys, episodes);
+        if !explicit.is_some_and(|e| episodes.contains(&e)) {
+            return mk(JobAction::Ignore, reason, keys, episodes);
+        }
     }
     // A season pack on record covers the rest of its season; drop those
     // covered keys individually before deciding what the release adds.
     let mut kept: Vec<(String, (Option<u32>, u32))> = Vec::new();
     for (k, e) in keys.iter().cloned().zip(episodes.iter().copied()) {
-        if !series.episodes.contains_key(&k) && pack_recorded(series, e.0) {
+        let pack_failed_for_explicit = (replaceable && explicit == Some(e))
+            || (pack_removed && explicit.is_some_and(|(season, _)| season == e.0));
+        if !series.episodes.contains_key(&k)
+            && pack_recorded(series, e.0)
+            && !pack_failed_for_explicit
+        {
             continue;
         }
         kept.push((k, e));
     }
+    if let Some(chosen) = explicit.filter(|e| episodes.contains(e)) {
+        kept.retain(|(k, e)| *e == chosen || !covered(k));
+    }
     if kept.is_empty() {
         return mk(JobAction::Ignore, "covered-by-pack", keys, episodes);
     }
-    let (keys, episodes): (Vec<String>, Vec<(Option<u32>, u32)>) = kept.into_iter().unzip();
+    let (mut keys, mut episodes): (Vec<String>, Vec<(Option<u32>, u32)>) = kept.into_iter().unzip();
 
     if keys.iter().any(|k| series.episodes.contains_key(k)) {
         // Batch split: unseen keys are decided on their own so one seen
@@ -549,16 +658,32 @@ pub fn evaluate_candidate(series: &Series, title: &str, now: u64) -> CandidateMa
                 .map(|(k, e)| (k.clone(), *e))
                 .collect::<Vec<_>>()
         };
-        let unseen = pick(true);
+        let mut unseen = pick(true);
+        // An explicitly requested episode that is only held, or whose
+        // recorded job failed, joins the batch's new episodes so the
+        // choice is always recorded, and so do others like it.
+        let mut joined_explicit = false;
+        if let Some(e) = explicit.filter(|e| episodes.contains(e)) {
+            let is_new = unseen.iter().any(|(_, ep)| *ep == e);
+            if is_new || replaceable {
+                joined_explicit = !is_new;
+                unseen = keys.iter().cloned().zip(episodes.iter().copied()).collect();
+            }
+        }
         if !unseen.is_empty() {
             let (ukeys, ueps): (Vec<String>, Vec<(Option<u32>, u32)>) = unseen.into_iter().unzip();
             // First pass: hold non-preferred groups when a preferred group
             // could still arrive inside the wait window.
             let p = &series.profile;
             if wants_wait(p, &parsed) {
+                if explicit.is_some_and(|e| ueps.contains(&e)) {
+                    return mk(JobAction::Add, "explicit-download", ukeys, ueps);
+                }
                 return mk(JobAction::Hold, "wait-preferred", ukeys, ueps);
             }
-            let reason = if ukeys.len() == keys.len() {
+            let reason = if joined_explicit {
+                "explicit-download"
+            } else if ukeys.len() == keys.len() {
                 "new-episode"
             } else {
                 "partial-batch"
@@ -570,12 +695,34 @@ pub fn evaluate_candidate(series: &Series, title: &str, now: u64) -> CandidateMa
         // still arrive inside the wait window.
         let p = &series.profile;
         if wants_wait(p, &parsed) {
+            if explicit.is_some_and(|e| episodes.contains(&e)) {
+                return mk(JobAction::Add, "explicit-download", keys, episodes);
+            }
             return mk(JobAction::Hold, "wait-preferred", keys, episodes);
         }
         return mk(JobAction::Add, "new-episode", keys, episodes);
     }
     // Every key seen: judge the upgrade against every stored entry.
-    let seen: Vec<&EpisodeState> = keys.iter().filter_map(|k| series.episodes.get(k)).collect();
+    let mut seen: Vec<&EpisodeState> = keys.iter().filter_map(|k| series.episodes.get(k)).collect();
+    // Automatic releases judge only unpinned episodes, so a batch covering a
+    // pinned episode never changes its entry.
+    if explicit.is_none() {
+        let unpinned: Vec<(String, (Option<u32>, u32))> = keys
+            .iter()
+            .zip(episodes.iter())
+            .filter(|(k, _)| !series.episodes.get(*k).is_some_and(|st| st.explicit_choice))
+            .map(|(k, e)| (k.clone(), *e))
+            .collect();
+        if unpinned.is_empty() {
+            return mk(JobAction::Ignore, "explicit-choice", keys, episodes);
+        }
+        if unpinned.len() != keys.len() {
+            let (k2, e2): (Vec<String>, Vec<(Option<u32>, u32)>) = unpinned.into_iter().unzip();
+            seen = k2.iter().filter_map(|k| series.episodes.get(k)).collect();
+            keys = k2;
+            episodes = e2;
+        }
+    }
     if seen.iter().any(|st| st.upgraded) {
         return mk(JobAction::Ignore, "already-upgraded", keys, episodes);
     }
@@ -592,6 +739,10 @@ pub fn evaluate_candidate(series: &Series, title: &str, now: u64) -> CandidateMa
     // release (including the stored held title) promotes it so the episode
     // still downloads.
     if seen.iter().all(|st| st.job_id.is_empty()) {
+        // An explicit choice replaces the hold outright.
+        if explicit.is_some_and(|e| episodes.contains(&e)) {
+            return mk(JobAction::Add, "explicit-download", keys, episodes);
+        }
         let expired = seen
             .iter()
             .all(|st| st.pending_upgrade_until.is_none_or(|u| now >= u));
@@ -664,6 +815,8 @@ fn evaluate_season_pack(
     series: &Series,
     parsed: &crate::release::ParsedRelease,
     mk: impl Fn(JobAction, &str, Vec<String>, Vec<(Option<u32>, u32)>) -> CandidateMatch,
+    explicit: Option<(Option<u32>, u32)>,
+    replaceable: bool,
 ) -> CandidateMatch {
     let episodes: Vec<(Option<u32>, u32)> = parsed
         .pack_seasons
@@ -671,16 +824,36 @@ fn evaluate_season_pack(
         .map(|&s| (Some(s), crate::rss::SEASON_ONLY))
         .collect();
     let keys: Vec<String> = parsed.pack_seasons.iter().map(|&s| pack_key(s)).collect();
+    // A pack chosen for one missing episode lifts the boundary and the
+    // season-covered check for that season only, and records only that
+    // season's pack; a duplicate pack still stops.
+    let chosen_season = explicit
+        .and_then(|(s, _)| s)
+        .filter(|s| parsed.pack_seasons.contains(s));
+    let chosen = chosen_season.is_some();
+    let (episodes, keys) = match chosen_season {
+        Some(cs) => (
+            episodes
+                .into_iter()
+                .filter(|(s, _)| *s == Some(cs))
+                .collect::<Vec<_>>(),
+            vec![pack_key(cs)],
+        ),
+        None => (episodes, keys),
+    };
     if let Err(reason) = follow_boundary_allows(series, &episodes) {
-        return mk(JobAction::Ignore, reason, keys, episodes);
+        if !chosen {
+            return mk(JobAction::Ignore, reason, keys, episodes);
+        }
     }
-    if keys.iter().any(|k| series.episodes.contains_key(k)) {
+    if !replaceable && keys.iter().any(|k| series.episodes.contains_key(k)) {
         return mk(JobAction::Ignore, "duplicate", keys, episodes);
     }
-    if parsed
-        .pack_seasons
-        .iter()
-        .any(|&s| season_downloaded(series, s))
+    if !chosen
+        && parsed
+            .pack_seasons
+            .iter()
+            .any(|&s| season_downloaded(series, s))
     {
         return mk(JobAction::Ignore, "season-covered", keys, episodes);
     }
@@ -717,6 +890,7 @@ pub fn record_episode(
                         added_at: now,
                         upgraded: false,
                         pending_upgrade_until: None,
+                        explicit_choice: false,
                         held_title: None,
                         held_link: None,
                     },
@@ -741,6 +915,7 @@ pub fn record_episode(
                         added_at: now,
                         upgraded: false,
                         pending_upgrade_until: Some(until),
+                        explicit_choice: false,
                         held_title: Some(title.to_owned()),
                         held_link: Some(link.to_owned()),
                     },
@@ -764,6 +939,7 @@ pub fn record_episode(
                         added_at: now,
                         upgraded: true,
                         pending_upgrade_until: None,
+                        explicit_choice: false,
                         held_title: None,
                         held_link: None,
                     },

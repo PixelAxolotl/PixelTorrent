@@ -112,6 +112,21 @@ impl Tags {
             .is_some_and(|list| list.iter().any(|n| n.to_lowercase() == tag))
     }
 
+    /// Remove a tag from a job; returns whether it was assigned.
+    pub fn unassign(&mut self, job_id: &str, tag: &str) -> bool {
+        let tag = tag.to_lowercase();
+        let Some(list) = self.by_job.get_mut(job_id) else {
+            return false;
+        };
+        let before = list.len();
+        list.retain(|n| n.to_lowercase() != tag);
+        let removed = list.len() != before;
+        if list.is_empty() {
+            self.by_job.remove(job_id);
+        }
+        removed
+    }
+
     /// Remove every tag assignment for a deleted job; returns whether any existed.
     pub fn remove_job(&mut self, job_id: &str) -> bool {
         self.by_job.remove(job_id).is_some()

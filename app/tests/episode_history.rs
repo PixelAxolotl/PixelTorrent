@@ -84,6 +84,7 @@ fn record(job_id: &str, keys: &[&str], added_at: u64) -> EpisodeRecord {
         location: None,
         video_files: None,
         upgraded: false,
+        removed_incomplete: false,
     }
 }
 
@@ -343,7 +344,7 @@ fn location_follows_set_location_move() {
         .unwrap();
         e
     });
-    commands::set_location(
+    common::set_location(
         &engine,
         &store,
         "aa",
@@ -685,6 +686,9 @@ fn restored_done_job_seed_goal_removal_captures_history() {
     std::fs::write(content.join("ep.mkv"), b"x").unwrap();
     engine.tick_elapsed(1);
     assert_eq!(engine.jobs()[0].state, JobState::Done);
+    for done in engine.take_completions() {
+        engine.completion_handled(&done).unwrap();
+    }
     engine.save_all().unwrap();
     drop(engine);
     let backend2 = Fake::with_torrent(Arc::new(Mutex::new(None)), vec![("ep.mkv", 100)]);
@@ -1072,7 +1076,7 @@ fn paused_job_set_location_move_updates_history_paths() {
         assert_eq!(e.jobs()[0].state, JobState::Paused);
         e
     });
-    commands::set_location(
+    common::set_location(
         &engine,
         &store,
         "aa",
@@ -1116,6 +1120,9 @@ fn restored_engine(tag: &str) -> (PathBuf, Store, Mutex<pixeltorrent::engine::En
     std::fs::write(content.join("ep.mkv"), b"x").unwrap();
     engine.tick_elapsed(1);
     assert_eq!(engine.jobs()[0].state, JobState::Done);
+    for done in engine.take_completions() {
+        engine.completion_handled(&done).unwrap();
+    }
     engine.save_all().unwrap();
     drop(engine);
     let mut engine2 = engine_with(&dir, finished_backend(), 5);
@@ -1999,8 +2006,16 @@ fn damaged_history_copies_never_overwrite_each_other() {
         "error reports the real copy path: {err}"
     );
 
-    // Identical bytes again: reuse, no fourth copy.
+    // The next start finishes the put-back that was blocked.
     std::fs::remove_dir(dir.join("settings.tmp")).unwrap();
+    std::fs::remove_dir(dir.join("settings.json.tmp")).unwrap();
+    let store = Store::open(&dir).unwrap();
+    assert_eq!(
+        std::fs::read(dir.join("settings.json.bak")).unwrap(),
+        b"settings-bak-three"
+    );
+
+    // Identical bytes again: reuse, no fourth copy.
     std::fs::write(dir.join("episode_history.json"), b"hist-damage-one").unwrap();
     std::fs::write(dir.join("episode_history.json.bak"), b"garbage-bak").unwrap();
     backup::restore(&store, &bk).unwrap();
@@ -2076,4 +2091,40 @@ fn restore_putback_failure_names_file_and_restores_others() {
     // .bak (rotated by the failed write) could not be put back.
     let settings = after.iter().find(|(n, _, _)| n == "settings.json").unwrap();
     assert_eq!(settings.1, before[3].1, "settings main unchanged");
+}
+
+#[test]
+fn a_file_of_an_unfinished_second_attempt_does_not_prove_the_first_is_there() {
+    let (dir, _store) = store_in("second-attempt-file");
+    let file = dir.join("show.mkv");
+    let path = file.to_string_lossy().into_owned();
+    let mut done = record("job1", &["S01E03"], 100);
+    done.completed_at = Some(150);
+    done.location = Some(path.clone());
+    done.video_files = Some(vec![path.clone()]);
+    let mut again = record("job1", &["S01E04"], 200);
+    again.location = Some(path);
+    let first = |records: &[EpisodeRecord]| {
+        let row = commands::episode_history_rows_from(records).remove(0);
+        (row.presence_key, row.can_open, row.can_locate)
+    };
+    let key = |k: &str, open, locate| (k.to_owned(), open, locate);
+
+    let both = [done.clone(), again.clone()];
+    // Without a file there is nothing to mistake.
+    assert_eq!(first(&both), key("not-found", false, true));
+    std::fs::write(&file, b"partial").unwrap();
+    assert_eq!(first(&both), key("unknown", false, false));
+    assert_eq!(first(&both[..1]), key("found", true, false));
+
+    let changed = |edit: fn(&mut EpisodeRecord)| {
+        let mut other = again.clone();
+        edit(&mut other);
+        first(&[done.clone(), other])
+    };
+    let found = key("found", true, false);
+    assert_eq!(changed(|r| r.completed_at = Some(250)), found);
+    assert_eq!(changed(|r| r.location = Some("/elsewhere".into())), found);
+    assert_eq!(changed(|r| r.job_id = "job2".into()), found);
+    assert_eq!(changed(|r| r.series_id = "s2".into()), found);
 }

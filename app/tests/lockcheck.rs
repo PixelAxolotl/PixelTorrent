@@ -75,3 +75,15 @@ fn each_thread_is_tracked_on_its_own() {
     });
     assert_eq!(*lock(Lock::Engine, &engine), 2);
 }
+
+#[test]
+fn the_episodes_dialog_guard_is_a_checked_leaf_lock() {
+    let (guard, store) = (Mutex::new(()), Mutex::new(()));
+    let text = panic_text(|| {
+        let _guard = lock(Lock::DialogGuard, &guard);
+        let _store = lock(Lock::Store, &store);
+    });
+    assert!(text.contains("DialogGuard is held"), "{text}");
+    let main = include_str!("../src/main.rs");
+    assert!(!main.contains("dialog_guard.lock()"), "taken unchecked");
+}

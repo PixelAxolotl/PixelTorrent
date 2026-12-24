@@ -307,20 +307,27 @@ pub fn detail_lines(
 ) -> Vec<StatLine> {
     let s = tracker.stats();
     let on_disk: u64 = jobs.iter().map(|j| j.downloaded_bytes).sum();
-    let count = |f: fn(&Job) -> bool| jobs.iter().filter(|j| f(j)).count();
+    let status = |want: crate::commands::StatusFilter| {
+        jobs.iter()
+            .filter(|j| crate::commands::StatusFilter::of(j) == want)
+            .count()
+    };
     let (sd, su) = tracker.session_bytes();
     let session_ratio = (sd > 0).then(|| su as f64 / sd as f64);
     let mut lines = vec![
         line("Torrents in list", jobs.len().to_string()),
         line(
             "Downloading",
-            count(|j| j.state == JobState::Active && j.progress < 100.0).to_string(),
+            status(crate::commands::StatusFilter::Downloading).to_string(),
         ),
         line(
             "Seeding",
-            count(|j| j.state == JobState::Active && j.progress >= 100.0).to_string(),
+            status(crate::commands::StatusFilter::Seeding).to_string(),
         ),
-        line("Finished", count(Job::is_finished).to_string()),
+        line(
+            "Finished",
+            status(crate::commands::StatusFilter::Finished).to_string(),
+        ),
         line("Torrents added (lifetime)", s.torrents_added.to_string()),
         line(
             "Torrents completed (lifetime)",

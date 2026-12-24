@@ -7,9 +7,10 @@ use std::sync::Mutex;
 use std::time::{Duration, Instant};
 
 use pixeltorrent::commands::{remove_jobs_with_history, toggle_job_tag, CmdError};
-use pixeltorrent::engine::{Engine, EngineCaps, JobState};
+use pixeltorrent::engine::{AddOptions, Engine, EngineCaps, JobState};
 use pixeltorrent::history::{EpisodeHistory, EpisodeRecord};
 use pixeltorrent::peersession::{PeerSession, SessionConfig, Source};
+use pixeltorrent::reattach;
 use pixeltorrent::series::Series;
 use pixeltorrent::store::Store;
 
@@ -108,6 +109,12 @@ impl World {
             .join(format!("{}.json", self.hash))
     }
 
+    fn by_hand(&self) -> PathBuf {
+        self.base
+            .join("store/kept/by_hand")
+            .join(format!("{}.json", self.hash))
+    }
+
     fn record(&self, store: &Store) {
         let record = EpisodeRecord {
             series_id: "s".to_owned(),
@@ -131,27 +138,29 @@ impl World {
         let report =
             remove_jobs_with_history(&mut engine, &store, std::slice::from_ref(&self.hash), false)
                 .unwrap();
-        assert!(report.errors.is_empty(), "{:?}", report.errors);
+        assert_eq!(report.text(), None);
         assert!(store.load_tags().unwrap().tags_for(&self.hash).is_empty());
     }
 
-    fn download(&self, engine: &Mutex<Engine<PeerSession>>) {
-        {
-            let mut engine = engine.lock().unwrap();
-            engine.backend().remember_source(
-                &self.hash,
-                Source::TorrentBytes {
-                    bytes: self.torrent.clone(),
-                },
-            );
-            let save = self.base.join("old").to_string_lossy().into_owned();
-            engine
-                .add(self.hash.clone(), "Show".to_owned(), save)
-                .unwrap();
-            if self.forced {
-                engine.force_start(&self.hash).unwrap();
-            }
+    fn start(&self, engine: &Mutex<Engine<PeerSession>>) {
+        let mut engine = engine.lock().unwrap();
+        engine.backend().remember_source(
+            &self.hash,
+            Source::TorrentBytes {
+                bytes: self.torrent.clone(),
+            },
+        );
+        let save = self.base.join("old").to_string_lossy().into_owned();
+        engine
+            .add(self.hash.clone(), "Show".to_owned(), save)
+            .unwrap();
+        if self.forced {
+            engine.force_start(&self.hash).unwrap();
         }
+    }
+
+    fn download(&self, engine: &Mutex<Engine<PeerSession>>) {
+        self.start(engine);
         self.done(engine);
         let mut engine = engine.lock().unwrap();
         engine.tick_elapsed(1);
@@ -224,10 +233,196 @@ fn a_removed_torrent_comes_back_where_its_files_are() {
 }
 
 #[test]
-fn nothing_is_kept_for_a_torrent_that_is_in_no_episode_history() {
+fn locating_moves_the_records_of_every_attempt() {
+    let world = World::new();
+    world.downloaded_and_removed(true);
+    world.move_files();
+    let (engine, backend, store) = world.app();
+    EpisodeHistory::transact_history(&store, |history| {
+        assert!(history.records[0].completed_at.is_some());
+        history.record_download(EpisodeRecord {
+            series_id: "s".to_owned(),
+            job_id: world.hash.clone(),
+            episode_keys: vec!["S01E04".to_owned()],
+            location: Some("elsewhere".to_owned()),
+            ..EpisodeRecord::default()
+        })
+    })
+    .unwrap();
+    locate(&engine, &backend, &store, &world.hash, &world.new_folder()).unwrap();
+    let pixeltorrent::store::EpisodeHistoryEntry::Loaded(history) = store.episode_history_entry()
+    else {
+        panic!("history");
+    };
+    assert_eq!(history.records.len(), 2);
+    for record in &history.records {
+        assert_eq!(
+            record.location.as_deref().map(Path::new),
+            Some(world.new_folder().as_path())
+        );
+    }
+    assert!(history.records[1].completed_at.is_none());
+}
+
+#[test]
+fn a_torrent_added_by_hand_comes_back_where_its_files_are() {
     let world = World::new();
     world.downloaded_and_removed(false);
-    assert!(!world.kept().exists());
+    world.move_files();
+    let before = snapshot(&world.new_folder());
+    let (engine, backend, store) = world.app();
+    locate(&engine, &backend, &store, &world.hash, &world.new_folder()).unwrap();
+    world.done(&engine);
+    assert_eq!(
+        engine.lock().unwrap().content_dir(&world.hash),
+        world.new_folder()
+    );
+    assert_eq!(store.load_tags().unwrap().tags_for(&world.hash), ["keeper"]);
+    assert!(snapshot(&world.new_folder()) == before && !world.old().exists());
+}
+
+/// There is no list of these, so the folder has to say which one it is.
+#[test]
+fn a_removed_torrent_is_found_by_its_folder() {
+    let world = World::new();
+    world.downloaded_and_removed(false);
+    world.move_files();
+    let (engine, backend, store) = world.app();
+    // Newer, and nothing of it is there.
+    let (other, hash) = torrent_in_order(&[("x.bin", content(100, 9))], None);
+    let kept = std::fs::read(world.by_hand()).unwrap();
+    let mut kept: serde_json::Value = serde_json::from_slice(&kept).unwrap();
+    let source = Source::TorrentBytes { bytes: other };
+    kept["resume"]["backend"] = serde_json::to_value(source).unwrap();
+    store
+        .save_kept(&hash, kept.to_string().as_bytes(), true)
+        .unwrap();
+    assert_eq!(store.list_kept().len(), 2);
+
+    let store = Mutex::new(store);
+    let find = |dir: &Path| reattach::locate_removed(&engine, &backend, &store, dir);
+    let err = find(&world.base.join("store")).unwrap_err().message;
+    assert!(err.contains("no removed torrent"), "{err}");
+    let b = world.new_folder().join("b.bin");
+    std::fs::rename(&b, world.base.join("b.bin")).unwrap();
+    let err = find(&world.base.join("new")).unwrap_err().message;
+    assert!(err.contains("Show: ") && err.contains("b.bin: not found"));
+    std::fs::rename(world.base.join("b.bin"), &b).unwrap();
+
+    let said = find(&world.base.join("new")).unwrap();
+    assert!(said.starts_with("Show: "), "{said}");
+    world.done(&engine);
+    assert_eq!(
+        engine.lock().unwrap().content_dir(&world.hash),
+        world.new_folder()
+    );
+    assert!(!world.by_hand().exists());
+}
+
+/// Settings > Import says that nothing is downloaded; an episode's own Locate
+/// goes on with the download as before.
+#[test]
+fn an_unfinished_removed_torrent_found_by_its_folder_is_paused() {
+    for by_folder in [true, false] {
+        let world = World::new();
+        let (hosted, away) = (world.base.join("host/Show/b.bin"), world.base.join("b"));
+        std::fs::rename(&hosted, &away).unwrap();
+        {
+            let (engine, _, _) = world.app();
+            world.start(&engine);
+            wait_until("the first file", || {
+                let mut engine = engine.lock().unwrap();
+                engine.tick_elapsed(1);
+                engine.jobs()[0].downloaded_bytes == 32_768
+            });
+            engine.lock().unwrap().tick_elapsed(1);
+            engine.lock().unwrap().remove(&world.hash, false).unwrap();
+        }
+        std::fs::rename(&away, &hosted).unwrap();
+        world.move_files();
+        let (engine, backend, store) = world.app();
+        let before = snapshot(&world.new_folder());
+        if !by_folder {
+            locate(&engine, &backend, &store, &world.hash, &world.new_folder()).unwrap();
+            world.done(&engine);
+            continue;
+        }
+        let store = Mutex::new(store);
+        let said = reattach::locate_removed(&engine, &backend, &store, &world.base.join("new"));
+        let said = said.unwrap();
+        assert!(said.contains("paused"), "{said}");
+        for _ in 0..50 {
+            engine.lock().unwrap().tick_elapsed(1);
+            std::thread::sleep(Duration::from_millis(20));
+        }
+        assert_eq!(engine.lock().unwrap().jobs()[0].state, JobState::Paused);
+        assert!(snapshot(&world.new_folder()) == before);
+        engine.lock().unwrap().resume(&world.hash).unwrap();
+        world.done(&engine);
+    }
+}
+
+#[test]
+fn a_torrent_added_by_hand_is_not_kept_when_there_is_nothing_to_locate() {
+    let world = World::new();
+    let (engine, _, store) = world.app();
+    world.download(&engine);
+    let mut engine = engine.lock().unwrap();
+    engine.remove(&world.hash, true).unwrap();
+    assert!(store.list_kept().is_empty(), "its files were deleted");
+
+    let save = world.base.join("old").to_string_lossy().into_owned();
+    let options = AddOptions {
+        paused: true,
+        ..AddOptions::default()
+    };
+    engine
+        .add_with_options(world.hash.clone(), "Show".to_owned(), save, options)
+        .unwrap();
+    engine.remove(&world.hash, false).unwrap();
+    assert!(store.list_kept().is_empty(), "it never downloaded anything");
+}
+
+#[test]
+fn adding_a_removed_torrent_again_forgets_what_was_kept() {
+    let world = World::new();
+    world.downloaded_and_removed(false);
+    assert!(world.by_hand().exists());
+    let (engine, _, store) = world.app();
+    world.download(&engine);
+    assert!(!world.by_hand().exists());
+    engine.lock().unwrap().remove(&world.hash, false).unwrap();
+    let kept = std::fs::read_to_string(world.by_hand()).unwrap();
+    assert!(!kept.contains("keeper"), "the old tag is not brought back");
+    assert_eq!(store.list_kept(), std::slice::from_ref(&world.hash));
+}
+
+#[test]
+fn only_the_newest_torrents_added_by_hand_are_kept() {
+    let world = World::new();
+    let (_, _, store) = world.app();
+    let hash = |i: usize| format!("{i:040x}");
+    store.save_kept(&hash(999), b"{}", false).unwrap();
+    let saved = |i: usize, data: &[u8]| {
+        store.save_kept(&hash(i), data, true).unwrap();
+        let path = world.by_hand().with_file_name(format!("{}.json", hash(i)));
+        let time = std::time::UNIX_EPOCH + Duration::from_secs(1_000_000 + i as u64);
+        let file = std::fs::File::options().write(true).open(path).unwrap();
+        file.set_modified(time).unwrap();
+    };
+    for i in 0..103 {
+        saved(i, b"{}");
+    }
+    assert_eq!(store.list_kept().len(), 101);
+    assert!(store.load_kept(&hash(2)).is_none() && store.load_kept(&hash(3)).is_some());
+
+    // Two of these are more than all of them may take.
+    let big = vec![b' '; 40 << 20];
+    saved(200, &big);
+    assert!(store.load_kept(&hash(102)).is_some());
+    saved(201, &big);
+    assert!(store.load_kept(&hash(200)).is_none() && store.load_kept(&hash(201)).is_some());
+    assert!(store.load_kept(&hash(102)).is_some(), "the small ones stay");
 }
 
 #[test]
@@ -419,7 +614,7 @@ fn a_removal_goes_on_when_the_copy_cannot_be_kept() {
     let mut engine = engine.lock().unwrap();
     let ids = std::slice::from_ref(&world.hash);
     let report = remove_jobs_with_history(&mut engine, &store, ids, false).unwrap();
-    let err = &report.errors[0].message;
+    let err = &report.problems[0].message;
     assert!(err.contains("Locate cannot bring it back"), "{err}");
     assert!(engine.jobs().is_empty());
     assert!(store.load_tags().unwrap().tags_for(&world.hash).is_empty());

@@ -8,8 +8,9 @@
 //! has a serde default so older or newer files load.
 
 use serde::{Deserialize, Serialize};
-use std::collections::BTreeMap;
+use std::collections::{BTreeMap, HashMap, HashSet};
 use std::path::{Path, PathBuf};
+use std::time::{Duration, Instant};
 
 /// Peer-wire encryption (message stream encryption) policy.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Default, Serialize, Deserialize)]
@@ -306,6 +307,15 @@ impl Automation {
         self.groups.iter().find(|g| g.name == name)
     }
 
+    /// Put `id` in an existing group; an unknown group is ignored.
+    pub fn assign_group(&mut self, id: &str, group: &str) -> bool {
+        if self.group(group).is_none() {
+            return false;
+        }
+        self.group_of.insert(id.to_owned(), group.to_owned());
+        true
+    }
+
     /// Drop assignments pointing at a group that no longer exists.
     pub fn prune_assignments(&mut self) {
         let names: std::collections::HashSet<String> =
@@ -347,6 +357,104 @@ impl Automation {
         }
         out
     }
+}
+
+/// Pause between attempts to save speed groups while saving fails.
+pub const GROUP_RETRY: Duration = Duration::from_secs(30);
+
+/// Speed-group choices waiting to be saved; an empty name means no group.
+#[derive(Debug, Default)]
+pub struct GroupQueue {
+    choices: HashMap<String, String>,
+    retry_at: Option<Instant>,
+}
+
+impl GroupQueue {
+    /// A new choice is tried at once, so a failure of it is reported too.
+    pub fn push(&mut self, id: &str, group: &str) {
+        self.choices.insert(id.to_owned(), group.to_owned());
+        self.retry_at = None;
+    }
+
+    /// A newer choice for `id` was saved another way. Saving works again, so
+    /// the other choices need not wait either.
+    pub fn superseded(&mut self, id: &str) {
+        self.choices.remove(id);
+        self.retry_at = None;
+    }
+
+    /// Make every waiting choice due now.
+    pub fn retry_now(&mut self) {
+        self.retry_at = None;
+    }
+
+    /// The choices to apply now, if any; none while a failed save waits.
+    pub fn due(&self, now: Instant) -> Option<HashMap<String, String>> {
+        let waiting = self.retry_at.is_some_and(|at| now < at);
+        (!self.choices.is_empty() && !waiting).then(|| self.choices.clone())
+    }
+
+    /// Drop the `applied` choices, except those changed meanwhile.
+    pub fn saved(&mut self, applied: &HashMap<String, String>) {
+        self.retry_at = None;
+        self.choices
+            .retain(|id, group| applied.get(id) != Some(group));
+    }
+
+    /// Keep everything for a later attempt. True for the first failure in a
+    /// row, the only one to report.
+    pub fn failed(&mut self, now: Instant) -> bool {
+        self.retry_at.replace(now + GROUP_RETRY).is_none()
+    }
+}
+
+/// Result of applying choices queued from the Add window.
+#[derive(Debug, Clone, PartialEq, Default)]
+pub struct GroupSync {
+    pub updated: Option<Automation>,
+    pub rejected: Vec<String>,
+}
+
+/// Apply pending group choices for torrents that now exist. `save` persists
+/// the updated settings; choices are removed only after it succeeds. An empty
+/// choice clears the group, also of a torrent that is gone. A torrent missing
+/// from `job_ids` keeps its group: the saved list may have failed to load.
+pub fn apply_group_choices(
+    current: &Automation,
+    pending: &mut HashMap<String, String>,
+    job_ids: &HashSet<String>,
+    save: impl FnOnce(&Automation) -> Result<(), String>,
+) -> Result<GroupSync, String> {
+    let mut next = current.clone();
+    pending.retain(|id, group| group.is_empty() || job_ids.contains(id));
+    let choices: Vec<(String, String)> = pending
+        .iter()
+        .map(|(id, group)| (id.clone(), group.clone()))
+        .collect();
+    let mut consumed = Vec::new();
+    let mut rejected = Vec::new();
+    for (id, group) in choices {
+        if group.is_empty() {
+            next.group_of.remove(&id);
+            consumed.push(id);
+        } else if next.assign_group(&id, &group) {
+            consumed.push(id);
+        } else {
+            rejected.push(format!("speed group \"{group}\" no longer exists"));
+            consumed.push(id);
+        }
+    }
+    let changed = next != *current;
+    if changed {
+        save(&next)?;
+    }
+    for id in consumed {
+        pending.remove(&id);
+    }
+    Ok(GroupSync {
+        updated: changed.then_some(next),
+        rejected,
+    })
 }
 
 /// Scheduled-speed state for one second: the caps to use given the manual

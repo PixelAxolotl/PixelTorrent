@@ -296,9 +296,10 @@ fn checking_counts_filters_and_sorts_with_other_states() {
             counts.all,
             counts.downloading,
             counts.seeding,
+            counts.finished,
             counts.attention
         ),
-        (5, 3, 1, 1)
+        (5, 3, 1, 0, 1)
     );
     let only: Vec<String> = query_jobs(
         &jobs,

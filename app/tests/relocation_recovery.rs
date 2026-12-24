@@ -38,6 +38,7 @@ fn interrupted_copy_or_verified_move_rolls_back_the_destination() {
             created_dirs: vec![path_str(&new_base), path_str(&new_base.join("sub"))],
             new_output_dir: path_str(&dir.join("new")),
             created: None,
+            leftovers: Vec::new(),
         };
         store.save_relocation_journal(&journal).unwrap();
         // A leftover backup must not survive recovery.
@@ -98,6 +99,7 @@ fn committed_move_only_cleans_copied_originals() {
         created_dirs: Vec::new(),
         new_output_dir: path_str(&dir.join("new")),
         created: None,
+        leftovers: Vec::new(),
     };
     store.save_relocation_journal(&journal).unwrap();
 
@@ -157,6 +159,7 @@ fn interrupted_committing_move_uses_saved_resume_to_pick_finish_or_rollback() {
             created_dirs: vec![path_str(&new_base)],
             new_output_dir,
             created: None,
+            leftovers: Vec::new(),
         };
         store.save_relocation_journal(&journal).unwrap();
 
@@ -201,7 +204,13 @@ fn a_roll_back_removes_only_the_files_the_move_made() {
     // Replaced, edited in place, and one whose original is gone since.
     let (store, old, new, _) = copied("reloc-theirs");
     std::fs::write(new.join("theirs"), b"theirs").unwrap();
-    std::fs::rename(new.join("theirs"), new.join("a.bin")).unwrap();
+    // A virus scanner or an indexer can hold a file this new for a moment.
+    let mut tries = 0;
+    while let Err(e) = std::fs::rename(new.join("theirs"), new.join("a.bin")) {
+        tries += 1;
+        assert!(tries < 20, "{e}");
+        std::thread::sleep(std::time::Duration::from_millis(100));
+    }
     recover_relocation(&store).unwrap().unwrap();
     assert_eq!(std::fs::read(new.join("a.bin")).unwrap(), b"theirs");
     assert!(!new.join("b.bin").exists());

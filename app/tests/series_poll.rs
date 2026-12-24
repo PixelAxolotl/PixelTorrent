@@ -1,7 +1,9 @@
 use pixeltorrent::rss::NewLink;
+use pixeltorrent::rules::{matching_rule_available, why_unmatched, DownloadRule, Unmatched};
 use pixeltorrent::series::{evaluate_candidate, record_episode, JobAction, Series};
 use pixeltorrent::series_poll::{
     complete_hold_download, expired_hold_plans, owning_series, plan_for_item, reload_current,
+    unowned_action_for, UnownedAction,
 };
 use pixeltorrent::store::{Feed, Store};
 
@@ -396,6 +398,7 @@ fn shows_and_feeds_changed_during_the_downloads_are_judged_as_they_are_now() {
     let snapshot = store.load_series().unwrap();
     let mut working = snapshot.clone();
     working[2].backfill = false;
+    let unsaved = [working[2].id.clone()];
 
     assert_eq!(expired_hold_plans(&snapshot, u64::MAX).len(), 2);
 
@@ -405,7 +408,7 @@ fn shows_and_feeds_changed_during_the_downloads_are_judged_as_they_are_now() {
     store.save_series(&[off, stays]).unwrap();
     store.remove_feed(&gone.id).unwrap();
 
-    let now = reload_current(&store, &snapshot, &working).unwrap();
+    let now = reload_current(&store, &snapshot, &working, &unsaved, true).unwrap();
     assert!(now.has_feed(&kept.id));
     assert!(!now.has_feed(&gone.id));
     let owned = |title: &str| {
@@ -416,5 +419,112 @@ fn shows_and_feeds_changed_during_the_downloads_are_judged_as_they_are_now() {
     assert!(owned("Off S01E02 1080p").is_none());
     assert_eq!(owned("Stays S01E02 1080p").unwrap().folder, "D:/new");
     assert!(expired_hold_plans(&now.working, u64::MAX).is_empty());
-    assert!(!now.working[1].backfill && now.snapshot[1].backfill);
+    assert_eq!(now.early_changed, [1]);
+    assert!(now.working[1].backfill, "cleared only once it was scanned");
+}
+
+#[test]
+fn a_rule_changed_during_the_downloads_is_judged_as_it_is_now() {
+    let dir = std::env::temp_dir().join(format!("pt-poll-rules-{}", std::process::id()));
+    let _ = std::fs::remove_dir_all(&dir);
+    let store = Store::open(&dir).unwrap();
+    let feed = feed("https://example.com/feed");
+    store.save_feeds(std::slice::from_ref(&feed)).unwrap();
+    let mut rule = DownloadRule::new("Show");
+    rule.show = "Show".to_owned();
+    rule.feed_ids = vec![feed.id.clone()];
+    let at_fetch = [rule.clone()];
+    let title = "Show S01E01 1080p";
+
+    // The rule that takes the release at the locked step, or why none does.
+    let judge = |stored: &[DownloadRule]| {
+        store.save_rules(stored).unwrap();
+        let now = reload_current(&store, &[], &[], &[], true).unwrap();
+        matching_rule_available(&now.rules, &feed.id, title, 1000, &Default::default())
+            .cloned()
+            .ok_or_else(|| why_unmatched(&at_fetch, &now.rules, &feed.id, title, 1000))
+    };
+    let edited = |edit: fn(&mut DownloadRule)| {
+        let mut rule = rule.clone();
+        edit(&mut rule);
+        [rule]
+    };
+
+    assert!(judge(&at_fetch).is_ok());
+    assert_eq!(judge(&[]).unwrap_err(), Unmatched::RuleChanged);
+    for changed in [
+        edited(|r| r.enabled = false),
+        edited(|r| r.show = "Other".to_owned()),
+        edited(|r| r.must_not = "1080p".to_owned()),
+        edited(|r| r.feed_ids = vec!["elsewhere".to_owned()]),
+    ] {
+        assert_eq!(judge(&changed).unwrap_err(), Unmatched::RuleChanged);
+    }
+    let moved = judge(&edited(|r| r.rule_dir = "D:/new".to_owned())).unwrap();
+    assert_eq!(moved.rule_dir, "D:/new");
+    let cooling = edited(|r| {
+        r.ignore_days = 1;
+        r.last_matched_at = Some(999);
+    });
+    assert_eq!(judge(&cooling).unwrap_err(), Unmatched::Cooldown);
+    assert_eq!(
+        why_unmatched(&[], &[], &feed.id, title, 1000),
+        Unmatched::NoRule
+    );
+
+    for file in ["rules.json", "rules.json.bak", "rules.bak"] {
+        if dir.join(file).exists() || file == "rules.json" {
+            std::fs::write(dir.join(file), "{").unwrap();
+        }
+    }
+    assert!(reload_current(&store, &[], &[], &[], true).is_err());
+    let without = reload_current(&store, &[], &[], &[], false).unwrap();
+    assert!(without.rules.is_empty());
+}
+
+#[test]
+fn an_item_stays_unseen_when_its_feed_url_changes_during_the_check() {
+    let dir = std::env::temp_dir().join(format!("pt-poll-url-{}", std::process::id()));
+    let _ = std::fs::remove_dir_all(&dir);
+    let store = Store::open(&dir).unwrap();
+    let at_fetch = [feed("https://example.com/feed")];
+    let mut show = Series::new("s1", "Show");
+    show.feed_urls = vec![at_fetch[0].url.clone()];
+    let shows = [show];
+    store.save_feeds(&at_fetch).unwrap();
+    store.upsert_series(&shows[0]).unwrap();
+    let id = &at_fetch[0].id;
+    pixeltorrent::commands::set_feed_url(&store, id, "https://example.com/moved").unwrap();
+
+    let now = reload_current(&store, &shows, &shows, &[], true).unwrap();
+    let it = item(id, "Show S01E01 1080p", "k1");
+    assert!(plan_for_item(&now.working, &now.feeds, &it, 1000).is_none());
+    let live = [(id.clone(), it.key.clone())].into();
+    let action =
+        |feeds: &[Feed]| unowned_action_for(&shows, feeds, &it, &live, &Default::default(), false);
+    assert_eq!(action(&at_fetch), UnownedAction::DropUnstaged);
+    assert_eq!(
+        action(&now.feeds),
+        UnownedAction::LegacyRules,
+        "with the new URL the item looks as if no show ever had it"
+    );
+}
+
+#[test]
+fn a_skip_stops_a_held_episode_whose_number_is_read_differently_later() {
+    let mut s = series_with("Show");
+    s.profile.wait_hours = 1;
+    s.profile.preferred_groups = vec!["Good".to_owned()];
+    s.last_episode = Some((Some(1), 4));
+    let title = "[Okay] Show - 05 [1080p]";
+    let hold = evaluate_candidate(&s, title, 1000);
+    assert_eq!(hold.keys, ["S01E05"]);
+    record_episode(&mut s, &hold, "", title, "magnet:a", 1000);
+    s.last_episode = Some((Some(1), 6));
+    let ended = 1000 + 7200;
+    assert_eq!(evaluate_candidate(&s, title, ended).keys, ["E05"]);
+    assert_eq!(expired_hold_plans(std::slice::from_ref(&s), ended).len(), 1);
+
+    s.skipped_episodes = vec!["S01E05".to_owned()];
+    assert!(expired_hold_plans(std::slice::from_ref(&s), ended).is_empty());
 }

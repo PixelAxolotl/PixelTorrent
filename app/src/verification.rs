@@ -356,7 +356,7 @@ pub fn verify_with(
 
 /// Read exactly `buf.len()` bytes at `offset`. `Ok(false)` means the file is
 /// missing or shorter than needed.
-fn read_exact_at(path: &Path, offset: u64, buf: &mut [u8]) -> std::io::Result<bool> {
+pub(crate) fn read_exact_at(path: &Path, offset: u64, buf: &mut [u8]) -> std::io::Result<bool> {
     let mut file = match File::open(path) {
         Ok(f) => f,
         Err(e) if e.kind() == std::io::ErrorKind::NotFound => return Ok(false),

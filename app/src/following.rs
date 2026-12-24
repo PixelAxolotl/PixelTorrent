@@ -135,23 +135,49 @@ pub fn group_shows(
     }
 }
 
-/// "Episodes 1 to 7", "Season 2, episode 3".
+/// "Episodes 1 to 7", "Episodes 1 to 3, 5", "Season 2, episode 3".
 pub fn episode_summary(episodes: &[(Option<u32>, u32)]) -> String {
     let Some(&(season, _)) = episodes.iter().max() else {
         return "No episodes".to_owned();
     };
-    let numbers: Vec<u32> = episodes
+    let mut numbers: Vec<u32> = episodes
         .iter()
         .filter(|(s, _)| *s == season)
         .map(|&(_, e)| e)
         .collect();
-    let (Some(&low), Some(&high)) = (numbers.iter().min(), numbers.iter().max()) else {
+    numbers.sort_unstable();
+    numbers.dedup();
+    let Some(&first) = numbers.first() else {
         return "No episodes".to_owned();
     };
-    let text = if low == high {
-        format!("episode {low}")
+    let mut ranges = Vec::new();
+    let mut low = first;
+    let mut high = first;
+    for &number in &numbers[1..] {
+        if high.checked_add(1) == Some(number) {
+            high = number;
+        } else {
+            ranges.push((low, high));
+            low = number;
+            high = number;
+        }
+    }
+    ranges.push((low, high));
+    let list = ranges
+        .iter()
+        .map(|&(a, b)| {
+            if a == b {
+                a.to_string()
+            } else {
+                format!("{a} to {b}")
+            }
+        })
+        .collect::<Vec<_>>()
+        .join(", ");
+    let text = if numbers.len() == 1 {
+        format!("episode {list}")
     } else {
-        format!("episodes {low} to {high}")
+        format!("episodes {list}")
     };
     match season {
         Some(s) => format!("Season {s}, {text}"),

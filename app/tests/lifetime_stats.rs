@@ -103,6 +103,45 @@ fn formatting_helpers() {
     assert_eq!(stats::fmt_date(1_700_000_000), "2023-11-14");
 }
 
+#[test]
+fn statistics_counts_use_the_same_groups_as_the_sidebar() {
+    use pixeltorrent::commands::{status_counts, StatusFilter};
+    let job = |id: &str, state: JobState, progress: f32| {
+        let mut j = job(id, state, 100, 0);
+        j.progress = progress;
+        j
+    };
+    let jobs = vec![
+        job("active", JobState::Active, 40.0),
+        job("paused", JobState::Paused, 40.0),
+        job("seeding", JobState::Active, 100.0),
+        job("done", JobState::Done, 100.0),
+        job("paused-done", JobState::Paused, 100.0),
+    ];
+    let counts = status_counts(&jobs);
+    let t = StatsTracker::new(LifetimeStats::default(), 1);
+    let lines = stats::detail_lines(&t, &jobs, None);
+    let value = |label: &str| {
+        lines
+            .iter()
+            .find(|l| l.label == label)
+            .map(|l| l.value.parse::<usize>().unwrap())
+            .unwrap()
+    };
+    assert_eq!(value("Downloading"), counts.downloading);
+    assert_eq!(value("Seeding"), counts.seeding);
+    assert_eq!(value("Finished"), counts.finished);
+    assert_eq!(
+        counts.downloading + counts.seeding + counts.finished,
+        jobs.len()
+    );
+    assert_eq!(value("Seeding"), 2);
+    assert_eq!(value("Finished"), 1);
+    assert_eq!(StatusFilter::of(&jobs[2]), StatusFilter::Seeding);
+    assert_eq!(StatusFilter::of(&jobs[3]), StatusFilter::Seeding);
+    assert_eq!(StatusFilter::of(&jobs[4]), StatusFilter::Finished);
+}
+
 #[cfg(windows)]
 #[test]
 fn disk_space_reports_for_an_existing_and_a_missing_folder() {

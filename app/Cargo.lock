@@ -4778,15 +4778,18 @@ dependencies = [
  "flate2",
  "libc",
  "librqbit",
+ "librqbit-dualstack-sockets",
  "log",
  "reqwest",
  "rfd",
+ "ring",
  "serde",
  "serde_json",
  "slint",
  "slint-build",
  "tokio",
  "url",
+ "windows",
  "windows-sys 0.59.0",
 ]
 

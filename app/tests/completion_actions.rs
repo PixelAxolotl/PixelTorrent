@@ -1,5 +1,6 @@
 use pixeltorrent::automation::Automation;
 use pixeltorrent::autorun;
+use pixeltorrent::commands::LocationMode;
 use pixeltorrent::create::{create, CreateInput};
 use pixeltorrent::engine::{
     AddSpec, Backend, Engine, EngineCaps, EngineError, JobState, PeerRow, RememberSource,
@@ -11,6 +12,10 @@ use std::collections::HashSet;
 use std::path::PathBuf;
 use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::{Arc, Mutex};
+
+#[path = "common/location.rs"]
+mod location;
+use location::set_location;
 
 static NEXT: AtomicU64 = AtomicU64::new(0);
 
@@ -224,9 +229,11 @@ fn move_on_complete_relocates_and_keeps_seeding() {
         *torrent.lock().unwrap() = Some(make_torrent(&content));
     }
     let store = Store::open(&dir).unwrap();
-    let mut auto = Automation::default();
-    auto.move_enabled = true;
-    auto.move_dir = dest.to_string_lossy().into_owned();
+    let auto = Automation {
+        move_enabled: true,
+        move_dir: dest.to_string_lossy().into_owned(),
+        ..Default::default()
+    };
     let notes = autorun::handle_completions(&engine, &store, &auto);
     assert!(notes.iter().any(|n| n.starts_with("moved")), "{notes:?}");
 
@@ -280,9 +287,11 @@ fn failed_move_goes_back_to_the_old_folder() {
         std::fs::write(target.join("a.bin"), b"other").unwrap();
     }
     let store = Store::open(&dir).unwrap();
-    let mut auto = Automation::default();
-    auto.move_enabled = true;
-    auto.move_dir = dest.to_string_lossy().into_owned();
+    let auto = Automation {
+        move_enabled: true,
+        move_dir: dest.to_string_lossy().into_owned(),
+        ..Default::default()
+    };
     let notes = autorun::handle_completions(&engine, &store, &auto);
     assert!(notes.iter().any(|n| n.contains("failed")), "{notes:?}");
     let e = engine.lock().unwrap();
@@ -322,9 +331,11 @@ fn script_gets_the_final_path() {
         e.tick_elapsed(1);
     }
     let store = Store::open(&dir).unwrap();
-    let mut auto = Automation::default();
-    auto.script_enabled = true;
-    auto.script_cmd = format!("echo %N %I > \"{}\"", out.display());
+    let auto = Automation {
+        script_enabled: true,
+        script_cmd: format!("echo %N %I > \"{}\"", out.display()),
+        ..Default::default()
+    };
     assert!(autorun::handle_completions(&engine, &store, &auto).is_empty());
     for _ in 0..50 {
         if std::fs::read_to_string(&out)
@@ -563,9 +574,11 @@ fn a_move_after_completion_that_cannot_be_saved_keeps_the_originals() {
     engine.lock().unwrap().save_all().unwrap();
     let old = engine.lock().unwrap().content_dir("aa");
     std::fs::create_dir_all(dir.join("resumes").join("aa.tmp")).unwrap();
-    let mut auto = Automation::default();
-    auto.move_enabled = true;
-    auto.move_dir = dest.to_string_lossy().into_owned();
+    let auto = Automation {
+        move_enabled: true,
+        move_dir: dest.to_string_lossy().into_owned(),
+        ..Default::default()
+    };
     let notes = autorun::handle_completions(&engine, &store, &auto);
     assert!(
         notes.iter().any(|n| n.contains("cannot be saved")),
@@ -576,10 +589,39 @@ fn a_move_after_completion_that_cannot_be_saved_keeps_the_originals() {
     assert!(store.load_relocation_journal().unwrap().is_none());
 }
 
+/// If it ran now, it would run again after a restart.
+#[test]
+fn the_command_does_not_run_when_that_cannot_be_saved() {
+    let _alone = alone();
+    let (dir, engine, store, _) = move_hist_setup("script-unsaved");
+    engine.lock().unwrap().save_all().unwrap();
+    let blocker = dir.join("resumes").join("aa.tmp");
+    std::fs::create_dir_all(&blocker).unwrap();
+    let out = dir.join("out.txt");
+    let auto = Automation {
+        script_enabled: true,
+        script_cmd: format!("echo ran >> \"{}\"", out.display()),
+        ..Default::default()
+    };
+    let notes = autorun::handle_completions(&engine, &store, &auto);
+    assert!(
+        notes.iter().any(|n| n.contains("was not started")),
+        "{notes:?}"
+    );
+    std::thread::sleep(std::time::Duration::from_secs(1));
+    assert!(!out.exists());
+
+    // Still to be done at the next start, also after later saves.
+    std::fs::remove_dir(&blocker).unwrap();
+    engine.lock().unwrap().save_all().unwrap();
+    let resume = std::fs::read(dir.join("resumes").join("aa.json")).unwrap();
+    let resume: serde_json::Value = serde_json::from_slice(&resume).unwrap();
+    assert_eq!(resume["unhandled"], false);
+}
+
 #[test]
 fn a_completion_uses_the_folder_the_files_were_moved_to_since() {
     let _alone = alone();
-    use pixeltorrent::commands::{set_location, LocationMode};
     let (dir, engine, store, dest) = move_hist_setup("movehist-since");
     set_location(
         &engine,
@@ -672,6 +714,61 @@ fn a_completion_waits_for_the_move_of_its_own_torrent() {
     engine.lock().unwrap().relocate_finish(&plan, failed);
     drop(plan);
     assert!(location().is_some());
+}
+
+#[test]
+fn a_completion_put_off_until_the_app_quit_runs_once_after_a_restart() {
+    let _alone = alone();
+    for paused in [false, true] {
+        let (dir, engine, store, dest) = move_hist_setup("move-quit");
+        let out = dir.join("ran.txt");
+        let auto = Automation {
+            move_enabled: true,
+            move_dir: dest.to_string_lossy().into_owned(),
+            script_enabled: true,
+            script_cmd: format!("echo %N >> \"{}\"", out.display()),
+            ..Default::default()
+        };
+        let other = pixeltorrent::relocation::move_guard();
+        assert!(autorun::handle_completions(&engine, &store, &auto).is_empty());
+        if paused {
+            engine.lock().unwrap().pause("aa").unwrap();
+        }
+        engine.lock().unwrap().save_all().unwrap();
+        drop(other);
+
+        let mut notes = Vec::new();
+        for _start in 0..3 {
+            let backend = Fake {
+                stats: finished_stats(),
+                files: vec!["Show/a.mkv".into()],
+                torrent: engine.lock().unwrap().backend().torrent.clone(),
+                ..Default::default()
+            };
+            let again = Mutex::new(engine_with(&dir, backend));
+            again.lock().unwrap().load_resumes().unwrap();
+            for _ in 0..20 {
+                again.lock().unwrap().tick_elapsed(1);
+                notes.extend(autorun::handle_completions(&again, &store, &auto));
+                std::thread::sleep(std::time::Duration::from_millis(10));
+            }
+            let kept_paused = again.lock().unwrap().jobs()[0].state == JobState::Paused;
+            assert_eq!(kept_paused, paused);
+            again.lock().unwrap().save_all().unwrap();
+        }
+        assert_eq!(notes.len(), 1, "{notes:?}");
+        assert!(notes[0].starts_with("moved"), "{notes:?}");
+        let record = move_hist_loaded(&store).records[0].clone();
+        assert_eq!(record.presence(), pixeltorrent::history::Presence::Found);
+        assert!(record
+            .location
+            .unwrap()
+            .starts_with(&*dest.to_string_lossy()));
+        // The command runs on its own, so give it time to have run twice.
+        std::thread::sleep(std::time::Duration::from_secs(2));
+        let ran = std::fs::read_to_string(&out).unwrap();
+        assert_eq!(ran.lines().count(), 1, "{ran}");
+    }
 }
 
 #[test]

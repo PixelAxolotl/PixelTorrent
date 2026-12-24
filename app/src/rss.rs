@@ -22,6 +22,27 @@ pub fn fetch_error_message(url: &str, status: Option<u16>, fallback: &str) -> St
     }
 }
 
+/// A failed download, with the HTTP status when the server gave one.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct FetchError {
+    pub status: Option<u16>,
+    pub message: String,
+}
+
+impl FetchError {
+    fn other(message: impl ToString) -> Self {
+        Self {
+            status: None,
+            message: message.to_string(),
+        }
+    }
+
+    /// The server says the file is gone, so asking again is no use.
+    pub fn is_permanent(&self) -> bool {
+        matches!(self.status, Some(404 | 410))
+    }
+}
+
 impl RealHttp {
     pub fn new() -> Result<Self, String> {
         Self::with_proxy(None)
@@ -62,9 +83,18 @@ impl RealHttp {
         self.fetch_bytes_limit(url, MAX_BODY)
     }
 
+    /// Fetch one .torrent, keeping the HTTP status of a failure.
+    pub fn fetch_torrent(&self, url: &str) -> Result<Vec<u8>, FetchError> {
+        self.fetch_with_status(url, MAX_BODY)
+    }
+
     /// Fetch with an explicit body cap (used for blocklists, which are much
     /// larger than RSS feeds).
     pub fn fetch_bytes_limit(&self, url: &str, max: usize) -> Result<Vec<u8>, String> {
+        self.fetch_with_status(url, max).map_err(|e| e.message)
+    }
+
+    fn fetch_with_status(&self, url: &str, max: usize) -> Result<Vec<u8>, FetchError> {
         debug_assert!(
             tokio::runtime::Handle::try_current().is_err(),
             "RealHttp::fetch_bytes must not run inside a Tokio runtime"
@@ -79,7 +109,7 @@ impl RealHttp {
                     .get(url)
                     .send()
                     .await
-                    .map_err(|e| e.to_string())?;
+                    .map_err(FetchError::other)?;
                 if resp.status().as_u16() == 403 && first_403 {
                     first_403 = false;
                     continue;
@@ -87,17 +117,17 @@ impl RealHttp {
                 if let Err(e) = resp.error_for_status_ref() {
                     let status = e.status().map(|s| s.as_u16());
                     let message = fetch_error_message(url, status, &e.to_string());
-                    return Err(message);
+                    return Err(FetchError { status, message });
                 }
                 if let Some(len) = resp.content_length() {
                     if len > max as u64 {
-                        return Err(format!("download exceeds {max} bytes"));
+                        return Err(FetchError::other(format!("download exceeds {max} bytes")));
                     }
                 }
                 let mut out = Vec::new();
-                while let Some(chunk) = resp.chunk().await.map_err(|e| e.to_string())? {
+                while let Some(chunk) = resp.chunk().await.map_err(FetchError::other)? {
                     if out.len() + chunk.len() > max {
-                        return Err(format!("download exceeds {max} bytes"));
+                        return Err(FetchError::other(format!("download exceeds {max} bytes")));
                     }
                     out.extend_from_slice(&chunk);
                 }

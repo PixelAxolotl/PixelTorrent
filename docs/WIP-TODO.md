@@ -1,35 +1,52 @@
 # WIP / TODO
 
-Open items that are approved or wanted but not built yet. Shipped work and past plans are summarised in `docs/PLANS.md`.
+Open items that are wanted but not built yet. Shipped work and past plans are summarised in `docs/PLANS.md`.
+
+## Bigger features
 
 - **VPN binding**: bind torrent traffic to a chosen VPN network adapter so nothing leaks when the VPN drops. Waiting on details from Pixel (which VPN/adapter, kill-switch behaviour).
-- **App lock**: optional lock (PIN/password) to open the window or reveal downloads. Not designed yet.
-- **BitTorrent v2 / hybrid torrents**: needs SHA-256 merkle hashing in the piece layer; wait for upstream rqbit.
-- **Add-torrent speed group**: written on local branch `feat/add-speed-group`, not merged.
-- **Codec preference prompt on Follow**: undecided.
-- **Airing schedule / calendar**: later, after the app is solid (anime skips weeks, so it needs its own design).
+  - rqbit has `bind_device_name`, but `librqbit-dualstack-sockets` 0.7 returns `BindDeviceNotSupported` on Windows, so Windows support has to be added there first. Feed downloads and name lookups need their own handling.
 - **Tidy library (PT-03)**: organize finished episodes into `Show/Season 01/`. A first version is on local branch `feat/round-2-library` (`6440164`), not merged: removing, moving or repairing could still lose library files in rare cases, because torrents and library files may share folders.
   - Next step: design it so they never share. A library folder may not equal, contain or lie inside a download, move or torrent folder, and adding, moving and Locate refuse library folders, current and former. Data deletes check that short folder list and refuse if it cannot be read.
   - Moves need an exclusive staging file, publishing without replacing, and a rollback that only removes files the move created.
   - Settle first: what happens for people whose library would be inside their download folder.
-- **Missing episodes (PT-01)**: list gaps in followed shows and request single episodes. Built and tested on local branch `feat/round-2-missing` (`7745201`), not merged: one known problem is left.
-  - `EpisodeHistory::record_download` adds new episode keys to an existing row for the same show and torrent. If that row is already completed, the new episodes count as downloaded at once, and stay so if the new attempt fails or is removed.
-  - Next step: never add keys to a completed row; keep them on an unfinished record of the new attempt until it completes. Test: finish a torrent with E03, remove it, add it again with E04, remove it unfinished; E03 stays downloaded, E04 is missing. Then review that change and merge.
-- **Logo in the app**: `logo.svg` / `logo-dark.svg` exist in the repo root but are not yet the app, tray, or README icon.
+- **BitTorrent v2 / hybrid torrents**: wait for upstream rqbit (decided 2026-12-24).
+- **Fast extension (BEP 6) and LEDBAT for uTP**: optional. An earlier version was lost with rqbit commit `c949afb`; the plan is still on local branch `feat/protocol-support`.
+- **Codec preference prompt on Follow**: undecided.
+- **Airing schedule / calendar**: later, after the app is solid (anime skips weeks, so it needs its own design).
 
-## Small issues found in the round 2 live check
+## Known small issues
 
-- Create torrent without trackers writes an empty announce-list.
-- An unticked file leaves an empty 0-byte file on disk.
-- The sidebar counts complete torrents as Seeding, Statistics counts them as Finished.
-- Set location leaves the empty old folder behind, or a small partial piece of an unticked file in it.
-- Importing changes the modified time of complete files (content unchanged).
-- The Shows list says "episodes 1 to 5" although one in between is not in the feed.
-- The presets form can be taller than the window, and Close drops what was typed.
-- Screenshots: the details shots are identical when no torrent is selected.
-- A located torrent whose unticked kept file grew is hashed fully at every start.
-- Restoring a backup can leave a mix of old and new files after a power cut: it needs a restore marker that startup finishes or rolls back.
-- Delete data runs on the UI thread, so a disconnected network drive can freeze the window.
-- A download rule deleted or turned off while a feed check is running can still add one torrent.
-- Quitting while a finished torrent waits for another move to end skips its automatic move, finish command and history entry.
-- After updating from a version before round 2, a finished and paused torrent with a file ticked later and still incomplete shows as missing files.
+- Quitting can lose up to 16 MB of progress per unfinished torrent, which is then downloaded again: rqbit saves its list of finished pieces only every 16 MB. Older than round 3.
+- Locate looks up the folder of every other torrent with no time limit, so a drive that is offline holds up Locate and Download again.
+- Changing a feed's address does not update shows that are limited to that feed.
+- A removed torrent that is brought back gets its tags again, but not its speed group.
+- An episode of a batch that has its own earlier, removed download can stay listed as "Removed before it finished".
+- A file of the same size that is put in place of a torrent's own file before Delete data is confirmed is deleted with it.
+- Links that wait for the Add window are saved as plain text, also with the app lock on, and lose their chosen folder, ticks and speed group at a restart.
+- `--screenshots` does not include the Add window or the Backup and Restore buttons.
+
+## To decide
+
+- Should minimizing to the taskbar lock the app when "minimize to tray" is off? Today it does not; Settings says when it locks.
+
+## Not tested yet
+
+- Downloads from real internet peers, and importing a real qBittorrent library.
+- The window on Linux and macOS (CI only builds the app and runs the tests there).
+- "Start at login" and opening `.torrent` files and magnet links from Windows.
+- A real network drive that is slow or goes offline (only simulated), and Windows shutting down during a delete.
+- Upgrading a profile written by the version before round 3 in the running app (only covered by tests).
+
+## Housekeeping for Pixel
+
+- Do not go back to a version before round 3 after using it: the old version drops skips and removal marks when it saves the history file.
+- Try the new build with real data, then delete the backup in `%LOCALAPPDATA%\PixelTorrent-backup-2026-12-24`.
+- After round 3 is merged: merge `fix/round-3` into the rqbit fork's `main`, then delete local branches `feat/add-speed-group`, `feat/round-2-missing` and `feat/round-3*`. Keep `feat/round-2-library` and `feat/protocol-support`.
+- Drop the stash `settings-scroll-backup`: checked, all of it is already in the app.
+
+## Suggested order
+
+1. Try the round 3 build with real data.
+2. Fix the progress lost at quit.
+3. VPN binding, then design tidy library (PT-03).

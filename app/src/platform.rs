@@ -17,6 +17,37 @@ pub fn data_dir() -> PathBuf {
     root.join("pixeltorrent")
 }
 
+/// The system is waiting for its programs to end.
+pub fn shutting_down() -> bool {
+    #[cfg(windows)]
+    {
+        use windows_sys::Win32::UI::WindowsAndMessaging::{GetSystemMetrics, SM_SHUTTINGDOWN};
+        // SAFETY: reads a system value.
+        unsafe { GetSystemMetrics(SM_SHUTTINGDOWN) != 0 }
+    }
+    #[cfg(unix)]
+    false
+}
+
+/// The DHT file of older versions, for the profile that used it: not for one
+/// that a changed environment points to.
+pub fn shared_dht_file(data_dir: &Path) -> Option<PathBuf> {
+    #[cfg(windows)]
+    let normal = super::desktop::app_id_for_data_dir(data_dir) == super::desktop::TOAST_APP_ID;
+    #[cfg(unix)]
+    let normal = std::env::home_dir().is_some_and(|home| {
+        let root = match cfg!(target_os = "macos") {
+            true => "Library/Application Support",
+            false => ".local/share",
+        };
+        data_dir == home.join(root).join("pixeltorrent")
+    });
+    if !normal {
+        return None;
+    }
+    librqbit::dht::PersistentDht::default_persistence_filename().ok()
+}
+
 pub fn qb_dir() -> Option<String> {
     #[cfg(windows)]
     let root = PathBuf::from(std::env::var_os("LOCALAPPDATA")?);
