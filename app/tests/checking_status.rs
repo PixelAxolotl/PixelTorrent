@@ -1,8 +1,12 @@
+#[path = "common/temp.rs"]
+mod temp;
 use pixeltorrent::commands::{
     bulk_status_counts, pause_jobs, query_jobs, remove_job, resume_jobs, status_counts,
     toggle_pause_all, SortField, StatusFilter,
 };
-use pixeltorrent::engine::{Backend, Engine, EngineCaps, EngineError, Job, JobState, TorrentStats};
+use pixeltorrent::engine::{
+    Backend, Engine, EngineCaps, EngineError, Job, JobState, Snapshot, TorrentStats,
+};
 use pixeltorrent::peersession::ListedFile;
 use pixeltorrent::store::Store;
 use std::collections::HashSet;
@@ -18,13 +22,16 @@ fn fresh_dir() -> PathBuf {
         std::process::id(),
         id
     ));
-    std::fs::create_dir_all(&dir).unwrap();
+    temp::prepare(&dir);
     dir
 }
 
+#[derive(Default)]
 struct FakeBackend {
     checking: bool,
     next: usize,
+    /// Every byte was looked at, and the check ends between two calls.
+    ends_between: bool,
 }
 
 impl Backend for FakeBackend {
@@ -93,13 +100,21 @@ impl Backend for FakeBackend {
     }
 
     fn is_checking(&self, _handle: &usize) -> bool {
-        self.checking
+        self.checking && !self.ends_between
+    }
+
+    fn snapshot(&self, handle: &usize) -> Snapshot {
+        Snapshot {
+            stats: self.stats(handle),
+            checking: self.checking,
+            progress: Vec::new(),
+        }
     }
 
     fn stats(&self, _handle: &usize) -> TorrentStats {
         TorrentStats {
             size_bytes: 1000,
-            downloaded_bytes: 250,
+            downloaded_bytes: if self.ends_between { 1000 } else { 250 },
             down_speed: 0,
             up_speed: 0,
             peers: 0,
@@ -114,7 +129,10 @@ impl Backend for FakeBackend {
 
 fn engine_with(checking: bool) -> Engine<FakeBackend> {
     let dir = fresh_dir();
-    let backend = FakeBackend { checking, next: 0 };
+    let backend = FakeBackend {
+        checking,
+        ..Default::default()
+    };
     let caps = EngineCaps {
         per_torrent: 50,
         total: 200,
@@ -144,6 +162,20 @@ fn checking_clears_back_to_active_when_verify_finishes() {
     assert_eq!(engine.jobs()[0].state, JobState::Checking);
     engine.backend_mut().checking = false;
     assert_eq!(engine.jobs()[0].state, JobState::Active);
+}
+
+#[test]
+fn bytes_that_were_looked_at_do_not_finish_a_torrent() {
+    let mut engine = engine_with(true);
+    engine.backend_mut().ends_between = true;
+    engine.tick();
+    assert!(engine.take_completions().is_empty());
+    assert_eq!(engine.jobs()[0].state, JobState::Checking);
+    // The check found a quarter; the last look was still from during it.
+    engine.backend_mut().checking = false;
+    engine.backend_mut().ends_between = false;
+    let job = &engine.jobs()[0];
+    assert_eq!((job.state, job.progress), (JobState::Active, 25.0));
 }
 
 fn job(id: &str, name: &str, state: JobState) -> Job {
@@ -203,7 +235,7 @@ fn bulk_operations_continue_after_failure_and_multi_remove() {
     let dir = fresh_dir();
     let backend = FakeBackend {
         checking: false,
-        next: 0,
+        ..Default::default()
     };
     let caps = EngineCaps {
         per_torrent: 50,

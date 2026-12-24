@@ -1,3 +1,5 @@
+#[path = "common/temp.rs"]
+mod temp;
 use pixeltorrent::commands::{
     all_jobs_paused, autofit_column_widths, bulk_status_counts, dropped_torrent, format_speed,
     move_column, query_jobs, remove_title, reset_columns, resolve_column_widths, save_ui_prefs,
@@ -20,7 +22,7 @@ fn fresh_dir() -> PathBuf {
         std::process::id(),
         id
     ));
-    std::fs::create_dir_all(&dir).unwrap();
+    temp::prepare(&dir);
     dir
 }
 
@@ -487,4 +489,20 @@ fn reordered_columns_survive_visibility_changes_and_reload() {
     assert_eq!(&keys(&prefs)[..4], ["down", "name", "progress", "status"]);
     reset_columns(&mut prefs);
     assert_eq!(keys(&prefs), keys(&UiPrefs::default()));
+}
+
+#[test]
+fn feed_count_is_singular_for_one() {
+    use pixeltorrent::commands::feed_count;
+    assert_eq!(feed_count(0), "0 feeds");
+    assert_eq!(feed_count(1), "1 feed");
+    assert_eq!(feed_count(2), "2 feeds");
+}
+
+#[test]
+fn refresh_result_says_updated_or_how_many_failed() {
+    use pixeltorrent::commands::refresh_result;
+    assert_eq!(refresh_result(3, 0), "Feeds updated");
+    assert_eq!(refresh_result(1, 1), "1 of 1 feed failed to update");
+    assert_eq!(refresh_result(3, 2), "2 of 3 feeds failed to update");
 }

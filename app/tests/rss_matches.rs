@@ -1,3 +1,5 @@
+#[path = "common/temp.rs"]
+mod temp;
 use pixeltorrent::rss::{commit_feed, fetch_error_message, poll_feeds, Http};
 use pixeltorrent::store::{Feed, Store};
 use std::collections::HashMap;
@@ -10,7 +12,7 @@ fn fresh_dir() -> PathBuf {
     let n = NEXT_ID.fetch_add(1, Ordering::SeqCst);
     let dir =
         std::env::temp_dir().join(format!("pixeltorrent-rss-test-{}-{n}", std::process::id()));
-    std::fs::create_dir_all(&dir).unwrap();
+    temp::prepare(&dir);
     dir
 }
 

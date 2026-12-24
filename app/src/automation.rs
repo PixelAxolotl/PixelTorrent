@@ -369,6 +369,51 @@ pub fn effective_caps_at(
     (settings.down_cap_kbps, settings.up_cap_kbps)
 }
 
+/// `ts` moved to the local clock, so formatting it as UTC shows the local day.
+/// Stays UTC when the system cannot say.
+pub fn local_unix(ts: u64) -> u64 {
+    shift_to_local(ts).unwrap_or(ts)
+}
+
+#[cfg(windows)]
+fn shift_to_local(ts: u64) -> Option<u64> {
+    use windows_sys::Win32::Foundation::{FILETIME, SYSTEMTIME};
+    use windows_sys::Win32::System::Time::{
+        FileTimeToSystemTime, SystemTimeToFileTime, SystemTimeToTzSpecificLocalTime,
+    };
+    // FILETIME counts 100 ns ticks since 1601-01-01.
+    const UNIX_EPOCH_SECS: u64 = 11_644_473_600;
+    let ticks = ts.checked_add(UNIX_EPOCH_SECS)?.checked_mul(10_000_000)?;
+    let mut file = FILETIME {
+        dwLowDateTime: ticks as u32,
+        dwHighDateTime: (ticks >> 32) as u32,
+    };
+    // SAFETY: both are plain C structs, and every pointer outlives its call.
+    let ok = unsafe {
+        let mut utc: SYSTEMTIME = std::mem::zeroed();
+        let mut local: SYSTEMTIME = std::mem::zeroed();
+        FileTimeToSystemTime(&file, &mut utc) != 0
+            && SystemTimeToTzSpecificLocalTime(std::ptr::null(), &utc, &mut local) != 0
+            && SystemTimeToFileTime(&local, &mut file) != 0
+    };
+    let ticks = (u64::from(file.dwHighDateTime) << 32) | u64::from(file.dwLowDateTime);
+    ok.then(|| (ticks / 10_000_000).saturating_sub(UNIX_EPOCH_SECS))
+}
+
+#[cfg(unix)]
+fn shift_to_local(ts: u64) -> Option<u64> {
+    let time = libc::time_t::try_from(ts).ok()?;
+    let mut tm: libc::tm = unsafe { std::mem::zeroed() };
+    // SAFETY: `tm` is a valid out-pointer; localtime_r fills it.
+    let ok = unsafe { !libc::localtime_r(&time, &mut tm).is_null() };
+    ok.then(|| ts.saturating_add_signed(tm.tm_gmtoff as i64))
+}
+
+#[cfg(not(any(windows, unix)))]
+fn shift_to_local(_ts: u64) -> Option<u64> {
+    None
+}
+
 /// Local `(weekday 0 = Monday, minute of day)` right now.
 #[cfg(windows)]
 pub fn local_time_now() -> (u8, u16) {

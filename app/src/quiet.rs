@@ -209,6 +209,30 @@ pub struct Notice {
 #[derive(Debug, Default)]
 pub struct NoticeTracker {
     seen: HashMap<String, JobState>,
+    reseeds: Reseeds,
+    /// What a torrent had received when its files were missing.
+    before: HashMap<String, u64>,
+}
+
+/// Paused finished jobs, so their next `Done` is not taken for a new completion.
+#[derive(Debug, Default)]
+pub(crate) struct Reseeds(std::collections::HashSet<String>);
+
+impl Reseeds {
+    /// True when this snapshot is such a job arriving back at `Done`.
+    pub(crate) fn observe(&mut self, job: &Job) -> bool {
+        match job.state {
+            JobState::Paused if job.is_finished() => {
+                self.0.insert(job.id.clone());
+            }
+            JobState::Paused => {
+                self.0.remove(&job.id);
+            }
+            JobState::Done => return self.0.remove(&job.id),
+            _ => {}
+        }
+        false
+    }
 }
 
 impl NoticeTracker {
@@ -223,12 +247,18 @@ impl NoticeTracker {
         let mut out = Vec::new();
         for job in jobs {
             let prev = self.seen.insert(job.id.clone(), job.state);
+            let reseed = self.reseeds.observe(job);
+            if matches!(job.state, JobState::Missing | JobState::PartlyMissing) {
+                self.before.insert(job.id.clone(), job.fetched_bytes);
+            }
+            // Files that were already there (an import, Locate) are not news.
+            let received = job.fetched_bytes > self.before.get(&job.id).copied().unwrap_or(0);
             let Some(prev) = prev else { continue };
             if prev == job.state {
                 continue;
             }
             match job.state {
-                JobState::Done if prev != JobState::Done && prefs.notify_complete => {
+                JobState::Done if !reseed && received && prefs.notify_complete => {
                     let risky = if prefs.warn_suspicious {
                         risky_files(&job.id)
                     } else {
@@ -267,6 +297,7 @@ impl NoticeTracker {
         }
         let live: std::collections::HashSet<&str> = jobs.iter().map(|j| j.id.as_str()).collect();
         self.seen.retain(|id, _| live.contains(id.as_str()));
+        self.before.retain(|id, _| live.contains(id.as_str()));
         out
     }
 }

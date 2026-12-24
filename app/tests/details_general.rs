@@ -1,3 +1,5 @@
+#[path = "common/temp.rs"]
+mod temp;
 use pixeltorrent::engine::{
     display_wasted, downsample_pieces, format_duration_secs, popularity, Backend, Engine,
     EngineCaps, EngineError, JobState, PieceBitfield, TorrentStats,
@@ -13,7 +15,7 @@ static NEXT_ID: AtomicU64 = AtomicU64::new(500);
 fn fresh_dir() -> PathBuf {
     let n = NEXT_ID.fetch_add(1, Ordering::SeqCst);
     let dir = std::env::temp_dir().join(format!("pixeltorrent-dg-test-{n}-{}", std::process::id()));
-    std::fs::create_dir_all(&dir).unwrap();
+    temp::prepare(&dir);
     dir
 }
 
@@ -99,9 +101,11 @@ fn downsample_empty_and_zero_buckets() {
 }
 
 #[test]
-fn downsample_fewer_pieces_than_buckets_pads_tail() {
+fn downsample_fewer_pieces_than_buckets_stretches_them() {
     let out = downsample_pieces(&[true, false], 4);
-    assert_eq!(out, vec![1.0, 0.0, 0.0, 0.0]);
+    assert_eq!(out, vec![1.0, 1.0, 0.0, 0.0]);
+    // A finished 46-piece torrent fills the whole 400-cell bar.
+    assert_eq!(downsample_pieces(&[true; 46], 400), vec![1.0; 400]);
 }
 
 #[test]
@@ -144,9 +148,10 @@ fn tick_accumulates_time_active_and_downloads() {
     engine
         .add("aa".into(), "job".to_owned(), String::new())
         .unwrap();
-    engine.tick_elapsed(1);
-    engine.tick_elapsed(1);
-    engine.tick_elapsed(1);
+    for received in [100, 200, 300] {
+        engine.backend_mut().stats.fetched_bytes = received;
+        engine.tick_elapsed(1);
+    }
     let d = engine.details("aa").unwrap();
     assert_eq!(d.active_secs, 3);
     assert_eq!(d.seeded_secs, 0);
@@ -200,13 +205,15 @@ fn tick_elapsed_scales_accrual_and_clamps_sleep_gaps() {
     engine
         .add("aa".into(), "job".to_owned(), String::new())
         .unwrap();
-    // A 3s gap accrues 3s of active time and 3s of downloads.
+    // A 3s gap accrues 3s of active time; downloads are what arrived.
+    engine.backend_mut().stats.fetched_bytes = 300;
     engine.tick_elapsed(3);
     let d = engine.details("aa").unwrap();
     assert_eq!(d.active_secs, 3);
     assert_eq!(d.downloaded_session, 300);
     assert_eq!(d.downloaded_total, 300);
     // A sleep-length gap clamps instead of crediting hours of seeding.
+    engine.backend_mut().stats.fetched_bytes = 1300;
     engine.tick_elapsed(3600);
     let d = engine.details("aa").unwrap();
     assert_eq!(d.active_secs, 13);
@@ -262,7 +269,7 @@ fn time_active_survives_save_load() {
             stats: TorrentStats {
                 size_bytes: 10_000,
                 downloaded_bytes: 1_000,
-                down_speed: 100,
+                fetched_bytes: 200,
                 ..Default::default()
             },
             ..Default::default()
@@ -295,4 +302,82 @@ fn time_active_survives_save_load() {
     let d = engine2.details("aa").unwrap();
     assert_eq!(d.active_secs, 2);
     assert_eq!(d.downloaded_total, 200);
+}
+
+/// One job over a fake whose received-bytes counter the test drives.
+fn downloading(dir: PathBuf) -> Engine<GeneralFake> {
+    let caps = EngineCaps {
+        per_torrent: 50,
+        total: 200,
+        max_active: 5,
+    };
+    let fake = GeneralFake {
+        stats: TorrentStats {
+            size_bytes: 10_000,
+            downloaded_bytes: 1_000,
+            down_speed: 100,
+            ..Default::default()
+        },
+        ..Default::default()
+    };
+    let mut engine = Engine::new(fake, Store::open(dir).unwrap(), caps);
+    engine
+        .add("aa".into(), "job".to_owned(), String::new())
+        .unwrap();
+    engine
+}
+
+fn receive(engine: &mut Engine<GeneralFake>, total: u64) {
+    engine.backend_mut().stats.fetched_bytes = total;
+}
+
+fn downloaded(engine: &Engine<GeneralFake>) -> (u64, u64) {
+    let d = engine.details("aa").unwrap();
+    (d.downloaded_session, d.downloaded_total)
+}
+
+#[test]
+fn downloaded_is_what_arrived_not_speed_times_time() {
+    let mut engine = downloading(fresh_dir());
+    // Everything arrived before the first tick could measure a speed.
+    receive(&mut engine, 2_900);
+    engine.tick_elapsed(1);
+    engine.tick_elapsed(1);
+    assert_eq!(downloaded(&engine), (2_900, 2_900));
+    assert_eq!(engine.jobs()[0].fetched_bytes, 2_900);
+}
+
+#[test]
+fn bytes_received_since_the_last_tick_survive_a_pause_and_a_restart() {
+    let dir = fresh_dir();
+    let mut engine = downloading(dir.clone());
+    receive(&mut engine, 500);
+    engine.tick_elapsed(1);
+    receive(&mut engine, 700);
+    engine.pause("aa").unwrap();
+    // A paused torrent reports nothing; resumed, its count starts over.
+    receive(&mut engine, 0);
+    engine.tick_elapsed(1);
+    engine.resume("aa").unwrap();
+    receive(&mut engine, 300);
+    engine.tick_elapsed(1);
+    assert_eq!(downloaded(&engine), (1_000, 1_000));
+    receive(&mut engine, 450);
+    engine.save_all().unwrap();
+    drop(engine);
+
+    let mut engine = downloading_again(dir);
+    engine.tick_elapsed(1);
+    assert_eq!(downloaded(&engine), (0, 1_150));
+}
+
+fn downloading_again(dir: PathBuf) -> Engine<GeneralFake> {
+    let caps = EngineCaps {
+        per_torrent: 50,
+        total: 200,
+        max_active: 5,
+    };
+    let mut engine = Engine::new(GeneralFake::default(), Store::open(dir).unwrap(), caps);
+    engine.load_resumes().unwrap();
+    engine
 }

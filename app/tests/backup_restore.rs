@@ -1,6 +1,8 @@
 //! Backup/restore of settings, feeds, rules and followed shows, plus the
 //! recommended blocklist preset and its cached refresh.
 
+#[path = "common/temp.rs"]
+mod temp;
 use pixeltorrent::backup::{self, BackupError};
 use pixeltorrent::blocklist::{self, CacheUse};
 use pixeltorrent::rules::DownloadRule;
@@ -15,7 +17,7 @@ static NEXT: AtomicU64 = AtomicU64::new(0);
 fn fresh_dir() -> PathBuf {
     let n = NEXT.fetch_add(1, Ordering::SeqCst);
     let dir = std::env::temp_dir().join(format!("pixeltorrent-bk-test-{}-{n}", std::process::id()));
-    std::fs::create_dir_all(&dir).unwrap();
+    temp::prepare(&dir);
     dir
 }
 

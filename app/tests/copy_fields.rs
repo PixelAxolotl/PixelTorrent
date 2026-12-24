@@ -1,3 +1,5 @@
+#[path = "common/temp.rs"]
+mod temp;
 use pixeltorrent::commands::copy_fields;
 use pixeltorrent::engine::{Backend, Engine, EngineCaps, EngineError, TorrentStats};
 use pixeltorrent::peersession::{encode_source, Source};
@@ -15,7 +17,7 @@ fn fresh_dir() -> PathBuf {
         std::process::id(),
         id
     ));
-    std::fs::create_dir_all(&dir).unwrap();
+    temp::prepare(&dir);
     dir
 }
 

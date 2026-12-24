@@ -1,3 +1,5 @@
+#[path = "common/temp.rs"]
+mod temp;
 use pixeltorrent::commands::{
     add_summary, apply_settings, percent_decode, priority_order, save_settings, staged_add_options,
     torrent_name_from_url, SettingsInput,
@@ -22,7 +24,7 @@ fn fresh_dir() -> PathBuf {
         "pixeltorrent-review-test-{}-{n}",
         std::process::id()
     ));
-    std::fs::create_dir_all(&dir).unwrap();
+    temp::prepare(&dir);
     dir
 }
 

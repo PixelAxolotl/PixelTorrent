@@ -8,7 +8,7 @@ use crate::rss::NewLink;
 use crate::series::{
     evaluate_candidate, record_episode, title_matches_series, CandidateMatch, Series,
 };
-use crate::store::{CachedEntry, Feed};
+use crate::store::{CachedEntry, Feed, Store, StoreError};
 use std::collections::HashSet;
 
 /// One feed item owned by a monitored series, with the match already made.
@@ -38,6 +38,159 @@ pub struct HoldPlan {
     pub decision: CandidateMatch,
     pub title: String,
     pub link: String,
+}
+
+/// Re-apply user profile edits made while a poll was running: when the stored
+/// show's profile or preset link differs from the snapshot the poll started
+/// from, copy both into the poll's working copy before it is saved.
+pub fn merge_user_profile(snapshot: &Series, stored: &Series, working: &mut Series) {
+    if stored.profile != snapshot.profile || stored.preset_id != snapshot.preset_id {
+        working.profile = stored.profile.clone();
+        working.preset_id = stored.preset_id.clone();
+    }
+}
+
+/// The feeds and shows a poll decides on once it holds the locks again.
+pub struct Current {
+    pub feeds: Vec<Feed>,
+    /// The shows as stored now, which the final save merges against.
+    pub snapshot: Vec<Series>,
+    /// The same shows with the poll's own changes so far on top.
+    pub working: Vec<Series>,
+}
+
+impl Current {
+    pub fn has_feed(&self, id: &str) -> bool {
+        self.feeds.iter().any(|f| f.id == id)
+    }
+}
+
+/// The downloads run unlocked, so a show or feed may have been removed or
+/// edited since `snapshot` was taken: judge releases and holds on these.
+pub fn reload_current(
+    store: &Store,
+    snapshot: &[Series],
+    working: &[Series],
+) -> Result<Current, StoreError> {
+    let feeds = store.load_feeds()?;
+    let stored = store.load_series()?;
+    let working = stored
+        .iter()
+        .map(|now| {
+            let before = snapshot.iter().find(|s| s.id == now.id);
+            let mine = working.iter().find(|s| s.id == now.id);
+            before
+                .zip(mine)
+                .and_then(|(before, mine)| poll_save_series(before, Some(now), mine))
+                .unwrap_or_else(|| now.clone())
+        })
+        .collect();
+    Ok(Current {
+        feeds,
+        snapshot: stored,
+        working,
+    })
+}
+
+/// The show to persist for one dirty poll working copy: `None` when the show
+/// no longer exists in the store (deleted meanwhile, e.g. by a restore —
+/// never resurrect it). Otherwise only what the poll itself changed,
+/// compared against the snapshot it started from, is merged onto the latest
+/// stored show: episode keys it added or changed (and keys it removed that
+/// the stored show still holds untouched), `last_episode` only ever moving
+/// forward from the stored value, follow-queue entries it consumed removed
+/// from the stored queue, and `backfill` cleared only when the poll cleared
+/// it and the stored follow choice is unchanged. Everything else is the
+/// stored show's, so edits made during the poll survive.
+pub fn poll_save_series(
+    snapshot: &Series,
+    stored: Option<&Series>,
+    working: &Series,
+) -> Option<Series> {
+    let stored = stored?;
+    let mut out = stored.clone();
+    for (key, snap_ep) in &snapshot.episodes {
+        match working.episodes.get(key) {
+            Some(w_ep) if w_ep != snap_ep => {
+                out.episodes.insert(key.clone(), w_ep.clone());
+            }
+            Some(_) => {}
+            None => {
+                if out.episodes.get(key) == Some(snap_ep) {
+                    out.episodes.remove(key);
+                }
+            }
+        }
+    }
+    for (key, w_ep) in &working.episodes {
+        if !snapshot.episodes.contains_key(key) {
+            out.episodes.insert(key.clone(), w_ep.clone());
+        }
+    }
+    if working.last_episode != snapshot.last_episode {
+        if let Some(w) = working.last_episode {
+            let rank = |p: (Option<u32>, u32)| (p.0.unwrap_or(0), p.1);
+            if out.last_episode.is_none_or(|cur| rank(w) > rank(cur)) {
+                out.last_episode = Some(w);
+            }
+        }
+    }
+    // Consumed means the exact entry (feed, key, link, title) left the
+    // queue: a replacement under the same feed and key survives.
+    fn key_of(p: &crate::series::PendingRelease) -> (&str, &str, &str, &str) {
+        (
+            p.feed_id.as_str(),
+            p.key.as_str(),
+            p.link.as_str(),
+            p.title.as_str(),
+        )
+    }
+    let consumed: std::collections::HashSet<(&str, &str, &str, &str)> = snapshot
+        .follow_queue
+        .iter()
+        .filter(|p| !working.follow_queue.iter().any(|q| key_of(q) == key_of(p)))
+        .map(key_of)
+        .collect();
+    if !consumed.is_empty() {
+        out.follow_queue.retain(|p| !consumed.contains(&key_of(p)));
+    }
+    let follow_choice_same = stored.follow_start == snapshot.follow_start
+        && stored.follow_from == snapshot.follow_from
+        && stored.follow_after == snapshot.follow_after;
+    if snapshot.backfill && !working.backfill && follow_choice_same {
+        out.backfill = false;
+    }
+    merge_user_profile(snapshot, stored, &mut out);
+    Some(out)
+}
+
+/// The snapshot a poll should merge against after its early queue/backfill
+/// save: what is really on disk now (those edits may have failed to save),
+/// falling back to the pre-save load when the reload itself fails.
+pub fn reload_poll_snapshot(store: &Store, before_early: Vec<Series>) -> Vec<Series> {
+    store.load_series().unwrap_or(before_early)
+}
+
+/// Shows the poll's final save must write: shows whose early save failed
+/// (their queue/backfill changes are still only in the working copy) plus
+/// shows intake changed, deduplicated in that order. With no failures, no
+/// intake changes and nothing ready or held, the result is empty and no
+/// final save runs at all.
+pub fn final_save_ids(
+    failed_early_ids: &[String],
+    dirty_ids: &[String],
+    ready_or_holds: bool,
+) -> Vec<String> {
+    if failed_early_ids.is_empty() && dirty_ids.is_empty() && !ready_or_holds {
+        return Vec::new();
+    }
+    let mut out: Vec<String> = Vec::new();
+    for id in failed_early_ids.iter().chain(dirty_ids.iter()) {
+        if !out.contains(id) {
+            out.push(id.clone());
+        }
+    }
+    out
 }
 
 pub fn feed_url_of<'a>(feeds: &'a [Feed], feed_id: &str) -> Option<&'a str> {

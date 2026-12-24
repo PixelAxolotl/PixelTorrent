@@ -329,8 +329,24 @@ impl Tray {
         copy_into(&mut nid.szInfoTitle, title);
         copy_into(&mut nid.szInfo, body);
         // SAFETY: `nid` is fully initialised.
-        unsafe {
-            Shell_NotifyIconW(NIM_MODIFY, &nid);
+        send_notice(
+            nid,
+            |nid| unsafe { Shell_NotifyIconW(NIM_MODIFY, nid) } != 0,
+        );
+    }
+}
+
+/// Windows can refuse a custom icon, and the notice still has to get through.
+fn send_notice(mut nid: NOTIFYICONDATAW, mut send: impl FnMut(&NOTIFYICONDATAW) -> bool) {
+    if send(&nid) {
+        return;
+    }
+    log::warn!("Windows refused the tray notice");
+    if !nid.hBalloonIcon.is_null() {
+        nid.dwInfoFlags = 1; // NIIF_INFO
+        nid.hBalloonIcon = std::ptr::null_mut();
+        if !send(&nid) {
+            log::warn!("Windows refused the plain tray notice too");
         }
     }
 }
@@ -345,5 +361,23 @@ impl Drop for Tray {
                 SendMessageW(hwnd, WM_CLOSE, 0, 0);
             }
         }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn a_refused_logo_notice_is_sent_again_without_the_logo() {
+        let mut nid = base_data(std::ptr::null_mut());
+        nid.dwInfoFlags = 0x4 | 0x20;
+        nid.hBalloonIcon = std::ptr::dangling_mut();
+        let mut sent = Vec::new();
+        send_notice(nid, |n| {
+            sent.push((n.dwInfoFlags, n.hBalloonIcon.is_null()));
+            sent.len() > 1
+        });
+        assert_eq!(sent, [(0x24, false), (1, true)]);
     }
 }

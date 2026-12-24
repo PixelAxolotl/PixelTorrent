@@ -1,3 +1,5 @@
+#[path = "common/temp.rs"]
+mod temp;
 use pixeltorrent::engine::{Backend, Engine, EngineCaps, EngineError, FileInfo, PeerRow};
 use pixeltorrent::peersession::ListedFile;
 use pixeltorrent::store::Store;
@@ -10,7 +12,7 @@ static NEXT_ID: AtomicU64 = AtomicU64::new(300);
 fn fresh_dir() -> PathBuf {
     let n = NEXT_ID.fetch_add(1, Ordering::SeqCst);
     let dir = std::env::temp_dir().join(format!("pixeltorrent-s2-test-{}-{n}", std::process::id()));
-    std::fs::create_dir_all(&dir).unwrap();
+    temp::prepare(&dir);
     dir
 }
 

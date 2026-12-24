@@ -7,6 +7,7 @@ slint::include_modules!();
 use pixeltorrent::backup;
 mod automation_ui;
 
+use pixeltorrent::add_flow::{self, AddDestination, FileDialogKind, FileDialogState};
 use pixeltorrent::automation::{self, Automation};
 use pixeltorrent::autorun;
 use pixeltorrent::blocklist;
@@ -17,10 +18,12 @@ use pixeltorrent::engine::{AddOptions, Backend, Engine, EngineCaps, Job, JobStat
 use pixeltorrent::following;
 use pixeltorrent::geoip;
 use pixeltorrent::instance;
+use pixeltorrent::lockcheck::{self, Lock, Tracked};
 use pixeltorrent::logging;
 use pixeltorrent::net;
 use pixeltorrent::peersession::{ListedFile, PeerSession, SessionConfig, Source};
 use pixeltorrent::quiet;
+use pixeltorrent::reattach::{self, Action};
 use pixeltorrent::release;
 use pixeltorrent::rss::{self, NewLink, RealHttp};
 use pixeltorrent::rules::{self, DownloadRule, FacetFilter, SimpleFacets};
@@ -44,16 +47,16 @@ use std::path::{Path, PathBuf};
 use std::rc::Rc;
 use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::sync::mpsc::{self, Sender};
-use std::sync::{Arc, Mutex, MutexGuard};
+use std::sync::{Arc, Mutex};
 use std::time::{Duration, SystemTime, UNIX_EPOCH};
 
 // Lock order everywhere: engine, then store, then the leaf state locks
 // (files, add, add_window, files_window, main_window, view, selected,
 // pending_remove).
-// Never take engine/store/files while holding a leaf lock, and never hold
-// any lock across a network fetch or a magnet metadata resolve. Background
-// magnet resolves run on cloned PeerSession handles and report back through
-// the worker's event channel.
+// A leaf is never held while another lock is taken (debug builds panic, see
+// `lockcheck`), and never hold any lock across a network fetch or a magnet
+// metadata resolve. Background magnet resolves run on cloned PeerSession
+// handles and report back through the worker's event channel.
 struct Shared {
     engine: Mutex<Engine<PeerSession>>,
     store: Mutex<Store>,
@@ -74,6 +77,7 @@ struct Shared {
     pending_remove: Mutex<Vec<String>>,
     /// Cached tags.json contents; updated on every tag mutation.
     tags: Mutex<Tags>,
+    refresh: Mutex<commands::RefreshStatus>,
     /// Lifetime stats tracker; leaf lock, never held with engine or store.
     stats: Mutex<stats::StatsTracker>,
     #[cfg(windows)]
@@ -86,6 +90,10 @@ struct Shared {
     focus_changed_ms: AtomicU64,
     /// Cached automation.json; leaf lock, updated on every save.
     automation: Mutex<Automation>,
+    /// Preset change awaiting confirmation in the manager; leaf lock.
+    qp_pending: Mutex<Option<pixeltorrent::quality_presets::PendingPresetChange>>,
+    /// Repair awaiting confirmation in the manager; leaf lock.
+    qp_repair_pending: Mutex<Option<pixeltorrent::quality_presets::PendingRepair>>,
 }
 
 /// Live torrent-table view: persisted preferences plus the transient name
@@ -106,21 +114,18 @@ enum PendingSource {
     Torrent { name: String, bytes: Vec<u8> },
 }
 
-/// Destination and start choices read from the Add window at confirm time.
-struct AddDestination {
-    dir: String,
-    paused: bool,
-    layout: ContentLayout,
-}
-
 enum WorkerRequest {
-    FetchHit { link: String, layout: ContentLayout },
-    PollFeeds,
+    FetchHit {
+        link: String,
+        layout: ContentLayout,
+    },
+    /// The manual refresh to answer, if the user asked.
+    PollFeeds(Option<u64>),
 }
 
 enum WorkerEvent {
     DialogResolved {
-        seq: u64,
+        generation: u64,
         result: Result<Vec<ListedFile>, String>,
     },
     JobResolved {
@@ -142,34 +147,6 @@ struct JobTry {
     fails: u32,
 }
 
-enum FileDialogKind {
-    NewFile {
-        bytes: Vec<u8>,
-        id: String,
-        dir: String,
-        paused: bool,
-    },
-    NewMagnet {
-        id: String,
-        link: String,
-        dir: String,
-        paused: bool,
-        tries: u8,
-    },
-    Edit {
-        id: String,
-    },
-}
-
-struct FileDialogState {
-    kind: FileDialogKind,
-    files: Vec<ListedFile>,
-    checked: Vec<bool>,
-    // Per-file download class: 2 = high (first), 1 = normal, 0 = low (last).
-    priority: Vec<u8>,
-    fetching: bool,
-}
-
 fn prio_label(p: u8) -> &'static str {
     match p {
         2 => "H",
@@ -178,16 +155,42 @@ fn prio_label(p: u8) -> &'static str {
     }
 }
 
-fn lock_engine(shared: &Arc<Shared>) -> MutexGuard<'_, Engine<PeerSession>> {
-    shared.engine.lock().unwrap_or_else(|e| e.into_inner())
+#[track_caller]
+fn lock_engine(shared: &Arc<Shared>) -> Tracked<'_, Engine<PeerSession>> {
+    lockcheck::lock(Lock::Engine, &shared.engine)
 }
 
-fn lock_store(shared: &Arc<Shared>) -> MutexGuard<'_, Store> {
-    shared.store.lock().unwrap_or_else(|e| e.into_inner())
+#[track_caller]
+fn lock_store(shared: &Arc<Shared>) -> Tracked<'_, Store> {
+    lockcheck::lock(Lock::Store, &shared.store)
 }
 
-fn lock_requests(shared: &Arc<Shared>) -> MutexGuard<'_, Option<Sender<WorkerRequest>>> {
-    shared.requests.lock().unwrap_or_else(|e| e.into_inner())
+/// A job's current folder, known video files, and completion time when done,
+/// for its history record.
+fn history_snapshot(engine: &Engine<PeerSession>, id: &str) -> (String, Vec<String>, Option<u64>) {
+    let content_dir = engine.content_dir(id);
+    let rel_files: Vec<String> = engine
+        .file_list(id)
+        .ok()
+        .flatten()
+        .map(|list| list.into_iter().map(|f| f.path).collect())
+        .unwrap_or_default();
+    let video_files = pixeltorrent::history::video_file_paths(&content_dir, &rel_files);
+    let completed_at = engine
+        .details(id)
+        .ok()
+        .filter(|d| d.job.is_finished())
+        .and_then(|d| d.completed_at);
+    (
+        content_dir.to_string_lossy().into_owned(),
+        video_files,
+        completed_at,
+    )
+}
+
+#[track_caller]
+fn lock_requests(shared: &Arc<Shared>) -> Tracked<'_, Option<Sender<WorkerRequest>>> {
+    lockcheck::lock(Lock::Requests, &shared.requests)
 }
 
 fn fatal(msg: String) -> ! {
@@ -257,6 +260,8 @@ fn state_text(state: &JobState) -> &'static str {
         JobState::Paused => "paused",
         JobState::Done => "done",
         JobState::Error => "error",
+        JobState::Missing => "missing files",
+        JobState::PartlyMissing => "partly missing",
     }
 }
 
@@ -795,46 +800,68 @@ fn push_files_to_ui(w: &FilesWindow, state: &FileDialogState) {
     w.set_files_title(files_title_for(&state.kind).into());
 }
 
-fn lock_files(shared: &Arc<Shared>) -> MutexGuard<'_, Option<FileDialogState>> {
-    shared.files.lock().unwrap_or_else(|e| e.into_inner())
+#[track_caller]
+fn lock_files(shared: &Arc<Shared>) -> Tracked<'_, Option<FileDialogState>> {
+    lockcheck::lock(Lock::Files, &shared.files)
 }
 
-fn lock_files_window(shared: &Arc<Shared>) -> MutexGuard<'_, Option<slint::Weak<FilesWindow>>> {
-    shared
-        .files_window
-        .lock()
-        .unwrap_or_else(|e| e.into_inner())
+#[track_caller]
+fn lock_files_window(shared: &Arc<Shared>) -> Tracked<'_, Option<slint::Weak<FilesWindow>>> {
+    lockcheck::lock(Lock::FilesWindow, &shared.files_window)
 }
 
-fn lock_main(shared: &Arc<Shared>) -> MutexGuard<'_, Option<slint::Weak<Main>>> {
-    shared.main_window.lock().unwrap_or_else(|e| e.into_inner())
+#[track_caller]
+fn lock_main(shared: &Arc<Shared>) -> Tracked<'_, Option<slint::Weak<Main>>> {
+    lockcheck::lock(Lock::MainWindow, &shared.main_window)
 }
 
-fn lock_add(shared: &Arc<Shared>) -> MutexGuard<'_, Option<PendingSource>> {
-    shared.add.lock().unwrap_or_else(|e| e.into_inner())
+#[track_caller]
+fn lock_add(shared: &Arc<Shared>) -> Tracked<'_, Option<PendingSource>> {
+    lockcheck::lock(Lock::Add, &shared.add)
 }
 
-fn lock_view(shared: &Arc<Shared>) -> MutexGuard<'_, ViewState> {
-    shared.view.lock().unwrap_or_else(|e| e.into_inner())
+#[track_caller]
+fn lock_view(shared: &Arc<Shared>) -> Tracked<'_, ViewState> {
+    lockcheck::lock(Lock::View, &shared.view)
 }
 
-fn lock_selected(shared: &Arc<Shared>) -> MutexGuard<'_, Option<String>> {
-    shared.selected.lock().unwrap_or_else(|e| e.into_inner())
+#[track_caller]
+fn lock_selected(shared: &Arc<Shared>) -> Tracked<'_, Option<String>> {
+    lockcheck::lock(Lock::Selected, &shared.selected)
 }
 
-fn lock_pending_remove(shared: &Arc<Shared>) -> MutexGuard<'_, Vec<String>> {
-    shared
-        .pending_remove
-        .lock()
-        .unwrap_or_else(|e| e.into_inner())
+#[track_caller]
+fn lock_pending_remove(shared: &Arc<Shared>) -> Tracked<'_, Vec<String>> {
+    lockcheck::lock(Lock::PendingRemove, &shared.pending_remove)
 }
 
-fn lock_tags(shared: &Arc<Shared>) -> MutexGuard<'_, Tags> {
-    shared.tags.lock().unwrap_or_else(|e| e.into_inner())
+#[track_caller]
+fn lock_tags(shared: &Arc<Shared>) -> Tracked<'_, Tags> {
+    lockcheck::lock(Lock::Tags, &shared.tags)
 }
 
-fn lock_stats(shared: &Arc<Shared>) -> MutexGuard<'_, stats::StatsTracker> {
-    shared.stats.lock().unwrap_or_else(|e| e.into_inner())
+#[track_caller]
+fn lock_refresh(shared: &Arc<Shared>) -> Tracked<'_, commands::RefreshStatus> {
+    lockcheck::lock(Lock::Refresh, &shared.refresh)
+}
+
+#[track_caller]
+fn lock_stats(shared: &Arc<Shared>) -> Tracked<'_, stats::StatsTracker> {
+    lockcheck::lock(Lock::Stats, &shared.stats)
+}
+
+#[track_caller]
+fn lock_qp_pending(
+    shared: &Arc<Shared>,
+) -> Tracked<'_, Option<pixeltorrent::quality_presets::PendingPresetChange>> {
+    lockcheck::lock(Lock::PresetPending, &shared.qp_pending)
+}
+
+#[track_caller]
+fn lock_qp_repair_pending(
+    shared: &Arc<Shared>,
+) -> Tracked<'_, Option<pixeltorrent::quality_presets::PendingRepair>> {
+    lockcheck::lock(Lock::PresetRepair, &shared.qp_repair_pending)
 }
 
 type StatsLines = (Vec<stats::StatLine>, Vec<stats::StatLine>);
@@ -1289,7 +1316,7 @@ fn open_job_smart(window: &Main, shared: &Arc<Shared>, id: &str) {
             return;
         }
     };
-    if !matches!(details.job.state, JobState::Done) {
+    if !details.job.is_finished() {
         return;
     }
     let base = PathBuf::from(&details.content_dir);
@@ -1339,8 +1366,9 @@ fn open_file(window: &Main, path: &Path) {
     }
 }
 
-fn lock_add_window(shared: &Arc<Shared>) -> MutexGuard<'_, Option<slint::Weak<AddWindow>>> {
-    shared.add_window.lock().unwrap_or_else(|e| e.into_inner())
+#[track_caller]
+fn lock_add_window(shared: &Arc<Shared>) -> Tracked<'_, Option<slint::Weak<AddWindow>>> {
+    lockcheck::lock(Lock::AddWindow, &shared.add_window)
 }
 
 fn hide_add_window(shared: &Arc<Shared>) {
@@ -1363,8 +1391,6 @@ fn confirm_add(shared: &Arc<Shared>, pending: PendingSource, dest: AddDestinatio
         report_error(&w, "cannot create folder", e);
         return;
     }
-    let mut engine = lock_engine(shared);
-    let store = lock_store(shared);
     match pending {
         PendingSource::File(path) => {
             let bytes = match std::fs::read(&path) {
@@ -1374,12 +1400,14 @@ fn confirm_add(shared: &Arc<Shared>, pending: PendingSource, dest: AddDestinatio
                     return;
                 }
             };
-            confirm_torrent_bytes(shared, &w, &mut engine, &store, bytes, dest);
+            confirm_torrent_bytes(shared, &w, bytes, dest);
         }
         PendingSource::Torrent { bytes, .. } => {
-            confirm_torrent_bytes(shared, &w, &mut engine, &store, bytes, dest);
+            confirm_torrent_bytes(shared, &w, bytes, dest);
         }
         PendingSource::Magnet(link) => {
+            let engine = lock_engine(shared);
+            let store = lock_store(shared);
             let id = match commands::check_magnet_new(&engine, &link) {
                 Ok(id) => id,
                 Err(e) => {
@@ -1397,63 +1425,27 @@ fn confirm_add(shared: &Arc<Shared>, pending: PendingSource, dest: AddDestinatio
 
 /// Commit .torrent bytes: multi-file opens the file chooser, single-file
 /// adds immediately with paused applied at add time.
-fn confirm_torrent_bytes(
-    shared: &Arc<Shared>,
-    w: &Main,
-    engine: &mut Engine<PeerSession>,
-    store: &Store,
-    bytes: Vec<u8>,
-    dest: AddDestination,
-) {
-    match commands::stage_torrent_bytes(engine, &bytes) {
-        Ok(commands::StagedAdd::PickFiles { id, files }) => {
-            // Engine lock is held by the caller, so store may be taken here.
-            let warn = lock_store(shared)
-                .load_settings()
-                .map(|s| s.quiet.warn_suspicious)
-                .unwrap_or(true);
-            let checked = quiet::default_checked(&files, warn);
-            *lock_files(shared) = Some(FileDialogState {
-                kind: FileDialogKind::NewFile {
-                    bytes,
-                    id,
-                    dir: dest.dir,
-                    paused: dest.paused,
-                },
-                checked,
-                priority: vec![1; files.len()],
-                files,
-                fetching: false,
-            });
-            if let Some(a) = lock_add_window(shared).clone().and_then(|a| a.upgrade()) {
+fn confirm_torrent_bytes(shared: &Arc<Shared>, w: &Main, bytes: Vec<u8>, dest: AddDestination) {
+    let confirmed =
+        add_flow::confirm_torrent(&shared.engine, &shared.store, &shared.files, &bytes, &dest);
+    match confirmed {
+        Ok(add_flow::Confirmed::PickFiles) => {
+            let add = lock_add_window(shared).clone().and_then(|a| a.upgrade());
+            if let Some(a) = add {
                 if let Some(state) = lock_files(shared).as_ref() {
                     push_files_to_add(&a, state);
                 }
             }
             w.set_status("".into());
-            refresh(w, shared, engine, store);
+            refresh_main(shared);
         }
-        Ok(commands::StagedAdd::Single { id }) => {
-            engine.backend().remember_source(
-                &id,
-                Source::TorrentBytes {
-                    bytes: bytes.clone(),
-                },
-            );
-            let opts = AddOptions {
-                paused: dest.paused,
-                layout: dest.layout,
-                ..Default::default()
-            };
-            match commands::commit_torrent_bytes_with(engine, &bytes, &dest.dir, opts) {
-                Ok(_) => {
-                    finish_add(w, store, &dest.dir);
-                    hide_add_window(shared);
-                    *lock_add(shared) = None;
-                    refresh(w, shared, engine, store);
-                }
-                Err(e) => report_cmd_error(w, "command failed", &e),
-            }
+        Ok(add_flow::Confirmed::Added) => {
+            let engine = lock_engine(shared);
+            let store = lock_store(shared);
+            finish_add(w, &store, &dest.dir);
+            hide_add_window(shared);
+            *lock_add(shared) = None;
+            refresh(w, shared, &engine, &store);
         }
         Err(e) => report_cmd_error(w, "command failed", &e),
     }
@@ -1475,13 +1467,15 @@ fn stage_magnet(shared: &Arc<Shared>, w: &Main, store: &Store, id: &str, source:
             dir: dir.clone(),
             paused,
             tries: 0,
+            generation: add_flow::next_generation(),
         },
         files: Vec::new(),
         checked: Vec::new(),
         priority: Vec::new(),
         fetching: true,
     });
-    if let Some(a) = lock_add_window(shared).clone().and_then(|a| a.upgrade()) {
+    let add = lock_add_window(shared).clone().and_then(|a| a.upgrade());
+    if let Some(a) = add {
         if let Some(state) = lock_files(shared).as_ref() {
             push_files_to_add(&a, state);
         }
@@ -1502,108 +1496,21 @@ fn commit_new_files(shared: &Arc<Shared>) {
     let Some(w) = lock_main(shared).clone().and_then(|m| m.upgrade()) else {
         return;
     };
-    let waiting = matches!(
-        lock_files(shared).as_ref(),
-        Some(state) if state.fetching
-    );
-    if waiting {
-        w.set_status("still fetching file list…".into());
-        return;
-    }
-    let state = lock_files(shared).take();
-    let Some(state) = state else { return };
-    if matches!(state.kind, FileDialogKind::Edit { .. }) {
-        *lock_files(shared) = Some(state);
-        return;
-    }
-    let layout = lock_add_window(shared)
-        .clone()
-        .and_then(|a| a.upgrade())
-        .map(|a| ContentLayout::from_key(&a.get_content_layout()))
-        .unwrap_or_else(|| commands::default_layout(&lock_store(shared)));
-    let mut engine = lock_engine(shared);
-    let store = lock_store(shared);
-    let FileDialogState {
-        kind,
-        files,
-        checked,
-        priority,
-        ..
-    } = state;
-    let ok = match kind {
-        FileDialogKind::NewFile {
-            bytes,
-            id,
-            dir,
-            paused,
-        } => {
-            let mut opts = commands::staged_add_options(&files, &checked, &priority, paused);
-            opts.layout = layout;
-            engine.backend().remember_source(
-                &id,
-                Source::TorrentBytes {
-                    bytes: bytes.clone(),
-                },
-            );
-            match commands::commit_torrent_bytes_with(&mut engine, &bytes, &dir, opts) {
-                Ok(_) => {
-                    finish_add(&w, &store, &dir);
-                    true
-                }
-                Err(e) => {
-                    report_cmd_error(&w, "command failed", &e);
-                    false
-                }
-            }
+    // Folder, "Start paused" and layout are read from the page as it is now.
+    let add = lock_add_window(shared).clone().and_then(|a| a.upgrade());
+    let page = add.map(|a| AddDestination {
+        dir: a.get_save_dir().to_string(),
+        paused: a.get_paused(),
+        layout: ContentLayout::from_key(&a.get_content_layout()),
+    });
+    match add_flow::commit_staged(&shared.engine, &shared.store, &shared.files, page) {
+        Ok(Some(dir)) => {
+            finish_add(&w, &lock_store(shared), &dir);
+            hide_add_window(shared);
+            *lock_add(shared) = None;
         }
-        FileDialogKind::NewMagnet {
-            id,
-            link,
-            dir,
-            paused,
-            ..
-        } => {
-            if engine.jobs().iter().any(|j| j.id == id) {
-                w.set_status("already in list".into());
-                return;
-            }
-            // Dir and paused are live from the page when it is still open.
-            let (dir, paused) = lock_add_window(shared)
-                .clone()
-                .and_then(|a| a.upgrade())
-                .map(|a| (a.get_save_dir().to_string(), a.get_paused()))
-                .unwrap_or((dir, paused));
-            if dir.trim().is_empty() {
-                w.set_status("download folder must be non-empty".into());
-                return;
-            }
-            if let Err(e) = std::fs::create_dir_all(&dir) {
-                report_error(&w, "cannot create folder", e);
-                return;
-            }
-            let mut opts = commands::staged_add_options(&files, &checked, &priority, paused);
-            opts.layout = layout;
-            engine
-                .backend()
-                .remember_source(&id, Source::Magnet { link: link.clone() });
-            match commands::add_magnet_with(&mut engine, &link, &dir, opts) {
-                Ok(_) => {
-                    finish_add(&w, &store, &dir);
-                    true
-                }
-                Err(e) => {
-                    report_cmd_error(&w, "command failed", &e);
-                    false
-                }
-            }
-        }
-        FileDialogKind::Edit { .. } => false,
-    };
-    drop(engine);
-    drop(store);
-    if ok {
-        hide_add_window(shared);
-        *lock_add(shared) = None;
+        Ok(None) => return,
+        Err(e) => report_cmd_error(&w, "command failed", &e),
     }
     refresh_main(shared);
 }
@@ -1970,18 +1877,7 @@ fn date_short(ts: u64) -> String {
     if ts == 0 {
         return "unknown date".to_owned();
     }
-    let days = (ts / 86_400) as i64;
-    let z = days + 719_468;
-    let era = if z >= 0 { z } else { z - 146_096 } / 146_097;
-    let doe = z - era * 146_097;
-    let yoe = (doe - doe / 1_460 + doe / 36_524 - doe / 146_096) / 365;
-    let y = yoe + era * 400;
-    let doy = doe - (365 * yoe + yoe / 4 - yoe / 100);
-    let mp = (5 * doy + 2) / 153;
-    let d = doy - (153 * mp + 2) / 5 + 1;
-    let m = if mp < 10 { mp + 3 } else { mp - 9 };
-    let y = if m <= 2 { y + 1 } else { y };
-    format!("{y:04}-{m:02}-{d:02}")
+    pixeltorrent::stats::fmt_date(automation::local_unix(ts))
 }
 
 /// Plain-language badge line for a release title, shared by the feed list
@@ -2213,7 +2109,7 @@ fn update_feed_panel(window: &Main, store: &Store) -> Result<(), String> {
     let mut providers = vec![FeedProviderRow {
         id: "all".into(),
         title: "All".into(),
-        subtitle: format!("{} feeds", feeds.len()).into(),
+        subtitle: commands::feed_count(feeds.len()).into(),
         count: counts.values().sum::<usize>().to_string().into(),
     }];
     providers.extend(feeds.iter().map(|f| FeedProviderRow {
@@ -2259,7 +2155,7 @@ fn update_feed_panel(window: &Main, store: &Store) -> Result<(), String> {
             .then_with(|| a.1.title.cmp(&b.1.title))
     });
     let (view_title, view_subtitle) = if selected_id == "all" {
-        ("All feeds".to_owned(), format!("{} feeds", feeds.len()))
+        ("All feeds".to_owned(), commands::feed_count(feeds.len()))
     } else if selected_id == "unread" {
         (
             format!("Unread ({unread_total})"),
@@ -2778,6 +2674,24 @@ fn load_series_editor(window: &Main, store: &Store, series_id: &str) -> Result<(
     window.set_dl_channels(rule_form_value(&p.preferred_channels).into());
     window.set_dl_version(rule_form_value(&p.version).into());
     window.set_dl_group(p.required_group.clone().into());
+    let (preset_id, preset_name) = match &s.preset_id {
+        Some(id) => (
+            id.clone(),
+            store
+                .load_quality_presets()
+                .unwrap_or_default()
+                .into_iter()
+                .find(|p| &p.id == id)
+                .map(|p| p.name)
+                .unwrap_or_default(),
+        ),
+        None => (String::new(), String::new()),
+    };
+    window.set_dl_preset_id(preset_id.into());
+    window.set_dl_preset_name(preset_name.into());
+    window.set_dl_preset_pending("".into());
+    window.set_dl_preset_ask(false);
+    dl_set_base_profile(window, &s.profile);
     window.set_dl_use_regex(false);
     window.set_dl_ignore_days("0".into());
     window.set_dl_layout("default".into());
@@ -2794,6 +2708,64 @@ fn load_series_editor(window: &Main, store: &Store, series_id: &str) -> Result<(
     window.set_dl_feeds(ModelRc::new(Rc::new(VecModel::from(feed_rows))));
     rebuild_dl_facets_with(window, store, Some(&[]))?;
     refresh_dl_preview(window, store)
+}
+
+/// The followed editor's fields as a `SeriesEdit` draft (its single codec
+/// field in the shown slot; folder/feeds left to the caller).
+fn dl_edit_from_window(window: &Main) -> following::SeriesEdit {
+    // The editor takes an OR list of resolutions; a followed show keeps the highest.
+    let resolution = clearing_any(window.get_dl_resolution().as_str());
+    following::SeriesEdit {
+        max_resolution: resolution
+            .split(',')
+            .map(str::trim)
+            .max_by_key(|r| pixeltorrent::series::resolution_rank(r))
+            .unwrap_or_default()
+            .to_owned(),
+        min_quality: clearing_any(window.get_dl_min_quality().as_str()),
+        source: clearing_any(window.get_dl_source().as_str()),
+        video_codec: clearing_any(window.get_dl_video().as_str()),
+        codec_strict: window.get_dl_video_strict(),
+        preferred_codec: String::new(),
+        audio_codec: clearing_any(window.get_dl_audio().as_str()),
+        audio_channels: clearing_any(window.get_dl_channels().as_str()),
+        version: clearing_any(window.get_dl_version().as_str()),
+        group: window.get_dl_group().to_string().trim().to_owned(),
+        folder: String::new(),
+        feed_urls: Vec::new(),
+    }
+}
+
+/// A `SeriesEdit` that writes exactly `p`'s codec pair (shown value in
+/// `video_codec`, the other slot in `preferred_codec`).
+fn dl_edit_from_profile(
+    p: &pixeltorrent::series::QualityProfile,
+    folder: String,
+    feed_urls: Vec<String>,
+) -> following::SeriesEdit {
+    let strict = !p.video_codec.trim().is_empty();
+    following::SeriesEdit {
+        max_resolution: p.max_resolution.clone(),
+        min_quality: p.min_quality.clone(),
+        source: p.source.clone(),
+        video_codec: if strict {
+            p.video_codec.clone()
+        } else {
+            p.preferred_codec.clone()
+        },
+        codec_strict: strict,
+        preferred_codec: if strict {
+            p.preferred_codec.clone()
+        } else {
+            p.video_codec.clone()
+        },
+        audio_codec: p.audio_codec.clone(),
+        audio_channels: p.preferred_channels.clone(),
+        version: p.version.clone(),
+        group: p.required_group.clone(),
+        folder,
+        feed_urls,
+    }
 }
 
 /// Save the editor back onto the followed show it was loaded from.
@@ -2815,31 +2787,385 @@ fn save_series_editor(window: &Main, store: &Store) -> Result<String, commands::
             .map(|f| f.url.clone())
             .collect()
     };
-    // The editor takes an OR list of resolutions; a followed show keeps the highest.
-    let resolution = clearing_any(window.get_dl_resolution().as_str());
-    let max_resolution = resolution
-        .split(',')
-        .map(str::trim)
-        .max_by_key(|r| pixeltorrent::series::resolution_rank(r))
-        .unwrap_or_default()
-        .to_owned();
-    let edit = following::SeriesEdit {
-        max_resolution,
-        min_quality: clearing_any(window.get_dl_min_quality().as_str()),
-        source: clearing_any(window.get_dl_source().as_str()),
-        video_codec: clearing_any(window.get_dl_video().as_str()),
-        codec_strict: window.get_dl_video_strict(),
-        audio_codec: clearing_any(window.get_dl_audio().as_str()),
-        audio_channels: clearing_any(window.get_dl_channels().as_str()),
-        version: clearing_any(window.get_dl_version().as_str()),
-        group: window.get_dl_group().to_string(),
-        folder: window.get_dl_dir().to_string(),
-        feed_urls,
-    };
+    // Quality fields the user has not touched since the editor loaded keep
+    // the latest stored values (a preset/manager edit made meanwhile must
+    // not be overwritten by this save, nor unlink the show).
+    let base = dl_base_profile(window);
+    // Missing stored show: fall back to the baseline (edit_series below
+    // reports it properly).
+    let stored_profile = store
+        .load_series()?
+        .into_iter()
+        .find(|s| s.id == series_id)
+        .map(|s| s.profile);
+    let stored = stored_profile
+        .clone()
+        .or_else(|| base.clone())
+        .unwrap_or_default();
+    let baseline = base.clone().unwrap_or_else(|| stored.clone());
+    let profile = following::edited_profile(&stored, &baseline, &dl_edit_from_window(window));
+    let edit = dl_edit_from_profile(&profile, window.get_dl_dir().to_string(), feed_urls);
     following::edit_series(store, series_id, &edit)?;
     Ok(selected)
 }
 
+/// Quality presets (PT-07): conversion between the manager form / followed
+/// editor fields and `QualityProfile`, plus model refreshes.
+fn qp_batch_label(batch: pixeltorrent::series::BatchPolicy) -> &'static str {
+    match batch {
+        pixeltorrent::series::BatchPolicy::Skip => "Skip",
+        pixeltorrent::series::BatchPolicy::Prefer => "Prefer",
+        pixeltorrent::series::BatchPolicy::Only => "Only",
+    }
+}
+
+fn qp_split(s: &str) -> Vec<String> {
+    s.split(',')
+        .map(str::trim)
+        .filter(|v| !v.is_empty())
+        .map(str::to_owned)
+        .collect()
+}
+
+fn qp_set_fields(window: &Main, p: &pixeltorrent::series::QualityProfile) {
+    window.set_qp_min_quality(rule_form_value(&p.min_quality).into());
+    window.set_qp_resolution(rule_form_value(&p.max_resolution).into());
+    window.set_qp_source(rule_form_value(&p.source).into());
+    window.set_qp_video(rule_form_value(&p.video_codec).into());
+    window.set_qp_video_preferred(rule_form_value(&p.preferred_codec).into());
+    window.set_qp_audio(rule_form_value(&p.audio_codec).into());
+    window.set_qp_channels(rule_form_value(&p.preferred_channels).into());
+    window.set_qp_version(rule_form_value(&p.version).into());
+    window.set_qp_group(p.required_group.clone().into());
+    window.set_qp_preferred_groups(p.preferred_groups.join(", ").into());
+    window.set_qp_avoided_groups(p.avoided_groups.join(", ").into());
+    window.set_qp_wait_hours(if p.wait_hours == 0 {
+        "".into()
+    } else {
+        p.wait_hours.to_string().into()
+    });
+    window.set_qp_batch(qp_batch_label(p.batch).into());
+}
+
+fn qp_profile_from_window(window: &Main) -> Result<pixeltorrent::series::QualityProfile, String> {
+    let wait_raw = window.get_qp_wait_hours().to_string();
+    let wait_hours: u64 = if wait_raw.trim().is_empty() {
+        0
+    } else {
+        wait_raw
+            .trim()
+            .parse()
+            .map_err(|_| "Wait hours must be a whole number (or left empty).".to_owned())?
+    };
+    let batch = pixeltorrent::series::BatchPolicy::from_label(window.get_qp_batch().as_str())
+        .ok_or_else(|| "Unknown batch choice.".to_owned())?;
+    // Both codec fields are kept exactly as shown; neither clears the other.
+    let video_codec = clearing_any(window.get_qp_video().as_str());
+    let preferred_codec = clearing_any(window.get_qp_video_preferred().as_str());
+    Ok(pixeltorrent::series::QualityProfile {
+        min_quality: clearing_any(window.get_qp_min_quality().as_str()),
+        source: clearing_any(window.get_qp_source().as_str()),
+        video_codec,
+        preferred_codec,
+        preferred_channels: clearing_any(window.get_qp_channels().as_str()),
+        audio_codec: clearing_any(window.get_qp_audio().as_str()),
+        version: clearing_any(window.get_qp_version().as_str()),
+        required_group: window.get_qp_group().to_string().trim().to_owned(),
+        preferred_groups: qp_split(window.get_qp_preferred_groups().as_str()),
+        avoided_groups: qp_split(window.get_qp_avoided_groups().as_str()),
+        wait_hours,
+        batch,
+        max_resolution: clearing_any(window.get_qp_resolution().as_str()),
+    })
+}
+
+/// The follow editor's current quality fields as a profile, seeded from the
+/// show it was loaded from (for "Save as preset").
+fn qp_profile_from_dl_editor(
+    window: &Main,
+    store: &Store,
+) -> Result<pixeltorrent::series::QualityProfile, String> {
+    let selected = window.get_dl_selected_id().to_string();
+    let series_id = selected.strip_prefix(DL_SERIES_PREFIX).unwrap_or_default();
+    let stored = store
+        .load_series()
+        .map_err(|e| e.to_string())?
+        .into_iter()
+        .find(|s| s.id == series_id)
+        .map(|s| s.profile)
+        .ok_or_else(|| "followed show not found".to_owned())?;
+    // Same merge as saving: untouched fields keep the stored values, and
+    // both codec fields survive unless the draft actually changed them.
+    let baseline = dl_base_profile(window).unwrap_or_else(|| stored.clone());
+    Ok(following::edited_profile(
+        &stored,
+        &baseline,
+        &dl_edit_from_window(window),
+    ))
+}
+
+fn qp_new_form(window: &Main) {
+    window.set_qp_custom(true);
+    window.set_qp_selected_id("".into());
+    window.set_qp_name("".into());
+    qp_set_fields(window, &pixeltorrent::series::QualityProfile::default());
+    window.set_qp_confirm_text("".into());
+    window.set_qp_confirm_delete(false);
+    window.set_qp_confirm_ids("".into());
+    window.set_qp_staged_count(0);
+    window.set_qp_error("".into());
+}
+
+fn qp_select_preset(window: &Main, store: &Store, id: &str) -> Result<(), String> {
+    let presets = commands::list_quality_presets(store).map_err(|e| e.message)?;
+    let Some(preset) = presets.iter().find(|p| p.id == id) else {
+        return Err("That preset no longer exists.".to_owned());
+    };
+    window.set_qp_custom(false);
+    window.set_qp_selected_id(id.into());
+    window.set_qp_name(preset.name.clone().into());
+    qp_set_fields(window, &preset.profile);
+    window.set_qp_confirm_text("".into());
+    window.set_qp_confirm_delete(false);
+    window.set_qp_confirm_ids("".into());
+    window.set_qp_error("".into());
+    refresh_quality_presets(window, store)
+}
+
+/// Rebuild the preset list, the assign tick list and the editor selector from
+/// the store. Errors surface to the caller.
+fn refresh_quality_presets(window: &Main, store: &Store) -> Result<(), String> {
+    let load = store.quality_presets_load();
+    if let Some(warning) = &load.warning {
+        window.set_qp_note(warning.clone().into());
+    }
+    // Damaged state persists across refreshes until repaired; opening the
+    // manager never clears it.
+    let (damaged_text, damaged_recovered) = match &load.entry {
+        pixeltorrent::store::QualityPresetsEntry::Recovered(_) => (
+            "The preset file is damaged. The older backup copy is in use, and editing is paused until you choose below. Shows keep working with their saved values."
+                .to_owned(),
+            true,
+        ),
+        pixeltorrent::store::QualityPresetsEntry::Unreadable(_) => (
+            "The preset file is damaged and no readable copy exists. Editing is paused until you choose below. Shows keep working with their saved values."
+                .to_owned(),
+            false,
+        ),
+        _ => (String::new(), false),
+    };
+    window.set_qp_damaged_text(damaged_text.into());
+    window.set_qp_damaged_recovered(damaged_recovered);
+    let presets = match load.entry {
+        pixeltorrent::store::QualityPresetsEntry::Missing => Vec::new(),
+        pixeltorrent::store::QualityPresetsEntry::Loaded(v)
+        | pixeltorrent::store::QualityPresetsEntry::Recovered(v) => v,
+        pixeltorrent::store::QualityPresetsEntry::Unreadable(_) => Vec::new(),
+    };
+    let series = store.load_series().map_err(|e| format!("series: {e}"))?;
+    let rows: Vec<QualityPresetRow> = presets
+        .iter()
+        .map(|p| QualityPresetRow {
+            id: p.id.clone().into(),
+            name: p.name.clone().into(),
+            shows: pixeltorrent::quality_presets::linked_count(&series, &p.id) as i32,
+        })
+        .collect();
+    window.set_qp_presets(ModelRc::new(Rc::new(VecModel::from(rows))));
+    let selected = window.get_qp_selected_id().to_string();
+    let custom = window.get_qp_custom();
+    let show_rows: Vec<PresetShowRow> = series
+        .iter()
+        .map(|s| {
+            let linked = !custom && s.preset_id.as_deref() == Some(selected.as_str());
+            PresetShowRow {
+                id: s.id.clone().into(),
+                title: s.title.clone().into(),
+                linked,
+                pending: linked,
+            }
+        })
+        .collect();
+    window.set_qp_shows(ModelRc::new(Rc::new(VecModel::from(show_rows))));
+    window.set_qp_staged_count(0);
+    // Keep the followed editor's selector in step when it shows a series.
+    let dl_selected = window.get_dl_selected_id().to_string();
+    if let Some(series_id) = dl_selected.strip_prefix(DL_SERIES_PREFIX) {
+        if let Some(s) = series.iter().find(|s| s.id == series_id) {
+            let (pid, pname) = match &s.preset_id {
+                Some(id) => (
+                    id.clone(),
+                    presets
+                        .iter()
+                        .find(|p| &p.id == id)
+                        .map(|p| p.name.clone())
+                        .unwrap_or_default(),
+                ),
+                None => (String::new(), String::new()),
+            };
+            window.set_dl_preset_id(pid.into());
+            window.set_dl_preset_name(pname.into());
+            qp_refresh_dl_untouched(window, s);
+        }
+    }
+    Ok(())
+}
+
+fn qp_report(window: &Main, e: &str) {
+    window.set_qp_error(e.to_owned().into());
+    report_error(window, "quality preset failed", e.to_owned());
+}
+
+/// The show profile as loaded into the followed editor (`dl-base-profile`).
+fn dl_base_profile(window: &Main) -> Option<pixeltorrent::series::QualityProfile> {
+    serde_json::from_str(window.get_dl_base_profile().as_str()).ok()
+}
+
+fn dl_set_base_profile(window: &Main, p: &pixeltorrent::series::QualityProfile) {
+    if let Ok(json) = serde_json::to_string(p) {
+        window.set_dl_base_profile(json.into());
+    }
+}
+
+/// Whether the editor's single codec field still shows the baseline pair's
+/// active slot (and the strict toggle still matches its shape).
+fn dl_codec_untouched(window: &Main, base: &pixeltorrent::series::QualityProfile) -> bool {
+    let shown = clearing_any(window.get_dl_video().as_str());
+    let strict = window.get_dl_video_strict();
+    let slot_ok = if strict {
+        shown == base.video_codec
+    } else {
+        shown == base.preferred_codec
+    };
+    slot_ok
+        && (strict == !base.video_codec.trim().is_empty()
+            || (base.video_codec.trim().is_empty() && base.preferred_codec.trim().is_empty()))
+}
+
+/// Set only the followed editor's quality fields from a profile (never its
+/// folder, feeds, or other fields).
+fn qp_set_dl_quality(window: &Main, p: &pixeltorrent::series::QualityProfile) {
+    window.set_dl_min_quality(rule_form_value(&p.min_quality).into());
+    window.set_dl_resolution(rule_form_value(&p.max_resolution).into());
+    window.set_dl_source(rule_form_value(&p.source).into());
+    let strict = !p.video_codec.trim().is_empty();
+    window.set_dl_video_strict(strict);
+    window.set_dl_video(
+        rule_form_value(if strict {
+            &p.video_codec
+        } else {
+            &p.preferred_codec
+        })
+        .into(),
+    );
+    window.set_dl_audio(rule_form_value(&p.audio_codec).into());
+    window.set_dl_channels(rule_form_value(&p.preferred_channels).into());
+    window.set_dl_version(rule_form_value(&p.version).into());
+    window.set_dl_group(p.required_group.clone().into());
+}
+
+/// Refresh quality fields the user has not touched in the followed editor
+/// from the latest stored show, so a later save cannot write stale values
+/// back over a manager/preset edit. Touched fields keep the user's values;
+/// the baseline then advances to the stored profile.
+fn qp_refresh_dl_untouched(window: &Main, stored: &pixeltorrent::series::Series) {
+    let Some(base) = dl_base_profile(window) else {
+        return;
+    };
+    let p = &stored.profile;
+    if clearing_any(window.get_dl_min_quality().as_str()) == base.min_quality {
+        window.set_dl_min_quality(rule_form_value(&p.min_quality).into());
+    }
+    if clearing_any(window.get_dl_resolution().as_str()) == base.max_resolution {
+        window.set_dl_resolution(rule_form_value(&p.max_resolution).into());
+    }
+    if clearing_any(window.get_dl_source().as_str()) == base.source {
+        window.set_dl_source(rule_form_value(&p.source).into());
+    }
+    if clearing_any(window.get_dl_audio().as_str()) == base.audio_codec {
+        window.set_dl_audio(rule_form_value(&p.audio_codec).into());
+    }
+    if clearing_any(window.get_dl_channels().as_str()) == base.preferred_channels {
+        window.set_dl_channels(rule_form_value(&p.preferred_channels).into());
+    }
+    if clearing_any(window.get_dl_version().as_str()) == base.version {
+        window.set_dl_version(rule_form_value(&p.version).into());
+    }
+    if window.get_dl_group().to_string().trim() == base.required_group {
+        window.set_dl_group(p.required_group.clone().into());
+    }
+    if dl_codec_untouched(window, &base) {
+        let strict = !p.video_codec.trim().is_empty();
+        window.set_dl_video_strict(strict);
+        window.set_dl_video(
+            rule_form_value(if strict {
+                &p.video_codec
+            } else {
+                &p.preferred_codec
+            })
+            .into(),
+        );
+    }
+    dl_set_base_profile(window, p);
+}
+
+/// Whether the followed editor's quality fields differ from `stored`,
+/// judged by the same lib merge the save uses.
+fn dl_quality_edited(window: &Main, stored: &pixeltorrent::series::QualityProfile) -> bool {
+    let baseline = dl_base_profile(window).unwrap_or_else(|| stored.clone());
+    following::draft_differs(stored, &baseline, &dl_edit_from_window(window))
+}
+
+/// Assign/unlink a preset for one show through the command layer, then copy
+/// the result into the editor (quality fields only, never folder/feeds).
+/// Unlinking keeps the editor's current field values.
+fn dl_do_assign(
+    window: &Main,
+    store: &Store,
+    series_id: &str,
+    preset_id: &str,
+) -> Result<(), String> {
+    if preset_id.is_empty() {
+        commands::unlink_quality_preset(store, series_id).map_err(|e| e.message)?;
+    } else {
+        commands::assign_quality_preset(
+            store,
+            preset_id,
+            std::slice::from_ref(&series_id.to_owned()),
+        )
+        .map_err(|e| e.message)?;
+        let fresh = store
+            .load_series()
+            .map_err(|e| e.to_string())?
+            .into_iter()
+            .find(|s| s.id == series_id);
+        if let Some(s) = fresh {
+            qp_set_dl_quality(window, &s.profile);
+            dl_set_base_profile(window, &s.profile);
+        }
+    }
+    refresh_quality_presets(window, store)
+}
+
+/// Whether a preset confirmation is pending; mutating manager actions are
+/// blocked while one is open.
+fn qp_confirm_open(window: &Main) -> bool {
+    !window.get_qp_confirm_text().is_empty()
+}
+
+fn qp_blocked(window: &Main) -> bool {
+    if qp_confirm_open(window) {
+        window.set_qp_note(
+            "Finish or cancel the pending change above first; nothing else can change until you do."
+                .into(),
+        );
+        true
+    } else {
+        false
+    }
+}
+
+/// Linked show ids for a preset, sorted, joined for the confirmation state.
 /// Open a blank rule draft without writing it to rules.json.
 fn load_new_dl_editor(window: &Main, store: &Store) -> Result<(), String> {
     let feeds = store.load_feeds().map_err(|e| e.to_string())?;
@@ -2859,6 +3185,11 @@ fn load_new_dl_editor(window: &Main, store: &Store) -> Result<(), String> {
     window.set_dl_audio("Any".into());
     window.set_dl_version("Any".into());
     window.set_dl_group("".into());
+    window.set_dl_preset_id("".into());
+    window.set_dl_preset_name("".into());
+    window.set_dl_preset_pending("".into());
+    window.set_dl_preset_ask(false);
+    window.set_dl_base_profile("".into());
     window.set_dl_use_regex(false);
     window.set_dl_ignore_days("0".into());
     window.set_dl_layout("default".into());
@@ -2916,6 +3247,7 @@ fn refresh_dl_rules(window: &Main, store: &Store) -> Result<(), String> {
         kind: "series".into(),
     }));
     window.set_dl_rules(ModelRc::new(Rc::new(VecModel::from(rows))));
+    let _ = refresh_quality_presets(window, store);
     Ok(())
 }
 
@@ -3125,32 +3457,50 @@ fn confirm_remove(window: &Main, shared: &Arc<Shared>) {
     let delete_files = window.get_remove_files();
     let mut engine = lock_engine(shared);
     let store = lock_store(shared);
-    let mut errors = Vec::new();
-    for id in &ids {
-        match commands::remove_job(&mut engine, id, delete_files) {
-            Ok(()) => {
-                if let Err(e) = commands::forget_job_tags(&store, id) {
-                    errors.push(e);
-                } else if let Ok(tags) = store.load_tags() {
-                    *lock_tags(shared) = tags;
-                }
-            }
-            Err(e) => errors.push(e),
+    // Note history locations, then remove (or keep) in one lib call: a
+    // history save failure keeps every job; unreadable history removes
+    // with a warning.
+    let report = match commands::remove_jobs_with_history(&mut engine, &store, &ids, delete_files) {
+        Ok(report) => report,
+        Err(e) => {
+            report_cmd_error(window, "cannot save episode history", &e);
+            window.set_remove_open(false);
+            window.set_remove_focus_pending(false);
+            refresh(window, shared, &engine, &store);
+            return;
         }
+    };
+    if let Ok(tags) = store.load_tags() {
+        *lock_tags(shared) = tags;
     }
+    let errors = report.errors;
+    let mut notices = report.notices;
+    notices.extend(report.history_notice);
     window.set_remove_open(false);
     window.set_remove_focus_pending(false);
     refresh(window, shared, &engine, &store);
+    let mut status_text: Option<String> = None;
     if let Some(first) = errors.first() {
         if errors.len() == 1 {
             report_cmd_error(window, "command failed", first);
+            status_text = Some(first.message.clone());
         } else {
             for e in &errors {
                 log::error!("command failed: [{}] {}", e.code, e.message);
             }
-            window
-                .set_status(format!("{} removals failed: {}", errors.len(), first.message).into());
+            let text = format!("{} removals failed: {}", errors.len(), first.message);
+            window.set_status(text.clone().into());
+            status_text = Some(text);
         }
+    }
+    // Kept files and the history warning must survive any removal errors.
+    if !notices.is_empty() {
+        let notices = notices.join(" ");
+        let text = match &status_text {
+            Some(base) => format!("{base} {notices}"),
+            None => notices,
+        };
+        window.set_status(text.into());
     }
 }
 
@@ -3460,20 +3810,10 @@ fn accept_dropped_torrents(window: &Main, shared: &Arc<Shared>) {
 /// Save engine and stats state; shared by every way of leaving the app.
 fn shutdown_save(shared: &Arc<Shared>) {
     save_stats_if_dirty(shared);
-    match shared.engine.lock() {
-        Ok(mut engine) => {
-            if let Err(e) = engine.save_all() {
-                log::error!("save on close failed: {e}");
-            } else {
-                log::info!("state saved on close");
-            }
-        }
-        Err(poisoned) => {
-            log::error!("engine lock poisoned on close; saving anyway");
-            if let Err(e) = poisoned.into_inner().save_all() {
-                log::error!("save on close failed: {e}");
-            }
-        }
+    if let Err(e) = lock_engine(shared).save_all() {
+        log::error!("save on close failed: {e}");
+    } else {
+        log::info!("state saved on close");
     }
 }
 
@@ -3577,6 +3917,123 @@ fn tray_notify(shared: &Arc<Shared>, title: &str, body: &str, warning: bool) {
 }
 
 /// Put text in the status bar from any thread.
+/// Locate (with a folder picker) or Download again, all off the UI thread.
+/// The result is a status line; nothing pops up.
+fn reattach_job(shared: &Arc<Shared>, id: String, locate: bool) {
+    let shared = shared.clone();
+    std::thread::spawn(move || {
+        let result = if locate {
+            let Some(dir) = rfd::FileDialog::new().pick_folder() else {
+                return;
+            };
+            post_status(&shared, format!("Checking files in {}…", dir.display()));
+            let backend = lock_engine(&shared).backend().clone();
+            reattach::locate(&shared.engine, &backend, &shared.store, &id, &dir)
+        } else {
+            reattach::reattach(&shared.engine, &id, Action::DownloadAgain)
+        };
+        let status = result.unwrap_or_else(|e| {
+            let what = if locate { "Locate" } else { "Download" };
+            format!("{what} failed: {}", e.message)
+        });
+        let main = lock_main(&shared).clone();
+        let _ = slint::invoke_from_event_loop(move || {
+            let Some(w) = main.and_then(|m| m.upgrade()) else {
+                return;
+            };
+            {
+                let engine = lock_engine(&shared);
+                let store = lock_store(&shared);
+                if let Ok(tags) = store.load_tags() {
+                    *lock_tags(&shared) = tags;
+                }
+                refresh(&w, &shared, &engine, &store);
+            }
+            if w.get_episode_history_open() {
+                let series_id = w.get_episode_history_id().to_string();
+                load_episode_history(w.as_weak(), shared, series_id, true);
+            }
+            w.set_status(status.into());
+        });
+    });
+}
+
+/// Whether the Episodes dialog is still open for the show that was loaded.
+fn still_shown(open: bool, shown: &str, loaded: &str) -> bool {
+    open && shown == loaded
+}
+
+/// Fill the Episodes dialog and open it; with `refresh` only fill it, and only
+/// when it is still open for this show by then.
+fn load_episode_history(
+    weak: slint::Weak<Main>,
+    shared: Arc<Shared>,
+    series_id: String,
+    refresh: bool,
+) {
+    std::thread::spawn(move || {
+        // Sync runs here, never on the UI thread. One lib call locks,
+        // snapshots, unlocks, then runs the file checks.
+        let result = commands::episode_history_dialog_rows_with_probe(
+            || {
+                let engine = lock_engine(&shared);
+                let store = lock_store(&shared);
+                commands::episode_history_dialog_snapshot(&engine, &store, &series_id)
+            },
+            &|| {},
+        );
+        let _ = slint::invoke_from_event_loop(move || {
+            let Some(w) = weak.upgrade() else { return };
+            if refresh
+                && !still_shown(
+                    w.get_episode_history_open(),
+                    &w.get_episode_history_id(),
+                    &series_id,
+                )
+            {
+                return;
+            }
+            match result {
+                Ok((data, rows)) => {
+                    let rows: Vec<EpisodeHistoryRow> = rows
+                        .into_iter()
+                        .map(|r| EpisodeHistoryRow {
+                            episode: r.episode_keys.join(", ").into(),
+                            release_title: r.release_title.into(),
+                            group: r.group.into(),
+                            quality: r.quality.into(),
+                            date: detail_date(Some(r.added_at)).into(),
+                            location: r.location.into(),
+                            presence: r.presence_label.into(),
+                            can_open: r.can_open,
+                            open_path: r.open_path.into(),
+                            open_reveal: r.open_reveal,
+                            job_id: r.job_id.into(),
+                            can_locate: r.can_locate,
+                        })
+                        .collect();
+                    w.set_episode_history_id(series_id.into());
+                    w.set_episode_history_title(data.title.into());
+                    w.set_episode_history_rows(ModelRc::new(std::rc::Rc::new(VecModel::from(
+                        rows,
+                    ))));
+                    w.set_episode_history_open(true);
+                    let warnings: Vec<&str> = data
+                        .sync_warning
+                        .iter()
+                        .chain(data.recovery_warning.iter())
+                        .map(|s| s.as_str())
+                        .collect();
+                    if !warnings.is_empty() {
+                        w.set_status(warnings.join(" ").into());
+                    }
+                }
+                Err(e) => report_cmd_error(&w, "episode history", &e),
+            }
+        });
+    });
+}
+
 fn post_status(shared: &Arc<Shared>, text: String) {
     let main = lock_main(shared).clone();
     let _ = slint::invoke_from_event_loop(move || {
@@ -4011,13 +4468,32 @@ fn wire_quiet(window: &Main, shared: &Arc<Shared>) {
                     return;
                 }
             };
+            let history_clause = {
+                let store = lock_store(&shared);
+                let presets_load = store.quality_presets_load();
+                let mut text = backup::restore_history_notice(
+                    &backup_data,
+                    &store.episode_history_entry(),
+                );
+                text.push(' ');
+                text.push_str(&backup::restore_presets_notice(
+                    &backup_data,
+                    &presets_load.entry,
+                ));
+                if let Some(warning) = &presets_load.warning {
+                    text.push(' ');
+                    text.push_str(warning);
+                }
+                text
+            };
             let sure = rfd::MessageDialog::new()
                 .set_title("Restore backup")
                 .set_description(format!(
-                    "Replace your current settings, feeds, rules and followed shows with the ones in this backup ({} feed(s), {} rule(s), {} followed show(s))? Torrents you are downloading are not affected.",
+                    "Replace your current settings, feeds, rules and followed shows with the ones in this backup ({} feed(s), {} rule(s), {} followed show(s))? {} Torrents you are downloading are not affected.",
                     backup_data.feeds.len(),
                     backup_data.rules.len(),
-                    backup_data.series.len()
+                    backup_data.series.len(),
+                    history_clause
                 ))
                 .set_buttons(rfd::MessageButtons::YesNo)
                 .show();
@@ -4028,6 +4504,17 @@ fn wire_quiet(window: &Main, shared: &Arc<Shared>) {
             let store = lock_store(&shared);
             match backup::restore(&store, &backup_data) {
                 Ok(summary) => {
+                    // A restore replaces presets and shows wholesale: any
+                    // pending confirm/repair and staged ticks are stale.
+                    *lock_qp_pending(&shared) = None;
+                    *lock_qp_repair_pending(&shared) = None;
+                    w.set_qp_confirm_text("".into());
+                    w.set_qp_confirm_ids("".into());
+                    w.set_qp_confirm_delete(false);
+                    w.set_qp_repair_text("".into());
+                    w.set_dl_preset_pending("".into());
+                    w.set_dl_preset_ask(false);
+                    let _ = refresh_quality_presets(&w, &store);
                     lock_view(&shared).prefs = backup_data.settings.ui.clone();
                     *lock_tags(&shared) = backup_data.tags.clone();
                     shared
@@ -4168,6 +4655,24 @@ fn main() {
             s
         }
         Err(e) => fatal(format!("cannot open store: {e}")),
+    };
+    // First run with downloads already tracked: seed episode history from
+    // the tracked episodes so nothing is lost. Failures are shown in the
+    // window's startup problems below, not only logged.
+    let history_startup_notice: Option<String> = match store.load_series() {
+        Ok(series) => {
+            match pixeltorrent::history::EpisodeHistory::seed_if_missing(&store, &series) {
+                Ok((_seeded, warning)) => warning,
+                Err(e) => {
+                    log::warn!("startup: cannot seed episode history: {e}");
+                    Some(format!("episode download history unavailable: {e}"))
+                }
+            }
+        }
+        Err(e) => {
+            log::warn!("startup: cannot seed episode history: {e}");
+            Some(format!("episode download history unavailable: {e}"))
+        }
     };
     let (mut settings, settings_notice) = match store.load_settings_recover() {
         Ok(s) => s,
@@ -4407,6 +4912,7 @@ fn main() {
         selected: Mutex::new(None),
         pending_remove: Mutex::new(Vec::new()),
         tags: Mutex::new(initial_tags),
+        refresh: Mutex::default(),
         stats: Mutex::new(initial_stats),
         #[cfg(windows)]
         tray: Mutex::new(None),
@@ -4414,6 +4920,8 @@ fn main() {
         focused: AtomicBool::new(false),
         focus_changed_ms: AtomicU64::new(0),
         automation: Mutex::new(initial_automation),
+        qp_pending: Mutex::new(None),
+        qp_repair_pending: Mutex::new(None),
     });
 
     {
@@ -4439,6 +4947,9 @@ fn main() {
     }
     let mut startup_problems: Vec<String> = Vec::new();
     startup_problems.extend(startup_network_problems);
+    if let Some(notice) = history_startup_notice {
+        startup_problems.push(notice);
+    }
     if let Some(notice) = settings_notice {
         startup_problems.push(notice);
     }
@@ -4599,6 +5110,16 @@ fn main() {
                 w.set_save_path(dir.to_string_lossy().into_owned().into());
             }
         });
+    }
+
+    {
+        let shared = shared.clone();
+        window.on_locate_files(move |id| reattach_job(&shared, id.to_string(), true));
+    }
+
+    {
+        let shared = shared.clone();
+        window.on_download_again(move |id| reattach_job(&shared, id.to_string(), false));
     }
 
     {
@@ -4920,11 +5441,12 @@ fn main() {
         let shared = shared.clone();
         window.on_refresh_feeds(move || {
             let Some(w) = weak.upgrade() else { return };
+            let id = lock_refresh(&shared).ask();
             let sent = lock_requests(&shared)
                 .as_ref()
-                .is_some_and(|tx| tx.send(WorkerRequest::PollFeeds).is_ok());
+                .is_some_and(|tx| tx.send(WorkerRequest::PollFeeds(Some(id))).is_ok());
             if sent {
-                w.set_status("refreshing feeds...".into());
+                w.set_status(commands::REFRESHING_FEEDS.into());
             } else {
                 w.set_status("feed refresh failed: worker unavailable".into());
             }
@@ -4972,6 +5494,34 @@ fn main() {
         window.on_close_downloader(move || {
             let Some(w) = weak.upgrade() else { return };
             w.set_dl_open(false);
+        });
+    }
+
+    {
+        let weak = window.as_weak();
+        let shared = shared.clone();
+        window.on_open_episode_history(move |prefixed_id| {
+            let series_id = prefixed_id
+                .strip_prefix(DL_SERIES_PREFIX)
+                .unwrap_or(prefixed_id.as_str())
+                .to_owned();
+            load_episode_history(weak.clone(), shared.clone(), series_id, false);
+        });
+    }
+
+    {
+        let weak = window.as_weak();
+        window.on_episode_history_show_in_folder(move |path, reveal| {
+            let Some(w) = weak.upgrade() else { return };
+            let path = PathBuf::from(path.as_str());
+            if path.exists() {
+                let reveal_file = reveal && path.is_file();
+                if let Err(e) = platform::open(&path, reveal_file) {
+                    report_error(&w, "cannot open folder", e);
+                }
+            } else {
+                w.set_status("The file is no longer there".into());
+            }
         });
     }
 
@@ -5115,6 +5665,530 @@ fn main() {
                     report_cmd_error(&w, "command failed", &e);
                 }
             }
+        });
+    }
+
+    {
+        let weak = window.as_weak();
+        let shared = shared.clone();
+        window.on_qp_open_manager(move || {
+            let Some(w) = weak.upgrade() else { return };
+            let store = lock_store(&shared);
+            match refresh_quality_presets(&w, &store) {
+                Ok(()) => {
+                    let current = w.get_dl_preset_id().to_string();
+                    let first = store
+                        .load_quality_presets()
+                        .unwrap_or_default()
+                        .into_iter()
+                        .next()
+                        .map(|p| p.id);
+                    if !current.is_empty() {
+                        if let Err(e) = qp_select_preset(&w, &store, &current) {
+                            qp_report(&w, &e);
+                        }
+                    } else if let Some(id) = first {
+                        if let Err(e) = qp_select_preset(&w, &store, &id) {
+                            qp_report(&w, &e);
+                        }
+                    } else {
+                        qp_new_form(&w);
+                    }
+                    w.set_qp_note("".into());
+                }
+                Err(e) => qp_report(&w, &e),
+            }
+            w.set_qp_open(true);
+        });
+    }
+
+    {
+        let weak = window.as_weak();
+        let shared = shared.clone();
+        window.on_qp_save_as(move || {
+            let Some(w) = weak.upgrade() else { return };
+            let store = lock_store(&shared);
+            match qp_profile_from_dl_editor(&w, &store) {
+                Ok(profile) => {
+                    qp_new_form(&w);
+                    qp_set_fields(&w, &profile);
+                    w.set_qp_note(
+                        "These are the current show's quality values (including unsaved editor changes). Name the preset, choose Create preset, then tick shows below to assign it."
+                            .into(),
+                    );
+                }
+                Err(e) => qp_report(&w, &e),
+            }
+            w.set_qp_open(true);
+        });
+    }
+
+    {
+        let weak = window.as_weak();
+        window.on_qp_new(move || {
+            let Some(w) = weak.upgrade() else { return };
+            if qp_blocked(&w) {
+                return;
+            }
+            qp_new_form(&w);
+            w.set_qp_note("".into());
+        });
+    }
+
+    {
+        let weak = window.as_weak();
+        let shared = shared.clone();
+        window.on_qp_select(move |id| {
+            let Some(w) = weak.upgrade() else { return };
+            if qp_blocked(&w) {
+                return;
+            }
+            let store = lock_store(&shared);
+            if let Err(e) = qp_select_preset(&w, &store, &id) {
+                qp_report(&w, &e);
+            }
+        });
+    }
+
+    {
+        let weak = window.as_weak();
+        let shared = shared.clone();
+        window.on_qp_create(move || {
+            let Some(w) = weak.upgrade() else { return };
+            if qp_blocked(&w) {
+                return;
+            }
+            let store = lock_store(&shared);
+            let profile = match qp_profile_from_window(&w) {
+                Ok(p) => p,
+                Err(e) => return qp_report(&w, &e),
+            };
+            match commands::create_quality_preset(&store, w.get_qp_name().as_str(), &profile) {
+                Ok(preset) => {
+                    if let Err(e) = qp_select_preset(&w, &store, &preset.id) {
+                        qp_report(&w, &e);
+                        return;
+                    }
+                    w.set_qp_note(
+                        format!(
+                            "Preset \"{}\" created. Tick shows below to assign it to them.",
+                            preset.name
+                        )
+                        .into(),
+                    );
+                }
+                Err(e) => qp_report(&w, &e.message),
+            }
+        });
+    }
+
+    {
+        let weak = window.as_weak();
+        let shared = shared.clone();
+        window.on_qp_save(move || {
+            let Some(w) = weak.upgrade() else { return };
+            if qp_blocked(&w) {
+                return;
+            }
+            let store = lock_store(&shared);
+            let id = w.get_qp_selected_id().to_string();
+            if w.get_qp_custom() || id.is_empty() {
+                return qp_report(&w, "Choose a preset first, or create a new one.");
+            }
+            let profile = match qp_profile_from_window(&w) {
+                Ok(p) => p,
+                Err(e) => return qp_report(&w, &e),
+            };
+            let presets = match commands::list_quality_presets(&store) {
+                Ok(p) => p,
+                Err(e) => return qp_report(&w, &e.message),
+            };
+            let Some(stored) = presets.iter().find(|p| p.id == id) else {
+                let _ = refresh_quality_presets(&w, &store);
+                return qp_report(&w, "That preset no longer exists.");
+            };
+            // Value edits name every affected show and wait for confirmation;
+            // a rename alone applies straight away.
+            if profile != stored.profile {
+                match commands::preview_quality_preset_change(
+                    &store,
+                    &id,
+                    w.get_qp_name().as_str(),
+                    &profile,
+                ) {
+                    Ok(pending) if !pending.affected_ids.is_empty() => {
+                        w.set_qp_confirm_text(pending.confirm_text().into());
+                        w.set_qp_confirm_delete(false);
+                        *lock_qp_pending(&shared) = Some(pending);
+                        w.set_qp_error("".into());
+                        return;
+                    }
+                    Ok(_) => {}
+                    Err(e) => return qp_report(&w, &e.message),
+                }
+            }
+            match commands::update_quality_preset(&store, &id, w.get_qp_name().as_str(), &profile) {
+                Ok(preset) => {
+                    w.set_qp_note(format!("Preset \"{}\" saved.", preset.name).into());
+                    if let Err(e) = refresh_quality_presets(&w, &store) {
+                        qp_report(&w, &e);
+                    }
+                }
+                Err(e) => qp_report(&w, &e.message),
+            }
+        });
+    }
+
+    {
+        let weak = window.as_weak();
+        let shared = shared.clone();
+        window.on_qp_delete(move || {
+            let Some(w) = weak.upgrade() else { return };
+            if qp_blocked(&w) {
+                return;
+            }
+            let store = lock_store(&shared);
+            let id = w.get_qp_selected_id().to_string();
+            if w.get_qp_custom() || id.is_empty() {
+                return qp_report(&w, "Choose a preset first.");
+            }
+            match commands::preview_quality_preset_delete(&store, &id) {
+                Ok(pending) => {
+                    w.set_qp_confirm_text(pending.confirm_text().into());
+                    w.set_qp_confirm_delete(true);
+                    *lock_qp_pending(&shared) = Some(pending);
+                    w.set_qp_error("".into());
+                }
+                Err(e) => qp_report(&w, &e.message),
+            }
+        });
+    }
+
+    {
+        let weak = window.as_weak();
+        let shared = shared.clone();
+        window.on_qp_confirm(move || {
+            let Some(w) = weak.upgrade() else { return };
+            let store = lock_store(&shared);
+            let pending = lock_qp_pending(&shared).clone();
+            let Some(pending) = pending else {
+                w.set_qp_confirm_text("".into());
+                return;
+            };
+            match commands::confirm_quality_preset_change(&store, &pending) {
+                Ok(pixeltorrent::quality_presets::ConfirmResult::Applied(titles)) => {
+                    *lock_qp_pending(&shared) = None;
+                    w.set_qp_confirm_text("".into());
+                    w.set_qp_confirm_ids("".into());
+                    w.set_qp_confirm_delete(false);
+                    if pending.is_delete() {
+                        let note = if titles.is_empty() {
+                            "Preset deleted.".to_owned()
+                        } else {
+                            format!(
+                                "Preset deleted. These shows keep their current quality values: {}.",
+                                titles.join(", ")
+                            )
+                        };
+                        qp_new_form(&w);
+                        w.set_qp_note(note.into());
+                    } else {
+                        w.set_qp_note(format!("Preset \"{}\" saved.", pending.name).into());
+                    }
+                    if let Err(e) = refresh_quality_presets(&w, &store) {
+                        qp_report(&w, &e);
+                    }
+                }
+                Ok(pixeltorrent::quality_presets::ConfirmResult::Changed {
+                    kind,
+                    pending: None,
+                }) => {
+                    let _ = kind;
+                    *lock_qp_pending(&shared) = None;
+                    w.set_qp_confirm_text("".into());
+                    w.set_qp_confirm_ids("".into());
+                    w.set_qp_confirm_delete(false);
+                    w.set_qp_note(
+                        "That preset was deleted meanwhile. Nothing was changed.".into(),
+                    );
+                    if let Err(e) = refresh_quality_presets(&w, &store) {
+                        qp_report(&w, &e);
+                    }
+                }
+                Ok(pixeltorrent::quality_presets::ConfirmResult::Changed {
+                    kind,
+                    pending: Some(new_pending),
+                }) => {
+                    let text = pixeltorrent::quality_presets::changed_confirm_text(
+                        &kind,
+                        &new_pending,
+                    );
+                    w.set_qp_confirm_delete(new_pending.is_delete());
+                    w.set_qp_confirm_text(text.into());
+                    *lock_qp_pending(&shared) = Some(*new_pending);
+                }
+                Err(e) => qp_report(&w, &e.message),
+            }
+        });
+    }
+
+    {
+        let weak = window.as_weak();
+        let shared = shared.clone();
+        window.on_qp_cancel_confirm(move || {
+            let Some(w) = weak.upgrade() else { return };
+            *lock_qp_pending(&shared) = None;
+            w.set_qp_confirm_text("".into());
+            w.set_qp_confirm_ids("".into());
+            w.set_qp_confirm_delete(false);
+        });
+    }
+
+    {
+        let weak = window.as_weak();
+        window.on_qp_stage_show(move |series_id, on| {
+            let Some(w) = weak.upgrade() else { return };
+            if qp_blocked(&w) {
+                return;
+            }
+            if !w.get_qp_damaged_text().is_empty() {
+                return;
+            }
+            if w.get_qp_custom() || w.get_qp_selected_id().is_empty() {
+                return;
+            }
+            let rows: Vec<PresetShowRow> = w
+                .get_qp_shows()
+                .iter()
+                .map(|mut r| {
+                    if r.id == series_id {
+                        r.pending = on;
+                    }
+                    r
+                })
+                .collect();
+            let count = rows.iter().filter(|r| r.pending != r.linked).count() as i32;
+            w.set_qp_staged_count(count);
+            w.set_qp_shows(ModelRc::new(Rc::new(VecModel::from(rows))));
+        });
+    }
+
+    {
+        let weak = window.as_weak();
+        let shared = shared.clone();
+        window.on_qp_apply_shows(move || {
+            let Some(w) = weak.upgrade() else { return };
+            if qp_blocked(&w) {
+                return;
+            }
+            let preset_id = w.get_qp_selected_id().to_string();
+            if w.get_qp_custom() || preset_id.is_empty() {
+                return;
+            }
+            let desired: Vec<(String, bool)> = w
+                .get_qp_shows()
+                .iter()
+                .filter(|r| r.pending != r.linked)
+                .map(|r| (r.id.to_string(), r.pending))
+                .collect();
+            if desired.is_empty() {
+                return;
+            }
+            let store = lock_store(&shared);
+            let count = desired.len();
+            match commands::apply_quality_preset_shows(&store, &preset_id, &desired) {
+                Ok(_) => {
+                    w.set_qp_note(format!("Shows updated ({count} change(s) applied).").into());
+                    if let Err(e) = refresh_quality_presets(&w, &store) {
+                        qp_report(&w, &e);
+                    }
+                }
+                Err(e) => {
+                    let _ = refresh_quality_presets(&w, &store);
+                    qp_report(&w, &e.message);
+                }
+            }
+        });
+    }
+
+    {
+        let weak = window.as_weak();
+        let shared = shared.clone();
+        window.on_qp_repair_ask(move || {
+            let Some(w) = weak.upgrade() else { return };
+            let store = lock_store(&shared);
+            match commands::preview_repair(&store) {
+                Ok(pending) => {
+                    w.set_qp_repair_text(pending.confirm_text().into());
+                    *lock_qp_repair_pending(&shared) = Some(pending);
+                }
+                Err(e) => qp_report(&w, &e.message),
+            }
+        });
+    }
+
+    {
+        let weak = window.as_weak();
+        let shared = shared.clone();
+        window.on_qp_repair_confirm(move || {
+            let Some(w) = weak.upgrade() else { return };
+            let store = lock_store(&shared);
+            let pending = lock_qp_repair_pending(&shared).clone();
+            let Some(pending) = pending else {
+                w.set_qp_repair_text("".into());
+                return;
+            };
+            match commands::confirm_repair(&store, &pending) {
+                Ok(pixeltorrent::quality_presets::RepairConfirmResult::Applied(outcome)) => {
+                    *lock_qp_repair_pending(&shared) = None;
+                    w.set_qp_repair_text("".into());
+                    let mut note = if outcome.unlinked_titles.is_empty() {
+                        "Presets repaired. No shows were unlinked.".to_owned()
+                    } else {
+                        format!(
+                            "Presets repaired. These shows became Custom and kept their values: {}.",
+                            outcome.unlinked_titles.join(", ")
+                        )
+                    };
+                    if let Some(p) = &outcome.preserved {
+                        note.push_str(&format!(
+                            " A copy of the damaged file is at {}.",
+                            p.display()
+                        ));
+                    }
+                    if let Err(e) = refresh_quality_presets(&w, &store) {
+                        qp_report(&w, &e);
+                        return;
+                    }
+                    w.set_qp_note(note.into());
+                    if let Some(first) = outcome.presets.first() {
+                        if let Err(e) = qp_select_preset(&w, &store, &first.id) {
+                            qp_report(&w, &e);
+                        }
+                    } else {
+                        qp_new_form(&w);
+                    }
+                }
+                Ok(pixeltorrent::quality_presets::RepairConfirmResult::NotNeeded(_)) => {
+                    *lock_qp_repair_pending(&shared) = None;
+                    w.set_qp_repair_text("".into());
+                    if let Err(e) = refresh_quality_presets(&w, &store) {
+                        qp_report(&w, &e);
+                        return;
+                    }
+                    w.set_qp_note(
+                        "No repair is needed any more — the preset file is healthy again."
+                            .into(),
+                    );
+                }
+                Ok(pixeltorrent::quality_presets::RepairConfirmResult::Changed(new_pending)) => {
+                    let text = format!(
+                        "The preset file changed while you were deciding. {}",
+                        new_pending.confirm_text()
+                    );
+                    *lock_qp_repair_pending(&shared) = Some(*new_pending);
+                    if let Err(e) = refresh_quality_presets(&w, &store) {
+                        qp_report(&w, &e);
+                        return;
+                    }
+                    w.set_qp_repair_text(text.into());
+                }
+                Err(e) => {
+                    let _ = refresh_quality_presets(&w, &store);
+                    qp_report(&w, &e.message);
+                }
+            }
+        });
+    }
+
+    {
+        let weak = window.as_weak();
+        let shared = shared.clone();
+        window.on_qp_repair_cancel(move || {
+            let Some(w) = weak.upgrade() else { return };
+            *lock_qp_repair_pending(&shared) = None;
+            w.set_qp_repair_text("".into());
+        });
+    }
+
+    {
+        let weak = window.as_weak();
+        let shared = shared.clone();
+        window.on_qp_cancel_staged(move || {
+            let Some(w) = weak.upgrade() else { return };
+            let store = lock_store(&shared);
+            if let Err(e) = refresh_quality_presets(&w, &store) {
+                qp_report(&w, &e);
+            }
+        });
+    }
+
+    {
+        let weak = window.as_weak();
+        let shared = shared.clone();
+        window.on_dl_assign_preset(move |preset_id| {
+            let Some(w) = weak.upgrade() else { return };
+            let store = lock_store(&shared);
+            let selected = w.get_dl_selected_id().to_string();
+            let series_id = selected
+                .strip_prefix(DL_SERIES_PREFIX)
+                .unwrap_or_default()
+                .to_owned();
+            if series_id.is_empty() {
+                return;
+            }
+            // Assigning copies the preset's values into the editor, so ask
+            // first when the editor holds unsaved quality edits; unlinking
+            // (Custom) never discards them and needs no ask.
+            if !preset_id.is_empty() {
+                let stored = store
+                    .load_series()
+                    .unwrap_or_default()
+                    .into_iter()
+                    .find(|s| s.id == series_id);
+                if let Some(s) = stored {
+                    if dl_quality_edited(&w, &s.profile) {
+                        w.set_dl_preset_pending(preset_id.to_string().into());
+                        w.set_dl_preset_ask(true);
+                        return;
+                    }
+                }
+            }
+            if let Err(e) = dl_do_assign(&w, &store, &series_id, &preset_id) {
+                w.set_dl_error(e.into());
+            }
+        });
+    }
+
+    {
+        let weak = window.as_weak();
+        let shared = shared.clone();
+        window.on_dl_assign_preset_confirm(move || {
+            let Some(w) = weak.upgrade() else { return };
+            let store = lock_store(&shared);
+            let selected = w.get_dl_selected_id().to_string();
+            let series_id = selected
+                .strip_prefix(DL_SERIES_PREFIX)
+                .unwrap_or_default()
+                .to_owned();
+            let preset_id = w.get_dl_preset_pending().to_string();
+            w.set_dl_preset_pending("".into());
+            w.set_dl_preset_ask(false);
+            if series_id.is_empty() || preset_id.is_empty() {
+                return;
+            }
+            if let Err(e) = dl_do_assign(&w, &store, &series_id, &preset_id) {
+                w.set_dl_error(e.into());
+            }
+        });
+    }
+
+    {
+        let weak = window.as_weak();
+        window.on_dl_assign_preset_cancel(move || {
+            let Some(w) = weak.upgrade() else { return };
+            w.set_dl_preset_pending("".into());
+            w.set_dl_preset_ask(false);
         });
     }
 
@@ -5623,7 +6697,7 @@ fn main() {
                 Ok(saved) => {
                     push_settings_to_ui(&w, &saved);
                     lock_view(&shared).prefs = saved.ui;
-                    w.set_status("".into());
+                    w.set_status("Settings saved".into());
                     refresh(&w, &shared, &engine, &store);
                 }
                 Err(e) => report_cmd_error(&w, "command failed", &e),
@@ -5913,7 +6987,7 @@ fn main() {
                     // Poll now so the approved releases enter the queue.
                     let _ = lock_requests(&shared)
                         .as_ref()
-                        .is_some_and(|tx| tx.send(WorkerRequest::PollFeeds).is_ok());
+                        .is_some_and(|tx| tx.send(WorkerRequest::PollFeeds(None)).is_ok());
                 }
                 Err(e) => {
                     w.set_follow_preview_error(e.message.into());
@@ -6063,8 +7137,9 @@ fn main() {
             log::info!("worker thread started");
             let (event_tx, event_rx) = mpsc::channel::<WorkerEvent>();
             let mut tick: u64 = 0;
-            let mut dialog_seq: u64 = 0;
-            let mut dialog_inflight: Option<u64> = None;
+            // Generation of the staged magnet last asked about.
+            let mut dialog_asked: u64 = 0;
+            let mut dialog_inflight = false;
             let mut dialog_next_tick: u64 = 0;
             let mut job_tries: HashMap<String, JobTry> = HashMap::new();
             let mut last_stats_at = std::time::Instant::now();
@@ -6076,12 +7151,14 @@ fn main() {
                 std::thread::sleep(Duration::from_secs(1));
                 tick += 1;
                 let mut problems: Vec<String> = Vec::new();
+                let mut refreshed: Option<String> = None;
 
                 // UI requests: download search-hit .torrent bytes off the UI thread,
                 // or run a feed poll right away.
                 // Poll once shortly after launch instead of waiting a full interval,
                 // so a new feed or a short session still gets fetched.
                 let mut poll_now = tick == 3;
+                let mut answers: Option<u64> = None;
                 while let Ok(request) = request_rx.try_recv() {
                     match request {
                         WorkerRequest::FetchHit { link, layout } => {
@@ -6096,7 +7173,10 @@ fn main() {
                                 });
                             });
                         }
-                        WorkerRequest::PollFeeds => poll_now = true,
+                        WorkerRequest::PollFeeds(id) => {
+                            poll_now = true;
+                            answers = id.or(answers);
+                        }
                     }
                 }
 
@@ -6105,11 +7185,10 @@ fn main() {
                 let mut files_ready = false;
                 while let Ok(event) = event_rx.try_recv() {
                     match event {
-                        WorkerEvent::DialogResolved { seq, result } => {
-                            if dialog_inflight != Some(seq) {
-                                continue;
+                        WorkerEvent::DialogResolved { generation, result } => {
+                            if generation == dialog_asked {
+                                dialog_inflight = false;
                             }
-                            dialog_inflight = None;
                             // Read before the files lock: store must not be
                             // taken while a leaf lock is held.
                             let warn_risky = lock_store(&shared)
@@ -6117,34 +7196,20 @@ fn main() {
                                 .map(|s| s.quiet.warn_suspicious)
                                 .unwrap_or(true);
                             let mut dlg = lock_files(&shared);
-                            let Some(state) = dlg.as_mut() else { continue };
-                            if !state.fetching {
-                                continue;
-                            }
-                            let tries = match &state.kind {
-                                FileDialogKind::NewMagnet { tries, .. } => *tries,
-                                _ => 0,
-                            };
-                            match result {
-                                Ok(files) if !files.is_empty() => {
-                                    state.checked = quiet::default_checked(&files, warn_risky);
-                                    state.files = files;
-                                    state.priority = vec![1; state.files.len()];
-                                    state.fetching = false;
-                                    files_ready = true;
-                                }
-                                _ if tries >= 8 => {
-                                    state.fetching = false;
-                                    let link = match &state.kind {
-                                        FileDialogKind::NewMagnet { link, .. } => link.clone(),
-                                        _ => String::new(),
-                                    };
+                            match add_flow::apply_resolved(
+                                dlg.as_mut(),
+                                generation,
+                                result,
+                                warn_risky,
+                            ) {
+                                add_flow::Resolved::Listed => files_ready = true,
+                                add_flow::Resolved::GaveUp(link) => {
                                     problems.push(format!(
                                         "could not fetch file list for {link:.60}… — Add will download everything"
                                     ));
                                     files_ready = true;
                                 }
-                                _ => {}
+                                add_flow::Resolved::Ignored => {}
                             }
                         }
                         WorkerEvent::JobResolved { id, result } => {
@@ -6371,35 +7436,35 @@ fn main() {
                 // Magnet metadata for the add dialog resolves with no lock
                 // held. First try is immediate, then every 15s, up to 8 tries
                 // (~2min); then give up and let the commit download everything.
-                let still_fetching = matches!(lock_files(&shared).as_ref(), Some(s) if s.fetching);
-                if !still_fetching {
-                    dialog_inflight = None;
-                } else if dialog_inflight.is_none() && tick >= dialog_next_tick {
-                    let want: Option<String> = {
-                        let mut dlg = lock_files(&shared);
-                        match dlg.as_mut() {
-                            Some(state) if state.fetching => match &mut state.kind {
-                                FileDialogKind::NewMagnet { link, tries, .. } => {
-                                    *tries += 1;
-                                    Some(link.clone())
-                                }
-                                _ => None,
-                            },
-                            _ => None,
+                // A newly staged magnet is asked about at once, even while the
+                // request for a cancelled one is still running.
+                let want: Option<(String, u64)> = match lock_files(&shared).as_mut() {
+                    Some(state) if state.fetching => match &mut state.kind {
+                        FileDialogKind::NewMagnet {
+                            link,
+                            tries,
+                            generation,
+                            ..
+                        } if *generation != dialog_asked
+                            || (!dialog_inflight && tick >= dialog_next_tick) =>
+                        {
+                            *tries += 1;
+                            Some((link.clone(), *generation))
                         }
-                    };
-                    if let Some(link) = want {
-                        dialog_seq += 1;
-                        dialog_inflight = Some(dialog_seq);
-                        dialog_next_tick = tick + 15;
-                        let backend = shared.backend.clone();
-                        let tx = event_tx.clone();
-                        let seq = dialog_seq;
-                        std::thread::spawn(move || {
-                            let result = backend.resolve_files(&link).map_err(|e| e.to_string());
-                            let _ = tx.send(WorkerEvent::DialogResolved { seq, result });
-                        });
-                    }
+                        _ => None,
+                    },
+                    _ => None,
+                };
+                if let Some((link, generation)) = want {
+                    dialog_asked = generation;
+                    dialog_inflight = true;
+                    dialog_next_tick = tick + 15;
+                    let backend = shared.backend.clone();
+                    let tx = event_tx.clone();
+                    std::thread::spawn(move || {
+                        let result = backend.resolve_files(&link).map_err(|e| e.to_string());
+                        let _ = tx.send(WorkerEvent::DialogResolved { generation, result });
+                    });
                 }
                 // Magnet metadata for queued jobs without a handle: resolve
                 // off the engine lock so admission can attach from the
@@ -6432,6 +7497,8 @@ fn main() {
                         });
                     }
                 }
+                // What is in `problems` from here on belongs to the poll.
+                let before_poll = problems.len();
                 if poll_now || tick.is_multiple_of(poll_secs) {
                     let now = rss::now_unix();
                     // Migrate legacy per-feed fields before matching, so the
@@ -6465,14 +7532,24 @@ fn main() {
                     };
                     // Store phase: seen keys and search cache, plus a series
                     // snapshot for this tick.
-                    let (pending, fetch_errors, series_list, mut decision_log) = {
+                    let (
+                        pending,
+                        fetch_errors,
+                        series_list,
+                        snapshot,
+                        failed_early_ids,
+                        mut decision_log,
+                    ) = {
                         let store = lock_store(&shared);
                         let (mut pending, fetch_errors) =
                             rss::commit_results(&store, &feeds, results);
                         let mut series_list = store.load_series().unwrap_or_default();
+                        let before_early = series_list.clone();
+                        let mut failed_early_ids: Vec<String> = Vec::new();
                         for i in series_poll::prune_orphan_follow_queue(&mut series_list, &feeds) {
                             if let Err(e) = store.upsert_series(&series_list[i]) {
                                 problems.push(format!("series queue: {e}"));
+                                failed_early_ids.push(series_list[i].id.clone());
                             }
                         }
                         // Just-followed shows also take the cached releases
@@ -6487,16 +7564,43 @@ fn main() {
                         for i in cleared {
                             if let Err(e) = store.upsert_series(&series_list[i]) {
                                 problems.push(format!("series backfill: {e}"));
+                                if !failed_early_ids.contains(&series_list[i].id) {
+                                    failed_early_ids.push(series_list[i].id.clone());
+                                }
                             }
                         }
+                        // Two values: the baseline snapshot is what is
+                        // really on disk after the early saves, while
+                        // `series_list` (the working copy) keeps the queue
+                        // and backfill changes; the final merge then retries
+                        // whatever the early save did not write, this poll.
+                        let snapshot = series_poll::reload_poll_snapshot(&store, before_early);
                         pending.extend(extra);
                         pending.extend(series_poll::follow_queue_links(&series_list, &feeds));
                         let mut seen = HashSet::new();
                         pending.retain(|l| seen.insert((l.feed_id.clone(), l.key.clone())));
                         let mut decision_log = store.load_decisions().unwrap_or_default();
                         decision_log.retain_cached(&caches);
-                        (pending, fetch_errors, series_list, decision_log)
+                        // History is not loaded here: poll changes are applied
+                        // onto the latest stored history at the final write, so
+                        // an unreadable file errors there instead of being
+                        // silently replaced by an empty snapshot.
+                        // The snapshot lets the save below tell user profile
+                        // edits made during the poll from poll changes.
+                        (
+                            pending,
+                            fetch_errors,
+                            series_list,
+                            snapshot,
+                            failed_early_ids,
+                            decision_log,
+                        )
                     };
+                    let failed_feeds: HashSet<&str> =
+                        fetch_errors.iter().map(|(id, _)| id.as_str()).collect();
+                    if rules_ok {
+                        refreshed = Some(commands::refresh_result(feeds.len(), failed_feeds.len()));
+                    }
                     for (feed_id, e) in fetch_errors {
                         problems.push(format!("feed {feed_id}: {e}"));
                     }
@@ -6575,7 +7679,11 @@ fn main() {
                     ready.sort_by_key(|(item, _)| {
                         std::cmp::Reverse(following::release_rank(&item.title))
                     });
-                    if !ready.is_empty() || !expired_holds.is_empty() {
+                    let ready_or_holds = !ready.is_empty() || !expired_holds.is_empty();
+                    let enter_final = ready_or_holds
+                        || !series_poll::final_save_ids(&failed_early_ids, &[], ready_or_holds)
+                            .is_empty();
+                    if enter_final {
                         let mut engine = lock_engine(&shared);
                         let store = lock_store(&shared);
                         let settings = store.load_settings().unwrap_or_default();
@@ -6602,7 +7710,21 @@ fn main() {
                                     Err(e) => problems.push(format!("rule save: {e}")),
                                 }
                             };
-                        let mut working = series_list;
+                        let (feeds, snapshot, mut working) =
+                            match series_poll::reload_current(&store, &snapshot, &series_list) {
+                                Ok(now) => {
+                                    ready.retain(|(item, _)| now.has_feed(&item.feed_id));
+                                    (now.feeds, now.snapshot, now.working)
+                                }
+                                Err(e) => {
+                                    problems.push(format!("feeds and shows: {e}"));
+                                    (feeds, snapshot, series_list)
+                                }
+                            };
+                        let mut poll_history_records: Vec<pixeltorrent::history::EpisodeRecord> =
+                            Vec::new();
+                        let mut poll_history_notes: Vec<pixeltorrent::history::HistoryNote> =
+                            Vec::new();
                         let mut dirty: HashSet<usize> = HashSet::new();
                         let mut fired_rules: HashSet<String> = HashSet::new();
                         let mut handled: HashSet<(String, String)> = HashSet::new();
@@ -6829,6 +7951,29 @@ fn main() {
                                                 &item.link,
                                                 now,
                                             );
+                                            if let Some(rec) =
+                                                pixeltorrent::history::EpisodeRecord::from_match(
+                                                    &working[idx],
+                                                    &plan.decision,
+                                                    &id,
+                                                    &item.title,
+                                                    now,
+                                                )
+                                            {
+                                                poll_history_records.push(rec);
+                                            }
+                                            {
+                                                let (loc, files, completed_at) =
+                                                    history_snapshot(&engine, &id);
+                                                poll_history_notes.push(
+                                                    pixeltorrent::history::HistoryNote {
+                                                        job_id: id.clone(),
+                                                        location: loc,
+                                                        files,
+                                                        completed_at,
+                                                    },
+                                                );
+                                            }
                                             dirty.insert(idx);
                                             handled
                                                 .insert((item.feed_id.clone(), item.key.clone()));
@@ -6910,6 +8055,29 @@ fn main() {
                                             &hp.link,
                                             now,
                                         );
+                                        if let Some(rec) =
+                                            pixeltorrent::history::EpisodeRecord::from_match(
+                                                &working[hp.series_index],
+                                                &hp.decision,
+                                                &id,
+                                                &hp.title,
+                                                now,
+                                            )
+                                        {
+                                            poll_history_records.push(rec);
+                                        }
+                                        {
+                                            let (loc, files, completed_at) =
+                                                history_snapshot(&engine, &id);
+                                            poll_history_notes.push(
+                                                pixeltorrent::history::HistoryNote {
+                                                    job_id: id.clone(),
+                                                    location: loc,
+                                                    files,
+                                                    completed_at,
+                                                },
+                                            );
+                                        }
                                         dirty.insert(hp.series_index);
                                     }
                                     Err(e) => {
@@ -6948,6 +8116,29 @@ fn main() {
                                         &hp.link,
                                         now,
                                     );
+                                    if let Some(rec) =
+                                        pixeltorrent::history::EpisodeRecord::from_match(
+                                            &working[hp.series_index],
+                                            &hp.decision,
+                                            &id,
+                                            &hp.title,
+                                            now,
+                                        )
+                                    {
+                                        poll_history_records.push(rec);
+                                    }
+                                    {
+                                        let (loc, files, completed_at) =
+                                            history_snapshot(&engine, &id);
+                                        poll_history_notes.push(
+                                            pixeltorrent::history::HistoryNote {
+                                                job_id: id.clone(),
+                                                location: loc,
+                                                files,
+                                                completed_at,
+                                            },
+                                        );
+                                    }
                                     dirty.insert(hp.series_index);
                                 }
                                 Err(e) => {
@@ -6960,10 +8151,40 @@ fn main() {
                         for idx in series_poll::clear_follow_queue(&mut working, &handled) {
                             dirty.insert(idx);
                         }
-                        for idx in &dirty {
-                            if let Err(e) = store.upsert_series(&working[*idx]) {
-                                problems.push(format!("series: save: {e}"));
+                        // Persist each dirty show onto its latest stored
+                        // state (poll-owned fields only); a show deleted
+                        // meanwhile (e.g. by a restore) is skipped.
+                        let latest = store.load_series().unwrap_or_default();
+                        let dirty_ids: Vec<String> =
+                            dirty.iter().map(|idx| working[*idx].id.clone()).collect();
+                        let save_ids =
+                            series_poll::final_save_ids(&failed_early_ids, &dirty_ids, true);
+                        for id in &save_ids {
+                            let Some(widx) = working.iter().position(|s| &s.id == id) else {
+                                continue;
+                            };
+                            let stored = latest.iter().find(|s| &s.id == id);
+                            let snap = snapshot.iter().find(|s| &s.id == id);
+                            let merged = snap.and_then(|snap| {
+                                series_poll::poll_save_series(snap, stored, &working[widx])
+                            });
+                            if let Some(merged) = merged {
+                                if let Err(e) = store.upsert_series(&merged) {
+                                    problems.push(format!("series: save: {e}"));
+                                }
                             }
+                        }
+                        // Apply only this poll's own records and notes onto
+                        // the latest stored history (no seeding from the
+                        // poll-start snapshot, which a restore during the
+                        // fetch may have replaced). An unreadable history
+                        // reports a problem but never stops the downloads.
+                        if let Err(e) = commands::apply_poll_episode_history(
+                            &store,
+                            &poll_history_records,
+                            &poll_history_notes,
+                        ) {
+                            problems.push(format!("episode history: {}", e.message));
                         }
                     }
                     if !poll_records.is_empty() {
@@ -6997,6 +8218,7 @@ fn main() {
                 for problem in &problems {
                     log_worker_notice(problem);
                 }
+                let poll_errors = problems.split_off(before_poll);
                 let weak = weak.clone();
                 let shared = shared.clone();
                 let _ = slint::invoke_from_event_loop(move || {
@@ -7062,8 +8284,15 @@ fn main() {
                                 }
                             }
                         }
-                        if !problems.is_empty() {
-                            w.set_status(problems.join(" | ").into());
+                        let line = lock_refresh(&shared).after_poll(
+                            &w.get_status(),
+                            answers,
+                            refreshed,
+                            poll_errors,
+                            problems,
+                        );
+                        if let Some(line) = line {
+                            w.set_status(line.into());
                         }
                     }
                 });
@@ -7178,6 +8407,13 @@ fn main() {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn the_episodes_dialog_is_refreshed_only_while_it_shows_that_show() {
+        assert!(still_shown(true, "a", "a"));
+        assert!(!still_shown(false, "a", "a"), "closed meanwhile");
+        assert!(!still_shown(true, "b", "a"), "open for another show");
+    }
 
     #[test]
     fn limit_conversion_uses_1024() {

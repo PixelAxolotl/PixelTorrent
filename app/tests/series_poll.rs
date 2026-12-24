@@ -1,9 +1,9 @@
 use pixeltorrent::rss::NewLink;
 use pixeltorrent::series::{evaluate_candidate, record_episode, JobAction, Series};
 use pixeltorrent::series_poll::{
-    complete_hold_download, expired_hold_plans, owning_series, plan_for_item,
+    complete_hold_download, expired_hold_plans, owning_series, plan_for_item, reload_current,
 };
-use pixeltorrent::store::Feed;
+use pixeltorrent::store::{Feed, Store};
 
 fn series_with(title: &str) -> Series {
     Series::new("s1", title)
@@ -364,4 +364,57 @@ fn hold_expiry_cleans_stale_hint_key() {
     assert_eq!(only.job_id, "job1");
     // The held episode downloaded exactly once: no further expiry plans.
     assert!(expired_hold_plans(std::slice::from_ref(&s), 1000 + 7300).is_empty());
+}
+
+#[test]
+fn shows_and_feeds_changed_during_the_downloads_are_judged_as_they_are_now() {
+    let dir = std::env::temp_dir().join(format!("pt-poll-current-{}", std::process::id()));
+    let _ = std::fs::remove_dir_all(&dir);
+    let store = Store::open(&dir).unwrap();
+    let kept = feed("https://example.com/kept");
+    let gone = feed("https://example.com/gone");
+    store.save_feeds(&[kept.clone(), gone.clone()]).unwrap();
+
+    let mut deleted = Series::new("a", "Deleted");
+    deleted.profile.wait_hours = 24;
+    let mut off = Series::new("b", "Off");
+    let mut stays = Series::new("c", "Stays");
+    stays.backfill = true;
+    for show in [&mut deleted, &mut off] {
+        show.profile.wait_hours = 24;
+        show.profile.preferred_groups = vec!["Good".to_owned()];
+        let title = format!("[Okay] {} - 01 [1080p]", show.title);
+        let held = evaluate_candidate(show, &title, 0);
+        assert_eq!(held.action, JobAction::Hold);
+        record_episode(show, &held, "", &title, "magnet:held", 0);
+    }
+    store
+        .save_series(&[deleted, off.clone(), stays.clone()])
+        .unwrap();
+
+    // The poll's view: it cleared one backfill flag and that save failed.
+    let snapshot = store.load_series().unwrap();
+    let mut working = snapshot.clone();
+    working[2].backfill = false;
+
+    assert_eq!(expired_hold_plans(&snapshot, u64::MAX).len(), 2);
+
+    // What the user did while the torrent files were downloading.
+    off.monitored = false;
+    stays.folder = "D:/new".to_owned();
+    store.save_series(&[off, stays]).unwrap();
+    store.remove_feed(&gone.id).unwrap();
+
+    let now = reload_current(&store, &snapshot, &working).unwrap();
+    assert!(now.has_feed(&kept.id));
+    assert!(!now.has_feed(&gone.id));
+    let owned = |title: &str| {
+        let item = item(&kept.id, title, "magnet:new");
+        plan_for_item(&now.working, &now.feeds, &item, 1000)
+    };
+    assert!(owned("Deleted S01E02 1080p").is_none());
+    assert!(owned("Off S01E02 1080p").is_none());
+    assert_eq!(owned("Stays S01E02 1080p").unwrap().folder, "D:/new");
+    assert!(expired_hold_plans(&now.working, u64::MAX).is_empty());
+    assert!(!now.working[1].backfill && now.snapshot[1].backfill);
 }

@@ -1,3 +1,5 @@
+#[path = "common/temp.rs"]
+mod temp;
 use pixeltorrent::commands::{
     default_qb_dir, qb_counts, qb_selection, save_ui_prefs, QbCounts, QbPreviewRow,
 };
@@ -14,7 +16,7 @@ fn fresh_dir() -> PathBuf {
         std::process::id(),
         id
     ));
-    std::fs::create_dir_all(&dir).unwrap();
+    temp::prepare(&dir);
     dir
 }
 

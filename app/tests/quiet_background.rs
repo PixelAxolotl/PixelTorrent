@@ -1,6 +1,8 @@
 //! Preferences, disk guard, suspicious files, notices, update check,
 //! single-instance forwarding and registry command strings.
 
+#[path = "common/temp.rs"]
+mod temp;
 use pixeltorrent::engine::{Job, JobState};
 use pixeltorrent::instance::{self, Claim, LaunchItem};
 use pixeltorrent::peersession::ListedFile;
@@ -16,7 +18,7 @@ static NEXT: AtomicU64 = AtomicU64::new(0);
 fn fresh_dir() -> PathBuf {
     let n = NEXT.fetch_add(1, Ordering::SeqCst);
     let dir = std::env::temp_dir().join(format!("pixeltorrent-qb-test-{}-{n}", std::process::id()));
-    std::fs::create_dir_all(&dir).unwrap();
+    temp::prepare(&dir);
     dir
 }
 
@@ -105,7 +107,7 @@ fn job(id: &str, state: JobState, error: Option<&str>) -> Job {
         error: error.map(str::to_owned),
         uploaded_total: 0,
         downloaded_bytes: 0,
-        fetched_bytes: 0,
+        fetched_bytes: 10,
         ratio: 0.0,
         added_at: 0,
     }

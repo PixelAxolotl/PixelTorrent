@@ -25,6 +25,12 @@ fn fresh_dir(tag: &str) -> PathBuf {
     dir
 }
 
+/// Held by each test that moves files: a move that runs puts off the others.
+fn alone() -> std::sync::MutexGuard<'static, ()> {
+    static ALONE: Mutex<()> = Mutex::new(());
+    ALONE.lock().unwrap_or_else(|e| e.into_inner())
+}
+
 #[derive(Default)]
 struct Fake {
     next: usize,
@@ -190,6 +196,7 @@ fn completion_fires_once_with_content_dir() {
 
 #[test]
 fn move_on_complete_relocates_and_keeps_seeding() {
+    let _alone = alone();
     let dir = fresh_dir("move");
     let save = dir.join("dl");
     let dest = dir.join("done");
@@ -242,6 +249,7 @@ fn move_on_complete_relocates_and_keeps_seeding() {
 
 #[test]
 fn failed_move_goes_back_to_the_old_folder() {
+    let _alone = alone();
     let dir = fresh_dir("movefail");
     let save = dir.join("dl");
     let dest = dir.join("done");
@@ -421,6 +429,121 @@ fn watch_folder_adds_and_marks_files() {
     assert!(autorun::scan_watch_folder(&engine, &store, &watch).is_empty());
 }
 
+// I5: when move-on-completion commits to the destination, history must
+// point there (the destination, not the source folder), even when the
+// old-copy cleanup afterwards fails.
+fn move_hist_setup(tag: &str) -> (PathBuf, Mutex<Engine<Fake>>, Store, PathBuf) {
+    use pixeltorrent::history::{EpisodeHistory, EpisodeRecord};
+    let dir = fresh_dir(tag);
+    let save = dir.join("dl");
+    let dest = dir.join("done");
+    let torrent = Arc::new(Mutex::new(None));
+    let backend = Fake {
+        stats: finished_stats(),
+        files: vec!["Show/a.mkv".into()],
+        torrent: torrent.clone(),
+        ..Default::default()
+    };
+    let engine = Mutex::new(engine_with(&dir, backend));
+    let store = Store::open(&dir).unwrap();
+    {
+        let mut e = engine.lock().unwrap();
+        e.add(
+            "aa".into(),
+            "Show".into(),
+            save.to_string_lossy().into_owned(),
+        )
+        .unwrap();
+        e.tick_elapsed(1);
+        let content = e.content_dir("aa");
+        std::fs::create_dir_all(content.join("Show")).unwrap();
+        std::fs::write(content.join("Show/a.mkv"), b"A").unwrap();
+        *torrent.lock().unwrap() = Some(make_torrent(&content));
+    }
+    let mut history = EpisodeHistory::default();
+    history.record_download(EpisodeRecord {
+        series_id: "s1".into(),
+        job_id: "aa".into(),
+        episode_keys: vec!["S01E01".into()],
+        added_at: 100,
+        ..Default::default()
+    });
+    store
+        .transact_episode_history(|current| {
+            *current = history;
+            true
+        })
+        .unwrap();
+    (dir, engine, store, dest)
+}
+
+fn move_hist_loaded(store: &Store) -> pixeltorrent::history::EpisodeHistory {
+    use pixeltorrent::store::EpisodeHistoryEntry;
+    match store.episode_history_entry() {
+        EpisodeHistoryEntry::Loaded(h) => h,
+        EpisodeHistoryEntry::Missing => pixeltorrent::history::EpisodeHistory::default(),
+        EpisodeHistoryEntry::Unreadable(e) => panic!("history unreadable: {e}"),
+    }
+}
+
+#[test]
+fn moved_completion_history_points_at_destination() {
+    let _alone = alone();
+    let (_dir, engine, store, dest) = move_hist_setup("movehist");
+    let auto = Automation {
+        move_enabled: true,
+        move_dir: dest.to_string_lossy().into_owned(),
+        ..Default::default()
+    };
+    let notes = autorun::handle_completions(&engine, &store, &auto);
+    assert!(notes.iter().any(|n| n.starts_with("moved")), "{notes:?}");
+    let loaded = move_hist_loaded(&store);
+    let dest_content = dest.join("Show");
+    assert_eq!(
+        loaded.records[0].location.as_deref(),
+        Some(dest_content.to_string_lossy().as_ref()),
+        "{loaded:?}"
+    );
+    assert_eq!(
+        loaded.records[0].presence(),
+        pixeltorrent::history::Presence::Found,
+        "{loaded:?}"
+    );
+}
+
+#[test]
+fn committed_move_cleanup_failure_history_at_destination() {
+    let _alone = alone();
+    // I5 regression: the destination is committed, then clearing the
+    // relocation journal fails (forced via the test hook). History must
+    // still point at the destination, not the source.
+    let (dir, engine, store, dest) = move_hist_setup("movehistfail");
+    let hook_key = format!("aa@{}", dir.join("dl").join("Show").to_string_lossy());
+    pixeltorrent::relocation::fail_journal_clear_for_test(Some(hook_key));
+    let auto = Automation {
+        move_enabled: true,
+        move_dir: dest.to_string_lossy().into_owned(),
+        ..Default::default()
+    };
+    let notes = autorun::handle_completions(&engine, &store, &auto);
+    pixeltorrent::relocation::fail_journal_clear_for_test(None);
+    assert!(
+        notes.iter().any(|n| n.contains("cleanup failed")),
+        "{notes:?}"
+    );
+    let loaded = move_hist_loaded(&store);
+    let dest_content = dest.join("Show");
+    assert_eq!(
+        loaded.records[0].location.as_deref(),
+        Some(dest_content.to_string_lossy().as_ref()),
+        "history at committed destination: {loaded:?}"
+    );
+    assert_eq!(
+        loaded.records[0].presence(),
+        pixeltorrent::history::Presence::Found
+    );
+}
+
 #[test]
 fn watch_folder_leaves_brand_new_files_for_next_pass() {
     let dir = fresh_dir("fresh");
@@ -431,4 +554,150 @@ fn watch_folder_leaves_brand_new_files_for_next_pass() {
     let store = Mutex::new(Store::open(&dir).unwrap());
     assert!(autorun::scan_watch_folder(&engine, &store, &watch).is_empty());
     assert!(watch.join("new.torrent").exists());
+}
+
+#[test]
+fn a_move_after_completion_that_cannot_be_saved_keeps_the_originals() {
+    let _alone = alone();
+    let (dir, engine, store, dest) = move_hist_setup("move-unsaved");
+    engine.lock().unwrap().save_all().unwrap();
+    let old = engine.lock().unwrap().content_dir("aa");
+    std::fs::create_dir_all(dir.join("resumes").join("aa.tmp")).unwrap();
+    let mut auto = Automation::default();
+    auto.move_enabled = true;
+    auto.move_dir = dest.to_string_lossy().into_owned();
+    let notes = autorun::handle_completions(&engine, &store, &auto);
+    assert!(
+        notes.iter().any(|n| n.contains("cannot be saved")),
+        "{notes:?}"
+    );
+    assert_eq!(engine.lock().unwrap().content_dir("aa"), old);
+    assert!(std::fs::read_dir(&old).unwrap().next().is_some());
+    assert!(store.load_relocation_journal().unwrap().is_none());
+}
+
+#[test]
+fn a_completion_uses_the_folder_the_files_were_moved_to_since() {
+    let _alone = alone();
+    use pixeltorrent::commands::{set_location, LocationMode};
+    let (dir, engine, store, dest) = move_hist_setup("movehist-since");
+    set_location(
+        &engine,
+        &store,
+        "aa",
+        &dest.to_string_lossy(),
+        LocationMode::Move,
+    )
+    .unwrap();
+    autorun::handle_completions(&engine, &store, &Automation::default());
+    let location = move_hist_loaded(&store).records[0].location.clone();
+    assert_eq!(location, Some(dest.join("Show").to_string_lossy().into()));
+
+    // Removed and added again elsewhere: that is not the one that finished.
+    let (_, engine, store, _) = move_hist_setup("movehist-again");
+    {
+        let mut e = engine.lock().unwrap();
+        let was = e.content_dir("aa");
+        e.remove("aa", false).unwrap();
+        let other = dir.join("other").to_string_lossy().into_owned();
+        e.add("aa".into(), "Show".into(), other).unwrap();
+        assert_ne!(e.content_dir("aa"), was);
+        drop(e);
+        autorun::handle_completions(&engine, &store, &Automation::default());
+        let location = move_hist_loaded(&store).records[0].location.clone();
+        assert_eq!(location, Some(was.to_string_lossy().into()));
+    }
+}
+
+#[test]
+fn a_running_move_only_puts_off_the_completions_that_need_it() {
+    let _alone = alone();
+    let (_, engine, store, dest) = move_hist_setup("move-busy");
+    let old = engine.lock().unwrap().content_dir("aa");
+    let handled = |auto: &Automation| {
+        std::thread::scope(|s| {
+            let other = pixeltorrent::relocation::move_guard();
+            let (send, done) = std::sync::mpsc::channel();
+            let (engine, store) = (&engine, &store);
+            s.spawn(move || send.send(autorun::handle_completions(engine, store, auto)));
+            let done = done.recv_timeout(std::time::Duration::from_secs(10));
+            drop(other);
+            done.expect("does not wait for the other move")
+        })
+    };
+    let auto = Automation {
+        move_enabled: true,
+        move_dir: dest.to_string_lossy().into_owned(),
+        ..Default::default()
+    };
+    let location = || move_hist_loaded(&store).records[0].location.clone();
+    assert!(handled(&auto).is_empty());
+    assert_eq!(location(), None);
+    let notes = autorun::handle_completions(&engine, &store, &auto);
+    assert!(notes.iter().any(|n| n.starts_with("moved")), "{notes:?}");
+    assert_ne!(engine.lock().unwrap().content_dir("aa"), old);
+
+    // Without a move of its own it is handled at once.
+    let (_, engine, store, _) = move_hist_setup("move-other");
+    let handled = std::thread::scope(|s| {
+        let other = pixeltorrent::relocation::move_guard();
+        let (send, done) = std::sync::mpsc::channel();
+        let (engine, store) = (&engine, &store);
+        s.spawn(move || {
+            send.send(autorun::handle_completions(
+                engine,
+                store,
+                &Automation::default(),
+            ))
+        });
+        let done = done.recv_timeout(std::time::Duration::from_secs(10));
+        drop(other);
+        done
+    });
+    assert!(handled.expect("does not wait").is_empty());
+    assert!(move_hist_loaded(&store).records[0].location.is_some());
+}
+
+#[test]
+fn a_completion_waits_for_the_move_of_its_own_torrent() {
+    let (_, engine, store, dest) = move_hist_setup("move-own");
+    let to = dest.to_string_lossy();
+    let plan = engine.lock().unwrap().relocate_begin("aa", &to).unwrap();
+    let location = || {
+        autorun::handle_completions(&engine, &store, &Automation::default());
+        move_hist_loaded(&store).records[0].location.clone()
+    };
+    assert_eq!(location(), None);
+    let failed = Err("stopped".to_owned());
+    engine.lock().unwrap().relocate_finish(&plan, failed);
+    drop(plan);
+    assert!(location().is_some());
+}
+
+#[test]
+fn a_seeding_goal_waits_for_a_completion_that_was_put_off() {
+    let _alone = alone();
+    for remove in [true, false] {
+        let (_, engine, store, dest) = move_hist_setup("move-goal");
+        let auto = Automation {
+            move_enabled: true,
+            move_dir: dest.to_string_lossy().into_owned(),
+            ..Default::default()
+        };
+        let state = || engine.lock().unwrap().jobs().first().map(|j| j.state);
+        let tick = || engine.lock().unwrap().tick_elapsed(5);
+        engine.lock().unwrap().set_seeding(0.0, 1, remove);
+        let other = pixeltorrent::relocation::move_guard();
+        for _ in 0..3 {
+            assert!(autorun::handle_completions(&engine, &store, &auto).is_empty());
+            tick();
+            assert_eq!(state(), Some(JobState::Done));
+        }
+        drop(other);
+        let notes = autorun::handle_completions(&engine, &store, &auto);
+        assert!(notes.iter().any(|n| n.starts_with("moved")), "{notes:?}");
+        tick();
+        tick();
+        assert_eq!(state(), (!remove).then_some(JobState::Paused));
+    }
 }

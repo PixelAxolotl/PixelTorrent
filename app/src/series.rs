@@ -153,6 +153,10 @@ pub struct Series {
     pub feed_urls: Vec<String>,
     #[serde(default)]
     pub profile: QualityProfile,
+    /// Linked reusable quality preset (PT-07). When set, `profile` mirrors the
+    /// preset's values; a direct quality edit clears this instead.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub preset_id: Option<String>,
     #[serde(default)]
     pub folder: String,
     #[serde(default = "default_monitored")]
@@ -191,6 +195,7 @@ impl Series {
             aliases: Vec::new(),
             feed_urls: Vec::new(),
             profile: QualityProfile::default(),
+            preset_id: None,
             folder: String::new(),
             monitored: true,
             last_episode: None,

@@ -1,3 +1,5 @@
+#[path = "common/temp.rs"]
+mod temp;
 use pixeltorrent::logging;
 use pixeltorrent::store::{Settings, Store};
 use std::path::PathBuf;
@@ -12,7 +14,7 @@ fn fresh_dir() -> PathBuf {
         std::process::id(),
         id
     ));
-    std::fs::create_dir_all(&dir).unwrap();
+    temp::prepare(&dir);
     dir
 }
 

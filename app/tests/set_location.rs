@@ -3,6 +3,7 @@ mod common;
 use common::{engine_with, fresh_dir, make_torrent, pattern, Fake};
 use pixeltorrent::commands::{self, LocationMode};
 use pixeltorrent::engine::{Engine, JobState};
+use pixeltorrent::relocation::{RelocationJournal, RelocationPhase};
 use pixeltorrent::store::Store;
 use std::collections::HashSet;
 use std::path::{Path, PathBuf};
@@ -451,4 +452,200 @@ fn single_file_torrent_can_move_into_a_subfolder_of_its_current_folder() {
     assert_eq!(save_dir(&engine), dir_str(&new_root));
     assert_eq!(engine.details(ID).unwrap().content_dir, dir_str(&new_root));
     assert!(store.load_relocation_journal().unwrap().is_none());
+}
+
+/// Saves of the torrent fail from here on.
+fn block_saves(dir: &Path) {
+    std::fs::create_dir_all(dir.join("resumes").join(format!("{ID}.tmp"))).unwrap();
+}
+
+#[test]
+fn a_move_that_cannot_be_saved_keeps_the_originals() {
+    for mode in [LocationMode::Move, LocationMode::AlreadyThere] {
+        let s = setup("loc-unsaved");
+        s.engine.lock().unwrap().save_all().unwrap();
+        if mode == LocationMode::AlreadyThere {
+            std::fs::create_dir_all(&s.new_content).unwrap();
+            std::fs::write(s.new_content.join("f0.bin"), &s.f0).unwrap();
+            std::fs::write(s.new_content.join("f1.bin"), &s.f1).unwrap();
+        }
+        block_saves(s.old_root.parent().unwrap());
+        let err = commands::set_location(&s.engine, &s.store, ID, &dir_str(&s.new_root), mode)
+            .unwrap_err();
+        assert!(err.message.contains("cannot be saved"), "{}", err.message);
+        assert_eq!(std::fs::read(s.old_content.join("f0.bin")).unwrap(), s.f0);
+        assert_eq!(std::fs::read(s.old_content.join("f1.bin")).unwrap(), s.f1);
+        assert_eq!(s.new_root.exists(), mode == LocationMode::AlreadyThere);
+        assert!(s.store.load_relocation_journal().unwrap().is_none());
+        let engine = s.engine.lock().unwrap();
+        assert_eq!(save_dir(&engine), dir_str(&s.old_root));
+        assert_eq!(job_state(&engine), JobState::Active);
+    }
+}
+
+/// Nothing is known about where it came from, so its resume is not written.
+#[test]
+fn a_move_whose_save_was_skipped_keeps_the_originals() {
+    let s = setup("loc-skipped");
+    let mut engine = s.engine.lock().unwrap();
+    let plan = engine.relocate_begin(ID, &dir_str(&s.new_root)).unwrap();
+    s.store.remove_resume(ID).unwrap();
+    engine.backend_mut().no_source = true;
+    assert!(engine.relocate_finish(&plan, Ok(())).is_some());
+    assert_eq!(save_dir(&engine), dir_str(&s.old_root));
+}
+
+#[test]
+fn a_torrent_cannot_be_removed_until_its_move_is_finished() {
+    let s = setup("loc-remove");
+    let mut engine = s.engine.lock().unwrap();
+    let refused = |engine: &mut Engine<Fake>| {
+        for delete_data in [false, true] {
+            let err = engine.remove(ID, delete_data).unwrap_err().to_string();
+            assert!(err.contains("being moved"), "{err}");
+        }
+        assert!(engine.has_job(ID));
+        assert_eq!(std::fs::read(s.old_content.join("f0.bin")).unwrap(), s.f0);
+    };
+    let plan = engine.relocate_begin(ID, &dir_str(&s.new_root)).unwrap();
+    refused(&mut engine);
+    // Committed, but the old files are still being deleted.
+    assert_eq!(engine.relocate_finish(&plan, Ok(())), None);
+    refused(&mut engine);
+    drop(plan);
+    engine.remove(ID, false).unwrap();
+}
+
+#[test]
+fn a_seeding_goal_waits_for_the_move() {
+    let s = setup("loc-goal");
+    let mut engine = s.engine.lock().unwrap();
+    engine.set_seeding(0.0, 1, true);
+    engine.backend_mut().stats.size_bytes = 32768;
+    engine.backend_mut().stats.downloaded_bytes = 32768;
+    let plan = engine.relocate_begin(ID, &dir_str(&s.new_root)).unwrap();
+    assert_eq!(engine.relocate_finish(&plan, Ok(())), None);
+    for _ in 0..3 {
+        engine.tick_elapsed(5);
+        engine.take_completions();
+    }
+    assert_eq!(job_state(&engine), JobState::Done);
+    drop(plan);
+    engine.tick_elapsed(5);
+    assert!(!engine.has_job(ID));
+}
+
+/// Its files are all that is left of it.
+#[test]
+fn a_move_of_a_torrent_that_is_gone_fails() {
+    let s = setup("loc-gone");
+    let mut other = engine_with(&fresh_dir("loc-gone-2"), Fake::default(), 5);
+    let mut engine = s.engine.lock().unwrap();
+    let plan = engine.relocate_begin(ID, &dir_str(&s.new_root)).unwrap();
+    let why = other.relocate_finish(&plan, Ok(()));
+    assert!(why.is_some_and(|w| w.contains("no longer in the list")));
+}
+
+#[test]
+fn a_file_that_appears_during_the_move_is_not_replaced() {
+    let s = setup("loc-appears");
+    // The folder is made after the check for existing names.
+    let (folder, theirs) = (s.new_content.clone(), s.new_content.join("f1.bin"));
+    let other = std::thread::spawn(move || {
+        while !folder.exists() {
+            std::hint::spin_loop();
+        }
+        std::fs::write(theirs, b"theirs").unwrap();
+    });
+    let to = dir_str(&s.new_root);
+    let err = commands::set_location(&s.engine, &s.store, ID, &to, LocationMode::Move).unwrap_err();
+    other.join().unwrap();
+    assert!(err.message.contains("already contains"), "{}", err.message);
+    let left: Vec<_> = std::fs::read_dir(&s.new_content).unwrap().collect();
+    assert_eq!(left.len(), 1, "{left:?}");
+    assert_eq!(
+        std::fs::read(s.new_content.join("f1.bin")).unwrap(),
+        b"theirs"
+    );
+    assert_eq!(std::fs::read(s.old_content.join("f0.bin")).unwrap(), s.f0);
+    assert_eq!(std::fs::read(s.old_content.join("f1.bin")).unwrap(), s.f1);
+    let engine = s.engine.lock().unwrap();
+    assert_eq!(save_dir(&engine), dir_str(&s.old_root));
+}
+
+#[test]
+fn a_file_with_the_name_of_a_staging_file_is_left_alone() {
+    let s = setup("loc-staging");
+    let theirs = s.new_content.join(".f0.bin.pixeltorrent-part");
+    std::fs::create_dir_all(&s.new_content).unwrap();
+    std::fs::write(&theirs, b"theirs").unwrap();
+    let to = dir_str(&s.new_root);
+    commands::set_location(&s.engine, &s.store, ID, &to, LocationMode::Move).unwrap();
+    assert_eq!(std::fs::read(&theirs).unwrap(), b"theirs");
+    // Its own staging files are gone.
+    assert_eq!(std::fs::read_dir(&s.new_content).unwrap().count(), 3);
+}
+
+#[test]
+fn a_file_with_more_bytes_than_the_torrent_is_never_taken_over() {
+    for mode in [LocationMode::AlreadyThere, LocationMode::Move] {
+        let s = setup("loc-longer");
+        let theirs = match mode {
+            LocationMode::Move => s.old_content.join("f1.bin"),
+            LocationMode::AlreadyThere => {
+                std::fs::create_dir_all(&s.new_content).unwrap();
+                std::fs::write(s.new_content.join("f0.bin"), &s.f0).unwrap();
+                s.new_content.join("f1.bin")
+            }
+        };
+        let longer = [&s.f1[..], b"mine"].concat();
+        std::fs::write(&theirs, &longer).unwrap();
+        let err = commands::set_location(&s.engine, &s.store, ID, &dir_str(&s.new_root), mode)
+            .unwrap_err();
+        assert!(err.message.contains("f1.bin in"), "{}", err.message);
+        assert!(err.message.contains("is longer"), "{}", err.message);
+        assert_eq!(std::fs::read(&theirs).unwrap(), longer);
+        let engine = s.engine.lock().unwrap();
+        assert_eq!(save_dir(&engine), dir_str(&s.old_root));
+    }
+}
+
+#[test]
+fn a_move_keeps_old_files_that_a_torrent_added_just_now_uses() {
+    let s = setup("loc-justadded");
+    let root = s.old_root.with_file_name("left");
+    let (left, copy) = (root.join("Show"), s.old_root.with_file_name("copy"));
+    for dir in [&left, &copy] {
+        std::fs::create_dir_all(dir).unwrap();
+        std::fs::write(dir.join("f0.bin"), &s.f0).unwrap();
+    }
+    let journal = RelocationJournal {
+        job_id: "dd".into(),
+        old_base: dir_str(&left),
+        new_base: dir_str(&copy),
+        files: vec!["f0.bin".into()],
+        phase: RelocationPhase::Committed,
+        copied: vec!["f0.bin".into()],
+        created_dirs: Vec::new(),
+        new_output_dir: dir_str(&copy),
+        created: None,
+    };
+    s.store.save_relocation_journal(&journal).unwrap();
+    let show = Some("Show".into());
+    let mut engine = s.engine.lock().unwrap();
+    engine
+        .add_import(
+            "bb".into(),
+            "Show".into(),
+            dir_str(&root),
+            show,
+            true,
+            false,
+        )
+        .unwrap();
+    drop(engine);
+    let to = dir_str(&s.new_root);
+    commands::set_location(&s.engine, &s.store, ID, &to, LocationMode::Move).unwrap();
+    assert_eq!(std::fs::read(left.join("f0.bin")).unwrap(), s.f0);
+    assert!(s.store.load_relocation_journal().unwrap().is_none());
 }

@@ -115,11 +115,47 @@ pub fn handle_completions<B: Backend>(
     let done = lock(engine).take_completions();
     let mut notes = Vec::new();
     for job in done {
+        let moves = !job.history_only && auto.move_enabled && !auto.move_dir.trim().is_empty();
+        // Moves share one recovery journal. One started by the user can take
+        // hours, so this thread tries again on the next tick instead of waiting.
+        let guard = crate::relocation::try_move_guard().filter(|_| moves);
+        {
+            let mut e = lock(engine);
+            if e.is_moving(&job.id) || (moves && guard.is_none()) {
+                e.retry_completion(job);
+                continue;
+            }
+        }
         let mut dir = job.dir.clone();
-        if auto.move_enabled && !auto.move_dir.trim().is_empty() {
-            // Serialize with manual Set location moves: both use the single
-            // recovery journal.
-            let _move_guard = crate::relocation::move_guard();
+        // Snapshot the job's file names before any move so history can point
+        // at the actual video files in the final folder.
+        let video_names: Vec<String> = {
+            let e = lock(engine);
+            let same = e.generation(&job.id) == Some(job.generation);
+            match e.location_context(&job.id) {
+                Ok(loc) if same => {
+                    dir = loc.content_dir.to_string_lossy().into_owned();
+                    crate::history::video_file_paths(&loc.content_dir, &loc.files)
+                        .iter()
+                        .filter_map(|p| {
+                            std::path::Path::new(p)
+                                .strip_prefix(&loc.content_dir)
+                                .ok()
+                                .map(|r| r.to_string_lossy().into_owned())
+                        })
+                        .collect()
+                }
+                // Job already removed (seed goal), or added again since: what
+                // was captured then.
+                _ => job
+                    .video_files
+                    .iter()
+                    .filter(|p| crate::history::is_video_file(Path::new(p)))
+                    .cloned()
+                    .collect(),
+            }
+        };
+        if moves {
             // Snapshot the torrent metadata and take the job offline under a
             // single short engine lock, then copy/verify/journal without any
             // lock held, then reattach under a short lock.
@@ -158,7 +194,7 @@ pub fn handle_completions<B: Backend>(
                             if let Err(e) = crate::relocation::mark_committing(store, &mut journal)
                             {
                                 let failure = lock(engine).relocate_finish(&plan, Err(e.clone()));
-                                let _ = crate::relocation::recover_pending(store);
+                                crate::relocation::roll_back(store, &journal);
                                 notes.push(format!(
                                     "move of {} failed: {}",
                                     job.name,
@@ -168,10 +204,13 @@ pub fn handle_completions<B: Backend>(
                                 let finish = lock(engine).relocate_finish(&plan, Ok(()));
                                 match finish {
                                     None => {
+                                        // The engine committed to the new folder;
+                                        // history and the script must use it even
+                                        // if deleting the old copies fails.
+                                        dir = plan.new_base.to_string_lossy().into_owned();
                                         match crate::relocation::commit_and_cleanup(store, journal)
                                         {
                                             Ok(()) => {
-                                                dir = plan.new_base.to_string_lossy().into_owned();
                                                 notes
                                                     .push(format!("moved {} to {}", job.name, dir));
                                             }
@@ -185,7 +224,7 @@ pub fn handle_completions<B: Backend>(
                                         // Engine could not reattach at the new
                                         // folder: roll back staged copies,
                                         // keep originals.
-                                        let _ = crate::relocation::recover_pending(store);
+                                        crate::relocation::roll_back(store, &journal);
                                         notes.push(format!("move of {} failed: {}", job.name, e));
                                     }
                                 }
@@ -204,7 +243,22 @@ pub fn handle_completions<B: Backend>(
                 Err(e) => notes.push(format!("move of {} skipped: {e}", job.name)),
             }
         }
-        if auto.script_enabled && !auto.script_cmd.trim().is_empty() {
+        let video_files = crate::history::video_file_paths(Path::new(&dir), &video_names);
+        let video_ref = if video_files.is_empty() {
+            None
+        } else {
+            Some(video_files.as_slice())
+        };
+        if let Err(e) = crate::history::EpisodeHistory::note_completion(
+            store,
+            &job.id,
+            job.completed_at,
+            Some(&dir),
+            video_ref,
+        ) {
+            notes.push(format!("history for {} failed: {e}", job.name));
+        }
+        if !job.history_only && auto.script_enabled && !auto.script_cmd.trim().is_empty() {
             let vars = ScriptVars {
                 name: &job.name,
                 path: &dir,

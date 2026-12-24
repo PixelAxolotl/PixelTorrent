@@ -2,8 +2,9 @@
 
 use pixeltorrent::create::{create, CreateInput};
 use pixeltorrent::engine::{
-    AddSpec, Backend, Engine, EngineCaps, EngineError, PeerRow, TorrentStats,
+    AddSpec, Backend, Engine, EngineCaps, EngineError, PeerRow, PieceBitfield, TorrentStats,
 };
+use pixeltorrent::guarded_storage::{Expect, FileId};
 use pixeltorrent::peersession::{encode_source, ListedFile, Source};
 use pixeltorrent::store::Store;
 use std::collections::{HashMap, HashSet};
@@ -58,6 +59,13 @@ pub struct Fake {
     pub files: Vec<ListedFile>,
     pub stats: TorrentStats,
     pub torrent: Arc<Mutex<Option<Vec<u8>>>>,
+    /// Like the real backend for a job restored without a handle.
+    pub no_source: bool,
+    pub fail_add: bool,
+    /// Per file; empty like librqbit's after a failed check.
+    pub progress: Vec<u64>,
+    pub differing: Vec<(usize, u64)>,
+    pub have: Vec<bool>,
 }
 
 impl Fake {
@@ -90,6 +98,9 @@ impl Backend for Fake {
     }
 
     fn add_torrent(&mut self, _id: &str) -> Result<usize, EngineError> {
+        if self.fail_add {
+            return Err(EngineError::Backend("add refused".into()));
+        }
         self.next += 1;
         self.added.push(self.next);
         Ok(self.next)
@@ -97,6 +108,27 @@ impl Backend for Fake {
 
     fn restore_torrent(&mut self, id: &str, _resume: &[u8]) -> Result<usize, EngineError> {
         self.add_torrent(id)
+    }
+
+    fn add_guarded(
+        &mut self,
+        id: &str,
+        _root: &Path,
+        _root_id: FileId,
+        _plan: Vec<Expect>,
+    ) -> Result<usize, EngineError> {
+        self.add_torrent(id)
+    }
+
+    fn differing(&self, _id: &str) -> Vec<(usize, u64)> {
+        self.differing.clone()
+    }
+
+    fn have_pieces(&self, _handle: &usize) -> Option<PieceBitfield> {
+        Some(PieceBitfield {
+            have: self.have.clone(),
+            piece_length: 16384,
+        })
     }
 
     fn pause_torrent(&mut self, handle: &usize) -> Result<(), EngineError> {
@@ -121,6 +153,9 @@ impl Backend for Fake {
     }
 
     fn source_data(&self, _id: &str) -> Option<Vec<u8>> {
+        if self.no_source {
+            return None;
+        }
         let torrent = self.torrent.lock().unwrap().clone();
         match torrent {
             Some(bytes) => Some(encode_source(&Source::TorrentBytes { bytes })),
@@ -157,7 +192,7 @@ impl Backend for Fake {
     }
 
     fn file_progress(&self, _handle: &usize) -> Vec<u64> {
-        Vec::new()
+        self.progress.clone()
     }
 
     fn session_uploaded(&self, _handle: &usize) -> u64 {

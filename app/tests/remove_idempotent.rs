@@ -1,3 +1,5 @@
+mod common;
+
 use pixeltorrent::engine::{Backend, Engine, EngineCaps};
 use pixeltorrent::peersession::{PeerSession, Source};
 use pixeltorrent::store::Store;
@@ -55,4 +57,18 @@ fn delete_missing_is_noop_and_readd_works() {
     engine.remove("bb", false).unwrap();
     assert!(engine.jobs().is_empty());
     let _ = std::fs::remove_dir_all(&dir);
+}
+
+#[test]
+fn a_torrent_added_again_does_not_get_the_old_file_selection() {
+    let dir = common::fresh_dir("readd");
+    let mut engine = common::engine_with(&dir, common::Fake::default(), 5);
+    engine.add("aa".into(), "x".into(), String::new()).unwrap();
+    engine.set_only_files("aa", [0].into()).unwrap();
+    engine.set_file_priorities("aa", vec![1, 0]).unwrap();
+    engine.remove("aa", false).unwrap();
+    engine.add("aa".into(), "x".into(), String::new()).unwrap();
+    let (_, spec) = engine.backend().specs.last().unwrap();
+    assert_eq!(spec.only_files, None);
+    assert_eq!(spec.file_priorities, None);
 }

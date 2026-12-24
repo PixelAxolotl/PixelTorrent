@@ -1,3 +1,5 @@
+#[path = "common/temp.rs"]
+mod temp;
 use pixeltorrent::engine::{
     AddOptions, AddSpec, Backend, Engine, EngineCaps, EngineError, JobState, PeerRow, TorrentStats,
 };
@@ -16,7 +18,7 @@ fn fresh_dir() -> PathBuf {
         std::process::id(),
         id
     ));
-    std::fs::create_dir_all(&dir).unwrap();
+    temp::prepare(&dir);
     dir
 }
 
@@ -36,9 +38,20 @@ struct FakeBackend {
     pub sources: HashMap<String, Vec<u8>>,
     pub specs: Vec<(String, AddSpec)>,
     pub not_ready: HashSet<String>,
+    /// What the torrent lists; empty means its metadata is not known.
+    files: Vec<ListedFile>,
+    checking: std::sync::Arc<std::sync::atomic::AtomicBool>,
     fail_add: bool,
     fail_pause: bool,
     fail_remove: bool,
+}
+
+fn listed(path: &str) -> Vec<ListedFile> {
+    vec![ListedFile {
+        index: 0,
+        path: path.to_owned(),
+        len: 4,
+    }]
 }
 
 impl FakeBackend {
@@ -118,8 +131,12 @@ impl Backend for FakeBackend {
         self.sources.get(infohash).cloned()
     }
 
+    fn is_checking(&self, _handle: &usize) -> bool {
+        self.checking.load(Ordering::SeqCst)
+    }
+
     fn file_list(&self, _handle: &usize) -> Option<Vec<ListedFile>> {
-        None
+        (!self.files.is_empty()).then(|| self.files.clone())
     }
 
     fn current_only(&self, _handle: &usize) -> Option<Vec<usize>> {
@@ -376,7 +393,11 @@ fn remove_honours_delete_flag_and_guards_traversal() {
     };
     let store = Store::open(&dir).unwrap();
     store.save_settings(&settings).unwrap();
-    let mut engine = Engine::new(FakeBackend::with_peers(5), store, caps(50, 200, 5));
+    let backend = FakeBackend {
+        files: listed("f.bin"),
+        ..FakeBackend::with_peers(5)
+    };
+    let mut engine = Engine::new(backend, store, caps(50, 200, 5));
 
     let data_dir = dir.join("downloads").join("MyShow");
     std::fs::create_dir_all(&data_dir).unwrap();
@@ -665,7 +686,11 @@ fn add_options_are_passed_in_add_spec_on_admission() {
     std::fs::write(save.join("MyShow").join("a.bin"), b"data").unwrap();
     std::fs::create_dir_all(save.join("Other")).unwrap();
     std::fs::write(save.join("Other").join("keep.bin"), b"data").unwrap();
-    let mut engine = engine_in(&dir, caps(50, 200, 5), FakeBackend::default());
+    let backend = FakeBackend {
+        files: listed("a.bin"),
+        ..Default::default()
+    };
+    let mut engine = engine_in(&dir, caps(50, 200, 5), backend);
     engine
         .add_with_options(
             "aa".to_owned(),
@@ -770,4 +795,75 @@ fn save_all_saves_queue_even_when_one_resume_fails() {
         store.load_queue().unwrap(),
         vec!["aa".to_owned(), "bb".to_owned()]
     );
+}
+
+#[test]
+fn bytes_checked_are_not_bytes_downloaded() {
+    let dir = fresh_dir();
+    let mut backend = FakeBackend::with_peers(5);
+    // librqbit reports its check as progress.
+    backend.stats.downloaded_bytes = backend.stats.size_bytes;
+    let checking = backend.checking.clone();
+    checking.store(true, Ordering::SeqCst);
+    let mut engine = engine_in(&dir, caps(50, 200, 5), backend);
+    engine
+        .add("aa".into(), "a".to_owned(), String::new())
+        .unwrap();
+    engine.tick();
+    checking.store(false, Ordering::SeqCst);
+    assert_eq!(state_of(&engine, "aa"), JobState::Active);
+}
+
+/// `downloads/MyShow/f.bin` with an empty `sub` beside it, for a fake backend
+/// that lists `file` as the torrent's.
+fn one_file(file: impl Fn(&std::path::Path) -> String) -> (Engine<FakeBackend>, PathBuf) {
+    let dir = fresh_dir();
+    let save = dir.join("downloads");
+    let settings = Settings {
+        save_path: save.to_string_lossy().into_owned(),
+        ..Default::default()
+    };
+    let store = Store::open(&dir).unwrap();
+    store.save_settings(&settings).unwrap();
+    let show = save.join("MyShow");
+    std::fs::create_dir_all(show.join("sub")).unwrap();
+    std::fs::write(show.join("f.bin"), b"x").unwrap();
+    let backend = FakeBackend {
+        files: listed(&file(&show)),
+        ..FakeBackend::with_peers(5)
+    };
+    (Engine::new(backend, store, caps(50, 200, 5)), show)
+}
+
+#[test]
+fn an_unsafe_listed_path_is_refused_even_when_it_resolves_inside() {
+    let climbing = |_: &std::path::Path| "sub/../f.bin".to_owned();
+    let absolute = |show: &std::path::Path| show.join("f.bin").to_string_lossy().into_owned();
+    for file in [&climbing as &dyn Fn(&std::path::Path) -> String, &absolute] {
+        let (mut engine, show) = one_file(file);
+        engine
+            .add("aa".into(), "MyShow".to_owned(), String::new())
+            .unwrap();
+
+        let err = engine.remove("aa", true).unwrap_err().to_string();
+
+        assert!(err.contains("unsafe path"), "{err}");
+        assert!(show.join("f.bin").exists());
+    }
+}
+
+#[test]
+fn an_unsafe_folder_name_is_refused_even_when_it_resolves_inside() {
+    let (mut engine, show) = one_file(|_| "f.bin".to_owned());
+    let save = show.parent().unwrap().to_string_lossy().into_owned();
+    let folder = Some("MyShow/../MyShow".to_owned());
+    engine
+        .add_import("aa".into(), "MyShow".to_owned(), save, folder, true, false)
+        .unwrap();
+
+    let err = engine.remove("aa", true).unwrap_err().to_string();
+
+    assert!(err.contains("unsafe folder"), "{err}");
+    assert!(show.join("f.bin").exists());
+    assert_eq!(engine.jobs().len(), 1);
 }

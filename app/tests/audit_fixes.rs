@@ -225,7 +225,7 @@ fn torrent_bytes_named(name: &str) -> Vec<u8> {
 }
 
 #[test]
-fn flat_remove_without_handle_uses_remembered_torrent_bytes() {
+fn flat_remove_without_handle_keeps_files_it_never_downloaded() {
     let dir = temp_dir("flat_no_handle");
     let save = dir.join("save");
     std::fs::create_dir_all(&save).unwrap();
@@ -261,8 +261,9 @@ fn flat_remove_without_handle_uses_remembered_torrent_bytes() {
             },
         )
         .unwrap();
-    engine.remove(ID, true).expect("delete via source bytes");
-    assert!(!save.join("x.txt").exists());
+    let note = engine.remove(ID, true).unwrap().expect("a note");
+    assert!(note.contains("may not be this torrent's"), "{note}");
+    assert!(save.join("x.txt").exists());
     assert!(save.join("keep.txt").exists());
     let _ = std::fs::remove_dir_all(&dir);
 }
@@ -339,7 +340,7 @@ fn flat_remove_skips_paths_claimed_by_another_job() {
 }
 
 #[test]
-fn flat_remove_without_handle_or_source_reports_error() {
+fn flat_remove_without_handle_or_source_deletes_nothing() {
     let dir = temp_dir("flat_unknown");
     let save = dir.join("save");
     std::fs::create_dir_all(&save).unwrap();
@@ -363,8 +364,11 @@ fn flat_remove_without_handle_or_source_reports_error() {
             },
         )
         .unwrap();
-    assert!(engine.remove(ID, true).is_err());
-    assert!(engine.jobs().iter().any(|j| j.id == ID));
+    std::fs::write(save.join("mine.txt"), b"x").unwrap();
+    let note = engine.remove(ID, true).unwrap().expect("a note");
+    assert!(note.contains("left"), "{note}");
+    assert!(engine.jobs().is_empty());
+    assert!(save.join("mine.txt").exists());
     let _ = std::fs::remove_dir_all(&dir);
 }
 

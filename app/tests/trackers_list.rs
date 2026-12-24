@@ -1,3 +1,5 @@
+#[path = "common/temp.rs"]
+mod temp;
 use pixeltorrent::store::Store;
 use pixeltorrent::trackers::{
     needs_update, parse_tracker_list, refresh_if_needed, DEFAULT_TRACKER_LIST_URL,
@@ -13,7 +15,7 @@ fn fresh_dir() -> PathBuf {
         "pixeltorrent-trackers-test-{}-{n}",
         std::process::id()
     ));
-    std::fs::create_dir_all(&dir).unwrap();
+    temp::prepare(&dir);
     dir
 }
 

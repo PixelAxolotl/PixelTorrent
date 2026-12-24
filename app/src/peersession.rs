@@ -1,6 +1,8 @@
-use crate::engine::{AddSpec, Backend, EngineError, TorrentStats as EngineStats};
+use crate::engine::{AddSpec, Backend, EngineError, Snapshot, TorrentStats as EngineStats};
 use crate::geoip::GeoIp;
+use crate::guarded_storage::{Differing, Expect, FileId, GuardedStorageFactory, Refused};
 use crate::net::{NatPmpHandle, ProxyPlan};
+use librqbit::storage::StorageFactoryExt;
 use std::collections::{HashMap, HashSet};
 use std::path::{Path, PathBuf};
 use std::sync::{Arc, Mutex, MutexGuard};
@@ -240,6 +242,9 @@ pub struct PeerSession {
     tracker_interval: Arc<Mutex<Option<std::time::Duration>>>,
     default_output: Arc<PathBuf>,
     geoip: Option<Arc<GeoIp>>,
+    fastresume_dir: Option<PathBuf>,
+    /// What the guarded storage of each torrent saw since its last start.
+    differing: Arc<Mutex<HashMap<String, Differing>>>,
     natpmp: Arc<Mutex<Option<NatPmpHandle>>>,
 }
 
@@ -421,6 +426,7 @@ impl PeerSession {
             .map_err(|e| e.to_string())?;
         let mut backend = Self::wrap(rt, session, default_output_folder);
         backend.geoip = config.geoip;
+        backend.fastresume_dir = config.fastresume_dir;
         backend.set_tracker_add_options(config.disable_trackers, config.tracker_interval_secs);
         if config.natpmp && !strict {
             let port = backend.session.announce_port();
@@ -537,6 +543,8 @@ impl PeerSession {
             tracker_interval: Arc::new(Mutex::new(None)),
             default_output: Arc::new(default_output),
             geoip: None,
+            fastresume_dir: None,
+            differing: Arc::default(),
             natpmp: Arc::new(Mutex::new(None)),
         }
     }
@@ -567,8 +575,12 @@ impl PeerSession {
         infohash: &str,
         source: &Source,
         overwrite: bool,
+        guarded: Option<(&Path, GuardedStorageFactory)>,
     ) -> Result<Option<Arc<librqbit::ManagedTorrent>>, EngineError> {
-        let backend_err = |e| EngineError::Backend(format!("add {infohash}: {e:#}"));
+        let backend_err = |e: anyhow::Error| match e.downcast_ref::<Refused>() {
+            Some(refused) => EngineError::Refused(refused.0.clone()),
+            None => EngineError::Backend(format!("add {infohash}: {e:#}")),
+        };
         let limit = guard(&self.limits)
             .get(infohash)
             .copied()
@@ -613,13 +625,25 @@ impl PeerSession {
             },
             Source::TorrentBytes { bytes } => bytes.clone(),
         };
-        let prepared = match prepare_targets(&root, &torrent_bytes) {
-            Ok(prepared) => prepared,
-            Err(e) => return Err(EngineError::Backend(format!("add {infohash}: {e}"))),
+        // A guarded open creates its own files, after comparing every path.
+        let prepared = match &guarded {
+            Some(_) => PreparedTargets::default(),
+            None => prepare_targets(&root, &torrent_bytes)
+                .map_err(|e| EngineError::Backend(format!("add {infohash}: {e}")))?,
         };
+        let (output_folder, storage_factory) = match guarded {
+            Some((root, factory)) => (
+                Some(root.to_string_lossy().into_owned()),
+                Some(factory.boxed()),
+            ),
+            None => (output_folder, None),
+        };
+        let guarded = storage_factory.is_some();
         let web_seeds = crate::create::read_url_list(&torrent_bytes);
         let add = librqbit::AddTorrent::from_bytes(bytes::Bytes::from(torrent_bytes));
         let opts = librqbit::AddTorrentOptions {
+            // Nothing may run before the engine has saved where it is.
+            paused: guarded,
             peer_limit: limit,
             overwrite,
             output_folder,
@@ -632,6 +656,7 @@ impl PeerSession {
             } else {
                 Some(trackers)
             },
+            storage_factory,
             ..Default::default()
         };
         // The timeout future is built inside `block` so it runs on the runtime.
@@ -653,6 +678,12 @@ impl PeerSession {
             }
             Ok(Ok(res)) => res,
         };
+        // An already managed torrent uses other storage than the one asked for.
+        if guarded && !matches!(resp, librqbit::AddTorrentResponse::Added(..)) {
+            return Err(EngineError::Refused(format!(
+                "{infohash} is already open; try again"
+            )));
+        }
         match resp.into_handle() {
             Some(handle) => {
                 if !web_seeds.is_empty() {
@@ -667,6 +698,33 @@ impl PeerSession {
                 )))
             }
         }
+    }
+}
+
+impl PeerSession {
+    /// A failed or timed-out add must not leave something in the session that
+    /// blocks every retry; another owner's entry stays. Names what is left.
+    fn undo_guarded(
+        &self,
+        infohash: &str,
+        guarded: &GuardedStorageFactory,
+        error: EngineError,
+    ) -> EngineError {
+        if guarded.opened() {
+            let id = librqbit::api::TorrentIdOrHash::parse(infohash);
+            if let Err(e) = id.and_then(|id| self.block(self.session.delete(id, false))) {
+                log::error!("guarded add of {infohash}: cannot remove the leftover: {e:#}");
+            }
+        }
+        let left = guarded.created();
+        if left.is_empty() {
+            return error;
+        }
+        let left: Vec<String> = left.iter().map(|p| p.display().to_string()).collect();
+        EngineError::Refused(format!(
+            "{error}; left in place, empty: {}",
+            left.join(", ")
+        ))
     }
 }
 
@@ -717,7 +775,7 @@ impl Backend for PeerSession {
             )));
         };
         // Existing files are hash-checked and matching pieces adopted.
-        self.add_with_source(infohash, &source, true)
+        self.add_with_source(infohash, &source, true, None)
     }
 
     fn restore_torrent(
@@ -729,14 +787,53 @@ impl Backend for PeerSession {
             Ok(source) => {
                 guard(&self.sources).insert(infohash.to_owned(), source.clone());
                 // Restored jobs continue their own partial files.
-                self.add_with_source(infohash, &source, true)
+                self.add_with_source(infohash, &source, true, None)
             }
             Err(_) => Err(EngineError::BadResume(infohash.to_owned())),
         }
     }
 
+    fn remember_restored(&mut self, infohash: &str, source: &[u8], metadata: Option<&[u8]>) {
+        if let Ok(source) = decode_source(source) {
+            self.remember_source(infohash, source);
+        }
+        if let Some(bytes) = metadata {
+            guard(&self.resolved).insert(infohash.to_owned(), bytes.to_vec());
+        }
+    }
+
+    fn add_guarded(
+        &mut self,
+        infohash: &str,
+        root: &Path,
+        root_id: FileId,
+        plan: Vec<Expect>,
+    ) -> Result<Self::Handle, EngineError> {
+        let Some(source) = guard(&self.sources).get(infohash).cloned() else {
+            return Err(EngineError::Backend(format!(
+                "no remembered source for {infohash}"
+            )));
+        };
+
+        // A have-list saved for the old place must not be trusted here.
+        let stale = self
+            .fastresume_dir
+            .as_ref()
+            .map(|dir| dir.join(format!("{infohash}.bitv")));
+        let guarded = GuardedStorageFactory::new(root.to_path_buf(), root_id, plan, stale);
+        let added = self.add_with_source(infohash, &source, true, Some((root, guarded.clone())));
+        guard(&self.differing).insert(infohash.to_owned(), guarded.differing());
+        added.map_err(|e| self.undo_guarded(infohash, &guarded, e))
+    }
+
+    fn differing(&self, infohash: &str) -> Vec<(usize, u64)> {
+        let seen = guard(&self.differing).get(infohash).cloned();
+        seen.map_or(Vec::new(), |seen| guard(&seen).iter().copied().collect())
+    }
+
     fn pause_torrent(&mut self, handle: &Self::Handle) -> Result<(), EngineError> {
-        if let Some(h) = handle {
+        // Pausing a paused torrent is an error to librqbit.
+        if let Some(h) = handle.as_ref().filter(|h| !h.is_paused()) {
             self.block(self.session.pause(h))
                 .map_err(|e| EngineError::Backend(format!("pause: {e:#}")))?;
         }
@@ -744,7 +841,10 @@ impl Backend for PeerSession {
     }
 
     fn resume_torrent(&mut self, handle: &Self::Handle) -> Result<(), EngineError> {
-        if let Some(h) = handle {
+        if let Some(h) = handle.as_ref().filter(|h| h.live().is_none()) {
+            if let Some(seen) = guard(&self.differing).get(&h.info_hash().as_string()) {
+                guard(seen).clear();
+            }
             self.block(self.session.unpause(h))
                 .map_err(|e| EngineError::Backend(format!("resume: {e:#}")))?;
         }
@@ -756,6 +856,7 @@ impl Backend for PeerSession {
             let id = librqbit::api::TorrentIdOrHash::Hash(h.info_hash());
             self.block(self.session.delete(id, false))
                 .map_err(|e| EngineError::Backend(format!("remove: {e:#}")))?;
+            guard(&self.differing).remove(&h.info_hash().as_string());
         }
         Ok(())
     }
@@ -783,10 +884,15 @@ impl Backend for PeerSession {
     }
 
     fn stats(&self, handle: &Self::Handle) -> EngineStats {
+        self.snapshot(handle).stats
+    }
+
+    fn snapshot(&self, handle: &Self::Handle) -> Snapshot {
         let Some(h) = handle else {
-            return EngineStats::default();
+            return Snapshot::default();
         };
         let s = h.stats();
+        let checking = matches!(s.state, librqbit::TorrentStatsState::Initializing { .. });
         let (down_speed, up_speed, peers, seeds, peers_seen, wasted_bytes, fetched_bytes) =
             match s.live {
                 Some(live) => (
@@ -804,7 +910,7 @@ impl Backend for PeerSession {
                 ),
                 None => (0, 0, 0, 0, 0, 0, 0),
             };
-        EngineStats {
+        let stats = EngineStats {
             size_bytes: s.total_bytes,
             downloaded_bytes: s.progress_bytes,
             fetched_bytes,
@@ -814,6 +920,11 @@ impl Backend for PeerSession {
             seeds,
             peers_seen,
             wasted_bytes,
+        };
+        Snapshot {
+            stats,
+            checking,
+            progress: s.file_progress,
         }
     }
 
@@ -965,15 +1076,15 @@ impl Backend for PeerSession {
     }
 
     fn file_progress(&self, handle: &Self::Handle) -> Vec<u64> {
-        handle
-            .as_ref()
-            .map(|h| h.stats().file_progress)
-            .unwrap_or_default()
+        self.snapshot(handle).progress
     }
 
     fn have_pieces(&self, handle: &Self::Handle) -> Option<crate::engine::PieceBitfield> {
         let h = handle.as_ref()?;
-        let (have, piece_length) = h.have_pieces_snapshot().ok()?;
+        let (mut have, piece_length) = h.have_pieces_snapshot().ok()?;
+        // The bitfield is padded to whole bytes.
+        let pieces = h.with_metadata(|md| md.lengths().total_pieces()).ok()?;
+        have.truncate(pieces as usize);
         Some(crate::engine::PieceBitfield { have, piece_length })
     }
 
@@ -1030,12 +1141,7 @@ impl Backend for PeerSession {
     }
 
     fn is_checking(&self, handle: &Self::Handle) -> bool {
-        handle.as_ref().is_some_and(|h| {
-            matches!(
-                h.stats().state,
-                librqbit::TorrentStatsState::Initializing { .. }
-            )
-        })
+        self.snapshot(handle).checking
     }
 
     fn current_priorities(&self, handle: &Self::Handle) -> Option<Vec<usize>> {
@@ -1181,5 +1287,54 @@ mod partial_add_tests {
         assert!(!root.join("b.txt").exists());
         assert!(root.join("other-empty.bin").exists());
         assert_eq!(std::fs::read(&existing).unwrap(), b"abc");
+    }
+}
+
+#[cfg(test)]
+mod guarded_add_tests {
+    use super::*;
+
+    #[test]
+    fn a_failed_guarded_add_takes_out_its_own_entry_and_names_the_empty_files() {
+        let base = std::env::temp_dir().join(format!("pt-undo-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&base);
+        // A have-list that is a folder cannot be dropped.
+        let stale = base.join("stale");
+        std::fs::create_dir_all(&stale).unwrap();
+        let mut bytes =
+            b"d4:infod6:lengthi1e4:name5:x.txt12:piece lengthi16384e6:pieces20:".to_vec();
+        bytes.extend([0u8; 20]);
+        bytes.extend(b"ee");
+        let meta = librqbit::torrent_from_bytes(&bytes).unwrap();
+        let hash = meta.info_hash.as_string();
+        let id = librqbit::api::TorrentIdOrHash::parse(&hash).unwrap();
+        let source = Source::TorrentBytes { bytes };
+        let session = PeerSession::new_ephemeral(base.clone()).unwrap();
+        // The error is injected when the add itself works.
+        let fail = |stale: Option<PathBuf>| {
+            let plan = vec![Expect::Absent];
+            let guarded = GuardedStorageFactory::new(base.clone(), None, plan, stale);
+            let place = Some((base.as_path(), guarded.clone()));
+            let added = session.add_with_source(&hash, &source, true, place);
+            let error = added.err();
+            let error = error.unwrap_or(EngineError::Backend("injected".to_owned()));
+            let said = session.undo_guarded(&hash, &guarded, error).to_string();
+            let _ = std::fs::remove_file(base.join("x.txt"));
+            said
+        };
+
+        let said = fail(Some(stale));
+        assert!(said.contains("old piece list"), "{said}");
+        assert!(said.contains("x.txt"), "{said}");
+        let said = fail(None);
+        assert!(said.contains("injected"), "{said}");
+        assert!(said.contains("x.txt"), "{said}");
+        assert!(session.session.get(id).is_none());
+
+        // Not this attempt's: it stays.
+        session.add_with_source(&hash, &source, true, None).unwrap();
+        let said = fail(None);
+        assert!(said.contains("already open"), "{said}");
+        assert!(session.session.get(id).is_some());
     }
 }

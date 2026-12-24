@@ -1,3 +1,5 @@
+#[path = "common/temp.rs"]
+mod temp;
 use pixeltorrent::commands::{self, SmartRule};
 use pixeltorrent::release::{self, Quality};
 use pixeltorrent::rss::{poll_feeds, title_matches, Http};
@@ -14,7 +16,7 @@ fn fresh_dir() -> PathBuf {
         "pixeltorrent-smart-rss-test-{}-{n}",
         std::process::id()
     ));
-    std::fs::create_dir_all(&dir).unwrap();
+    temp::prepare(&dir);
     dir
 }
 

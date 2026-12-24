@@ -1,6 +1,8 @@
 //! Per-torrent limits, force start and the low-disk hold, against a fake
 //! backend that records what the engine asks of it.
 
+#[path = "common/temp.rs"]
+mod temp;
 use pixeltorrent::engine::{
     Backend, Engine, EngineCaps, EngineError, JobState, TorrentLimits, TorrentStats,
 };
@@ -15,7 +17,7 @@ static NEXT_ID: AtomicU64 = AtomicU64::new(0);
 fn fresh_dir() -> PathBuf {
     let n = NEXT_ID.fetch_add(1, Ordering::SeqCst);
     let dir = std::env::temp_dir().join(format!("pixeltorrent-tc-test-{}-{n}", std::process::id()));
-    std::fs::create_dir_all(&dir).unwrap();
+    temp::prepare(&dir);
     dir
 }
 
@@ -29,6 +31,7 @@ struct Log {
     added: Vec<String>,
     uploaded: u64,
     size: u64,
+    downloaded: u64,
 }
 
 #[derive(Clone)]
@@ -99,10 +102,10 @@ impl Backend for Fake {
         Err(EngineError::Backend("unimplemented".to_owned()))
     }
     fn stats(&self, _handle: &usize) -> TorrentStats {
-        let size = self.0.lock().unwrap().size;
+        let log = self.0.lock().unwrap();
         TorrentStats {
-            size_bytes: size,
-            downloaded_bytes: 0,
+            size_bytes: log.size,
+            downloaded_bytes: log.downloaded,
             ..Default::default()
         }
     }
@@ -400,6 +403,7 @@ fn per_torrent_ratio_overrides_the_global_goal() {
     let st = |e: &Engine<Finished>, id: &str| e.jobs().iter().find(|j| j.id == id).unwrap().state;
     assert_eq!(st(&engine, "aa"), JobState::Done);
     fake.0.lock().unwrap().uploaded = 1000;
+    engine.take_completions();
     engine.tick_elapsed(1);
     assert_eq!(st(&engine, "aa"), JobState::Paused, "goal met stops aa");
     assert_eq!(
@@ -466,4 +470,32 @@ fn background_form_is_validated_and_keeps_timestamps() {
         assert!(commands::apply_quiet(&store, &bad).is_err(), "{mb} {days}");
     }
     assert_eq!(store.load_settings().unwrap().quiet.disk_min_mb, 512);
+}
+
+#[test]
+fn a_speed_cap_is_applied_again_after_every_resume() {
+    for (downloaded, running) in [(0, JobState::Active), (1000, JobState::Done)] {
+        let dir = fresh_dir();
+        let (mut engine, fake) = engine_in(&dir, 5);
+        fake.0.lock().unwrap().downloaded = downloaded;
+        add(&mut engine, "aa");
+        engine.tick_elapsed(1);
+        assert_eq!(state(&engine, "aa"), running);
+        let cap = TorrentLimits {
+            down_kbps: 100,
+            ..Default::default()
+        };
+        engine.set_torrent_limits("aa", cap).unwrap();
+        let group = BTreeMap::new();
+        engine.apply_torrent_limits(&group);
+
+        // The backend makes a new, unlimited limiter for a resumed torrent.
+        engine.pause("aa").unwrap();
+        engine.resume("aa").unwrap();
+        engine.apply_torrent_limits(&group);
+
+        assert_eq!(state(&engine, "aa"), running);
+        let applied = fake.0.lock().unwrap().applied.clone();
+        assert_eq!(applied, vec![(1, 100, 0), (1, 100, 0)]);
+    }
 }

@@ -256,3 +256,70 @@ fn queued_job_waits_for_a_slot_instead_of_jumping_the_limit() {
     assert_eq!(resume["only_files"], serde_json::json!([1]));
     assert_eq!(resume["paused"], false);
 }
+
+#[test]
+fn a_recheck_that_cannot_open_a_paused_job_leaves_it_paused() {
+    let mut s = setup("recheck-fails", true, 5);
+    std::fs::remove_file(s.content.join("f0.bin")).unwrap();
+    s.engine.backend_mut().fail_add = true;
+    commands::recheck_job(&mut s.engine, ID).unwrap_err();
+    s.engine.backend_mut().fail_add = false;
+    s.engine.tick_elapsed(1);
+    assert_eq!(state_of(&s.engine, ID), JobState::Paused);
+    assert!(s.engine.backend().added.is_empty());
+    assert_eq!(resume_json(&s.store, ID)["paused"], true);
+}
+
+/// A job whose two files, a piece each, are open but still protected.
+fn protected(tag: &str) -> Setup {
+    let mut s = setup(tag, true, 5);
+    s.engine.save_all().unwrap();
+    let mut resume = resume_json(&s.store, ID);
+    resume["paused"] = false.into();
+    resume["progress"] = serde_json::json!([16384, 16384]);
+    resume["protected"] = serde_json::json!([[0, 16384], [1, 16384]]);
+    let bytes = serde_json::to_vec(&resume).unwrap();
+    s.store.save_resume(ID, &bytes).unwrap();
+    let backend = std::mem::take(s.engine.backend_mut());
+    s.engine = engine_with(s.root.parent().unwrap(), backend, 5);
+    s.engine.load_resumes().unwrap();
+    for _ in 0..500 {
+        s.engine.tick_elapsed(1);
+        if !s.engine.backend().added.is_empty() {
+            return s;
+        }
+        std::thread::sleep(std::time::Duration::from_millis(10));
+    }
+    panic!("not opened");
+}
+
+/// After a failed check librqbit reports no progress at all.
+#[test]
+fn a_failed_check_does_not_make_kept_files_ours_to_delete() {
+    let mut s = protected("kept-failed-check");
+    let note = s.engine.remove(ID, true).unwrap().expect("a note");
+    assert!(note.contains("kept"), "{note}");
+    assert!(s.content.join("f0.bin").exists());
+    assert!(s.content.join("f1.bin").exists());
+}
+
+/// Both files got bytes that differ, but the piece of one has verified since.
+#[test]
+fn a_kept_file_whose_piece_is_good_by_now_is_not_blamed() {
+    let mut s = protected("kept-blame");
+    let backend = s.engine.backend_mut();
+    backend.stats.size_bytes = 32768;
+    backend.stats.downloaded_bytes = 16384;
+    backend.differing = vec![(0, 0), (1, 1)];
+    backend.have = vec![true, false];
+    for _ in 0..40 {
+        s.engine.tick_elapsed(1);
+    }
+    let job = &s.engine.jobs()[0];
+    assert_eq!(job.state, JobState::Error);
+    let error = job.error.as_ref().unwrap();
+    assert!(
+        error.contains("f1.bin") && !error.contains("f0.bin"),
+        "{error}"
+    );
+}

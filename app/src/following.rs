@@ -964,6 +964,10 @@ pub struct SeriesEdit {
     /// True: only this codec downloads. False: it is a preference and
     /// other codecs still download when it is not available.
     pub codec_strict: bool,
+    /// The other codec slot, kept as-is: with `codec_strict` it is the
+    /// preferred codec, otherwise the strict one. Callers that edit only
+    /// one slot pass the stored value here so an untouched slot survives.
+    pub preferred_codec: String,
     pub audio_codec: String,
     /// Audio channels ("2.0", "5.1", "6.1", "7.1"); only matching releases download.
     pub audio_channels: String,
@@ -974,22 +978,106 @@ pub struct SeriesEdit {
     pub feed_urls: Vec<String>,
 }
 
+/// Merge an editor draft onto the latest stored profile: fields the draft
+/// changed relative to the profile the editor loaded (`baseline`) win;
+/// untouched fields keep the stored values, so a preset/manager edit made
+/// while the editor was open is never overwritten by saving the editor.
+/// Codec slots are handled slot-wise: turning strict on or off replaces the
+/// shown slot and clears the other, so turning strict off always clears
+/// the strict filter. In a `SeriesEdit`, `video_codec` holds the shown
+/// codec in both modes and `preferred_codec` is ignored here.
+pub fn edited_profile(
+    stored: &crate::series::QualityProfile,
+    baseline: &crate::series::QualityProfile,
+    edit: &SeriesEdit,
+) -> crate::series::QualityProfile {
+    let mut p = stored.clone();
+    if edit.max_resolution != baseline.max_resolution {
+        p.max_resolution = edit.max_resolution.clone();
+    }
+    if edit.min_quality != baseline.min_quality {
+        p.min_quality = edit.min_quality.clone();
+    }
+    if edit.source != baseline.source {
+        p.source = edit.source.clone();
+    }
+    if edit.audio_codec != baseline.audio_codec {
+        p.audio_codec = edit.audio_codec.clone();
+    }
+    if edit.audio_channels != baseline.preferred_channels {
+        p.preferred_channels = edit.audio_channels.clone();
+    }
+    if edit.version != baseline.version {
+        p.version = edit.version.clone();
+    }
+    if edit.group != baseline.required_group {
+        p.required_group = edit.group.clone();
+    }
+    let base_strict = !baseline.video_codec.trim().is_empty();
+    // Choosing Any (empty shown codec) as a change clears both slots,
+    // also when strict was switched on first; an untouched Any (baseline
+    // shown slot empty and strictness unchanged) keeps the stored pair.
+    let baseline_shown = if base_strict {
+        baseline.video_codec.trim()
+    } else {
+        baseline.preferred_codec.trim()
+    };
+    let any_chosen = edit.video_codec.trim().is_empty()
+        && (!baseline_shown.is_empty() || edit.codec_strict != base_strict);
+    if any_chosen {
+        p.video_codec.clear();
+        p.preferred_codec.clear();
+    } else if edit.codec_strict {
+        if edit.video_codec != baseline.video_codec {
+            p.video_codec = edit.video_codec.clone();
+            // Clearing the other slot belongs to switching strict on, never
+            // to merely changing the strict value.
+            if !base_strict {
+                p.preferred_codec.clear();
+            }
+        }
+    } else if edit.video_codec != baseline.preferred_codec || base_strict {
+        p.preferred_codec = edit.video_codec.clone();
+        if base_strict {
+            p.video_codec.clear();
+        }
+    }
+    p
+}
+
+/// Whether saving `edit` would change anything on `stored` (the "unsaved
+/// edits" question): the merged profile differs from the stored one.
+pub fn draft_differs(
+    stored: &crate::series::QualityProfile,
+    baseline: &crate::series::QualityProfile,
+    edit: &SeriesEdit,
+) -> bool {
+    edited_profile(stored, baseline, edit) != *stored
+}
+
 pub fn edit_series(store: &Store, series_id: &str, edit: &SeriesEdit) -> Result<(), CmdError> {
+    // Held across load+save so a preset assignment cannot interleave.
+    let _guard = store
+        .quality_lock()
+        .lock()
+        .unwrap_or_else(|e| e.into_inner());
     let mut series = store
-        .load_series()?
+        .load_series_locked()?
         .into_iter()
         .find(|s| s.id == series_id)
         .ok_or_else(|| CmdError::new("not_found", "series not found"))?;
+    let before = series.profile.clone();
     let profile = &mut series.profile;
     profile.max_resolution = edit.max_resolution.trim().to_owned();
     profile.min_quality = edit.min_quality.trim().to_owned();
     profile.source = edit.source.trim().to_owned();
     let codec = edit.video_codec.trim().to_owned();
+    let other = edit.preferred_codec.trim().to_owned();
     if edit.codec_strict {
         profile.video_codec = codec;
-        profile.preferred_codec.clear();
+        profile.preferred_codec = other;
     } else {
-        profile.video_codec.clear();
+        profile.video_codec = other;
         profile.preferred_codec = codec;
     }
     profile.audio_codec = edit.audio_codec.trim().to_owned();
@@ -998,6 +1086,10 @@ pub fn edit_series(store: &Store, series_id: &str, edit: &SeriesEdit) -> Result<
     profile.required_group = edit.group.trim().to_owned();
     series.folder = edit.folder.trim().to_owned();
     series.feed_urls = edit.feed_urls.clone();
+    // A direct quality edit unlinks the preset; folder/feed edits keep it.
+    if series.profile != before {
+        series.preset_id = None;
+    }
     store.upsert_series(&series)?;
     Ok(())
 }

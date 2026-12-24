@@ -164,6 +164,22 @@ struct DlFeedRow {
     checked: bool,
 }
 
+// One reusable quality preset in the manager / editor selector (PT-07).
+struct QualityPresetRow {
+    id: string,
+    name: string,
+    shows: int,
+}
+
+// One followed show in the manager's assign tick list. `pending` is the
+// tick's staged state; it differs from `linked` until Apply is pressed.
+struct PresetShowRow {
+    id: string,
+    title: string,
+    linked: bool,
+    pending: bool,
+}
+
 struct DlPreviewRow {
     header: bool,
     text: string,
@@ -214,6 +230,22 @@ struct OpenFileRow {
     name: string,
     path: string,
     size: string,
+}
+
+// One recorded episode download in the Episodes dialog.
+struct EpisodeHistoryRow {
+    episode: string,
+    release-title: string,
+    group: string,
+    quality: string,
+    date: string,
+    location: string,
+    presence: string,
+    can-open: bool,
+    open-path: string,
+    open-reveal: bool,
+    job-id: string,
+    can-locate: bool,
 }
 
 struct FileRow {
@@ -318,12 +350,18 @@ component PtButton inherits Rectangle {
         mouse-cursor: pointer;
         clicked => { root.clicked(); }
     }
+
+    accessible-role: AccessibleRole.button;
+    accessible-label: root.text;
+    accessible-enabled: root.enabled;
+    accessible-action-default => { if (root.enabled) { root.clicked(); } }
 }
 
 // Dark, theme-matched text field. Replaces the light Fluent LineEdit.
 component PtInput inherits Rectangle {
     in-out property <string> text <=> input.text;
     in property <string> placeholder-text;
+    in property <string> input-label: "";
     in property <string> tip: "";
     in property <bool> enabled: true;
     out property <bool> has-focus: input.has-focus;
@@ -376,6 +414,7 @@ component PtInput inherits Rectangle {
     }
 
     accessible-role: AccessibleRole.text;
+    accessible-label: root.input-label;
     accessible-description: root.tip;
     if root.tip != "": Tooltip {
         text: @markdown("\{root.tip}");
@@ -402,13 +441,17 @@ component PtTick inherits Path {
 // Compact dark checkbox square.
 component PtBox inherits Rectangle {
     in-out property <bool> checked: false;
+    in property <string> box-label: "";
+    in property <bool> keyboard: false;
+    in property <bool> tick-enabled: true;
     callback toggled(bool);
 
     width: 16px;
     height: 16px;
     border-radius: 4px;
     border-width: 1px;
-    border-color: root.checked ? Theme.accent : (ta.has-hover ? Theme.text-muted : Theme.border);
+    opacity: root.tick-enabled ? 1.0 : 0.45;
+    border-color: !root.tick-enabled ? Theme.border-subtle : (root.checked ? Theme.accent : (ta.has-hover ? Theme.text-muted : Theme.border));
     background: root.checked ? Theme.accent : Theme.input-bg;
 
     if root.checked: PtTick {
@@ -419,9 +462,30 @@ component PtBox inherits Rectangle {
     }
 
     ta := TouchArea {
+        enabled: root.tick-enabled;
         mouse-cursor: pointer;
         clicked => { root.toggled(!root.checked); }
     }
+    // Opt-in keyboard operation (only where requested, so other boxes keep
+    // their focus behaviour).
+    if root.keyboard && root.tick-enabled: FocusScope {
+        x: 0;
+        y: 0;
+        width: root.width;
+        height: root.height;
+        key-pressed(event) => {
+            if event.text == " " || event.text == Key.Return {
+                root.toggled(!root.checked);
+                return accept;
+            }
+            reject;
+        }
+    }
+
+    accessible-role: AccessibleRole.checkbox;
+    accessible-label: root.box-label;
+    accessible-checked: root.checked;
+    accessible-action-default => { if (root.tick-enabled) { root.toggled(!root.checked); } }
 }
 
 component PtCheck inherits Rectangle {
@@ -554,6 +618,7 @@ component PixelLogo inherits Rectangle {
 }
 component StateBadge inherits Rectangle {
     in property <string> state;
+    private property <bool> failed: state == "error" || state == "missing files" || state == "partly missing";
 
     height: 18px;
     border-radius: 9px;
@@ -561,14 +626,14 @@ component StateBadge inherits Rectangle {
         state == "active" || state == "checking" ? Theme.info-bg :
         state == "done" ? Theme.success-bg :
         state == "paused" ? Theme.warning-bg :
-        state == "error" ? Theme.danger-bg :
+        root.failed ? Theme.danger-bg :
         Theme.surface-alt;
     border-width: 1px;
     border-color:
         state == "active" || state == "checking" ? Theme.info.with-alpha(0.5) :
         state == "done" ? Theme.success.with-alpha(0.5) :
         state == "paused" ? Theme.warning.with-alpha(0.5) :
-        state == "error" ? Theme.danger-border :
+        root.failed ? Theme.danger-border :
         Theme.border;
     HorizontalLayout {
         padding-left: 6px;
@@ -582,7 +647,7 @@ component StateBadge inherits Rectangle {
                 state == "active" || state == "checking" ? Theme.info :
                 state == "done" ? Theme.success :
                 state == "paused" ? Theme.warning :
-                state == "error" ? Theme.danger :
+                root.failed ? Theme.danger :
                 Theme.text-muted;
             vertical-alignment: center;
         }
@@ -736,13 +801,25 @@ component ColumnHeader inherits Rectangle {
     in property <string> active: "";
     in property <bool> desc: false;
     in property <bool> right: false;
+    in property <bool> drop-target: false;
     callback sort(string);
     callback dropped(string, length);
+    callback drag-moved(string, string, length, length);
+    callback drag-cancelled();
     callback right-clicked(length, length);
 
     property <bool> dragging: false;
     height: 28px;
-    background: dragging ? Theme.surface-selected : ta.has-hover ? Theme.surface-hover : transparent;
+    background: dragging ? Theme.surface-selected
+        : drop-target ? Theme.accent.with-alpha(0.18)
+        : ta.has-hover ? Theme.surface-hover : transparent;
+
+    if root.drop-target: Rectangle {
+        x: 0px;
+        width: 2px;
+        height: parent.height;
+        background: Theme.accent;
+    }
 
     HorizontalLayout {
         padding-left: 0px;
@@ -768,15 +845,19 @@ component ColumnHeader inherits Rectangle {
 
     ta := TouchArea {
         mouse-cursor: pointer;
-        moved => {
-            if self.pressed && abs(self.mouse-x - self.pressed-x) >= 5px {
-                root.dragging = true;
-            }
-        }
         clicked => { if !root.dragging { root.sort(root.field); } }
         pointer-event(event) => {
             if event.kind == PointerEventKind.cancel {
                 root.dragging = false;
+                root.drag-cancelled();
+            }
+            if event.kind == PointerEventKind.move && self.pressed {
+                if !root.dragging && abs(ta.mouse-x - ta.pressed-x) >= 5px {
+                    root.dragging = true;
+                }
+                if root.dragging {
+                    root.drag-moved(root.field, root.label, root.width, self.absolute-position.x + ta.mouse-x);
+                }
             }
             if event.button == PointerEventButton.left && event.kind == PointerEventKind.up && root.dragging {
                 root.dragging = false;
@@ -819,6 +900,7 @@ component TorrentCell inherits Rectangle {
 
     if root.field == "status": StateBadge {
         state: root.job.state;
+        x: parent.width - self.width;
         y: (parent.height - self.height) / 2;
     }
 
@@ -997,6 +1079,9 @@ component MenuEntry inherits Rectangle {
     }
 
     accessible-role: AccessibleRole.button;
+    accessible-label: root.label;
+    accessible-enabled: root.enabled;
+    accessible-action-default => { if (root.enabled) { root.clicked(); } }
     accessible-description: !root.enabled ? root.reason : "";
     if !root.enabled && root.reason != "": Tooltip { text: @markdown("\{root.reason}"); }
 }
@@ -1174,10 +1259,12 @@ component ChoiceChips inherits Rectangle {
     in property <[string]> options;
     in property <string> value;
     in property <string> kind: "other";
+    in property <bool> enabled: true;
     callback changed(string);
 
     height: 26px;
     background: transparent;
+    opacity: root.enabled ? 1.0 : 0.45;
 
     HorizontalLayout {
         spacing: 4px;
@@ -1186,7 +1273,7 @@ component ChoiceChips inherits Rectangle {
             text: opt;
             kind: root.kind;
             selected: opt == root.value;
-            clicked => { root.changed(opt); }
+            clicked => { if (root.enabled) { root.changed(opt); } }
         }
     }
 }
@@ -1665,6 +1752,14 @@ export component Main inherits Window {
     in-out property <[DlPreviewRow]> dl-preview;
     in-out property <string> dl-error;
     in-out property <string> dl-note;
+    // Quality preset linked to the show in the editor ("" = Custom, PT-07).
+    in-out property <string> dl-preset-id: "";
+    in-out property <string> dl-preset-name: "";
+    // JSON of the show profile as loaded into the editor; fields the user
+    // has not touched since are refreshed from the store, never written back.
+    in-out property <string> dl-base-profile: "";
+    in-out property <string> dl-preset-pending: "";
+    in-out property <bool> dl-preset-ask: false;
     in-out property <string> filter-text;
     in-out property <string> selected-id;
     in-out property <string> detail-general;
@@ -1772,8 +1867,16 @@ export component Main inherits Window {
     // Single root-level context menu state
     property <string> menu-job-id: "";
     property <bool> menu-job-paused: false;
+    property <string> menu-job-state: "";
+    // Missing files add two entries to the top of the menu.
+    property <bool> menu-job-held: menu-job-state == "missing files" || menu-job-state == "partly missing";
+    property <length> menu-held-height: menu-job-held ? 62px : 0px;
     property <length> menu-x: 0px;
     property <length> menu-y: 0px;
+    property <string> col-drag-field: "";
+    property <string> col-drag-label: "";
+    property <length> col-drag-width: 0px;
+    property <length> col-drag-x: 0px;
     property <length> header-menu-x: 0px;
     property <length> header-menu-y: 0px;
     property <length> header-menu-width: 250px;
@@ -1794,17 +1897,19 @@ export component Main inherits Window {
     property <length> status-menu-height: 104px;
     property <bool> remove-dialog-visible: remove-dialog.is-open;
     property <bool> follow-dialog-visible: follow-dialog.is-open;
+    property <bool> episode-history-dialog-visible: episode-history-dialog.is-open;
+    property <bool> qp-dialog-visible: qp-dialog.is-open;
     property <length> tags-menu-height: 42px + min(240px, root.tag-menu.length * 30px);
     property <length> tags-menu-x: 0px;
     property <length> tags-menu-y: 0px;
-    property <length> menu-height: 461px;
+    property <length> menu-height: 461px + menu-held-height;
     property <bool> filter-esc-blur: false;
     // Dialogs and overlays that own the keyboard while open.
     property <bool> overlay-open:
         root.open-pick-title != "" || root.unfollow-id != ""
         || root.picking-title != "" || root.show-tags-title != ""
         || root.dl-open || root.feed-form-open || root.remove-open
-        || root.follow-open || root.location-open;
+        || root.follow-open || root.location-open || root.episode-history-open || root.qp-open;
     property <length> copy-menu-x: 0px;
     property <length> copy-menu-y: 0px;
     in-out property <string> copy-name: "";
@@ -1904,6 +2009,9 @@ export component Main inherits Window {
     in-out property <string> open-pick-title;
     in-out property <[OpenFileRow]> open-pick-files;
     callback show-in-folder(string);
+    // Torrents with missing files; Locate also serves removed ones.
+    callback locate-files(string);
+    callback download-again(string);
     callback toggle-tag(string, string);
     callback create-tag(string, string);
     callback save-feed(string, string, string);
@@ -1952,6 +2060,62 @@ export component Main inherits Window {
     callback follow-preview-changed(string, string);
     callback follow-confirm(string, string);
     callback follow-cancel();
+    // Episode download history dialog for a followed show.
+    in-out property <bool> episode-history-open: false;
+    in-out property <string> episode-history-title: "";
+    // The show the dialog is open for.
+    in-out property <string> episode-history-id: "";
+    in-out property <[EpisodeHistoryRow]> episode-history-rows: [];
+    callback open-episode-history(string);
+    callback episode-history-show-in-folder(string, bool);
+    // Quality presets manager (PT-07). `qp-custom` means the form edits a new
+    // preset that does not exist yet.
+    in-out property <bool> qp-open: false;
+    in-out property <[QualityPresetRow]> qp-presets: [];
+    in-out property <[PresetShowRow]> qp-shows: [];
+    in-out property <string> qp-selected-id: "";
+    in-out property <bool> qp-custom: true;
+    in-out property <string> qp-name: "";
+    in-out property <string> qp-min-quality: "Any";
+    in-out property <string> qp-resolution: "Any";
+    in-out property <string> qp-source: "Any";
+    in-out property <string> qp-video: "Any";
+    in-out property <string> qp-video-preferred: "Any";
+    in-out property <string> qp-channels: "Any";
+    in-out property <string> qp-audio: "Any";
+    in-out property <string> qp-version: "Any";
+    in-out property <string> qp-group: "";
+    in-out property <string> qp-preferred-groups: "";
+    in-out property <string> qp-avoided-groups: "";
+    in-out property <string> qp-wait-hours: "";
+    in-out property <string> qp-batch: "Prefer";
+    in-out property <string> qp-confirm-text: "";
+    in-out property <bool> qp-confirm-delete: false;
+    in-out property <string> qp-confirm-ids: "";
+    in-out property <int> qp-staged-count: 0;
+    in-out property <string> qp-damaged-text: "";
+    in-out property <bool> qp-damaged-recovered: false;
+    in-out property <string> qp-repair-text: "";
+    in-out property <string> qp-error: "";
+    in-out property <string> qp-note: "";
+    callback qp-open-manager();
+    callback qp-save-as();
+    callback qp-new();
+    callback qp-select(string);
+    callback qp-create();
+    callback qp-save();
+    callback qp-delete();
+    callback qp-confirm();
+    callback qp-cancel-confirm();
+    callback qp-stage-show(string, bool);
+    callback qp-apply-shows();
+    callback qp-cancel-staged();
+    callback qp-repair-ask();
+    callback qp-repair-confirm();
+    callback qp-repair-cancel();
+    callback dl-assign-preset(string);
+    callback dl-assign-preset-confirm();
+    callback dl-assign-preset-cancel();
     // Set location dialog (PT-12).
     property <bool> location-open: location-popup.is-open;
     in-out property <string> location-job-id: "";
@@ -2080,6 +2244,32 @@ export component Main inherits Window {
             root.follow-cancel();
         }
     }
+    changed episode-history-open => {
+        if (root.episode-history-open) {
+            episode-history-dialog.show();
+        } else {
+            episode-history-dialog.close();
+        }
+    }
+    changed episode-history-dialog-visible => {
+        if (!root.episode-history-dialog-visible && root.episode-history-open) {
+            root.episode-history-open = false;
+        }
+    }
+    changed qp-open => {
+        if (root.qp-open) {
+            qp-dialog.show();
+        } else {
+            qp-dialog.close();
+            root.qp-cancel-confirm();
+            root.qp-cancel-staged();
+        }
+    }
+    changed qp-dialog-visible => {
+        if (!root.qp-dialog-visible && root.qp-open) {
+            root.qp-open = false;
+        }
+    }
 
     // Keyboard: Esc closes the top dialog, clears the filter or the selection; Delete
     // removes the selected torrent / rule. Ctrl+F focuses and selects the filter,
@@ -2102,6 +2292,12 @@ export component Main inherits Window {
                 if root.open-pick-title != "" { root.open-pick-title = ""; return accept; }
                 if root.unfollow-id != "" { root.unfollow-id = ""; return accept; }
                 if root.picking-title != "" { root.picking-title = ""; return accept; }
+                if root.episode-history-open { root.episode-history-open = false; return accept; }
+                if root.qp-open {
+                    if root.qp-confirm-text != "" { root.qp-cancel-confirm(); return accept; }
+                    if root.qp-staged-count > 0 { root.qp-cancel-staged(); return accept; }
+                    root.qp-open = false; return accept;
+                }
                 if root.dl-open { root.close-downloader(); return accept; }
                 if root.feed-form-open { root.feed-form-open = false; root.feed-form-error = ""; return accept; }
                 if root.follow-open { root.follow-cancel(); return accept; }
@@ -2606,17 +2802,55 @@ export component Main inherits Window {
                                             height: parent.height;
 
                                             for column in root.torrent-columns: ColumnHeader {
-                                                x: column.fixed-offset + (column.after-name ? torrent-table.name-width : 0px);
-                                                width: column.key == "name" ? torrent-table.name-width : column.fixed-width;
+                                                property <length> col-x: column.fixed-offset + (column.after-name ? torrent-table.name-width : 0px);
+                                                property <length> col-width: column.key == "name" ? torrent-table.name-width : column.fixed-width;
+                                                x: col-x;
+                                                width: col-width;
                                                 label: column.label;
                                                 field: column.key;
                                                 active: root.sort-by;
                                                 desc: root.sort-desc;
-                                                right: column.key != "name" && column.key != "status";
+                                                right: column.key != "name";
+                                                drop-target: root.col-drag-field != "" && root.col-drag-field != column.key
+                                                    && root.col-drag-x >= col-x && root.col-drag-x < col-x + col-width;
                                                 sort(field) => { root.sort-field-selected(field); }
                                                 right-clicked(x, y) => { root.header-menu-requested(x, y); }
+                                                drag-moved(field, label, width, ax) => {
+                                                    root.col-drag-field = field;
+                                                    root.col-drag-label = label;
+                                                    root.col-drag-width = width;
+                                                    root.col-drag-x = ax - header-columns.absolute-position.x;
+                                                }
+                                                drag-cancelled() => { root.col-drag-field = ""; }
                                                 dropped(field, x) => {
+                                                    root.col-drag-field = "";
                                                     root.column-dropped(field, x - header-columns.absolute-position.x, torrent-table.name-width);
+                                                }
+                                            }
+
+                                            if root.col-drag-field != "": Rectangle {
+                                                property <length> ghost-x: min(max(0px, root.col-drag-x - root.col-drag-width / 2), max(0px, header-columns.width - root.col-drag-width));
+                                                x: ghost-x;
+                                                y: 1px;
+                                                width: root.col-drag-width;
+                                                height: parent.height - 2px;
+                                                background: Theme.surface-selected;
+                                                border-width: 1px;
+                                                border-color: Theme.accent;
+                                                border-radius: 4px;
+                                                Text {
+                                                    x: root.col-drag-field == "name" ? 8px : 0px;
+                                                    y: 0px;
+                                                    width: parent.width - self.x - 4px;
+                                                    height: parent.height;
+                                                    text: root.col-drag-label;
+                                                    font-size: 10px;
+                                                    font-weight: 700;
+                                                    letter-spacing: 0.5px;
+                                                    color: Theme.accent-text;
+                                                    horizontal-alignment: root.col-drag-field == "name" ? left : right;
+                                                    vertical-alignment: center;
+                                                    overflow: elide;
                                                 }
                                             }
                                         }
@@ -2706,6 +2940,7 @@ export component Main inherits Window {
                                                         root.select-job(job.id);
                                                         root.menu-job-id = job.id;
                                                         root.menu-job-paused = job.is-paused;
+                                                        root.menu-job-state = job.state;
                                                         root.menu-x = min(max(0px, self.absolute-position.x + self.mouse-x - root.absolute-position.x), root.width - 236px);
                                                         root.menu-y = min(max(0px, self.absolute-position.y + self.mouse-y - root.absolute-position.y), root.height - root.menu-height);
                                                         context-menu.show();
@@ -4313,6 +4548,17 @@ export component Main inherits Window {
                                                             wrap: word-wrap;
                                                         }
 
+                                                        if root.dl-series: HorizontalLayout {
+                                                            alignment: start;
+                                                            PtButton {
+                                                                text: "Episodes";
+                                                                compact: true;
+                                                                clicked => {
+                                                                    root.open-episode-history(root.dl-selected-id);
+                                                                }
+                                                            }
+                                                        }
+
                                                         if !root.dl-series: VerticalLayout {
                                                             spacing: 4px;
                                                             Text { text: "Rule name"; font-size: 11px; color: Theme.text-muted; }
@@ -4421,6 +4667,79 @@ export component Main inherits Window {
                                                                     horizontal-stretch: 1;
                                                                 }
                                                             }
+                                                            if root.dl-series: VerticalLayout {
+                                                                spacing: 6px;
+                                                                Text { text: "Quality preset"; font-size: 11px; color: Theme.text-muted; }
+                                                                ScrollView {
+                                                                    height: min(140px, (root.qp-presets.length + 1) * 34px);
+                                                                    VerticalLayout {
+                                                                        spacing: 6px;
+                                                                        alignment: start;
+                                                                        PtButton {
+                                                                            text: "Custom";
+                                                                            compact: true;
+                                                                            selected: root.dl-preset-id == "";
+                                                                            clicked => { root.dl-assign-preset(""); }
+                                                                        }
+                                                                        for preset in root.qp-presets: PtButton {
+                                                                            text: preset.name;
+                                                                            compact: true;
+                                                                            selected: root.dl-preset-id == preset.id;
+                                                                            clicked => { root.dl-assign-preset(preset.id); }
+                                                                        }
+                                                                    }
+                                                                }
+                                                                if root.dl-preset-ask: VerticalLayout {
+                                                                    spacing: 6px;
+                                                                    Text {
+                                                                        text: "Replace your unsaved quality edits with this preset's values?";
+                                                                        font-size: 11px;
+                                                                        color: Theme.text;
+                                                                        wrap: word-wrap;
+                                                                    }
+                                                                    HorizontalLayout {
+                                                                        spacing: 8px;
+                                                                        alignment: start;
+                                                                        PtButton {
+                                                                            text: "Replace values";
+                                                                            compact: true;
+                                                                            variant: "primary";
+                                                                            clicked => { root.dl-assign-preset-confirm(); }
+                                                                        }
+                                                                        PtButton {
+                                                                            text: "Keep my edits";
+                                                                            compact: true;
+                                                                            clicked => { root.dl-assign-preset-cancel(); }
+                                                                        }
+                                                                    }
+                                                                }
+                                                                if root.dl-preset-id != "": Text {
+                                                                    text: "Linked to \"" + root.dl-preset-name + "\". Editing quality fields below unlinks this show; editing the preset updates it automatically.";
+                                                                    font-size: 11px;
+                                                                    color: Theme.text-dim;
+                                                                    wrap: word-wrap;
+                                                                }
+                                                                if root.qp-presets.length == 0: Text {
+                                                                    text: "No quality presets yet. Save this show's quality values as the first one.";
+                                                                    font-size: 11px;
+                                                                    color: Theme.text-dim;
+                                                                    wrap: word-wrap;
+                                                                }
+                                                                HorizontalLayout {
+                                                                    spacing: 8px;
+                                                                    alignment: start;
+                                                                    PtButton {
+                                                                        text: "Save as preset…";
+                                                                        compact: true;
+                                                                        clicked => { root.qp-save-as(); }
+                                                                    }
+                                                                    PtButton {
+                                                                        text: "Manage presets…";
+                                                                        compact: true;
+                                                                        clicked => { root.qp-open-manager(); }
+                                                                    }
+                                                                }
+                                                            }
                                                             HorizontalLayout {
                                                                 spacing: 8px;
                                                                 FormLabel { text: "Min quality"; }
@@ -4454,7 +4773,7 @@ export component Main inherits Window {
                                                                 ChoiceChips {
                                                                     options: ["Any", "HEVC", "H.264", "AV1"]; kind: "video";
                                                                     value: root.dl-video;
-                                                                    changed(v) => { root.dl-video = v; root.dl-field-changed(); }
+                                                                    changed(v) => { root.dl-video = v; if (v == "Any") { root.dl-video-strict = false; } root.dl-field-changed(); }
                                                                 }
                                                             }
                                                             if root.dl-series && root.dl-video != "Any": ToggleItem {
@@ -6327,6 +6646,20 @@ export component Main inherits Window {
                         context-menu.close();
                     }
                 }
+                if root.menu-job-held: MenuEntry {
+                    label: "Locate files…";
+                    clicked => {
+                        root.locate-files(root.menu-job-id);
+                        context-menu.close();
+                    }
+                }
+                if root.menu-job-held: MenuEntry {
+                    label: root.menu-job-state == "partly missing" ? "Download missing files" : "Download again";
+                    clicked => {
+                        root.download-again(root.menu-job-id);
+                        context-menu.close();
+                    }
+                }
                 MenuEntry {
                     label: root.menu-job-paused ? "Resume" : "Pause";
                     clicked => {
@@ -6410,7 +6743,7 @@ export component Main inherits Window {
                         context-menu.close();
                         root.tags-menu-x = root.menu-x + 472px <= root.width
                             ? root.menu-x + 236px : max(0px, root.menu-x - 236px);
-                        root.tags-menu-y = clamp(root.menu-y + 324px, 0px, root.height - root.tags-menu-height);
+                        root.tags-menu-y = clamp(root.menu-y + 324px + root.menu-held-height, 0px, root.height - root.tags-menu-height);
                         tags-menu.show();
                     }
                 }
@@ -7320,6 +7653,508 @@ export component Main inherits Window {
                         clicked => {
                             root.follow-confirm(root.follow-start, root.follow-from-episode);
                         }
+                    }
+                }
+            }
+        }
+    }
+
+    // Episode download history for a followed show. Later tasks add a
+    // missing-episodes section above this list in the same dialog.
+    episode-history-dialog := PopupWindow {
+        x: (root.width - self.width) / 2;
+        y: (root.height - self.height) / 2;
+        width: min(720px, root.width - 24px);
+        height: min(520px, root.height - 24px);
+        close-policy: PopupClosePolicy.close-on-click-outside;
+
+        Rectangle {
+            background: Theme.surface;
+            border-width: 1px;
+            border-color: Theme.border;
+            border-radius: Theme.radius-lg;
+            accessible-role: AccessibleRole.groupbox;
+            accessible-label: "Downloaded episodes for " + root.episode-history-title;
+
+            VerticalLayout {
+                padding: 14px;
+                spacing: 8px;
+
+                Text {
+                    text: "Downloaded episodes";
+                    font-size: 13px;
+                    font-weight: 700;
+                    color: Theme.text;
+                    overflow: elide;
+                }
+                Text {
+                    text: root.episode-history-title;
+                    font-size: 11px;
+                    color: Theme.text-dim;
+                    overflow: elide;
+                }
+                Text {
+                    text: "Every episode this show downloaded, newest first. \"Found\" means the file is still at the recorded location.";
+                    font-size: 11px;
+                    color: Theme.text-dim;
+                    wrap: word-wrap;
+                }
+                if root.episode-history-rows.length == 0: EmptyState {
+                    title: "No downloads recorded yet";
+                    subtitle: "Episodes this show downloads will appear here.";
+                }
+                if root.episode-history-rows.length > 0: ScrollView {
+                    vertical-stretch: 1;
+                    VerticalLayout {
+                        spacing: 6px;
+                        for row in root.episode-history-rows: Rectangle {
+                            background: Theme.surface-alt;
+                            border-width: 1px;
+                            border-color: Theme.border-subtle;
+                            border-radius: Theme.radius;
+                            VerticalLayout {
+                                padding: 8px;
+                                spacing: 3px;
+                                HorizontalLayout {
+                                    spacing: 8px;
+                                    Text {
+                                        text: row.episode;
+                                        font-size: 12px;
+                                        font-weight: 600;
+                                        color: Theme.text;
+                                        horizontal-stretch: 1;
+                                        overflow: elide;
+                                    }
+                                    Text {
+                                        text: row.presence;
+                                        font-size: 11px;
+                                        font-weight: 600;
+                                        color: row.presence == "Found" ? Theme.accent-text : Theme.text-dim;
+                                    }
+                                }
+                                Text {
+                                    text: row.release-title;
+                                    font-size: 11px;
+                                    color: Theme.text;
+                                    wrap: word-wrap;
+                                }
+                                Text {
+                                    text: row.group + " · " + row.quality + " · " + row.date;
+                                    font-size: 11px;
+                                    color: Theme.text-dim;
+                                    overflow: elide;
+                                }
+                                HorizontalLayout {
+                                    spacing: 8px;
+                                    Text {
+                                        text: row.location == "" ? "Location not recorded yet" : row.location;
+                                        font-size: 11px;
+                                        color: Theme.text-dim;
+                                        horizontal-stretch: 1;
+                                        wrap: word-wrap;
+                                    }
+                                    if row.can-locate: PtButton {
+                                        text: "Locate…";
+                                        compact: true;
+                                        clicked => { root.locate-files(row.job-id); }
+                                    }
+                                    if row.can-open: PtButton {
+                                        text: "Show in folder";
+                                        compact: true;
+                                        clicked => {
+                                            root.episode-history-show-in-folder(row.open-path, row.open-reveal);
+                                        }
+                                    }
+                                }
+                            }
+                        }
+                    }
+                }
+                HorizontalLayout {
+                    alignment: end;
+                    PtButton {
+                        text: "Close";
+                        compact: true;
+                        variant: "primary";
+                        clicked => { root.episode-history-open = false; }
+                    }
+                }
+            }
+        }
+    }
+
+    // Quality presets manager (PT-07): create, edit, delete presets and
+    // assign them to shows. Editing a preset asks first and names the shows
+    // it will update; deleting names the shows that keep their values.
+    qp-dialog := PopupWindow {
+        x: (root.width - self.width) / 2;
+        y: (root.height - self.height) / 2;
+        width: min(780px, root.width - 24px);
+        height: min(600px, root.height - 24px);
+        close-policy: PopupClosePolicy.close-on-click-outside;
+
+        Rectangle {
+            background: Theme.surface;
+            border-width: 1px;
+            border-color: Theme.border;
+            border-radius: Theme.radius-lg;
+
+            VerticalLayout {
+                padding: 14px;
+                spacing: 8px;
+
+                Text {
+                    accessible-role: AccessibleRole.text;
+                    accessible-label: "Quality presets";
+                    text: "Quality presets";
+                    font-size: 13px;
+                    font-weight: 700;
+                    color: Theme.text;
+                    overflow: elide;
+                }
+                Text {
+                    text: "A preset is a named set of quality values. Assign it to shows and they follow it: editing the preset updates every linked show. A show edited on its own becomes Custom and keeps its own values.";
+                    font-size: 11px;
+                    color: Theme.text-dim;
+                    wrap: word-wrap;
+                }
+                if root.qp-damaged-text != "": Rectangle {
+                    background: Theme.surface-alt;
+                    border-width: 1px;
+                    border-color: Theme.border;
+                    border-radius: Theme.radius;
+                    VerticalLayout {
+                        padding: 10px;
+                        spacing: 8px;
+                        Text {
+                            text: root.qp-damaged-text;
+                            font-size: 11px;
+                            color: Theme.text;
+                            wrap: word-wrap;
+                        }
+                        if root.qp-repair-text != "": Text {
+                            text: root.qp-repair-text;
+                            font-size: 11px;
+                            color: Theme.text;
+                            wrap: word-wrap;
+                        }
+                        HorizontalLayout {
+                            alignment: start;
+                            spacing: 8px;
+                            if root.qp-repair-text == "": PtButton {
+                                text: root.qp-damaged-recovered ? "Use the spare copy…" : "Start with no presets…";
+                                compact: true;
+                                variant: "primary";
+                                clicked => { root.qp-repair-ask(); }
+                            }
+                            if root.qp-repair-text != "": PtButton {
+                                text: "Cancel";
+                                compact: true;
+                                clicked => { root.qp-repair-cancel(); }
+                            }
+                            if root.qp-repair-text != "": PtButton {
+                                text: root.qp-damaged-recovered ? "Use the spare copy" : "Start with no presets";
+                                compact: true;
+                                variant: "primary";
+                                clicked => { root.qp-repair-confirm(); }
+                            }
+                        }
+                    }
+                }
+                HorizontalLayout {
+                    spacing: 10px;
+                    vertical-stretch: 1;
+
+                    VerticalLayout {
+                        width: 190px;
+                        spacing: 6px;
+                        ScrollView {
+                            vertical-stretch: 1;
+                            VerticalLayout {
+                                spacing: 6px;
+                                if root.qp-presets.length == 0: Text {
+                                    text: "No presets yet.";
+                                    font-size: 11px;
+                                    color: Theme.text-dim;
+                                    wrap: word-wrap;
+                                }
+                                for preset in root.qp-presets: PtButton {
+                                    text: preset.name + " (" + preset.shows + ")";
+                                    variant: "ghost";
+                                    enabled: root.qp-confirm-text == "";
+                                    selected: !root.qp-custom && root.qp-selected-id == preset.id;
+                                    clicked => { root.qp-select(preset.id); }
+                                }
+                            }
+                        }
+                        PtButton {
+                            text: "New preset";
+                            compact: true;
+                            enabled: root.qp-confirm-text == "";
+                            clicked => { root.qp-new(); }
+                        }
+                    }
+                    ScrollView {
+                        horizontal-stretch: 1;
+                        VerticalLayout {
+                            spacing: 8px;
+                            Text { text: "Name"; font-size: 11px; color: Theme.text-muted; }
+                            PtInput {
+                                text <=> root.qp-name;
+                                input-label: "Preset name";
+                                enabled: root.qp-confirm-text == "";
+                                placeholder-text: "e.g. Anime 1080p HEVC";
+                                horizontal-stretch: 1;
+                            }
+                            HorizontalLayout {
+                                spacing: 8px;
+                                FormLabel { text: "Min quality"; }
+                                ChoiceChips {
+                                    options: ["Any", "SD", "HD", "UHD"]; kind: "quality";
+                                    value: root.qp-min-quality;
+                                    enabled: root.qp-confirm-text == "";
+                                    changed(v) => { root.qp-min-quality = v; }
+                                }
+                            }
+                            HorizontalLayout {
+                                spacing: 8px;
+                                FormLabel { text: "Max resolution"; }
+                                ChoiceChips {
+                                    options: ["Any", "SD", "HD", "720p", "1080p", "2160p", "4K"]; kind: "resolution";
+                                    value: root.qp-resolution;
+                                    enabled: root.qp-confirm-text == "";
+                                    changed(v) => { root.qp-resolution = v; }
+                                }
+                            }
+                            HorizontalLayout {
+                                spacing: 8px;
+                                FormLabel { text: "Source"; }
+                                ChoiceChips {
+                                    options: ["Any", "WEB-DL", "WEBRip", "BluRay", "HDTV", "DVDRip"]; kind: "source";
+                                    value: root.qp-source;
+                                    enabled: root.qp-confirm-text == "";
+                                    changed(v) => { root.qp-source = v; }
+                                }
+                            }
+                            HorizontalLayout {
+                                spacing: 8px;
+                                FormLabel { text: "Video codec"; }
+                                ChoiceChips {
+                                    options: ["Any", "HEVC", "H.264", "AV1"]; kind: "video";
+                                    value: root.qp-video;
+                                    enabled: root.qp-confirm-text == "";
+                                    changed(v) => { root.qp-video = v; }
+                                }
+                            }
+                            HorizontalLayout {
+                                spacing: 8px;
+                                FormLabel { text: "Preferred codec"; }
+                                ChoiceChips {
+                                    options: ["Any", "HEVC", "H.264", "AV1"]; kind: "video";
+                                    value: root.qp-video-preferred;
+                                    enabled: root.qp-confirm-text == "";
+                                    changed(v) => { root.qp-video-preferred = v; }
+                                }
+                            }
+                            HorizontalLayout {
+                                spacing: 8px;
+                                FormLabel { text: "Audio codec"; }
+                                ChoiceChips {
+                                    options: ["Any", "AAC", "FLAC", "EAC3", "AC3", "DTS", "Opus"]; kind: "audio";
+                                    value: root.qp-audio;
+                                    enabled: root.qp-confirm-text == "";
+                                    changed(v) => { root.qp-audio = v; }
+                                }
+                            }
+                            HorizontalLayout {
+                                spacing: 8px;
+                                FormLabel { text: "Audio channels"; }
+                                ChoiceChips {
+                                    options: ["Any", "2.0", "5.1", "6.1", "7.1"]; kind: "audio";
+                                    value: root.qp-channels;
+                                    enabled: root.qp-confirm-text == "";
+                                    changed(v) => { root.qp-channels = v; }
+                                }
+                            }
+                            HorizontalLayout {
+                                spacing: 8px;
+                                FormLabel { text: "Version"; }
+                                ChoiceChips {
+                                    options: ["Any", "OV", "DUB", "DUAL", "MULTI"]; kind: "version";
+                                    value: root.qp-version;
+                                    enabled: root.qp-confirm-text == "";
+                                    changed(v) => { root.qp-version = v; }
+                                }
+                            }
+                            Text { text: "Release group (optional)"; font-size: 11px; color: Theme.text-muted; }
+                            PtInput {
+                                text <=> root.qp-group;
+                                input-label: "Release group (optional)";
+                                enabled: root.qp-confirm-text == "";
+                                horizontal-stretch: 1;
+                            }
+                            Text { text: "Preferred groups (comma-separated, optional)"; font-size: 11px; color: Theme.text-muted; }
+                            PtInput {
+                                text <=> root.qp-preferred-groups;
+                                input-label: "Preferred groups (comma-separated, optional)";
+                                enabled: root.qp-confirm-text == "";
+                                placeholder-text: "e.g. SubsPlease, Erai-raws";
+                                horizontal-stretch: 1;
+                            }
+                            Text { text: "Avoided groups (comma-separated, optional)"; font-size: 11px; color: Theme.text-muted; }
+                            PtInput {
+                                text <=> root.qp-avoided-groups;
+                                input-label: "Avoided groups (comma-separated, optional)";
+                                enabled: root.qp-confirm-text == "";
+                                horizontal-stretch: 1;
+                            }
+                            HorizontalLayout {
+                                spacing: 8px;
+                                FormLabel { text: "Wait hours"; }
+                                PtInput {
+                                    text <=> root.qp-wait-hours;
+                                    input-label: "Wait hours";
+                                    enabled: root.qp-confirm-text == "";
+                                    placeholder-text: "0";
+                                    width: 80px;
+                                }
+                                FormLabel { text: "Batch"; }
+                                ChoiceChips {
+                                    options: ["Prefer", "Skip", "Only"];
+                                    value: root.qp-batch;
+                                    enabled: root.qp-confirm-text == "";
+                                    changed(v) => { root.qp-batch = v; }
+                                }
+                            }
+                            HorizontalLayout {
+                                spacing: 8px;
+                                alignment: start;
+                                if root.qp-custom: PtButton {
+                                    text: "Create preset";
+                                    compact: true;
+                                    variant: "primary";
+                                    enabled: root.qp-damaged-text == "" && root.qp-confirm-text == "";
+                                    clicked => { root.qp-create(); }
+                                }
+                                if !root.qp-custom: PtButton {
+                                    text: "Save changes";
+                                    compact: true;
+                                    variant: "primary";
+                                    enabled: root.qp-damaged-text == "" && root.qp-confirm-text == "";
+                                    clicked => { root.qp-save(); }
+                                }
+                                if !root.qp-custom: PtButton {
+                                    text: "Delete preset…";
+                                    compact: true;
+                                    variant: "danger";
+                                    enabled: root.qp-damaged-text == "" && root.qp-confirm-text == "";
+                                    clicked => { root.qp-delete(); }
+                                }
+                            }
+                            if root.qp-custom: Text {
+                                text: "Create the preset first, then tick shows below to assign it to them.";
+                                font-size: 11px;
+                                color: Theme.text-dim;
+                                wrap: word-wrap;
+                            }
+                            Text { text: "Shows using this preset"; font-size: 11px; font-weight: 600; color: Theme.text-muted; }
+                            if root.qp-shows.length == 0: Text {
+                                text: "No followed shows yet.";
+                                font-size: 11px;
+                                color: Theme.text-dim;
+                            }
+                            for show in root.qp-shows: HorizontalLayout {
+                                spacing: 8px;
+                                PtBox {
+                                    checked: show.pending;
+                                    box-label: show.title;
+                                    keyboard: true;
+                                    tick-enabled: !root.qp-custom && root.qp-damaged-text == "" && root.qp-confirm-text == "";
+                                    y: (parent.height - self.height) / 2;
+                                    toggled(v) => { root.qp-stage-show(show.id, v); }
+                                }
+                                Text {
+                                    text: show.title;
+                                    font-size: 11px;
+                                    color: Theme.text;
+                                    vertical-alignment: center;
+                                    overflow: elide;
+                                }
+                            }
+                            if root.qp-staged-count > 0: HorizontalLayout {
+                                spacing: 8px;
+                                alignment: start;
+                                PtButton {
+                                    text: "Apply to shows";
+                                    compact: true;
+                                    variant: "primary";
+                                    clicked => { root.qp-apply-shows(); }
+                                }
+                                PtButton {
+                                    text: "Cancel";
+                                    compact: true;
+                                    clicked => { root.qp-cancel-staged(); }
+                                }
+                                Text {
+                                    text: root.qp-staged-count + " tick change(s) not saved yet";
+                                    font-size: 11px;
+                                    color: Theme.text-dim;
+                                    vertical-alignment: center;
+                                }
+                            }
+                            if root.qp-confirm-text != "": Rectangle {
+                                background: Theme.surface-alt;
+                                border-width: 1px;
+                                border-color: Theme.border;
+                                border-radius: Theme.radius;
+                                VerticalLayout {
+                                    padding: 10px;
+                                    spacing: 8px;
+                                    Text {
+                                        text: root.qp-confirm-text;
+                                        font-size: 11px;
+                                        color: Theme.text;
+                                        wrap: word-wrap;
+                                    }
+                                    HorizontalLayout {
+                                        alignment: end;
+                                        spacing: 8px;
+                                        PtButton {
+                                            text: "Cancel";
+                                            compact: true;
+                                            clicked => { root.qp-cancel-confirm(); }
+                                        }
+                                        PtButton {
+                                            text: root.qp-confirm-delete ? "Delete preset" : "Save changes";
+                                            compact: true;
+                                            variant: root.qp-confirm-delete ? "danger" : "primary";
+                                            clicked => { root.qp-confirm(); }
+                                        }
+                                    }
+                                }
+                            }
+                            if root.qp-error != "": Text {
+                                text: root.qp-error;
+                                font-size: 11px;
+                                color: Theme.danger;
+                                wrap: word-wrap;
+                            }
+                            if root.qp-note != "": Text {
+                                text: root.qp-note;
+                                font-size: 11px;
+                                color: Theme.text-muted;
+                                wrap: word-wrap;
+                            }
+                        }
+                    }
+                }
+                HorizontalLayout {
+                    alignment: end;
+                    PtButton {
+                        text: "Close";
+                        compact: true;
+                        variant: "primary";
+                        clicked => { root.qp-open = false; }
                     }
                 }
             }

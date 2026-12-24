@@ -52,6 +52,7 @@ pub struct StatsTracker {
     stats: LifetimeStats,
     seen: HashMap<String, Seen>,
     baselined: bool,
+    reseeds: crate::quiet::Reseeds,
     session_down: u64,
     session_up: u64,
     session_secs: u64,
@@ -69,6 +70,7 @@ impl StatsTracker {
             stats,
             seen: HashMap::new(),
             baselined: false,
+            reseeds: Default::default(),
             session_down: 0,
             session_up: 0,
             session_secs: 0,
@@ -120,6 +122,7 @@ impl StatsTracker {
                 state: job.state,
                 network: job.fetched_bytes > 0,
             };
+            let reseed = self.reseeds.observe(job);
             let network = match self.seen.get(&job.id).copied() {
                 Some(prev) => {
                     let d = now.fetched.saturating_sub(prev.fetched);
@@ -136,7 +139,11 @@ impl StatsTracker {
                     self.stats.uploaded_bytes += u;
                     self.session_down += d;
                     self.session_up += u;
-                    if now.state == JobState::Done && prev.state != JobState::Done && network {
+                    if now.state == JobState::Done
+                        && prev.state != JobState::Done
+                        && network
+                        && !reseed
+                    {
                         self.stats.torrents_completed += 1;
                     }
                     network
@@ -313,7 +320,7 @@ pub fn detail_lines(
             "Seeding",
             count(|j| j.state == JobState::Active && j.progress >= 100.0).to_string(),
         ),
-        line("Finished", count(|j| j.state == JobState::Done).to_string()),
+        line("Finished", count(Job::is_finished).to_string()),
         line("Torrents added (lifetime)", s.torrents_added.to_string()),
         line(
             "Torrents completed (lifetime)",
@@ -352,7 +359,13 @@ pub fn detail_lines(
             "Peak upload speed",
             format!("{}/s", fmt_bytes(s.peak_up_speed)),
         ),
-        line("Tracking since", fmt_date(s.first_run_at)),
+        line(
+            "Tracking since",
+            fmt_date(match s.first_run_at {
+                0 => 0,
+                at => crate::automation::local_unix(at),
+            }),
+        ),
     ]);
     lines
 }

@@ -1,3 +1,5 @@
+#[path = "common/temp.rs"]
+mod temp;
 use pixeltorrent::engine::{
     AddSpec, Backend, Engine, EngineCaps, EngineError, JobState, PeerRow, TorrentStats,
 };
@@ -16,7 +18,7 @@ fn fresh_dir() -> PathBuf {
         std::process::id(),
         id
     ));
-    std::fs::create_dir_all(&dir).unwrap();
+    temp::prepare(&dir);
     dir
 }
 

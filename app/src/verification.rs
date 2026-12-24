@@ -148,6 +148,18 @@ pub fn verify_torrent(
     content_root: &Path,
     selected: Option<&HashSet<usize>>,
 ) -> Result<VerificationReport, String> {
+    verify_with(torrent_bytes, selected, |_, relative, offset, buf| {
+        read_exact_at(&content_root.join(relative), offset, buf)
+    })
+}
+
+/// `verify_torrent` over the caller's own way of reading a file: given its
+/// index and relative path, `Ok(false)` means the bytes are not there.
+pub fn verify_with(
+    torrent_bytes: &[u8],
+    selected: Option<&HashSet<usize>>,
+    mut read: impl FnMut(usize, &Path, u64, &mut [u8]) -> std::io::Result<bool>,
+) -> Result<VerificationReport, String> {
     let meta = librqbit::torrent_from_bytes(torrent_bytes).map_err(|e| e.to_string())?;
     let validated = meta.info.data.validate().map_err(|e| e.to_string())?;
     let info = validated.info();
@@ -178,7 +190,7 @@ pub fn verify_torrent(
             index,
             start: offset,
             end: offset + fd.len,
-            path: content_root.join(&relative),
+            path: relative,
             padding,
             selected: is_selected && !padding,
         });
@@ -236,7 +248,8 @@ pub fn verify_torrent(
                 buffer[buf_start..buf_start + seg_len].fill(0);
                 fill += seg_len;
             } else {
-                match read_exact_at(
+                match read(
+                    span.index,
                     &span.path,
                     seg_start - span.start,
                     &mut buffer[buf_start..buf_start + seg_len],

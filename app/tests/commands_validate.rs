@@ -1,3 +1,5 @@
+#[path = "common/temp.rs"]
+mod temp;
 use pixeltorrent::commands::{
     add_feed, add_file, add_magnet, get_settings, list_jobs, pause_job, remove_feed, remove_job,
     resume_job, save_settings, CmdError,
@@ -17,7 +19,7 @@ fn fresh_dir() -> PathBuf {
         std::process::id(),
         id
     ));
-    std::fs::create_dir_all(&dir).unwrap();
+    temp::prepare(&dir);
     dir
 }
 

@@ -1,3 +1,5 @@
+#[path = "common/temp.rs"]
+mod temp;
 use pixeltorrent::engine::data_folder_name;
 use pixeltorrent::qbimport::{parse_fastresume, scan_backup_dir, ImportIssue};
 use std::path::{Path, PathBuf};
@@ -12,7 +14,7 @@ fn fresh_root() -> PathBuf {
         std::process::id(),
         id
     ));
-    std::fs::create_dir_all(&dir).unwrap();
+    temp::prepare(&dir);
     dir
 }
 

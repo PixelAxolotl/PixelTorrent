@@ -30,7 +30,7 @@ jobs:
       - name: Build
         run: cargo build --all-targets --locked
       - name: Test (offline; live_net tests are #[ignore])
-        run: cargo test --locked
+        run: cargo test --locked --no-fail-fast
 
   linux:
     runs-on: ubuntu-24.04
@@ -52,7 +52,7 @@ jobs:
       - name: Build
         run: cargo build --all-targets --locked
       - name: Test offline
-        run: cargo test --locked
+        run: cargo test --locked --no-fail-fast
 
   # Style checks are reported but do not block until the tree is clean.
   lint:

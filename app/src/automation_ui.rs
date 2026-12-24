@@ -7,15 +7,17 @@ use pixeltorrent::automation::{self, Automation, ScheduleRule, ThrottleGroup};
 use pixeltorrent::commands;
 use pixeltorrent::create::{self, CreateInput};
 use pixeltorrent::engine::{Backend, EngineCaps, Job};
+use pixeltorrent::lockcheck::{self, Lock, Tracked};
 use pixeltorrent::store::Store;
 use slint::{ComponentHandle, Model, ModelRc, SharedString, VecModel};
 use std::rc::Rc;
-use std::sync::{Arc, MutexGuard};
+use std::sync::Arc;
 
 const NO_GROUP: &str = "None";
 
-fn lock_auto(shared: &Arc<Shared>) -> MutexGuard<'_, Automation> {
-    shared.automation.lock().unwrap_or_else(|e| e.into_inner())
+#[track_caller]
+fn lock_auto(shared: &Arc<Shared>) -> Tracked<'_, Automation> {
+    lockcheck::lock(Lock::Automation, &shared.automation)
 }
 
 /// Cached automation settings (leaf lock, never held with engine or store).

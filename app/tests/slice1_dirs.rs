@@ -1,3 +1,5 @@
+#[path = "common/temp.rs"]
+mod temp;
 use pixeltorrent::commands::{dialog_start_dir, resolve_save_dir};
 use pixeltorrent::engine::{AddOptions, Backend, Engine, EngineCaps, EngineError, TorrentStats};
 use pixeltorrent::store::ContentLayout;
@@ -12,7 +14,7 @@ fn fresh_dir() -> PathBuf {
     let id = NEXT_ID.fetch_add(1, Ordering::SeqCst);
     let dir =
         std::env::temp_dir().join(format!("pixeltorrent-slice1-{}-{}", std::process::id(), id));
-    std::fs::create_dir_all(&dir).unwrap();
+    temp::prepare(&dir);
     dir
 }
 

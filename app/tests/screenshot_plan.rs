@@ -50,3 +50,39 @@ fn png_encoding_has_the_right_shape() {
     assert_eq!(&png[12..16], b"IHDR");
     assert!(png.ends_with(&[0x49, 0x45, 0x4E, 0x44, 0xAE, 0x42, 0x60, 0x82]));
 }
+
+/// Closing a popup destroys its conditional and repeated entries, and Slint
+/// then skips the rest of their handler without a word.
+#[test]
+fn a_menu_entry_that_goes_with_its_popup_closes_it_last() {
+    let mut found = 0;
+    for (at, _) in UI.match_indices(": MenuEntry {") {
+        let line = UI[..at].rsplit('\n').next().unwrap().trim();
+        if !line.starts_with("if ") && !line.starts_with("for ") {
+            continue;
+        }
+        found += 1;
+        let mut depth = 0;
+        let end = UI[at..].find(|c| {
+            depth += i32::from(c == '{') - i32::from(c == '}');
+            c == '}' && depth == 0
+        });
+        let entry = &UI[at..at + end.expect("a closing brace")];
+        let after_close = entry.split_once(".close()").map_or("", |(_, rest)| rest);
+        assert!(!after_close.contains("root."), "{line}{entry}");
+    }
+    assert!(found >= 7, "only {found} entries found");
+}
+
+/// Without a name and an action a screen reader finds an empty button.
+#[test]
+fn a_menu_entry_can_be_read_and_pressed_without_a_mouse() {
+    let start = UI.find("component MenuEntry inherits").unwrap();
+    let entry = &UI[start..start + UI[start..].find("\n}").unwrap()];
+    assert!(entry.contains("accessible-role: AccessibleRole.button;"));
+    assert!(entry.contains("accessible-label: root.label;"));
+    assert!(entry.contains("accessible-enabled: root.enabled;"));
+    assert!(
+        entry.contains("accessible-action-default => { if (root.enabled) { root.clicked(); } }")
+    );
+}

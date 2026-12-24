@@ -271,6 +271,8 @@ pub fn create(input: &CreateInput) -> Result<Created, CmdError> {
             .await
         })
         .map_err(|e| bad(format!("{e:#}")))?;
+    // librqbit lists an empty tier when there are no trackers.
+    made.meta.announce_list.retain(|tier| !tier.is_empty());
     let comment = input.comment.trim();
     if !comment.is_empty() {
         made.meta.comment = Some(librqbit::ByteBufOwned::from(comment.as_bytes()));

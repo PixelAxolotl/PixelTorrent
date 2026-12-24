@@ -1,3 +1,5 @@
+#[path = "common/temp.rs"]
+mod temp;
 use pixeltorrent::peersession::{decode_source, encode_source, Source};
 
 #[test]
@@ -32,7 +34,7 @@ fn add_honours_remembered_output_dir() {
     use pixeltorrent::peersession::{PeerSession, Source};
 
     let base = std::env::temp_dir().join(format!("pixeltorrent-peerdir-{}", std::process::id()));
-    std::fs::create_dir_all(&base).unwrap();
+    temp::prepare(&base);
     let session_dir = base.join("session");
     let picked = base.join("picked");
     std::fs::create_dir_all(&picked).unwrap();
@@ -102,4 +104,34 @@ fn magnet_without_metadata_is_not_ready() {
         matches!(err, EngineError::NotReady(ref got) if got == id),
         "unexpected error: {err}"
     );
+}
+
+#[test]
+fn have_pieces_has_one_entry_per_piece() {
+    use pixeltorrent::engine::Backend;
+    use pixeltorrent::peersession::{PeerSession, Source};
+
+    let base = std::env::temp_dir().join(format!("pixeltorrent-peerbits-{}", std::process::id()));
+    let _ = std::fs::remove_dir_all(&base);
+    let mut backend = PeerSession::new_ephemeral(base.join("session")).unwrap();
+    let mut bytes =
+        b"d8:announce0:4:infod6:lengthi1e4:name5:y.txt12:piece lengthi16384e6:pieces20:".to_vec();
+    bytes.extend_from_slice(&[0u8; 20]);
+    bytes.extend_from_slice(b"ee");
+    let id = librqbit::torrent_from_bytes(&bytes)
+        .unwrap()
+        .info_hash
+        .as_string();
+    backend.remember_source(&id, Source::TorrentBytes { bytes });
+    let handle = backend.add_torrent(&id).unwrap();
+    let deadline = std::time::Instant::now() + std::time::Duration::from_secs(20);
+    // The bitfield appears once the initial file check is over.
+    let pieces = loop {
+        if let Some(pieces) = backend.have_pieces(&handle) {
+            break pieces;
+        }
+        assert!(std::time::Instant::now() < deadline, "never initialized");
+        std::thread::sleep(std::time::Duration::from_millis(20));
+    };
+    assert_eq!(pieces.have, vec![false]);
 }

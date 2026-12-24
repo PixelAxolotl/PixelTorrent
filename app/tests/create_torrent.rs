@@ -128,3 +128,16 @@ fn creates_a_single_file_torrent_and_rejects_bad_input() {
     .unwrap_err();
     assert!(err.message.contains("tracker"), "{}", err.message);
 }
+
+#[test]
+fn a_torrent_without_trackers_has_no_announce_list() {
+    let file = std::env::temp_dir().join(format!("pt-create-notracker-{}", std::process::id()));
+    std::fs::write(&file, b"data").unwrap();
+    let made = create(&CreateInput {
+        source: file.to_string_lossy().into_owned(),
+        ..Default::default()
+    })
+    .unwrap();
+    let bytes = std::fs::read(&made.path).unwrap();
+    assert!(!bytes.windows(13).any(|w| w == b"announce-list"));
+}

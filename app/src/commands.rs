@@ -1,5 +1,9 @@
 use crate::engine::{AddOptions, Engine, EngineError, Job, JobDetails, JobState, RememberSource};
 use crate::qbimport::{scan_backup_dir, ImportEntry, ImportPlan, Severity};
+use crate::quality_presets::{
+    ConfirmResult, PendingPresetChange, PendingRepair, PresetError, QualityPreset,
+    RepairConfirmResult,
+};
 use crate::rules::{DownloadRule, FacetFilter, FacetOptions, SimpleFacets};
 use crate::series::{BatchPolicy, QualityProfile, Series};
 use crate::store::{
@@ -8,7 +12,6 @@ use crate::store::{
 use serde::Serialize;
 use std::collections::{BTreeMap, HashSet};
 use std::path::{Component, Path, PathBuf};
-use std::sync::MutexGuard;
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize)]
 pub struct CmdError {
@@ -32,6 +35,7 @@ impl From<EngineError> for CmdError {
             EngineError::Duplicate(_) => CmdError::new("duplicate", e.to_string()),
             EngineError::NotReady(_) => CmdError::new("not_ready", e.to_string()),
             EngineError::Backend(_) => CmdError::new("backend_fail", e.to_string()),
+            EngineError::Refused(_) => CmdError::new("refused", e.to_string()),
             EngineError::BadResume(_) | EngineError::Store(_) => {
                 CmdError::new("store_fail", e.to_string())
             }
@@ -42,6 +46,27 @@ impl From<EngineError> for CmdError {
 impl From<StoreError> for CmdError {
     fn from(e: StoreError) -> Self {
         CmdError::new("store_fail", e.to_string())
+    }
+}
+
+impl From<PresetError> for CmdError {
+    fn from(e: PresetError) -> Self {
+        match e {
+            PresetError::Store(inner) => CmdError::from(inner),
+            PresetError::EmptyName
+            | PresetError::DuplicateName(_)
+            | PresetError::Damaged { .. }
+            | PresetError::PutBackFailed { .. } => CmdError::new("bad_preset", e.to_string()),
+            PresetError::NotFound(_) | PresetError::SeriesNotFound(_) => {
+                CmdError::new("not_found", e.to_string())
+            }
+        }
+    }
+}
+
+impl From<crate::store::EpisodeHistoryWriteError> for CmdError {
+    fn from(e: crate::store::EpisodeHistoryWriteError) -> Self {
+        CmdError::new("history_fail", e.to_string())
     }
 }
 
@@ -321,7 +346,9 @@ pub fn effective_caps(settings: &Settings) -> (u32, u32) {
 /// so load-flip-save is atomic; persists directly without full settings
 /// validation so a legacy out-of-range field cannot block the pill toggle.
 /// Callers apply the returned caps to the backend.
-pub fn toggle_speed_mode(store: MutexGuard<'_, Store>) -> Result<Settings, CmdError> {
+pub fn toggle_speed_mode(
+    store: impl std::ops::Deref<Target = Store>,
+) -> Result<Settings, CmdError> {
     let mut settings = store.load_settings().map_err(CmdError::from)?;
     settings.speed_reduced = !settings.speed_reduced;
     store.save_settings(&settings).map_err(CmdError::from)?;
@@ -609,7 +636,16 @@ pub fn resume_job<B: crate::engine::Backend>(
     engine: &mut Engine<B>,
     id: &str,
 ) -> Result<(), CmdError> {
+    refuse_missing(engine, id)?;
     engine.resume(id).map_err(CmdError::from)
+}
+
+/// A torrent with missing files does not start; say why instead of nothing.
+fn refuse_missing<B: crate::engine::Backend>(engine: &Engine<B>, id: &str) -> Result<(), CmdError> {
+    if engine.is_missing_files(id) {
+        engine.ensure_not_held(id)?;
+    }
+    Ok(())
 }
 
 pub fn remove_job<B: crate::engine::Backend>(
@@ -617,7 +653,8 @@ pub fn remove_job<B: crate::engine::Backend>(
     id: &str,
     delete_data: bool,
 ) -> Result<(), CmdError> {
-    engine.remove(id, delete_data).map_err(CmdError::from)
+    engine.remove(id, delete_data)?;
+    Ok(())
 }
 
 /// Confirmation title for the shared removal dialog: name one torrent, else count.
@@ -731,7 +768,7 @@ impl StatusFilter {
     /// The sidebar group a job belongs to. Every job is in exactly one.
     pub fn of(job: &Job) -> Self {
         match job.state {
-            JobState::Error => Self::Attention,
+            JobState::Error | JobState::Missing | JobState::PartlyMissing => Self::Attention,
             JobState::Done => Self::Seeding,
             _ if job.progress >= 100.0 => Self::Finished,
             _ => Self::Downloading,
@@ -817,7 +854,7 @@ fn state_rank(state: JobState) -> u8 {
         JobState::Checking => 1,
         JobState::Queued => 2,
         JobState::Paused => 3,
-        JobState::Error => 4,
+        JobState::Error | JobState::Missing | JobState::PartlyMissing => 4,
         JobState::Done => 5,
     }
 }
@@ -916,6 +953,64 @@ pub fn save_ui_prefs(store: &Store, prefs: UiPrefs) -> Result<UiPrefs, CmdError>
     Ok(prefs)
 }
 
+/// "1 feed", "3 feeds".
+pub fn feed_count(count: usize) -> String {
+    format!("{count} feed{}", if count == 1 { "" } else { "s" })
+}
+
+/// Status line once a refresh the user asked for has ended.
+pub fn refresh_result(feeds: usize, failed: usize) -> String {
+    match failed {
+        0 => "Feeds updated".to_owned(),
+        _ => format!("{failed} of {} failed to update", feed_count(feeds)),
+    }
+}
+
+/// The waiting text of a refresh the user asked for.
+pub const REFRESHING_FEEDS: &str = "refreshing feeds...";
+
+/// Who may write the status line when a feed poll ends.
+#[derive(Debug, Default)]
+pub struct RefreshStatus {
+    asked: u64,
+    written: String,
+}
+
+impl RefreshStatus {
+    /// The id of a new manual refresh.
+    pub fn ask(&mut self) -> u64 {
+        self.asked += 1;
+        self.asked
+    }
+
+    /// The new status line, or `None` to leave it. `request` is the manual
+    /// refresh this poll answers; `others` are notices that are not the poll's.
+    /// Errors not shown here are already in the log.
+    pub fn after_poll(
+        &mut self,
+        current: &str,
+        request: Option<u64>,
+        result: Option<String>,
+        errors: Vec<String>,
+        others: Vec<String>,
+    ) -> Option<String> {
+        let mut lines = if request == Some(self.asked) && current == REFRESHING_FEEDS {
+            result.into_iter().chain(errors).collect()
+        } else if current.is_empty() || current == self.written {
+            errors
+        } else {
+            Vec::new()
+        };
+        let from_poll = !lines.is_empty();
+        lines.extend(others);
+        let text = (!lines.is_empty()).then(|| lines.join(" | "))?;
+        if from_poll {
+            self.written = text.clone();
+        }
+        Some(text)
+    }
+}
+
 /// Speed text shared by the table and the tray tooltip.
 pub fn format_speed(bytes_per_sec: u64) -> String {
     if bytes_per_sec >= 1_048_576 {
@@ -927,9 +1022,13 @@ pub fn format_speed(bytes_per_sec: u64) -> String {
     }
 }
 
+fn paused_unfinished(job: &Job) -> bool {
+    job.state == JobState::Paused && !job.is_finished()
+}
+
 /// True when there is something paused and nothing runnable left to pause.
 pub fn all_jobs_paused(jobs: &[Job]) -> bool {
-    jobs.iter().any(|j| j.state == JobState::Paused)
+    jobs.iter().any(paused_unfinished)
         && !jobs.iter().any(|j| {
             matches!(
                 j.state,
@@ -969,7 +1068,7 @@ pub fn tray_tooltip(jobs: &[Job]) -> String {
 pub fn toggle_pause_all<B: crate::engine::Backend>(engine: &mut Engine<B>) -> Result<(), CmdError> {
     let jobs = engine.jobs();
     if all_jobs_paused(&jobs) {
-        for job in jobs.iter().filter(|j| j.state == JobState::Paused) {
+        for job in jobs.iter().filter(|j| paused_unfinished(j)) {
             engine.resume(&job.id).map_err(CmdError::from)?;
         }
     } else {
@@ -1209,6 +1308,8 @@ fn column_cell_text(key: &str, job: &Job) -> String {
             JobState::Paused => "paused",
             JobState::Done => "done",
             JobState::Error => "error",
+            JobState::Missing => "missing files",
+            JobState::PartlyMissing => "partly missing",
         }
         .to_owned(),
         "progress" => format!("{:.1}%", job.progress),
@@ -1323,16 +1424,429 @@ pub fn copy_fields<B: crate::engine::Backend>(
 }
 
 pub fn is_video_path(path: &Path) -> bool {
-    let ext = path
-        .extension()
-        .and_then(|e| e.to_str())
-        .unwrap_or_default()
-        .to_ascii_lowercase();
-    // .ts is MPEG transport stream here; torrent payloads rarely carry TypeScript.
-    matches!(
-        ext.as_str(),
-        "mkv" | "mp4" | "avi" | "webm" | "mov" | "m4v" | "ts" | "m2ts"
-    )
+    crate::history::is_video_file(path)
+}
+
+/// One row of a show's episode download history, for the Episodes dialog.
+/// Dates stay as Unix seconds; the UI formats them.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize)]
+pub struct EpisodeHistoryRow {
+    pub episode_keys: Vec<String>,
+    pub release_title: String,
+    pub group: String,
+    pub quality: String,
+    pub added_at: u64,
+    pub completed_at: Option<u64>,
+    pub location: String,
+    pub presence_label: String,
+    pub presence_key: String,
+    pub can_open: bool,
+    pub open_path: String,
+    pub open_reveal: bool,
+    pub job_id: String,
+    pub upgraded: bool,
+    pub can_locate: bool,
+}
+
+/// History rows for one show, newest first. Checks the filesystem for each
+/// record, so callers must not run this on the UI thread.
+pub fn episode_history_rows(
+    store: &Store,
+    series_id: &str,
+) -> Result<Vec<EpisodeHistoryRow>, CmdError> {
+    use crate::store::EpisodeHistoryEntry;
+    let owned: Vec<crate::history::EpisodeRecord> = match store.episode_history_entry() {
+        EpisodeHistoryEntry::Loaded(history) => {
+            history.for_series(series_id).into_iter().cloned().collect()
+        }
+        EpisodeHistoryEntry::Missing => Vec::new(),
+        EpisodeHistoryEntry::Unreadable(e) => return Err(e.into()),
+    };
+    Ok(episode_history_rows_from(&owned))
+}
+
+/// Rows from an owned record snapshot, in the given (newest-first) order.
+/// Does file checks, so callers must not run this on the UI thread; taking
+/// an owned snapshot lets them release the engine/store locks first.
+pub fn episode_history_rows_from(
+    records: &[crate::history::EpisodeRecord],
+) -> Vec<EpisodeHistoryRow> {
+    episode_history_rows_from_with_probe(records, &|| {})
+}
+
+/// `episode_history_rows_from` with a probe invoked once per record before
+/// its file checks (test hook proving the checks run lock-free).
+pub fn episode_history_rows_from_with_probe(
+    records: &[crate::history::EpisodeRecord],
+    probe: &(dyn Fn() + Send + Sync),
+) -> Vec<EpisodeHistoryRow> {
+    let rows = records
+        .iter()
+        .map(|record| {
+            probe();
+            let presence = record.presence();
+            let mut open_path = record.location.clone().unwrap_or_default();
+            let mut open_reveal = false;
+            if let Some(files) = &record.video_files {
+                if let Some(first) = files.iter().find(|f| Path::new(f).is_file()) {
+                    open_path = first.clone();
+                    open_reveal = true;
+                }
+            }
+            EpisodeHistoryRow {
+                episode_keys: record.episode_keys.clone(),
+                release_title: record.release_title.clone(),
+                group: record.group.clone(),
+                quality: record.quality_text(),
+                added_at: record.added_at,
+                completed_at: record.completed_at,
+                location: record.location.clone().unwrap_or_default(),
+                presence_label: presence.label().to_owned(),
+                presence_key: presence.key().to_owned(),
+                can_open: matches!(
+                    presence,
+                    crate::history::Presence::Found | crate::history::Presence::PartiallyFound
+                ) && !open_path.is_empty(),
+                open_path,
+                open_reveal,
+                job_id: record.job_id.clone(),
+                upgraded: record.upgraded,
+                can_locate: presence == crate::history::Presence::NotFound
+                    && !record.job_id.is_empty(),
+            }
+        })
+        .collect();
+    rows
+}
+
+/// Note a job's location built from an explicit relative file list, as one
+/// history transaction. Used after a move, where the job may have no backend
+/// handle left to re-list files from, so the caller passes the pre-move list.
+/// Returns whether the stored history changed.
+pub fn note_job_location_at(
+    store: &Store,
+    id: &str,
+    content_dir: &Path,
+    rel_files: &[String],
+) -> Result<bool, CmdError> {
+    if content_dir.as_os_str().is_empty() {
+        return Ok(false);
+    }
+    let video_files = crate::history::video_file_paths(content_dir, rel_files);
+    let video_ref = if video_files.is_empty() {
+        None
+    } else {
+        Some(video_files.as_slice())
+    };
+    Ok(crate::history::EpisodeHistory::note_location(
+        store,
+        id,
+        Some(&content_dir.to_string_lossy()),
+        video_ref,
+    )?)
+}
+
+/// Outcome of capturing history locations before a job removal.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum PreRemovalHistory {
+    /// Locations were noted (or there was nothing to note).
+    Noted,
+    /// The history file is already unreadable, so nothing could be noted;
+    /// the removal may proceed, but the caller must tell the user.
+    Unreadable,
+}
+
+/// Capture the current location, video files and any persisted completion
+/// time for jobs about to be removed, as one history transaction. A save
+/// failure other than an already-unreadable history is an error, so the
+/// caller can keep the jobs and tell the user.
+pub fn note_locations_before_removal<B: crate::engine::Backend>(
+    engine: &Engine<B>,
+    store: &Store,
+    ids: &[String],
+) -> Result<PreRemovalHistory, CmdError> {
+    struct Snapshot {
+        id: String,
+        completed_at: Option<u64>,
+        done: bool,
+        content_dir: String,
+        video_files: Vec<String>,
+    }
+    let mut snapshots = Vec::new();
+    for id in ids {
+        let Some(snap) = engine.history_snapshot(id) else {
+            continue;
+        };
+        if snap.content_dir.as_os_str().is_empty() {
+            continue;
+        }
+        snapshots.push(Snapshot {
+            id: id.clone(),
+            completed_at: snap.completed_at,
+            done: snap.done,
+            content_dir: snap.content_dir.to_string_lossy().into_owned(),
+            video_files: crate::history::video_file_paths(&snap.content_dir, &snap.files),
+        });
+    }
+    if snapshots.is_empty() {
+        return Ok(PreRemovalHistory::Noted);
+    }
+    match crate::history::EpisodeHistory::transact_history(store, |history| {
+        let mut changed = false;
+        for snap in &snapshots {
+            let video_ref = if snap.video_files.is_empty() {
+                None
+            } else {
+                Some(snap.video_files.as_slice())
+            };
+            changed |= if snap.done {
+                history.mark_completed(
+                    &snap.id,
+                    snap.completed_at,
+                    Some(&snap.content_dir),
+                    video_ref,
+                )
+            } else {
+                history.update_location(&snap.id, Some(&snap.content_dir), video_ref)
+            };
+        }
+        changed
+    }) {
+        Ok(_) => Ok(PreRemovalHistory::Noted),
+        // Cannot read history at all (corrupt or I/O): remove and warn.
+        Err(crate::store::EpisodeHistoryWriteError::Unreadable(_)) => {
+            Ok(PreRemovalHistory::Unreadable)
+        }
+        // History was readable but could not be saved: keep the jobs.
+        Err(crate::store::EpisodeHistoryWriteError::Save(e)) => Err(e.into()),
+    }
+}
+
+/// The user-facing warning for a pre-removal history outcome, if any.
+pub fn pre_removal_history_notice(outcome: &PreRemovalHistory) -> Option<String> {
+    match outcome {
+        PreRemovalHistory::Noted => None,
+        PreRemovalHistory::Unreadable => Some(
+            "Episode download history is unreadable, so recent locations were not saved."
+                .to_owned(),
+        ),
+    }
+}
+
+/// Apply one poll's own episode-history records and notes onto the latest
+/// stored history, in one transaction. Nothing is seeded here: seeding
+/// from a poll-start snapshot would resurrect records a restore replaced
+/// and could shadow this poll's real records with seeded duplicates.
+pub fn apply_poll_episode_history(
+    store: &Store,
+    records: &[crate::history::EpisodeRecord],
+    notes: &[crate::history::HistoryNote],
+) -> Result<(), CmdError> {
+    if records.is_empty() && notes.is_empty() {
+        return Ok(());
+    }
+    crate::history::EpisodeHistory::transact_history(store, |history| {
+        let mut changed = false;
+        for record in records {
+            changed |= history.record_download(record.clone());
+        }
+        for note in notes {
+            changed |= note.apply(history);
+        }
+        changed
+    })?;
+    Ok(())
+}
+
+/// Refresh one show's history from jobs still in the queue: locations for
+/// jobs that exist, and completion time plus location for jobs already
+/// done. Saves only when something changed. Does file checks, so callers
+/// must not run this on the UI thread.
+pub fn sync_series_history<B: crate::engine::Backend>(
+    engine: &Engine<B>,
+    store: &Store,
+    series_id: &str,
+) -> Result<(), CmdError> {
+    let series_list = store.load_series()?;
+    // Job ids to refresh: from the stored history, or from an in-memory
+    // seed when the file is missing. Seeding into the file itself happens
+    // only in the transaction below, and only when it was missing there.
+    let job_ids: Vec<String> = match store.episode_history_entry() {
+        crate::store::EpisodeHistoryEntry::Loaded(history) => history
+            .for_series(series_id)
+            .into_iter()
+            .map(|r| r.job_id.clone())
+            .collect(),
+        crate::store::EpisodeHistoryEntry::Missing => {
+            let mut history = crate::history::EpisodeHistory::default();
+            history.seed_from_series(&series_list);
+            history
+                .for_series(series_id)
+                .into_iter()
+                .map(|r| r.job_id.clone())
+                .collect()
+        }
+        crate::store::EpisodeHistoryEntry::Unreadable(e) => return Err(e.into()),
+    };
+    // Gather engine snapshots first, then apply them onto the latest stored
+    // history in one transaction, so changes noted meanwhile survive.
+    struct Snapshot {
+        job_id: String,
+        done: bool,
+        completed_at: Option<u64>,
+        content_dir: String,
+        video_files: Vec<String>,
+    }
+    let mut snapshots = Vec::new();
+    for job_id in job_ids {
+        let Some(snap) = engine.history_snapshot(&job_id) else {
+            continue;
+        };
+        if snap.content_dir.as_os_str().is_empty() {
+            continue;
+        }
+        snapshots.push(Snapshot {
+            job_id,
+            // Done, or a stored completion time on a restored/paused job.
+            done: snap.done,
+            completed_at: snap.completed_at,
+            content_dir: snap.content_dir.to_string_lossy().into_owned(),
+            video_files: crate::history::video_file_paths(&snap.content_dir, &snap.files),
+        });
+    }
+    // Seed only when the file was missing, decided inside the locked
+    // transaction: seeding a loaded history could resurrect records a
+    // restore deliberately left out.
+    store.transact_episode_history_entry(|history, was_missing| {
+        let mut changed = was_missing && history.seed_from_series(&series_list);
+        for snap in &snapshots {
+            let video_ref = if snap.video_files.is_empty() {
+                None
+            } else {
+                Some(snap.video_files.as_slice())
+            };
+            changed |= if snap.done {
+                history.mark_completed(
+                    &snap.job_id,
+                    snap.completed_at,
+                    Some(&snap.content_dir),
+                    video_ref,
+                )
+            } else {
+                history.update_location(&snap.job_id, Some(&snap.content_dir), video_ref)
+            };
+        }
+        changed
+    })?;
+    Ok(())
+}
+
+/// What the episode-history dialog shows after its load/snapshot step.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct EpisodeHistoryDialogData {
+    pub title: String,
+    /// Owned record snapshot taken under the locks; file checks on these
+    /// run after the caller releases them.
+    pub records: Vec<crate::history::EpisodeRecord>,
+    pub sync_warning: Option<String>,
+    pub recovery_warning: Option<String>,
+}
+
+/// The dialog thread's load sequence: sync the show's history, then take
+/// an owned record snapshot. Callers must pass engine/store refs whose
+/// locks they hold, and drop them before the file checks in
+/// `episode_history_rows_from`. Does no file checks itself.
+pub fn episode_history_dialog_snapshot<B: crate::engine::Backend>(
+    engine: &Engine<B>,
+    store: &Store,
+    series_id: &str,
+) -> Result<EpisodeHistoryDialogData, CmdError> {
+    let sync_warning = match sync_series_history(engine, store, series_id) {
+        Ok(()) => None,
+        Err(e) => {
+            log::warn!("episode history sync for {series_id}: {}", e.message);
+            Some(format!(
+                "Episode history could not be refreshed: {}",
+                e.message
+            ))
+        }
+    };
+    let title = store
+        .load_series()
+        .ok()
+        .and_then(|list| {
+            list.into_iter()
+                .find(|s| s.id == series_id)
+                .map(|s| s.title)
+        })
+        .unwrap_or_else(|| series_id.to_owned());
+    let load = store.episode_history_load();
+    let records = match load.entry {
+        crate::store::EpisodeHistoryEntry::Loaded(history) => history
+            .for_series(series_id)
+            .into_iter()
+            .cloned()
+            .collect::<Vec<_>>(),
+        crate::store::EpisodeHistoryEntry::Missing => Vec::new(),
+        crate::store::EpisodeHistoryEntry::Unreadable(e) => return Err(e.into()),
+    };
+    Ok(EpisodeHistoryDialogData {
+        title,
+        records,
+        sync_warning,
+        recovery_warning: load.recovery_warning,
+    })
+}
+
+/// The whole dialog load as one sequence: run `take_snapshot` (which locks,
+/// snapshots and drops its locks), then build rows with file checks. The
+/// probe runs inside the checks, after the snapshot locks are gone.
+pub fn episode_history_dialog_rows_with_probe(
+    take_snapshot: impl FnOnce() -> Result<EpisodeHistoryDialogData, CmdError>,
+    probe: &(dyn Fn() + Send + Sync),
+) -> Result<(EpisodeHistoryDialogData, Vec<EpisodeHistoryRow>), CmdError> {
+    let data = take_snapshot()?;
+    let rows = episode_history_rows_from_with_probe(&data.records, probe);
+    Ok((data, rows))
+}
+
+/// Note history locations for jobs about to be removed, then remove them:
+/// the one decision `confirm_remove` makes. A history save failure (after
+/// a successful read) is an error and removes nothing; unreadable history
+/// removes with a warning. Per-job removal errors are collected.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct RemovalReport {
+    pub errors: Vec<CmdError>,
+    pub history_notice: Option<String>,
+    /// What stayed on disk although its torrent was removed with its data.
+    pub notices: Vec<String>,
+}
+
+pub fn remove_jobs_with_history<B: crate::engine::Backend>(
+    engine: &mut Engine<B>,
+    store: &Store,
+    ids: &[String],
+    delete_files: bool,
+) -> Result<RemovalReport, CmdError> {
+    let history_notice =
+        pre_removal_history_notice(&note_locations_before_removal(engine, store, ids)?);
+    let mut errors = Vec::new();
+    let mut notices = Vec::new();
+    for id in ids {
+        match engine.remove(id, delete_files) {
+            Ok(note) => notices.extend(note),
+            Err(e) => errors.push(e.into()),
+        }
+        // An error can come after the job itself is gone.
+        if !engine.has_job(id) {
+            errors.extend(forget_job_tags(store, id).err());
+        }
+    }
+    Ok(RemovalReport {
+        errors,
+        history_notice,
+        notices,
+    })
 }
 
 /// Pick this job's playable video from its own file list, so flat layouts
@@ -2251,6 +2765,7 @@ fn apply_series_input(series: &mut Series, input: &SeriesInput) -> Result<(), Cm
     } else {
         BatchPolicy::from_label(batch_label).ok_or_else(|| bad_series("unknown batch policy"))?
     };
+    let before = series.profile.clone();
     series.profile = QualityProfile {
         min_quality: input.min_quality.trim().to_owned(),
         source: input.source.trim().to_owned(),
@@ -2266,6 +2781,10 @@ fn apply_series_input(series: &mut Series, input: &SeriesInput) -> Result<(), Cm
         preferred_codec: series.profile.preferred_codec.clone(),
         preferred_channels: series.profile.preferred_channels.clone(),
     };
+    // A direct quality edit unlinks the preset; other edits keep it.
+    if series.profile != before {
+        series.preset_id = None;
+    }
     Ok(())
 }
 
@@ -2307,6 +2826,124 @@ pub fn update_series(store: &Store, id: &str, input: &SeriesInput) -> Result<(),
 
 pub fn remove_series(store: &Store, id: &str) -> Result<bool, CmdError> {
     store.remove_series(id).map_err(CmdError::from)
+}
+
+/// Quality presets (PT-07): thin command wrappers over `quality_presets`.
+pub fn list_quality_presets(store: &Store) -> Result<Vec<QualityPreset>, CmdError> {
+    store.load_quality_presets().map_err(CmdError::from)
+}
+
+pub fn create_quality_preset(
+    store: &Store,
+    name: &str,
+    profile: &QualityProfile,
+) -> Result<QualityPreset, CmdError> {
+    crate::quality_presets::create_preset(store, name, profile).map_err(CmdError::from)
+}
+
+pub fn update_quality_preset(
+    store: &Store,
+    id: &str,
+    name: &str,
+    profile: &QualityProfile,
+) -> Result<QualityPreset, CmdError> {
+    crate::quality_presets::update_preset(store, id, name, profile).map_err(CmdError::from)
+}
+
+pub fn rename_quality_preset(
+    store: &Store,
+    id: &str,
+    name: &str,
+) -> Result<QualityPreset, CmdError> {
+    crate::quality_presets::rename_preset(store, id, name).map_err(CmdError::from)
+}
+
+pub fn delete_quality_preset(store: &Store, id: &str) -> Result<Vec<String>, CmdError> {
+    crate::quality_presets::delete_preset(store, id).map_err(CmdError::from)
+}
+
+pub fn assign_quality_preset(
+    store: &Store,
+    id: &str,
+    series_ids: &[String],
+) -> Result<Vec<String>, CmdError> {
+    crate::quality_presets::assign_preset(store, id, series_ids).map_err(CmdError::from)
+}
+
+pub fn unlink_quality_preset(store: &Store, series_id: &str) -> Result<bool, CmdError> {
+    crate::quality_presets::unlink_series(store, series_id).map_err(CmdError::from)
+}
+
+/// Apply tick-list changes (link/unlink per show) in one transaction.
+pub fn apply_quality_preset_shows(
+    store: &Store,
+    id: &str,
+    desired: &[(String, bool)],
+) -> Result<Vec<String>, CmdError> {
+    crate::quality_presets::apply_preset_shows(store, id, desired).map_err(CmdError::from)
+}
+
+/// Repair a damaged preset file (see `quality_presets::repair_presets`):
+/// one explicit action, shows unlinked before the preset file is written.
+pub fn repair_quality_presets(
+    store: &Store,
+) -> Result<crate::quality_presets::RepairOutcome, CmdError> {
+    crate::quality_presets::repair_presets(store).map_err(CmdError::from)
+}
+
+/// Shows a repair would unlink; saves nothing.
+pub fn repair_preset_preview(store: &Store) -> Result<Vec<String>, CmdError> {
+    crate::quality_presets::repair_preview(store).map_err(CmdError::from)
+}
+
+/// Preview a repair as a pending change; saves nothing.
+pub fn preview_repair(store: &Store) -> Result<PendingRepair, CmdError> {
+    crate::quality_presets::preview_repair(store).map_err(CmdError::from)
+}
+
+/// Apply exactly a previewed pending repair, or report the changed state
+/// instead of applying (see `RepairConfirmResult`).
+pub fn confirm_repair(
+    store: &Store,
+    pending: &PendingRepair,
+) -> Result<RepairConfirmResult, CmdError> {
+    crate::quality_presets::confirm_repair(store, pending).map_err(CmdError::from)
+}
+
+/// Preview a preset edit/delete as a pending change (see
+/// `quality_presets::PendingPresetChange`); saves nothing.
+pub fn preview_quality_preset_change(
+    store: &Store,
+    id: &str,
+    name: &str,
+    profile: &QualityProfile,
+) -> Result<PendingPresetChange, CmdError> {
+    crate::quality_presets::preview_preset_change(store, id, name, profile).map_err(CmdError::from)
+}
+
+pub fn preview_quality_preset_delete(
+    store: &Store,
+    id: &str,
+) -> Result<PendingPresetChange, CmdError> {
+    crate::quality_presets::preview_preset_delete(store, id).map_err(CmdError::from)
+}
+
+/// Apply exactly a previewed pending change, or report the changed
+/// affected set instead of applying (see `ConfirmResult`).
+pub fn confirm_quality_preset_change(
+    store: &Store,
+    pending: &PendingPresetChange,
+) -> Result<ConfirmResult, CmdError> {
+    crate::quality_presets::confirm_preset_change(store, pending).map_err(CmdError::from)
+}
+
+/// Titles a confirmed preset edit/delete would affect; saves nothing.
+pub fn quality_preset_linked_titles(
+    store: &Store,
+    id: &str,
+    profile: &QualityProfile,
+) -> Result<Vec<String>, CmdError> {
+    crate::quality_presets::preview_edit(store, id, profile).map_err(CmdError::from)
 }
 
 /// Insert one series per migrated feed, skipping ids already present.
@@ -2691,6 +3328,7 @@ pub fn force_start_job<B: crate::engine::Backend>(
     engine: &mut Engine<B>,
     id: &str,
 ) -> Result<(), CmdError> {
+    refuse_missing(engine, id)?;
     engine.force_start(id).map_err(CmdError::from)
 }
 
@@ -2829,8 +3467,8 @@ pub struct LocationOutcome {
 
 fn lock_engine<B: crate::engine::Backend>(
     engine: &std::sync::Mutex<Engine<B>>,
-) -> MutexGuard<'_, Engine<B>> {
-    engine.lock().unwrap_or_else(|e| e.into_inner())
+) -> crate::lockcheck::Tracked<'_, Engine<B>> {
+    crate::lockcheck::lock(crate::lockcheck::Lock::Engine, engine)
 }
 
 /// Set a job's location safely (PT-12). Copies and verifies without holding
@@ -2848,7 +3486,11 @@ pub fn set_location<B: crate::engine::Backend>(
     if new_dir.is_empty() {
         return Err(CmdError::new("bad_location", "choose a destination folder"));
     }
-    let loc = { lock_engine(engine).location_context(id)? };
+    let loc = {
+        let engine = lock_engine(engine);
+        engine.ensure_not_held(id)?;
+        engine.location_context(id)?
+    };
     let bytes = loc
         .bytes
         .as_ref()
@@ -2916,18 +3558,45 @@ pub fn set_location<B: crate::engine::Backend>(
             let copied = journal.copied.len();
             if let Err(e) = crate::relocation::mark_committing(store, &mut journal) {
                 let _ = lock_engine(engine).relocate_finish(&plan, Err(e.clone()));
-                let _ = crate::relocation::recover_pending(store);
+                crate::relocation::roll_back(store, &journal);
                 return Err(CmdError::new("move_failed", e));
             }
             let finish = { lock_engine(engine).relocate_finish(&plan, Ok(())) };
             match finish {
                 None => {
+                    // Build history paths from the pre-move file list: after
+                    // the move the job may have no backend handle left.
                     if let Err(e) = crate::relocation::commit_and_cleanup(store, journal) {
-                        return Err(CmdError::new("move_cleanup", e));
+                        let history_note =
+                            match note_job_location_at(store, id, &plan.new_base, &loc.files) {
+                                Ok(_) => String::new(),
+                                Err(he) => {
+                                    log::warn!(
+                                        "history: cannot save moved location for job {id}: {}",
+                                        he.message
+                                    );
+                                    format!(" (episode history could not be saved: {})", he.message)
+                                }
+                            };
+                        return Err(CmdError::new("move_cleanup", format!("{e}{history_note}")));
                     }
+                    let history_warning =
+                        match note_job_location_at(store, id, &plan.new_base, &loc.files) {
+                            Ok(_) => String::new(),
+                            Err(he) => {
+                                log::warn!(
+                                    "history: cannot save moved location for job {id}: {}",
+                                    he.message
+                                );
+                                format!(
+                                    " Warning: episode history could not be saved: {}",
+                                    he.message
+                                )
+                            }
+                        };
                     Ok(LocationOutcome {
                         message: format!(
-                            "Moved to {new_dir}. {copied} file(s) copied, verified and committed."
+                            "Moved to {new_dir}. {copied} file(s) copied, verified and committed.{history_warning}"
                         ),
                         new_dir: new_dir.to_owned(),
                         copied_files: copied,
@@ -2936,7 +3605,7 @@ pub fn set_location<B: crate::engine::Backend>(
                 Some(e) => {
                     // Engine failed to reattach at the new folder: roll back
                     // the staged destination and keep the originals.
-                    let _ = crate::relocation::recover_pending(store);
+                    crate::relocation::roll_back(store, &journal);
                     Err(CmdError::new("move_failed", e))
                 }
             }
@@ -2958,14 +3627,33 @@ pub fn set_location<B: crate::engine::Backend>(
                     ),
                 ));
             }
+            let padding = crate::relocation::padding_indexes(bytes);
+            crate::relocation::safe_to_open(&report, &padding, &target_content)
+                .map_err(|e| CmdError::new("verify_fail", e))?;
             let plan = { lock_engine(engine).relocate_begin(id, new_dir)? };
             let finish = { lock_engine(engine).relocate_finish(&plan, Ok(())) };
             match finish {
-                None => Ok(LocationOutcome {
-                    message: format!("Now using existing files at {new_dir}."),
-                    new_dir: new_dir.to_owned(),
-                    copied_files: 0,
-                }),
+                None => {
+                    let history_warning =
+                        match note_job_location_at(store, id, &plan.new_base, &plan.files) {
+                            Ok(_) => String::new(),
+                            Err(he) => {
+                                log::warn!(
+                                    "history: cannot save moved location for job {id}: {}",
+                                    he.message
+                                );
+                                format!(
+                                    " Warning: episode history could not be saved: {}",
+                                    he.message
+                                )
+                            }
+                        };
+                    Ok(LocationOutcome {
+                        message: format!("Now using existing files at {new_dir}.{history_warning}"),
+                        new_dir: new_dir.to_owned(),
+                        copied_files: 0,
+                    })
+                }
                 Some(e) => Err(CmdError::new("move_failed", e)),
             }
         }

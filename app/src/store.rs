@@ -6,7 +6,7 @@ use std::fmt;
 use std::fs;
 use std::io;
 use std::path::{Path, PathBuf};
-use std::sync::{Mutex, OnceLock};
+use std::sync::{Arc, Mutex, OnceLock};
 
 static CORRUPT_SEEN: OnceLock<Mutex<HashSet<PathBuf>>> = OnceLock::new();
 
@@ -472,6 +472,204 @@ fn feed_id(url: &str) -> String {
 pub struct Store {
     dir: PathBuf,
     resumes: PathBuf,
+    history_lock: Arc<Mutex<()>>,
+    quality_lock: Arc<Mutex<()>>,
+}
+
+/// The three states episode history can be in. Missing and unreadable are
+/// never conflated: an unreadable file must be reported, not replaced.
+#[derive(Debug)]
+pub enum EpisodeHistoryEntry {
+    Missing,
+    Loaded(crate::history::EpisodeHistory),
+    Unreadable(StoreError),
+}
+
+/// One locked history read: the entry plus a recovery warning when the
+/// records came from `.bak` but repairing the main file failed.
+#[derive(Debug)]
+pub struct EpisodeHistoryLoad {
+    pub entry: EpisodeHistoryEntry,
+    pub recovery_warning: Option<String>,
+}
+
+/// A failed history transaction, classified so callers can tell "could not
+/// read" (proceed with a warning) from "could not save" (stop and say why).
+#[derive(Debug)]
+pub enum EpisodeHistoryWriteError {
+    Unreadable(StoreError),
+    Save(StoreError),
+}
+
+impl fmt::Display for EpisodeHistoryWriteError {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        match self {
+            Self::Unreadable(e) => write!(f, "episode history unreadable: {e}"),
+            Self::Save(e) => write!(f, "episode history save failed: {e}"),
+        }
+    }
+}
+
+impl std::error::Error for EpisodeHistoryWriteError {}
+
+impl From<EpisodeHistoryWriteError> for StoreError {
+    fn from(e: EpisodeHistoryWriteError) -> Self {
+        match e {
+            EpisodeHistoryWriteError::Unreadable(e) | EpisodeHistoryWriteError::Save(e) => e,
+        }
+    }
+}
+
+/// Quality presets as found on disk, mirroring episode history: missing,
+/// loaded, recovered from the spare copy while the main file is corrupt, or
+/// unreadable. Only a healthy load (missing or loaded) may reconcile links.
+#[derive(Debug)]
+pub enum QualityPresetsEntry {
+    Missing,
+    Loaded(Vec<crate::quality_presets::QualityPreset>),
+    Recovered(Vec<crate::quality_presets::QualityPreset>),
+    Unreadable(StoreError),
+}
+
+/// One locked preset read: the entry plus a warning when the recovered copy
+/// could not be written back over the corrupt main file.
+#[derive(Debug)]
+pub struct QualityPresetsLoad {
+    pub entry: QualityPresetsEntry,
+    pub warning: Option<String>,
+}
+
+/// What the preset step of a restore did, for the summary.
+#[derive(Debug)]
+pub struct QualityPresetsRestoreOutcome {
+    pub replaced: bool,
+    pub unreadable: bool,
+    pub preserved: Option<PathBuf>,
+}
+
+/// One file's main+`.bak` bytes.
+pub type FilePairBytes = (Option<Vec<u8>>, Option<Vec<u8>>);
+
+/// Raw main+`.bak` bytes of every file a restore writes, taken before the
+/// first write so a failed restore can put all of them back byte for byte.
+#[derive(Debug, Clone)]
+pub struct RestoreFilesSnapshot {
+    files: Vec<RestoreFileSnapshot>,
+}
+
+#[derive(Debug, Clone)]
+struct RestoreFileSnapshot {
+    label: &'static str,
+    path: PathBuf,
+    bak_path: PathBuf,
+    orig_main: Option<Vec<u8>>,
+    orig_bak: Option<Vec<u8>>,
+}
+
+/// Files that could not be put back after a failed restore, by name.
+#[derive(Debug)]
+pub struct RestorePutBackError {
+    pub failures: Vec<String>,
+}
+
+impl fmt::Display for RestorePutBackError {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        write!(f, "could not be put back: {}", self.failures.join("; "))
+    }
+}
+
+impl RestoreFilesSnapshot {
+    /// Put every file back byte for byte without rotating, skipping files
+    /// that already match their snapshot. Every file is tried; failures are
+    /// collected by name.
+    pub fn restore_all(&self) -> Result<(), RestorePutBackError> {
+        let mut failures = Vec::new();
+        for f in &self.files {
+            if let Err(e) = Store::put_back_file(&f.path, &f.orig_main) {
+                failures.push(format!("{} main file ({}): {e}", f.label, f.path.display()));
+            }
+            if let Err(e) = Store::put_back_file(&f.bak_path, &f.orig_bak) {
+                failures.push(format!(
+                    "{} backup file ({}): {e}",
+                    f.label,
+                    f.bak_path.display()
+                ));
+            }
+        }
+        if failures.is_empty() {
+            Ok(())
+        } else {
+            Err(RestorePutBackError { failures })
+        }
+    }
+
+    /// Episode-history bytes from the snapshot (first entry).
+    fn history_bytes(&self) -> (&Option<Vec<u8>>, &Option<Vec<u8>>) {
+        let f = &self.files[0];
+        (&f.orig_main, &f.orig_bak)
+    }
+}
+
+/// What a locked episode-history restore did, for the caller's summary.
+#[derive(Debug, Clone)]
+pub struct EpisodeHistoryRestoreOutcome {
+    /// The backup carried history and it was written.
+    pub replaced: bool,
+    /// The current history was unreadable when the restore decided.
+    pub unreadable: bool,
+    /// Copy kept of an unreadable original that was replaced.
+    pub preserved: Option<PathBuf>,
+}
+
+/// A failed locked episode-history restore. `Rollback` means the step
+/// failed and putting the previous restore files back failed too; every
+/// file that could not be put back is named, plus where kept copies are.
+#[derive(Debug)]
+pub enum EpisodeHistoryRestoreError<E> {
+    History(EpisodeHistoryWriteError),
+    Step(E),
+    Snapshot(StoreError),
+    Rollback {
+        step: String,
+        failures: Vec<String>,
+        preserved: Vec<PathBuf>,
+    },
+}
+
+impl<E: fmt::Display> fmt::Display for EpisodeHistoryRestoreError<E> {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        match self {
+            Self::History(e) => write!(f, "{e}"),
+            Self::Step(e) => write!(f, "{e}"),
+            Self::Snapshot(e) => {
+                write!(f, "before restoring, a file could not be read: {e}")
+            }
+            Self::Rollback {
+                step,
+                failures,
+                preserved,
+            } => {
+                let kept = if preserved.is_empty() {
+                    String::new()
+                } else {
+                    format!(
+                        " Copies of damaged originals are kept at: {}.",
+                        preserved
+                            .iter()
+                            .map(|p| p.display().to_string())
+                            .collect::<Vec<_>>()
+                            .join(", ")
+                    )
+                };
+                write!(
+                    f,
+                    "restore failed ({step}) and some files could not be put back: {}.{kept} \
+                     Check the files before continuing.",
+                    failures.join("; ")
+                )
+            }
+        }
+    }
 }
 
 impl Store {
@@ -480,7 +678,12 @@ impl Store {
         fs::create_dir_all(&dir)?;
         let resumes = dir.join("resumes");
         fs::create_dir_all(&resumes)?;
-        Ok(Self { dir, resumes })
+        Ok(Self {
+            dir,
+            resumes,
+            history_lock: Arc::new(Mutex::new(())),
+            quality_lock: Arc::new(Mutex::new(())),
+        })
     }
 
     fn settings_path(&self) -> PathBuf {
@@ -968,6 +1171,30 @@ impl Store {
         Ok(bytes)
     }
 
+    /// What brings a removed download back. It may hold private tracker keys:
+    /// never logged, and not part of backups.
+    fn kept_path(&self, infohash: &str) -> Result<PathBuf, StoreError> {
+        check_infohash(infohash)?;
+        Ok(self.dir.join("kept").join(format!("{infohash}.json")))
+    }
+
+    pub fn save_kept(&self, infohash: &str, data: &[u8]) -> Result<(), StoreError> {
+        let path = self.kept_path(infohash)?;
+        fs::create_dir_all(self.dir.join("kept"))?;
+        Self::write_synced(&path, data)
+    }
+
+    pub fn load_kept(&self, infohash: &str) -> Option<Vec<u8>> {
+        fs::read(self.kept_path(infohash).ok()?).ok()
+    }
+
+    pub fn remove_kept(&self, infohash: &str) -> Result<(), StoreError> {
+        match fs::remove_file(self.kept_path(infohash)?) {
+            Err(e) if e.kind() != io::ErrorKind::NotFound => Err(e.into()),
+            _ => Ok(()),
+        }
+    }
+
     pub fn remove_resume(&self, infohash: &str) -> Result<(), StoreError> {
         check_infohash(infohash)?;
         let path = self.resume_path(infohash);
@@ -1004,9 +1231,36 @@ impl Store {
         Ok(Self::load_json_backup(&self.series_path(), BTreeMap::new())?.0)
     }
 
-    /// All series, sorted by id. Missing file means none yet.
+    /// All series, sorted by id. Missing file means none yet. Linked shows are
+    /// reconciled with their preset in memory, so a save that stopped halfway
+    /// (preset written, shows not yet) is repaired by the next load. After a
+    /// preset recovery or an unreadable preset file nothing is reconciled:
+    /// every show keeps its saved profile and preset link.
     pub fn load_series(&self) -> Result<Vec<Series>, StoreError> {
-        Ok(self.load_series_map()?.into_values().collect())
+        let _guard = self.lock_quality();
+        self.load_series_locked()
+    }
+
+    /// `load_series` for callers already holding the quality lock.
+    pub(crate) fn load_series_locked(&self) -> Result<Vec<Series>, StoreError> {
+        let mut series: Vec<Series> = self.load_series_map()?.into_values().collect();
+        match self.quality_presets_load_locked().entry {
+            QualityPresetsEntry::Loaded(presets) => {
+                crate::quality_presets::reconcile(&mut series, &presets);
+            }
+            QualityPresetsEntry::Missing => {
+                crate::quality_presets::reconcile(&mut series, &[]);
+            }
+            QualityPresetsEntry::Recovered(_) => {
+                log::warn!(
+                    "store: quality presets recovered from their backup copy; linked shows kept as saved"
+                );
+            }
+            QualityPresetsEntry::Unreadable(e) => {
+                log::warn!("store: quality presets unreadable ({e}); linked shows kept as saved");
+            }
+        }
+        Ok(series)
     }
 
     /// Replace the whole series list atomically (backs up the old file).
@@ -1055,6 +1309,554 @@ impl Store {
         Self::write_atomic(&self.decisions_path(), &bytes)
     }
 
+    fn quality_presets_path(&self) -> PathBuf {
+        self.dir.join("quality_presets.json")
+    }
+
+    fn lock_quality(&self) -> std::sync::MutexGuard<'_, ()> {
+        self.quality_lock.lock().unwrap_or_else(|e| e.into_inner())
+    }
+
+    /// Presets as found on disk: a corrupt main file reports the `.bak`
+    /// copy as Recovered without rewriting anything. Caller holds the
+    /// quality lock.
+    fn quality_presets_load_locked(&self) -> QualityPresetsLoad {
+        use crate::quality_presets::QualityPreset as Preset;
+        let path = self.quality_presets_path();
+        let done = |entry, warning| QualityPresetsLoad { entry, warning };
+        let bytes = match Self::read_optional(&path) {
+            Ok(Some(bytes)) => bytes,
+            Ok(None) => return done(QualityPresetsEntry::Missing, None),
+            Err(e) => return done(QualityPresetsEntry::Unreadable(e), None),
+        };
+        if let Ok(v) = serde_json::from_slice::<Vec<Preset>>(&bytes) {
+            return done(QualityPresetsEntry::Loaded(v), None);
+        }
+        let bak = Self::backup_path(&path);
+        match Self::read_optional(&bak) {
+            Ok(Some(bak_bytes)) => match serde_json::from_slice::<Vec<Preset>>(&bak_bytes) {
+                Ok(v) => {
+                    // No healing write here: while the main file stays
+                    // corrupt every load reports Recovered, so linked shows
+                    // are never reconciled against this older copy. The
+                    // next successful preset save rewrites the main file.
+                    let warning = Some(
+                        "quality presets were recovered from their backup file because the main preset file is unreadable; linked shows keep their saved values"
+                            .to_owned(),
+                    );
+                    done(QualityPresetsEntry::Recovered(v), warning)
+                }
+                Err(_) => done(
+                    QualityPresetsEntry::Unreadable(StoreError::Corrupt { path }),
+                    None,
+                ),
+            },
+            Ok(None) => done(
+                QualityPresetsEntry::Unreadable(StoreError::Corrupt { path }),
+                None,
+            ),
+            Err(e) => done(QualityPresetsEntry::Unreadable(e), None),
+        }
+    }
+
+    /// The one locked read entry point for quality presets.
+    pub fn quality_presets_load(&self) -> QualityPresetsLoad {
+        let _guard = self.lock_quality();
+        self.quality_presets_load_locked()
+    }
+
+    /// `quality_presets_load` without the warning, for callers already
+    /// holding the quality lock.
+    pub(crate) fn quality_presets_entry_locked(&self) -> QualityPresetsEntry {
+        self.quality_presets_load_locked().entry
+    }
+
+    fn presets_of(
+        entry: QualityPresetsEntry,
+    ) -> Result<Vec<crate::quality_presets::QualityPreset>, StoreError> {
+        match entry {
+            QualityPresetsEntry::Missing => Ok(Vec::new()),
+            QualityPresetsEntry::Loaded(v) | QualityPresetsEntry::Recovered(v) => Ok(v),
+            QualityPresetsEntry::Unreadable(e) => Err(e),
+        }
+    }
+
+    /// Reusable quality presets (PT-07). Missing file means none yet; a
+    /// corrupt main file loads its `.bak` copy; unreadable is an error.
+    pub fn load_quality_presets(
+        &self,
+    ) -> Result<Vec<crate::quality_presets::QualityPreset>, StoreError> {
+        Self::presets_of(self.quality_presets_load().entry)
+    }
+
+    /// `load_quality_presets` for callers already holding the quality lock.
+    pub(crate) fn load_quality_presets_locked(
+        &self,
+    ) -> Result<Vec<crate::quality_presets::QualityPreset>, StoreError> {
+        Self::presets_of(self.quality_presets_entry_locked())
+    }
+
+    /// Write preset bytes, rotating the current main file to `.bak` only
+    /// when it parses: a corrupt main file must never overwrite a good
+    /// `.bak` (same guard as episode history).
+    fn write_quality_presets(&self, bytes: &[u8]) -> Result<(), StoreError> {
+        let path = self.quality_presets_path();
+        let rotate = fs::read(&path)
+            .map(|cur| {
+                serde_json::from_slice::<Vec<crate::quality_presets::QualityPreset>>(&cur).is_ok()
+            })
+            .unwrap_or(false);
+        if rotate {
+            Self::write_atomic(&path, bytes)
+        } else {
+            Self::write_synced(&path, bytes)
+        }
+    }
+
+    pub fn save_quality_presets(
+        &self,
+        presets: &[crate::quality_presets::QualityPreset],
+    ) -> Result<(), StoreError> {
+        let bytes = serde_json::to_vec_pretty(presets)?;
+        self.write_quality_presets(&bytes)
+    }
+
+    /// Serializes quality-preset transactions (preset file + linked shows).
+    pub(crate) fn quality_lock(&self) -> &Mutex<()> {
+        &self.quality_lock
+    }
+
+    /// Set damaged bytes aside under a name that never overwrites an older
+    /// copy: `<stem>.unreadable-<unix time>.json`, numbered when taken. If
+    /// identical bytes are already kept, that copy is reused as-is.
+    fn keep_damaged_copy(&self, stem: &str, bytes: &[u8]) -> Result<PathBuf, StoreError> {
+        let prefix = format!("{stem}.unreadable");
+        if let Ok(entries) = fs::read_dir(&self.dir) {
+            for entry in entries.flatten() {
+                let path = entry.path();
+                let name = path.file_name().unwrap_or_default().to_string_lossy();
+                if name.starts_with(&prefix)
+                    && name.ends_with(".json")
+                    && fs::read(&path).is_ok_and(|b| b == bytes)
+                {
+                    return Ok(path);
+                }
+            }
+        }
+        let now = std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .map(|d| d.as_secs())
+            .unwrap_or(0);
+        let mut candidate = self.dir.join(format!("{stem}.unreadable-{now}.json"));
+        let mut n = 2;
+        while candidate.exists() {
+            candidate = self.dir.join(format!("{stem}.unreadable-{now}-{n}.json"));
+            n += 1;
+        }
+        Self::write_synced(&candidate, bytes)?;
+        Ok(candidate)
+    }
+
+    /// Copy the current preset main file aside (for repair), returning the
+    /// copy's path. Caller holds the quality lock.
+    pub(crate) fn preserve_quality_presets_main(&self) -> Result<Option<PathBuf>, StoreError> {
+        let path = self.quality_presets_path();
+        match Self::read_optional(&path)? {
+            Some(bytes) => Ok(Some(self.keep_damaged_copy("quality_presets", &bytes)?)),
+            None => Ok(None),
+        }
+    }
+
+    /// The preset step of a restore, under the quality lock: keep a copy of
+    /// an unreadable main file when replacing it, then write the backup's
+    /// presets (when it carries any). Rollback of a failed restore is the
+    /// caller's snapshot, not this step's.
+    pub fn restore_quality_presets_step(
+        &self,
+        presets: Option<&[crate::quality_presets::QualityPreset]>,
+        kept: &mut Vec<PathBuf>,
+    ) -> Result<QualityPresetsRestoreOutcome, StoreError> {
+        let _guard = self.lock_quality();
+        let path = self.quality_presets_path();
+        let bak_path = Self::backup_path(&path);
+        let orig_main = Self::read_optional(&path)?;
+        let orig_bak = Self::read_optional(&bak_path)?;
+        let parse = |b: &[u8]| {
+            serde_json::from_slice::<Vec<crate::quality_presets::QualityPreset>>(b).is_ok()
+        };
+        let readable = match &orig_main {
+            None => true,
+            Some(b) => parse(b) || orig_bak.as_deref().is_some_and(parse),
+        };
+        let unreadable = !readable && orig_main.is_some();
+        // Also keep a copy of a corrupt main file when only `.bak` is good.
+        let main_corrupt = orig_main.as_deref().is_some_and(|b| !parse(b));
+        let preserved = if (unreadable || main_corrupt) && presets.is_some() {
+            if let Some(bytes) = &orig_main {
+                let copy = self.keep_damaged_copy("quality_presets", bytes)?;
+                // Recorded as soon as written, so a failed preset write
+                // further down can still report where the copy is.
+                kept.push(copy.clone());
+                Some(copy)
+            } else {
+                None
+            }
+        } else {
+            None
+        };
+        let outcome = QualityPresetsRestoreOutcome {
+            replaced: presets.is_some(),
+            unreadable,
+            preserved,
+        };
+        if let Some(p) = presets {
+            let bytes = serde_json::to_vec_pretty(p)?;
+            self.write_quality_presets(&bytes)?;
+        }
+        Ok(outcome)
+    }
+
+    fn episode_history_path(&self) -> PathBuf {
+        self.dir.join("episode_history.json")
+    }
+
+    fn lock_history(&self) -> std::sync::MutexGuard<'_, ()> {
+        self.history_lock.lock().unwrap_or_else(|e| e.into_inner())
+    }
+
+    /// Read episode history under the shared lock, healing the main file
+    /// from `.bak` when only the main copy is corrupt. The one locked entry
+    /// point for reading history; missing and unreadable stay distinct.
+    pub fn episode_history_entry(&self) -> EpisodeHistoryEntry {
+        self.episode_history_load().entry
+    }
+
+    /// Like `episode_history_entry`, plus a recovery warning when the
+    /// records were recovered from `.bak` but the main file could not be
+    /// repaired. The loaded records are still usable.
+    pub fn episode_history_load(&self) -> EpisodeHistoryLoad {
+        let _guard = self.lock_history();
+        self.episode_history_load_locked()
+    }
+
+    fn episode_history_entry_locked(&self) -> EpisodeHistoryEntry {
+        self.episode_history_load_locked().entry
+    }
+
+    fn episode_history_load_locked(&self) -> EpisodeHistoryLoad {
+        use crate::history::EpisodeHistory as History;
+        let path = self.episode_history_path();
+        let done = |entry, recovery_warning| EpisodeHistoryLoad {
+            entry,
+            recovery_warning,
+        };
+        let bytes = match Self::read_optional(&path) {
+            Ok(Some(bytes)) => bytes,
+            Ok(None) => return done(EpisodeHistoryEntry::Missing, None),
+            Err(e) => return done(EpisodeHistoryEntry::Unreadable(e), None),
+        };
+        if let Ok(value) = serde_json::from_slice::<History>(&bytes) {
+            return done(EpisodeHistoryEntry::Loaded(value), None);
+        }
+        let bak = Self::backup_path(&path);
+        match Self::read_optional(&bak) {
+            Ok(Some(bak_bytes)) => match serde_json::from_slice::<History>(&bak_bytes) {
+                Ok(value) => {
+                    // Heal under the lock so no writer can interleave.
+                    let recovery_warning = match Self::write_synced(&path, &bak_bytes) {
+                        Ok(()) => None,
+                        Err(e) => {
+                            log::warn!("store: could not heal {} from backup: {e}", path.display());
+                            Some(format!(
+                                "episode history was recovered from its backup file, but the main history file could not be repaired: {e}"
+                            ))
+                        }
+                    };
+                    done(EpisodeHistoryEntry::Loaded(value), recovery_warning)
+                }
+                Err(_) => done(
+                    EpisodeHistoryEntry::Unreadable(StoreError::Corrupt { path }),
+                    None,
+                ),
+            },
+            Ok(None) => done(
+                EpisodeHistoryEntry::Unreadable(StoreError::Corrupt { path }),
+                None,
+            ),
+            Err(e) => done(EpisodeHistoryEntry::Unreadable(e), None),
+        }
+    }
+
+    /// Write history bytes, rotating the current main file to `.bak` only
+    /// when it parses: a corrupt main file must never overwrite a good
+    /// `.bak`. Caller holds the history lock.
+    fn write_episode_history(&self, bytes: &[u8]) -> Result<(), StoreError> {
+        let path = self.episode_history_path();
+        let rotate = fs::read(&path)
+            .map(|cur| serde_json::from_slice::<crate::history::EpisodeHistory>(&cur).is_ok())
+            .unwrap_or(false);
+        if rotate {
+            Self::write_atomic(&path, bytes)
+        } else {
+            Self::write_synced(&path, bytes)
+        }
+    }
+
+    fn load_history_locked(
+        &self,
+    ) -> Result<(crate::history::EpisodeHistory, bool), EpisodeHistoryWriteError> {
+        match self.episode_history_entry_locked() {
+            EpisodeHistoryEntry::Missing => Ok((crate::history::EpisodeHistory::default(), true)),
+            EpisodeHistoryEntry::Loaded(h) => Ok((h, false)),
+            EpisodeHistoryEntry::Unreadable(e) => Err(EpisodeHistoryWriteError::Unreadable(e)),
+        }
+    }
+
+    /// The one serialized load-apply-save path for episode history: locks,
+    /// loads the latest state, applies `apply`, and saves only when it
+    /// reports a change. Missing loads as empty; unreadable errors and is
+    /// never overwritten. Callers must not do slow I/O inside `apply`.
+    pub fn transact_episode_history(
+        &self,
+        apply: impl FnOnce(&mut crate::history::EpisodeHistory) -> bool,
+    ) -> Result<bool, EpisodeHistoryWriteError> {
+        self.transact_episode_history_entry(|history, _was_missing| apply(history))
+    }
+
+    /// Like `transact_episode_history`, but `apply` also learns whether the
+    /// file was missing (decided inside the lock, so seeding-on-missing
+    /// decisions cannot race a concurrent write).
+    pub fn transact_episode_history_entry(
+        &self,
+        apply: impl FnOnce(&mut crate::history::EpisodeHistory, bool) -> bool,
+    ) -> Result<bool, EpisodeHistoryWriteError> {
+        let _guard = self.lock_history();
+        let (mut history, was_missing) = self.load_history_locked()?;
+        if !apply(&mut history, was_missing) {
+            return Ok(false);
+        }
+        let bytes = serde_json::to_vec_pretty(&history)
+            .map_err(|e| EpisodeHistoryWriteError::Save(StoreError::Json(e)))?;
+        self.write_episode_history(&bytes)
+            .map_err(EpisodeHistoryWriteError::Save)?;
+        Ok(true)
+    }
+
+    /// Restore episode history as one locked operation: snapshot every file
+    /// the restore writes, decide the current history state from those
+    /// bytes, write the backup's history (or seed for an older backup), then
+    /// run `rest` for the remaining restore files, still holding the lock.
+    /// `rest` must not take the history, engine or shared store lock (the
+    /// restore's preset step takes the leaf quality lock). On any failure
+    /// every snapshotted file is put back byte for byte without rotating.
+    pub fn restore_episode_history_with<E: fmt::Display>(
+        &self,
+        from_backup: Option<&crate::history::EpisodeHistory>,
+        seed_series: &[Series],
+        rest: impl FnOnce(&mut Vec<PathBuf>) -> Result<(), E>,
+    ) -> Result<EpisodeHistoryRestoreOutcome, EpisodeHistoryRestoreError<E>> {
+        let _guard = self.lock_history();
+        let snapshot = self
+            .snapshot_restore_files()
+            .map_err(EpisodeHistoryRestoreError::Snapshot)?;
+        let path = self.episode_history_path();
+        let (orig_main, orig_bak) = snapshot.history_bytes();
+        let orig_main = orig_main.clone();
+        let orig_bak = orig_bak.clone();
+        let parse = |bytes: &[u8]| serde_json::from_slice::<crate::history::EpisodeHistory>(bytes);
+        let entry = match &orig_main {
+            None => EpisodeHistoryEntry::Missing,
+            Some(bytes) => match parse(bytes) {
+                Ok(h) => EpisodeHistoryEntry::Loaded(h),
+                Err(_) => match orig_bak.as_deref().and_then(|b| parse(b).ok()) {
+                    Some(h) => EpisodeHistoryEntry::Loaded(h),
+                    None => {
+                        EpisodeHistoryEntry::Unreadable(StoreError::Corrupt { path: path.clone() })
+                    }
+                },
+            },
+        };
+        let unreadable = matches!(entry, EpisodeHistoryEntry::Unreadable(_));
+        let preserved = if unreadable && from_backup.is_some() {
+            if let Some(bytes) = &orig_main {
+                Some(
+                    self.keep_damaged_copy("episode_history", bytes)
+                        .map_err(|e| {
+                            EpisodeHistoryRestoreError::History(EpisodeHistoryWriteError::Save(e))
+                        })?,
+                )
+            } else {
+                None
+            }
+        } else {
+            None
+        };
+        let mut touched = false;
+        let step3: Result<(), EpisodeHistoryWriteError> = (|| {
+            match from_backup {
+                Some(history) => {
+                    touched = true;
+                    let bytes = serde_json::to_vec_pretty(history)
+                        .map_err(|e| EpisodeHistoryWriteError::Save(StoreError::Json(e)))?;
+                    self.write_episode_history(&bytes)
+                        .map_err(EpisodeHistoryWriteError::Save)?;
+                }
+                None => {
+                    if !unreadable {
+                        let mut history = match entry {
+                            EpisodeHistoryEntry::Loaded(h) => h,
+                            _ => crate::history::EpisodeHistory::default(),
+                        };
+                        if history.seed_from_series(seed_series) {
+                            touched = true;
+                            let bytes = serde_json::to_vec_pretty(&history)
+                                .map_err(|e| EpisodeHistoryWriteError::Save(StoreError::Json(e)))?;
+                            self.write_episode_history(&bytes)
+                                .map_err(EpisodeHistoryWriteError::Save)?;
+                        }
+                    }
+                }
+            }
+            Ok(())
+        })();
+        // Kept-copy paths for the rollback report: only copies this attempt
+        // actually wrote or reused (history above, the rest pushes its own).
+        let preserved_copies = |kept: &[PathBuf]| {
+            let mut v: Vec<PathBuf> = preserved.iter().cloned().collect();
+            v.extend(kept.iter().cloned());
+            v
+        };
+        if let Err(he) = step3 {
+            return match snapshot.restore_all() {
+                Ok(()) => Err(EpisodeHistoryRestoreError::History(he)),
+                Err(re) => Err(EpisodeHistoryRestoreError::Rollback {
+                    step: he.to_string(),
+                    failures: re.failures,
+                    preserved: preserved_copies(&[]),
+                }),
+            };
+        }
+        let mut kept_copies: Vec<PathBuf> = Vec::new();
+        match rest(&mut kept_copies) {
+            Ok(()) => Ok(EpisodeHistoryRestoreOutcome {
+                replaced: from_backup.is_some(),
+                unreadable,
+                preserved,
+            }),
+            Err(e) => match snapshot.restore_all() {
+                Ok(()) => Err(EpisodeHistoryRestoreError::Step(e)),
+                Err(re) => Err(EpisodeHistoryRestoreError::Rollback {
+                    step: e.to_string(),
+                    failures: re.failures,
+                    preserved: preserved_copies(&kept_copies),
+                }),
+            },
+        }
+    }
+
+    pub(crate) fn series_file_path(&self) -> PathBuf {
+        self.series_path()
+    }
+
+    /// Snapshot one file's main+`.bak` bytes for a later byte-exact
+    /// put-back (see `restore_file_pair`).
+    pub(crate) fn snapshot_file_pair(&self, path: &Path) -> Result<FilePairBytes, StoreError> {
+        Ok((
+            Self::read_optional(path)?,
+            Self::read_optional(&Self::backup_path(path))?,
+        ))
+    }
+
+    /// Put one file's main+`.bak` back to a `snapshot_file_pair`, skipping
+    /// files that already match. Both are always attempted; every failure
+    /// is reported by name.
+    pub(crate) fn restore_file_pair(
+        &self,
+        path: &Path,
+        orig: &FilePairBytes,
+    ) -> Result<(), RestorePutBackError> {
+        let mut failures = Vec::new();
+        if let Err(e) = Self::put_back_file(path, &orig.0) {
+            failures.push(format!(
+                "followed shows main file ({}): {e}",
+                path.display()
+            ));
+        }
+        let bak_path = Self::backup_path(path);
+        if let Err(e) = Self::put_back_file(&bak_path, &orig.1) {
+            failures.push(format!(
+                "followed shows backup file ({}): {e}",
+                bak_path.display()
+            ));
+        }
+        if failures.is_empty() {
+            Ok(())
+        } else {
+            Err(RestorePutBackError { failures })
+        }
+    }
+
+    /// Every file a restore writes, in write order, with the label used in
+    /// rollback reports. History is first (its bytes decide the entry).
+    fn restore_file_paths(&self) -> Vec<(&'static str, PathBuf)> {
+        vec![
+            ("episode history", self.episode_history_path()),
+            ("quality presets", self.quality_presets_path()),
+            ("followed shows", self.series_path()),
+            ("settings", self.settings_path()),
+            ("feeds", self.feeds_path()),
+            ("rules", self.rules_path()),
+            ("release picks", self.picks_path()),
+            ("tags", self.tags_path()),
+        ]
+    }
+
+    /// Read the raw bytes of the main file and `.bak` of every file a
+    /// restore writes. A file that exists but cannot be read is an error,
+    /// reported before anything changes.
+    pub fn snapshot_restore_files(&self) -> Result<RestoreFilesSnapshot, StoreError> {
+        // Name the file in a read error: "cannot be read" alone does not say
+        // which of the eight files stopped the restore.
+        let read_named = |p: &Path| {
+            Self::read_optional(p).map_err(|e| match e {
+                StoreError::Io(ioe) => StoreError::Io(io::Error::new(
+                    ioe.kind(),
+                    format!("{}: {ioe}", p.display()),
+                )),
+                other => other,
+            })
+        };
+        let mut files = Vec::new();
+        for (label, path) in self.restore_file_paths() {
+            let bak_path = Self::backup_path(&path);
+            files.push(RestoreFileSnapshot {
+                label,
+                orig_main: read_named(&path)?,
+                orig_bak: read_named(&bak_path)?,
+                path,
+                bak_path,
+            });
+        }
+        Ok(RestoreFilesSnapshot { files })
+    }
+
+    /// Put one file back to its snapshotted bytes (or remove it when it did
+    /// not exist), without rotating. A file that already matches is left
+    /// untouched, so a blocked temp file cannot fail a no-op put-back.
+    fn put_back_file(path: &Path, orig: &Option<Vec<u8>>) -> Result<(), StoreError> {
+        if Self::read_optional(path)? == *orig {
+            return Ok(());
+        }
+        match orig {
+            Some(bytes) => Self::write_synced(path, bytes),
+            None => match fs::remove_file(path) {
+                Ok(()) => Ok(()),
+                Err(e) if e.kind() == io::ErrorKind::NotFound => Ok(()),
+                Err(e) => Err(StoreError::Io(e)),
+            },
+        }
+    }
+
     fn tags_path(&self) -> PathBuf {
         self.dir.join("tags.json")
     }
@@ -1095,6 +1897,12 @@ impl Store {
     ) -> Result<(), StoreError> {
         let bytes = serde_json::to_vec_pretty(journal)?;
         Self::write_atomic(&self.relocation_journal_path(), &bytes)
+    }
+
+    /// The renames of the resume and the journal are on disk after this.
+    pub(crate) fn sync_dirs(&self) -> io::Result<()> {
+        crate::relocation::sync_dir(&self.dir)?;
+        crate::relocation::sync_dir(&self.resumes)
     }
 
     pub fn clear_relocation_journal(&self) -> Result<(), StoreError> {

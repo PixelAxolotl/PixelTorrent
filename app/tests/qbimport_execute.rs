@@ -1,3 +1,5 @@
+#[path = "common/temp.rs"]
+mod temp;
 use pixeltorrent::commands::{
     qb_folder_override, qb_import_execute, qb_import_preview, qb_selection, resolve_qb_backup_dir,
 };
@@ -20,7 +22,7 @@ fn fresh_root() -> PathBuf {
         std::process::id(),
         id
     ));
-    std::fs::create_dir_all(&dir).unwrap();
+    temp::prepare(&dir);
     dir
 }
 

@@ -1,3 +1,5 @@
+#[path = "common/temp.rs"]
+mod temp;
 use pixeltorrent::commands::{
     apply_settings, effective_caps, save_settings, save_speed_presets, toggle_speed_mode,
     SettingsInput,
@@ -17,7 +19,7 @@ fn fresh_dir() -> PathBuf {
         "pixeltorrent-settings-test-{}-{id}",
         std::process::id()
     ));
-    std::fs::create_dir_all(&dir).unwrap();
+    temp::prepare(&dir);
     dir
 }
 
@@ -498,6 +500,7 @@ fn seed_time_goal_fires_on_measured_seeding_ticks() {
     engine.add("aa".into(), "a".into(), String::new()).unwrap();
     engine.tick_elapsed(1);
     assert_eq!(engine.jobs()[0].state, JobState::Done);
+    engine.take_completions();
     engine.tick_elapsed(1);
     assert_eq!(engine.jobs()[0].state, JobState::Paused);
 }
