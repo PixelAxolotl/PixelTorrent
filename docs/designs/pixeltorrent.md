@@ -104,7 +104,9 @@ Settings gains four sections. Their values live in `automation.json` (struct `Au
 
 Library side (`third-party/rqbit` fork): `mse.rs` implements message stream encryption (768-bit DH, RC4 with the first 1024 bytes dropped, hand-rolled big-int, no new crate). The connecting side offers RC4 (and plaintext unless Require); the listening side sniffs the first byte, so plain and encrypted peers share one port. It is tested against itself only, so interop with other clients is unverified. Web seeds are registered on the session per info hash (the app reads `url-list` from the torrent bytes); each URL gets a fetcher that reserves pieces like a peer, pulls them with HTTP range requests (single-file, multi-file and padding files handled) and feeds the normal write and hash-check path. Up to two URLs per torrent; a URL that fails four times in a row rests ten minutes. Magnet `ws=` links and `httpseeds` (BEP 17) are not read.
 
-Not built: BitTorrent v2 / hybrid torrents (BEP 52). The fork has no SHA-256 merkle tree hashing, hash requests or v2 info-hash handling, which is a rewrite of the piece layer rather than a feature. The web UI, terminal UI and remote CLI were left out on purpose.
+BitTorrent v2 (BEP 52): v2-only and hybrid torrents can be added from a `.torrent` or a magnet (`btih`, `btmh` or both), downloaded and seeded. A v2-only torrent is listed under its v2 hash cut to 20 bytes, as is a hybrid added from a `btmh`-only link. Force recheck, Locate and Set location check v1 hashes, v2 merkle trees or both, with each file of a v2-only torrent starting on a piece boundary. A v2 magnet's piece layers are fetched from peers after its metadata and saved with the download; until they are known, checking existing data fails with a message rather than calling it damaged. Copy magnet link gives `btmh` for v2-only and both hashes for hybrid torrents. Not built: Create torrent makes v1 torrents only (neither the app nor the engine creates v2 or hybrid ones).
+
+The web UI, terminal UI and remote CLI were left out on purpose.
 
 ### Only download while the VPN is connected
 

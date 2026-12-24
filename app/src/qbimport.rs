@@ -386,7 +386,13 @@ fn plan_for_torrent(
         .file_stem()
         .map(|s| s.to_string_lossy().into_owned())
         .unwrap_or_default();
-    if stem.to_lowercase() != info_hash.to_lowercase() {
+    // qBittorrent names a hybrid torrent's files by its truncated v2 hash.
+    let v2_stem = meta
+        .info_hash_v2
+        .map(|v2| v2.truncate_for_dht().as_string());
+    if !stem.eq_ignore_ascii_case(&info_hash)
+        && !v2_stem.is_some_and(|v2| stem.eq_ignore_ascii_case(&v2))
+    {
         issues.push(ImportIssue::InfohashFilenameMismatch {
             path: torrent_path.to_path_buf(),
             stem,

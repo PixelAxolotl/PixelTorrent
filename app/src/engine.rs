@@ -1604,14 +1604,19 @@ impl<B: Backend> Engine<B> {
     }
 
     /// The job's `.torrent`, or the metadata saved for its magnet.
-    fn torrent_of(&self, id: &str) -> Option<Vec<u8>> {
+    pub(crate) fn torrent_of(&self, id: &str) -> Option<Vec<u8>> {
         self.backend
             .source_data(id)
             .and_then(|raw| match crate::peersession::decode_source(&raw) {
                 Ok(crate::peersession::Source::TorrentBytes { bytes }) => Some(bytes),
                 _ => None,
             })
-            .or_else(|| self.jobs.get(id)?.disk.metadata.clone())
+            .or_else(|| {
+                // The backend may know more than was saved (v2 piece layers).
+                let saved = self.jobs.get(id)?.disk.metadata.as_ref()?;
+                let now = self.backend.resolved_torrent_bytes(id);
+                Some(now.unwrap_or_else(|| saved.clone()))
+            })
     }
 
     /// Size and progress of a job that is not open, from what was saved.
@@ -2642,11 +2647,12 @@ impl<B: Backend> Engine<B> {
             protected: job.disk.protected.clone(),
             kept_seen: job.disk.kept_seen.clone(),
             unhandled: job.unhandled,
-            metadata: job
-                .disk
-                .metadata
-                .clone()
-                .or_else(|| self.magnet_metadata(id, raw.as_deref()?)),
+            // What the backend has now wins over what was loaded: a v2
+            // magnet's piece layers arrive after its metadata.
+            metadata: raw
+                .as_deref()
+                .and_then(|raw| self.magnet_metadata(id, raw))
+                .or_else(|| job.disk.metadata.clone()),
             backend,
         };
         Ok(Some(file))

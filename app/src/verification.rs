@@ -1,8 +1,8 @@
 //! Full, read-only piece verification against a torrent's metadata.
 //!
 //! Used by Force recheck (PT-11) and by Set location / Point to existing
-//! (PT-12). It streams local files through a small SHA-1 implementation so
-//! verification works without a live backend handle.
+//! (PT-12). It streams local files through the engine's piece verifier (v1
+//! SHA-1, v2 merkle tree, both for hybrids), without a live backend handle.
 
 use std::collections::HashSet;
 use std::fs::File;
@@ -36,6 +36,9 @@ pub struct FileReport {
     pub index: usize,
     pub path: String,
     pub len: u64,
+    /// Where the file starts in the torrent's piece space. In a v2-only
+    /// torrent every file starts on a piece boundary.
+    pub offset: u64,
     pub outcome: FileOutcome,
 }
 
@@ -161,17 +164,17 @@ pub fn verify_with(
     mut read: impl FnMut(usize, &Path, u64, &mut [u8]) -> std::io::Result<bool>,
 ) -> Result<VerificationReport, String> {
     let meta = librqbit::torrent_from_bytes(torrent_bytes).map_err(|e| e.to_string())?;
-    let validated = meta.info.data.validate().map_err(|e| e.to_string())?;
-    let info = validated.info();
-    let piece_length = info.piece_length;
-    if piece_length == 0 {
-        return Err("torrent has an invalid piece length".to_owned());
-    }
+    let validated = meta
+        .validate_with_known_piece_layers()
+        .map_err(|e| e.to_string())?;
+    let lengths = validated.lengths();
+    let piece_length = lengths.default_piece_length();
 
     let mut spans: Vec<Span> = Vec::new();
     let mut files: Vec<FileReport> = Vec::new();
-    let mut offset = 0u64;
-    for (index, fd) in validated.iter_file_details().enumerate() {
+    for (index, fd) in validated.iter_file_details_ext().enumerate() {
+        let offset = fd.offset;
+        let fd = fd.details;
         let padding = fd.attrs().padding;
         let relative = fd.filename.to_pathbuf();
         let is_selected = selected.is_none_or(|set| set.contains(&index));
@@ -184,6 +187,7 @@ pub fn verify_with(
             index,
             path: relative.to_string_lossy().into_owned(),
             len: fd.len,
+            offset,
             outcome: report_outcome,
         });
         spans.push(Span {
@@ -194,28 +198,22 @@ pub fn verify_with(
             padding,
             selected: is_selected && !padding,
         });
-        offset += fd.len;
     }
-    let total_bytes = offset;
-    let piece_count = if total_bytes == 0 {
-        0
-    } else {
-        ((total_bytes + u64::from(piece_length) - 1) / u64::from(piece_length)) as u32
-    };
 
     let mut report = VerificationReport {
         piece_length,
-        total_bytes,
+        total_bytes: lengths.total_length(),
         files: files.clone(),
         ..Default::default()
     };
     let mut file_outcomes: Vec<FileOutcome> = files.iter().map(|f| f.outcome).collect();
     let mut buffer = vec![0u8; piece_length as usize];
 
-    for piece in 0..piece_count {
+    for info in lengths.iter_piece_infos() {
+        let piece = info.piece_index.get();
+        let piece_len = info.len as usize;
         let piece_start = u64::from(piece) * u64::from(piece_length);
-        let piece_end = (piece_start + u64::from(piece_length)).min(total_bytes);
-        let piece_len = (piece_end - piece_start) as usize;
+        let piece_end = piece_start + u64::from(info.len);
         let spanning: Vec<&Span> = spans
             .iter()
             .filter(|s| s.end > piece_start && s.start < piece_end)
@@ -232,7 +230,6 @@ pub fn verify_with(
 
         let mut missing = false;
         let mut unreadable = false;
-        let mut damaged = false;
         // Fill the piece buffer. A missing or unreadable selected file makes
         // the piece missing/damaged. Unselected files are read when they are
         // on disk so a piece shared with a selected file can still be hashed;
@@ -303,33 +300,32 @@ pub fn verify_with(
             }
             continue;
         }
-        let digest = sha1(&buffer[..piece_len]);
-        match info.compare_hash(piece, digest) {
-            Some(true) => {
-                report.pieces.push(PieceReport {
-                    index: piece,
-                    outcome: PieceOutcome::Verified,
-                });
-                report.verified_pieces += 1;
+        let matches = match validated.piece_verifier(info.piece_index) {
+            Some(mut verifier) => {
+                verifier.update(&buffer[..piece_len]);
+                verifier.finish()
             }
-            Some(false) => {
-                damaged = true;
-                report.pieces.push(PieceReport {
-                    index: piece,
-                    outcome: PieceOutcome::Damaged,
-                });
-                report.damaged_pieces += 1;
+            // Not damage: nothing is known to compare the bytes with.
+            None if !validated.can_verify_piece(info.piece_index) => {
+                return Err(format!(
+                    "cannot verify piece {piece}: the piece hashes of this v2 torrent \
+                     are not known yet (they are fetched from peers)"
+                ));
             }
-            None => {
-                damaged = true;
-                report.pieces.push(PieceReport {
-                    index: piece,
-                    outcome: PieceOutcome::Damaged,
-                });
-                report.damaged_pieces += 1;
-            }
-        }
-        if damaged {
+            None => false,
+        };
+        if matches {
+            report.pieces.push(PieceReport {
+                index: piece,
+                outcome: PieceOutcome::Verified,
+            });
+            report.verified_pieces += 1;
+        } else {
+            report.pieces.push(PieceReport {
+                index: piece,
+                outcome: PieceOutcome::Damaged,
+            });
+            report.damaged_pieces += 1;
             for span in &spanning {
                 if span.selected && file_outcomes[span.index] == FileOutcome::Ok {
                     file_outcomes[span.index] = FileOutcome::Damaged;

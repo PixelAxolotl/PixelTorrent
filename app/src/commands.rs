@@ -128,10 +128,33 @@ fn decode_magnet(link: &str) -> Result<(String, Option<String>), CmdError> {
     }
     let magnet =
         librqbit::Magnet::parse(link).map_err(|_| bad_magnet("unparseable magnet link"))?;
-    match magnet.as_id20() {
-        Some(id) => Ok((id.as_string(), magnet.name)),
-        None => Err(bad_magnet("magnet has no 40-hex v1 info hash")),
+    match magnet_id(&magnet) {
+        Some(id) => Ok((id, magnet.name)),
+        None => Err(bad_magnet("magnet has no info hash")),
     }
+}
+
+/// The id a magnet's torrent is known by: the v1 (`btih`) hash, or for a
+/// v2-only link the truncated `btmh` hash, as the engine does it.
+pub fn magnet_id(magnet: &librqbit::Magnet) -> Option<String> {
+    magnet
+        .as_id20()
+        .or_else(|| magnet.as_id32().map(|v2| v2.truncate_for_dht()))
+        .map(|id| id.as_string())
+}
+
+/// `xt` parameters naming the torrent in `bytes`, if it is the one with `id`.
+fn magnet_topics(bytes: &[u8], id: &str) -> Option<String> {
+    let meta = librqbit::torrent_from_bytes(bytes).ok()?;
+    if !crate::peersession::names_torrent(&meta, id) {
+        return None;
+    }
+    let v1 = meta.info.data.pieces.is_some();
+    let v1 = v1.then(|| format!("xt=urn:btih:{}", meta.info_hash.as_string()));
+    let v2 = meta
+        .info_hash_v2
+        .map(|hash| format!("xt=urn:btmh:1220{}", hash.as_string()));
+    Some(v1.into_iter().chain(v2).collect::<Vec<_>>().join("&"))
 }
 
 fn intake_name(raw: Option<String>, fallback: &str) -> Result<String, String> {
@@ -496,6 +519,16 @@ fn check_duplicate<B: crate::engine::Backend>(
     Ok(())
 }
 
+/// The job a `btmh`-only magnet made for this hybrid torrent, listed under
+/// its truncated v2 hash.
+fn v2_job<B: crate::engine::Backend, T>(
+    engine: &Engine<B>,
+    meta: &librqbit::TorrentMetaV1<T>,
+) -> Option<String> {
+    let id = meta.info_hash_v2?.truncate_for_dht().as_string();
+    check_duplicate(engine, &id).is_err().then_some(id)
+}
+
 pub fn stage_torrent_bytes<B: crate::engine::Backend>(
     engine: &Engine<B>,
     bytes: &[u8],
@@ -504,6 +537,9 @@ pub fn stage_torrent_bytes<B: crate::engine::Backend>(
         librqbit::torrent_from_bytes(bytes).map_err(|_| bad_file("invalid .torrent data"))?;
     let id = meta.info_hash.as_string();
     check_duplicate(engine, &id)?;
+    if v2_job(engine, &meta).is_some() {
+        return Err(CmdError::new("duplicate", "already in list"));
+    }
     let files = crate::peersession::list_files_from_bytes(bytes).map_err(bad_file)?;
     if files.len() > 1 {
         Ok(StagedAdd::PickFiles { id, files })
@@ -617,6 +653,9 @@ fn add_torrent_bytes_with<B: crate::engine::Backend>(
 ) -> Result<String, CmdError> {
     let meta =
         librqbit::torrent_from_bytes(bytes).map_err(|_| bad_file("invalid .torrent data"))?;
+    if let Some(there) = v2_job(engine, &meta) {
+        return Ok(there);
+    }
     let id = meta.info_hash.as_string();
     let raw_name = meta
         .info
@@ -1478,13 +1517,15 @@ pub fn copy_fields<B: crate::engine::Backend>(
         .find(|j| j.id == id)
         .ok_or_else(|| CmdError::new("not_found", format!("no torrent with id {id}")))?;
     let magnet = engine.source_magnet(id).unwrap_or_else(|| {
+        // A v2-only id is a truncated hash, so the torrent says what it is.
+        let topics = engine
+            .torrent_of(id)
+            .and_then(|bytes| magnet_topics(&bytes, id))
+            .unwrap_or_else(|| format!("xt=urn:btih:{id}"));
         if job.name.is_empty() {
-            format!("magnet:?xt=urn:btih:{id}")
+            format!("magnet:?{topics}")
         } else {
-            format!(
-                "magnet:?xt=urn:btih:{id}&dn={}",
-                encode_component(&job.name)
-            )
+            format!("magnet:?{topics}&dn={}", encode_component(&job.name))
         }
     });
     Ok(CopyFields {

@@ -965,10 +965,7 @@ fn persist_prefs(shared: &Arc<Shared>, window: &Main, prefs: &UiPrefs) {
 
 fn remember_magnet(engine: &mut Engine<PeerSession>, link: &str) -> Result<String, String> {
     let magnet = librqbit::Magnet::parse(link).map_err(|e| e.to_string())?;
-    let id = magnet
-        .as_id20()
-        .map(|id| id.as_string())
-        .ok_or_else(|| "magnet has no v1 info hash".to_owned())?;
+    let id = commands::magnet_id(&magnet).ok_or_else(|| "magnet has no info hash".to_owned())?;
     engine.backend().remember_source(
         &id,
         Source::Magnet {

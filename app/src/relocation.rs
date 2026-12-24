@@ -141,12 +141,7 @@ impl VerifySource<'_> {
         if lost > 0 || bad.is_empty() {
             return Ok(lost);
         }
-        let starts = copy.files.iter().scan(0, |end, file| {
-            let start = *end;
-            *end += file.len;
-            Some(start)
-        });
-        let starts: Vec<u64> = starts.collect();
+        let starts: Vec<u64> = copy.files.iter().map(|f| f.offset).collect();
         let piece_len = u64::from(copy.piece_length);
         let mut unreadable = None;
         let originals =
@@ -183,9 +178,8 @@ fn compare_unchecked(
     new_base: &Path,
 ) -> Result<(), String> {
     let piece_len = u64::from(copy.piece_length);
-    let mut start = 0;
     for file in &copy.files {
-        let end = start + file.len;
+        let (start, end) = (file.offset, file.offset + file.len);
         if file.outcome != verification::FileOutcome::Skipped {
             for piece in start / piece_len..end.div_ceil(piece_len) {
                 if copy.pieces[piece as usize].outcome != verification::PieceOutcome::Skipped {
@@ -206,7 +200,6 @@ fn compare_unchecked(
                 }
             }
         }
-        start = end;
     }
     Ok(())
 }
@@ -473,13 +466,13 @@ fn leftovers(source: &VerifySource<'_>, old_base: &Path, own_folder: bool) -> Ve
     ) else {
         return Vec::new();
     };
-    let (mut starts, mut shared, mut start) = (Vec::new(), HashSet::new(), 0);
+    let (mut starts, mut shared) = (Vec::new(), HashSet::new());
     for (i, file) in files.iter().enumerate() {
+        let start = file.start;
         starts.push(start);
         if file.len > 0 && !file.padding && ticked.contains(&i) {
             shared.extend([start / piece_len, (start + file.len - 1) / piece_len]);
         }
-        start += file.len;
     }
     let mut empty = Vec::new();
     let mut maybe: HashMap<usize, Stamp> = HashMap::new();
@@ -651,9 +644,9 @@ pub fn safe_to_open(
         .filter(|p| p.outcome == verification::PieceOutcome::Skipped)
         .map(|p| u64::from(p.index))
         .collect();
-    let (mut start, mut ticked, mut theirs) = (0, HashSet::new(), Vec::new());
+    let (mut ticked, mut theirs) = (HashSet::new(), Vec::new());
     for file in &report.files {
-        let end = start + file.len;
+        let (start, end) = (file.offset, file.offset + file.len);
         let pieces = (start / piece_len..end.div_ceil(piece_len)).filter(|p| unknown.contains(p));
         let len = fs::metadata(base.join(&file.path)).map_or(0, |m| m.len());
         if file.outcome != verification::FileOutcome::Skipped {
@@ -668,7 +661,6 @@ pub fn safe_to_open(
         } else if !padding.contains(&file.index) && len > 0 {
             theirs.push((file, pieces.collect::<Vec<_>>()));
         }
-        start = end;
     }
     match theirs
         .iter()

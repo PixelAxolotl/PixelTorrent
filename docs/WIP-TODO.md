@@ -8,13 +8,16 @@ Open items that are wanted but not built yet. Shipped work and past plans are su
   - Next step: design it so they never share. A library folder may not equal, contain or lie inside a download, move or torrent folder, and adding, moving and Locate refuse library folders, current and former. Data deletes check that short folder list and refuse if it cannot be read.
   - Moves need an exclusive staging file, publishing without replacing, and a rollback that only removes files the move created.
   - Settle first: what happens for people whose library would be inside their download folder.
-- **BitTorrent v2 / hybrid torrents**: wait for upstream rqbit (decided 2026-12-24).
+- **Creating v2 / hybrid torrents**: Create torrent makes v1 only.
 - **Fast extension (BEP 6) and LEDBAT for uTP**: optional. An earlier version was lost with rqbit commit `c949afb`; the plan is still on local branch `feat/protocol-support`.
 - **Codec preference prompt on Follow**: undecided.
 - **Airing schedule / calendar**: later, after the app is solid (anime skips weeks, so it needs its own design).
 
 ## Known small issues
 
+- Hybrid torrents list their `.pad` padding files among the files.
+- A hybrid already added from its `.torrent` or `btih` link is not recognised as a duplicate when added again from a `btmh`-only magnet.
+- BitTorrent v2 has not been tried in the running app or against other clients' swarms.
 - Quitting can lose up to 16 MB of progress per unfinished torrent, which is then downloaded again: rqbit saves its list of finished pieces only every 16 MB. Older than round 3.
 - Locate looks up the folder of every other torrent with no time limit, so a drive that is offline holds up Locate and Download again.
 - Changing a feed's address does not update shows that are limited to that feed.

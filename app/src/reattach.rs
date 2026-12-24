@@ -52,6 +52,8 @@ fn plain(path: PathBuf) -> PathBuf {
 pub(crate) struct TorrentFile {
     pub path: PathBuf,
     pub len: u64,
+    /// Where the file starts in the torrent's piece space.
+    pub start: u64,
     pub padding: bool,
 }
 
@@ -59,11 +61,12 @@ pub(crate) fn torrent_files(torrent: &[u8]) -> Result<(u64, Vec<TorrentFile>), S
     let meta = librqbit::torrent_from_bytes(torrent).map_err(|e| e.to_string())?;
     let info = meta.info.data.validate().map_err(|e| e.to_string())?;
     let files = info
-        .iter_file_details()
+        .iter_file_details_ext()
         .map(|f| TorrentFile {
-            path: f.filename.to_pathbuf(),
-            len: f.len,
-            padding: f.attrs().padding,
+            path: f.details.filename.to_pathbuf(),
+            len: f.details.len,
+            start: f.offset,
+            padding: f.details.attrs().padding,
         })
         .collect();
     Ok((u64::from(info.info().piece_length), files))
@@ -206,12 +209,7 @@ pub fn classify(
         .map(|p| u64::from(p.index))
         .collect();
 
-    let mut starts = Vec::with_capacity(files.len());
-    let mut offset = 0;
-    for file in &files {
-        starts.push(offset);
-        offset += file.len;
-    }
+    let starts: Vec<u64> = files.iter().map(|f| f.start).collect();
     let touches = |j: usize, piece: u64| {
         files[j].len > 0
             && starts[j] < (piece + 1) * piece_len
@@ -746,7 +744,7 @@ fn removed_torrent<B: Backend>(
     id: &str,
 ) -> Result<(Removed, Vec<u8>), CmdError> {
     let matches = |bytes: &[u8]| {
-        librqbit::torrent_from_bytes(bytes).is_ok_and(|m| m.info_hash.as_string() == id)
+        librqbit::torrent_from_bytes(bytes).is_ok_and(|m| crate::peersession::names_torrent(&m, id))
     };
     let kept = lock(engine).removed(id);
     if let Some(kept) = kept {

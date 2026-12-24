@@ -153,6 +153,15 @@ pub fn list_files_from_bytes(bytes: &[u8]) -> Result<Vec<ListedFile>, String> {
         .collect())
 }
 
+/// Whether `id` names this torrent. A hybrid added from a `btmh`-only magnet
+/// is listed under its truncated v2 hash, though its own id is the v1 hash.
+pub(crate) fn names_torrent<T>(meta: &librqbit::TorrentMetaV1<T>, id: &str) -> bool {
+    meta.info_hash.as_string() == id
+        || meta
+            .info_hash_v2
+            .is_some_and(|v2| v2.truncate_for_dht().as_string() == id)
+}
+
 /// Port parsed from a peer address key ("ip:port" or "[v6]:port").
 /// Returns 0 when the port cannot be parsed.
 pub fn peer_port(addr: &str) -> u16 {
@@ -846,6 +855,28 @@ impl PeerSession {
 }
 
 impl PeerSession {
+    /// The job id of an open torrent: see [`names_torrent`].
+    fn job_key(&self, handle: &librqbit::ManagedTorrent) -> String {
+        let id = handle.info_hash().as_string();
+        let sources = guard(&self.sources);
+        if sources.contains_key(&id) {
+            return id;
+        }
+        handle
+            .info_hash_v2()
+            .map(|v2| v2.truncate_for_dht().as_string())
+            .filter(|v2| sources.contains_key(v2))
+            .unwrap_or(id)
+    }
+
+    /// The metadata of an open v2 or hybrid torrent as it is now.
+    fn live_v2_bytes(&self, infohash: &str) -> Option<Vec<u8>> {
+        let id = librqbit::api::TorrentIdOrHash::parse(infohash).ok()?;
+        let handle = self.session.get(id)?;
+        handle.info_hash_v2()?;
+        handle.with_metadata(|md| md.torrent_bytes.to_vec()).ok()
+    }
+
     /// A failed or timed-out add must not leave something in the session that
     /// blocks every retry; another owner's entry stays. Names what is left.
     fn open_guarded(
@@ -1009,7 +1040,7 @@ impl Backend for PeerSession {
 
     fn resume_torrent(&mut self, handle: &Self::Handle) -> Result<(), EngineError> {
         if let Some(h) = handle.as_ref().filter(|h| h.live().is_none()) {
-            if let Some(seen) = guard(&self.differing).get(&h.info_hash().as_string()) {
+            if let Some(seen) = guard(&self.differing).get(&self.job_key(h)) {
                 guard(seen).clear();
             }
             self.block(self.session.unpause(h))
@@ -1023,14 +1054,14 @@ impl Backend for PeerSession {
             let id = librqbit::api::TorrentIdOrHash::Hash(h.info_hash());
             self.block(self.session.delete(id, false))
                 .map_err(|e| EngineError::Backend(format!("remove: {e:#}")))?;
-            guard(&self.differing).remove(&h.info_hash().as_string());
+            guard(&self.differing).remove(&self.job_key(h));
         }
         Ok(())
     }
 
     fn set_peer_limit(&mut self, handle: &Self::Handle, limit: u32) {
         if let Some(h) = handle {
-            guard(&self.limits).insert(h.info_hash().as_string(), limit);
+            guard(&self.limits).insert(self.job_key(h), limit);
             h.set_peer_limit(limit as usize);
         }
     }
@@ -1098,7 +1129,7 @@ impl Backend for PeerSession {
     fn resume_data(&self, handle: &Self::Handle) -> Vec<u8> {
         match handle {
             Some(h) => {
-                let id = h.info_hash().as_string();
+                let id = self.job_key(h);
                 guard(&self.sources)
                     .get(&id)
                     .map(encode_source)
@@ -1113,6 +1144,12 @@ impl Backend for PeerSession {
     }
 
     fn resolved_torrent_bytes(&self, infohash: &str) -> Option<Vec<u8>> {
+        // A v2 magnet's piece layers are learned from peers after its
+        // metadata: the open torrent has them, and they are kept here.
+        if let Some(bytes) = self.live_v2_bytes(infohash) {
+            guard(&self.resolved).insert(infohash.to_owned(), bytes.clone());
+            return Some(bytes);
+        }
         guard(&self.resolved).get(infohash).cloned()
     }
 
@@ -1265,7 +1302,7 @@ impl Backend for PeerSession {
 
     fn torrent_meta(&self, handle: &Self::Handle) -> Option<crate::engine::TorrentMeta> {
         let h = handle.as_ref()?;
-        let id = h.info_hash().as_string();
+        let id = self.job_key(h);
         let bytes = guard(&self.sources)
             .get(&id)
             .and_then(|s| match s {
@@ -1363,8 +1400,17 @@ impl Backend for PeerSession {
         };
         match resp {
             librqbit::AddTorrentResponse::ListOnly(list) => {
-                guard(&self.resolved)
-                    .insert(list.info_hash.as_string(), list.torrent_bytes.to_vec());
+                // Also under the id the link's job has, which differs for a
+                // hybrid torrent named by its `btmh` hash alone.
+                let asked = librqbit::Magnet::parse(link)
+                    .ok()
+                    .and_then(|m| crate::commands::magnet_id(&m));
+                let mut resolved = guard(&self.resolved);
+                if let Some(asked) = asked {
+                    resolved.insert(asked, list.torrent_bytes.to_vec());
+                }
+                resolved.insert(list.info_hash.as_string(), list.torrent_bytes.to_vec());
+                drop(resolved);
                 Ok(list
                     .info
                     .iter_file_details()
