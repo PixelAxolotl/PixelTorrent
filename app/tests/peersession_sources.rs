@@ -135,3 +135,50 @@ fn have_pieces_has_one_entry_per_piece() {
     };
     assert_eq!(pieces.have, vec![false]);
 }
+
+#[test]
+fn private_torrents_get_no_extra_trackers() {
+    use pixeltorrent::engine::{Backend, RememberSource};
+    use pixeltorrent::peersession::PeerSession;
+
+    let base = std::env::temp_dir().join(format!("pixeltorrent-peerpriv-{}", std::process::id()));
+    temp::prepare(&base);
+    let mut backend = PeerSession::new_ephemeral(base.join("session")).unwrap();
+    let extra = "http://127.0.0.1:9/extra";
+    backend.set_trackers(vec![extra.to_owned()]);
+    let torrent = |name: &str, private: &str| {
+        let mut bytes = format!(
+            "d8:announce22:http://127.0.0.1:9/own4:infod6:lengthi1e4:name5:{name}\
+             12:piece lengthi16384e6:pieces20:"
+        )
+        .into_bytes();
+        bytes.extend_from_slice(&[0u8; 20]);
+        bytes.extend_from_slice(private.as_bytes());
+        bytes.extend_from_slice(b"ee");
+        let id = librqbit::torrent_from_bytes(&bytes)
+            .unwrap()
+            .info_hash
+            .as_string();
+        (id, bytes)
+    };
+    for (name, flag, magnet, private) in [
+        ("p.txt", "7:privatei1e", false, true),
+        ("m.txt", "7:privatei1e", true, true),
+        ("o.txt", "", false, false),
+    ] {
+        let (id, bytes) = torrent(name, flag);
+        if magnet {
+            let link = format!("magnet:?xt=urn:btih:{id}");
+            let source = encode_source(&Source::Magnet { link });
+            backend.remember_restored(&id, &source, Some(&bytes));
+        } else {
+            backend.remember_torrent_bytes(&id, bytes);
+        }
+        let handle = backend.add_torrent(&id).unwrap();
+        let added = handle.as_ref().expect("handle");
+        let used = added.shared().trackers.iter().any(|t| t.as_str() == extra);
+        assert_eq!(used, !private, "{name}");
+        let shown = backend.tracker_rows(&handle, &id);
+        assert_eq!(shown.iter().any(|r| r.url == extra), !private, "{name}");
+    }
+}

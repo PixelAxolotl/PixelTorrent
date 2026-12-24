@@ -782,7 +782,7 @@ fn fetch_torrent<B: Backend>(backend: &B, id: &str, link: &str) -> Option<Vec<u8
         backend.resolve_files(link).ok()?;
         backend.resolved_torrent_bytes(id)
     } else {
-        RealHttp::new().ok()?.fetch_bytes(link).ok()
+        RealHttp::for_app().ok()?.fetch_bytes(link).ok()
     }
 }
 

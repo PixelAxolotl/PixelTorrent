@@ -4,8 +4,6 @@ Open items that are wanted but not built yet. Shipped work and past plans are su
 
 ## Bigger features
 
-- **VPN binding**: bind torrent traffic to a chosen VPN network adapter so nothing leaks when the VPN drops. Waiting on details from Pixel (which VPN/adapter, kill-switch behaviour).
-  - rqbit has `bind_device_name`, but `librqbit-dualstack-sockets` 0.7 returns `BindDeviceNotSupported` on Windows, so Windows support has to be added there first. Feed downloads and name lookups need their own handling.
 - **Tidy library (PT-03)**: organize finished episodes into `Show/Season 01/`. A first version is on local branch `feat/round-2-library` (`6440164`), not merged: removing, moving or repairing could still lose library files in rare cases, because torrents and library files may share folders.
   - Next step: design it so they never share. A library folder may not equal, contain or lie inside a download, move or torrent folder, and adding, moving and Locate refuse library folders, current and former. Data deletes check that short folder list and refuse if it cannot be read.
   - Moves need an exclusive staging file, publishing without replacing, and a rollback that only removes files the move created.
@@ -29,6 +27,8 @@ Open items that are wanted but not built yet. Shipped work and past plans are su
 
 ## Not tested yet
 
+- VPN kill switch: cutting off a live transfer with real peers, packet capture, RSS checks during a drop. DNS lookups are not bound to the adapter.
+
 - Downloads from real internet peers, and importing a real qBittorrent library.
 - The window on Linux and macOS (CI only builds the app and runs the tests there).
 - Locking when the window is minimized on macOS and Linux with X11, and whether the old content shows for a moment there when it is restored.
@@ -45,4 +45,4 @@ Open items that are wanted but not built yet. Shipped work and past plans are su
 
 1. Try the round 3 build with real data.
 2. Fix the progress lost at quit.
-3. VPN binding, then design tidy library (PT-03).
+3. Design tidy library (PT-03).

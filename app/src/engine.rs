@@ -6,6 +6,7 @@ use serde::{Deserialize, Serialize};
 use std::collections::{HashMap, HashSet};
 use std::fmt;
 use std::io;
+use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 
@@ -20,6 +21,8 @@ pub enum EngineError {
     Backend(String),
     /// A guarded open found files that differ from what was checked.
     Refused(String),
+    /// The network gate is closed (the VPN is down): nothing may start.
+    NetworkDown,
     Store(StoreError),
 }
 
@@ -32,6 +35,7 @@ impl fmt::Display for EngineError {
             EngineError::NotReady(id) => write!(f, "waiting for metadata: {id}"),
             EngineError::Backend(e) => write!(f, "backend error: {e}"),
             EngineError::Refused(e) => write!(f, "{e}"),
+            EngineError::NetworkDown => write!(f, "waiting for VPN"),
             EngineError::Store(e) => write!(f, "store error: {e}"),
         }
     }
@@ -95,7 +99,34 @@ pub struct Job {
     pub added_at: u64,
 }
 
+/// Shown on a job the VPN kill switch paused, while the VPN is away.
+pub const VPN_WAITING: &str = "Waiting for VPN";
+
 impl Job {
+    /// Paused by the VPN kill switch: it comes back by itself, and "Pause"
+    /// still applies (it becomes the user's own pause).
+    pub fn waits_for_vpn(&self) -> bool {
+        self.state == JobState::Paused && self.error.as_deref() == Some(VPN_WAITING)
+    }
+
+    /// Paused and staying so until the user resumes it.
+    pub fn is_user_paused(&self) -> bool {
+        self.state == JobState::Paused && !self.waits_for_vpn()
+    }
+
+    /// Would "Start" do something?
+    pub fn can_start(&self) -> bool {
+        self.is_user_paused() || self.state == JobState::Error
+    }
+
+    /// Would "Stop" do something?
+    pub fn can_stop(&self) -> bool {
+        matches!(
+            self.state,
+            JobState::Active | JobState::Queued | JobState::Checking
+        ) || self.waits_for_vpn()
+    }
+
     /// Seeding, or a finished torrent the user (or a seeding goal) paused.
     pub fn is_finished(&self) -> bool {
         self.state == JobState::Done || (self.state == JobState::Paused && self.progress >= 100.0)
@@ -1046,6 +1077,13 @@ pub struct Engine<B: Backend> {
     deleting: Vec<RunningDelete>,
     /// Waiting torrents, to see whether a delete reaches them by another name.
     alias_looks: HashMap<String, RealPlace>,
+    /// Shared network gate: `true` = traffic allowed. While it is closed
+    /// (VPN kill switch) `may_start` is false for every job, so the queue,
+    /// startup restore and force start leave jobs where they are.
+    network_gate: Arc<AtomicBool>,
+    /// Jobs `pause_for_vpn` paused, so `resume_after_vpn` leaves the ones the
+    /// user paused alone.
+    vpn_paused: Vec<String>,
 }
 
 struct RunningDelete {
@@ -1411,6 +1449,132 @@ impl<B: Backend> Engine<B> {
             ticks: 0,
             deleting: Vec::new(),
             alias_looks: HashMap::new(),
+            network_gate: Arc::new(AtomicBool::new(true)),
+            vpn_paused: Vec::new(),
+        }
+    }
+
+    /// Use `gate` as the network gate (`true` = open). The caller flips it;
+    /// call `pause_for_vpn` / `resume_after_vpn` on the transitions.
+    pub fn set_network_gate(&mut self, gate: Arc<AtomicBool>) {
+        self.network_gate = gate;
+    }
+
+    fn network_open(&self) -> bool {
+        self.network_gate.load(Ordering::SeqCst)
+    }
+
+    /// Pause every running, queued or seeding job and remember which ones, so
+    /// `resume_after_vpn` can bring back exactly those, also after a restart.
+    /// Returns how many were paused. Checking jobs only read local files and
+    /// are held by the gate once the check ends, so they are not touched. A
+    /// job that fails to stop stays listed and is tried again on every tick
+    /// while the gate is closed. Force-started jobs stay force-started.
+    pub fn pause_for_vpn(&mut self) -> usize {
+        let ids: Vec<String> = self
+            .order
+            .iter()
+            .filter(|id| {
+                self.jobs.get(*id).is_some_and(|j| {
+                    matches!(
+                        j.state,
+                        JobState::Active | JobState::Queued | JobState::Done
+                    )
+                })
+            })
+            .cloned()
+            .collect();
+        // Written first: a crash in the middle must not strand a paused job.
+        // Resuming only touches jobs that are paused, so extra ids are fine.
+        let mut listed = self.vpn_paused.clone();
+        listed.extend(
+            ids.iter()
+                .filter(|id| !self.vpn_paused.contains(id))
+                .cloned(),
+        );
+        self.vpn_paused = listed;
+        self.save_vpn_paused();
+        let mut count = 0;
+        for id in ids {
+            match self.stop_for_vpn(&id) {
+                Ok(()) => count += 1,
+                Err(e) => log::error!("engine: cannot pause {id} for the VPN: {e}"),
+            }
+        }
+        count
+    }
+
+    /// `pause` for the kill switch: the backend is stopped before anything is
+    /// written, so a failing disk cannot keep a torrent running.
+    fn stop_for_vpn(&mut self, id: &str) -> Result<(), EngineError> {
+        let Some(job) = self.jobs.get(id) else {
+            return Ok(());
+        };
+        let (state, handle) = (job.state, job.handle.clone());
+        match state {
+            JobState::Active | JobState::Done => {
+                if let Some(handle) = &handle {
+                    self.stop_torrent(id, handle, B::pause_torrent)?;
+                }
+            }
+            JobState::Queued => {}
+            _ => return Ok(()),
+        }
+        if let Some(job) = self.jobs.get_mut(id) {
+            job.state = JobState::Paused;
+        }
+        if let Some(job) = self.jobs.get(id) {
+            if let Err(e) = self.save_job_resume(id, job) {
+                log::error!("engine: cannot save {id}, paused for the VPN: {e}");
+            }
+        }
+        Ok(())
+    }
+
+    fn unlist_vpn(&mut self, id: &str) -> bool {
+        let before = self.vpn_paused.len();
+        self.vpn_paused.retain(|known| known != id);
+        let listed = self.vpn_paused.len() != before;
+        if listed {
+            self.save_vpn_paused();
+        }
+        listed
+    }
+
+    /// Resume the jobs `pause_for_vpn` paused (not ones the user paused, or
+    /// ones the user resumed or removed since). Does nothing while the gate
+    /// is still closed. Jobs being moved or held stay on the list. Returns
+    /// how many were resumed.
+    pub fn resume_after_vpn(&mut self) -> usize {
+        if !self.network_open() {
+            return 0;
+        }
+        let mut count = 0;
+        let mut kept = Vec::new();
+        for id in std::mem::take(&mut self.vpn_paused) {
+            let paused = |e: &Self| e.jobs.get(&id).is_some_and(|j| j.state == JobState::Paused);
+            if !paused(self) {
+                continue;
+            }
+            match self.resume(&id) {
+                Ok(()) if paused(self) => kept.push(id),
+                Ok(()) => count += 1,
+                Err(e) => {
+                    log::error!("engine: cannot resume {id} after the VPN: {e}");
+                    kept.push(id);
+                }
+            }
+        }
+        self.vpn_paused = kept;
+        self.save_vpn_paused();
+        // Jobs added while the gate was closed are still waiting.
+        self.admit();
+        count
+    }
+
+    fn save_vpn_paused(&self) {
+        if let Err(e) = self.store.save_vpn_paused(&self.vpn_paused) {
+            log::error!("engine: cannot save the jobs paused for the VPN: {e}");
         }
     }
 
@@ -1424,7 +1588,8 @@ impl<B: Backend> Engine<B> {
 
     /// The one test for "may be opened by the queue".
     fn may_start(&self, id: &str) -> bool {
-        !self.moving.contains(id)
+        self.network_open()
+            && !self.moving.contains(id)
             && self.jobs.get(id).is_some_and(|j| {
                 j.state == JobState::Queued && j.disk.hold.is_none() && !j.disk.unchecked
             })
@@ -1534,6 +1699,10 @@ impl<B: Backend> Engine<B> {
             return;
         };
         if !job.disk.start_when_checked || self.backend.is_checking(handle) {
+            return;
+        }
+        // Kept for later: the gate may be closed (VPN down).
+        if !self.network_gate.load(Ordering::SeqCst) {
             return;
         }
         job.disk.start_when_checked = false;
@@ -2523,8 +2692,10 @@ impl<B: Backend> Engine<B> {
         self.backend.resume_torrent(handle)
     }
 
+    /// The user's pause. A job the VPN paused becomes the user's own, so the
+    /// VPN does not bring it back.
     pub fn pause(&mut self, id: &str) -> Result<(), EngineError> {
-        self.forced.remove(id);
+        let was_forced = self.forced.remove(id);
         let (state, handle) = {
             let job = self
                 .jobs
@@ -2536,13 +2707,18 @@ impl<B: Backend> Engine<B> {
             JobState::Active | JobState::Done => {
                 // Capture resume data while the handle is still live, then
                 // persist the paused flag so a crash keeps the job paused.
-                if let Some(job) = self.jobs.get(id) {
-                    self.save_job_resume(id, job)?;
+                // Not while the VPN is away: then stopping comes first, so a
+                // failing disk cannot keep the torrent running.
+                if self.network_open() {
+                    if let Some(job) = self.jobs.get(id) {
+                        self.save_job_resume(id, job)?;
+                    }
                 }
                 if let Some(handle) = &handle {
                     self.stop_torrent(id, handle, B::pause_torrent)?;
                 }
                 self.jobs.get_mut(id).expect("checked above").state = JobState::Paused;
+                self.unlist_vpn(id);
                 if let Some(job) = self.jobs.get(id) {
                     self.save_job_resume(id, job)?;
                 }
@@ -2551,18 +2727,32 @@ impl<B: Backend> Engine<B> {
             }
             JobState::Queued => {
                 self.jobs.get_mut(id).expect("checked above").state = JobState::Paused;
+                self.unlist_vpn(id);
                 if let Some(job) = self.jobs.get(id) {
                     self.save_job_resume(id, job)?;
                 }
                 Ok(())
             }
-            _ => Ok(()),
+            _ => {
+                // Already paused by the VPN: record that it is no longer forced.
+                if self.unlist_vpn(id) || was_forced {
+                    if let Some(job) = self.jobs.get(id) {
+                        if job.state == JobState::Paused {
+                            self.save_job_resume(id, job)?;
+                        }
+                    }
+                }
+                Ok(())
+            }
         }
     }
 
     pub fn resume(&mut self, id: &str) -> Result<(), EngineError> {
         if !self.jobs.contains_key(id) {
             return Err(EngineError::UnknownId(id.to_owned()));
+        }
+        if !self.network_open() {
+            return Err(EngineError::NetworkDown);
         }
         // Files are being moved: the relocation re-admits the job itself.
         // A held job only comes back through Locate or Download again.
@@ -2653,6 +2843,9 @@ impl<B: Backend> Engine<B> {
             .get(id)
             .map(|j| j.state)
             .ok_or_else(|| EngineError::UnknownId(id.to_owned()))?;
+        if !self.network_open() {
+            return Err(EngineError::NetworkDown);
+        }
         if self.is_held(id) {
             return Ok(());
         }
@@ -3091,6 +3284,7 @@ impl<B: Backend> Engine<B> {
         self.pending_only.remove(id);
         self.pending_priorities.remove(id);
         self.forced.remove(id);
+        self.unlist_vpn(id);
         self.order.retain(|other| other != id);
         self.rebalance();
         if let Some(data) = &mut data {
@@ -3740,6 +3934,7 @@ impl<B: Backend> Engine<B> {
     /// `Error` job (and reported in the returned warnings) instead of hiding
     /// every other job. Returns one warning per unreadable resume.
     pub fn load_resumes(&mut self) -> Result<Vec<String>, EngineError> {
+        self.vpn_paused = self.store.load_vpn_paused();
         self.restore_resumes(None)
     }
 
@@ -3794,7 +3989,8 @@ impl<B: Backend> Engine<B> {
             }
             let paused = file.hold.map_or(file.paused, |h| h.paused);
             let forced = file.hold.map_or(file.forced, |h| h.forced);
-            if forced && !paused {
+            // Paused by the VPN, not by the user: still forced when it resumes.
+            if forced && (!paused || self.vpn_paused.contains(&id)) {
                 self.forced.insert(id.clone());
             }
             let state = if paused {
@@ -3931,6 +4127,18 @@ impl<B: Backend> Engine<B> {
         let elapsed = elapsed.min(MAX_TICK_GAP_SECS);
         self.ticks += 1;
         self.deleting.retain(|d| d.held.strong_count() > 0);
+        // A stop that failed when the VPN dropped is tried again.
+        if !self.network_open() {
+            for id in self.vpn_paused.clone() {
+                if let Err(e) = self.stop_for_vpn(&id) {
+                    log::warn!("engine: still cannot pause {id} for the VPN: {e}");
+                }
+            }
+        }
+        // Jobs that were being moved or held when the VPN came back.
+        if self.ticks.is_multiple_of(30) && !self.vpn_paused.is_empty() {
+            self.resume_after_vpn();
+        }
         // Held jobs: the files may have been put back. Others: progress must
         // not wait for a clean exit to be saved.
         if self.ticks.is_multiple_of(30) {
@@ -4860,6 +5068,12 @@ impl<B: Backend> Engine<B> {
                     (JobState::Checking, Some("Checking files".to_owned()))
                 } else if checking {
                     (JobState::Checking, job.error.clone())
+                } else if job.state == JobState::Paused
+                    && job.error.is_none()
+                    && !self.network_open()
+                    && self.vpn_paused.contains(id)
+                {
+                    (job.state, Some(VPN_WAITING.to_owned()))
                 } else {
                     (job.state, job.error.clone())
                 };

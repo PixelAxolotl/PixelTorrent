@@ -5,6 +5,7 @@ use crate::net::{NatPmpHandle, ProxyPlan};
 use librqbit::storage::StorageFactoryExt;
 use std::collections::{HashMap, HashSet};
 use std::path::{Path, PathBuf};
+use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Mutex, MutexGuard};
 use std::time::Duration;
 
@@ -41,6 +42,14 @@ pub struct SessionConfig {
     /// Normalized `label:start-end` blocklist file.
     pub blocklist_path: Option<PathBuf>,
     pub proxy: ProxyPlan,
+    /// Bind every socket (peers, trackers, DHT, listener) to this network
+    /// adapter. The caller resolves it (see `vpn`); `from_settings` does not
+    /// touch the OS. Bound by interface at session creation, so a changed
+    /// interface needs a restart.
+    pub bind_device: Option<String>,
+    /// Start with no network at all (like a fail-closed proxy): used when the
+    /// VPN kill switch is on and the adapter is not there yet.
+    pub offline: bool,
     pub geoip: Option<Arc<GeoIp>>,
     /// Folder for saved have-piece lists. With it, restarting only spot-checks
     /// pieces instead of re-hashing every torrent's data.
@@ -65,6 +74,8 @@ impl Default for SessionConfig {
             per_torrent_cap: 50,
             blocklist_path: None,
             proxy: ProxyPlan::default(),
+            bind_device: None,
+            offline: false,
             geoip: None,
             fastresume_dir: None,
         }
@@ -99,6 +110,8 @@ impl SessionConfig {
             },
             proxy: crate::net::proxy_plan(&settings.proxy_url, settings.proxy_all)
                 .unwrap_or_default(),
+            bind_device: None,
+            offline: false,
             geoip: None,
             fastresume_dir: None,
         }
@@ -204,6 +217,11 @@ pub fn torrent_trackers(bytes: &[u8]) -> Vec<String> {
         .collect()
 }
 
+/// Whether the .torrent says it is private (BEP 27).
+pub fn torrent_is_private(bytes: &[u8]) -> bool {
+    librqbit::torrent_from_bytes(bytes).is_ok_and(|meta| meta.info.data.private)
+}
+
 /// Merge source + extra tracker URLs, deduped with sources first (tier 0,
 /// extras tier 1), sorted deterministically by tier then URL.
 pub fn merge_tracker_urls(source: Vec<String>, extra: Vec<String>) -> Vec<(String, u32)> {
@@ -256,6 +274,8 @@ pub struct PeerSession {
     /// What the guarded storage of each torrent saw since its last start.
     differing: Arc<Mutex<HashMap<String, Differing>>>,
     natpmp: Arc<Mutex<Option<NatPmpHandle>>>,
+    /// `false` while the VPN is down: magnet links are not looked up.
+    gate: Arc<AtomicBool>,
 }
 
 /// Torrents hash-checked at the same time at startup (librqbit default: 3).
@@ -304,7 +324,8 @@ fn build_options(config: &SessionConfig) -> librqbit::SessionOptions {
         }),
         ..Default::default()
     };
-    if config.proxy.strict {
+    opts.bind_device_name = config.bind_device.clone();
+    if config.proxy.strict || config.offline {
         opts.dht = None;
         opts.disable_trackers = true;
         opts.disable_local_service_discovery = true;
@@ -463,7 +484,7 @@ impl PeerSession {
             .enable_all()
             .build()
             .map_err(|e| e.to_string())?;
-        let strict = config.proxy.strict;
+        let strict = config.proxy.strict || config.offline;
         let mut bitv_factory: Option<Arc<dyn librqbit::BitVFactory>> = None;
         if let Some(dir) = config.fastresume_dir.clone() {
             // A store that cannot be created only costs the speedup.
@@ -657,7 +678,13 @@ impl PeerSession {
             utp_problem: None,
             differing: Arc::default(),
             natpmp: Arc::new(Mutex::new(None)),
+            gate: Arc::new(AtomicBool::new(true)),
         }
+    }
+
+    /// Share the VPN gate (`true` = open). Set it before cloning the session.
+    pub fn set_network_gate(&mut self, gate: Arc<AtomicBool>) {
+        self.gate = gate;
     }
 
     /// Extra trackers merged into every added torrent (refreshed daily from
@@ -696,7 +723,6 @@ impl PeerSession {
             .get(infohash)
             .copied()
             .map(|l| l as usize);
-        let trackers = guard(&self.trackers).clone();
         let spec = guard(&self.pending_specs).remove(infohash);
         let (output_folder, only_files, file_priorities) = match spec {
             Some(spec) => {
@@ -735,6 +761,13 @@ impl PeerSession {
                 None => return Err(EngineError::NotReady(infohash.to_owned())),
             },
             Source::TorrentBytes { bytes } => bytes.clone(),
+        };
+        // A private torrent must only use its own trackers. A magnet is here
+        // with its metadata, so this covers it too.
+        let trackers = if torrent_is_private(&torrent_bytes) {
+            Vec::new()
+        } else {
+            guard(&self.trackers).clone()
         };
         // A guarded open creates its own files, after comparing every path.
         let prepared = match &guarded {
@@ -962,8 +995,12 @@ impl Backend for PeerSession {
     }
 
     fn pause_torrent(&mut self, handle: &Self::Handle) -> Result<(), EngineError> {
-        // Pausing a paused torrent is an error to librqbit.
-        if let Some(h) = handle.as_ref().filter(|h| !h.is_paused()) {
+        // Pausing a paused torrent is an error to librqbit, but one that is
+        // live in spite of the flag still has to be stopped.
+        if let Some(h) = handle
+            .as_ref()
+            .filter(|h| !h.is_paused() || h.live().is_some())
+        {
             self.block(self.session.pause(h))
                 .map_err(|e| EngineError::Backend(format!("pause: {e:#}")))?;
         }
@@ -1125,15 +1162,23 @@ impl Backend for PeerSession {
     ) -> Vec<crate::engine::TrackerRow> {
         let source = guard(&self.sources).get(infohash).cloned();
         let resolved = match &source {
-            Some(_) => None,
-            None => guard(&self.resolved).get(infohash).cloned(),
+            Some(Source::TorrentBytes { .. }) => None,
+            _ => guard(&self.resolved).get(infohash).cloned(),
+        };
+        let private = match &source {
+            Some(Source::TorrentBytes { bytes }) => torrent_is_private(bytes),
+            _ => resolved.as_deref().is_some_and(torrent_is_private),
         };
         let source_urls = match &source {
             Some(Source::Magnet { link }) => magnet_trackers(link),
             Some(Source::TorrentBytes { bytes }) => torrent_trackers(bytes),
             None => resolved.map(|b| torrent_trackers(&b)).unwrap_or_default(),
         };
-        let extras = guard(&self.trackers).clone();
+        let extras = if private {
+            Vec::new()
+        } else {
+            guard(&self.trackers).clone()
+        };
         if source_urls.is_empty() && extras.is_empty() {
             return Vec::new();
         }
@@ -1294,6 +1339,10 @@ impl Backend for PeerSession {
     }
 
     fn resolve_files(&self, link: &str) -> Result<Vec<ListedFile>, EngineError> {
+        // A session without a VPN has nothing to keep a direct peer inside it.
+        if !self.gate.load(Ordering::SeqCst) {
+            return Err(EngineError::NetworkDown);
+        }
         let opts = librqbit::AddTorrentOptions {
             list_only: true,
             ..Default::default()
@@ -1466,5 +1515,50 @@ mod guarded_add_tests {
         let said = fail(None);
         assert!(said.contains("already open"), "{said}");
         assert!(session.session.get(id).is_some());
+    }
+}
+
+#[cfg(test)]
+mod vpn_option_tests {
+    use super::*;
+
+    #[test]
+    fn bind_device_reaches_the_session_options() {
+        let config = SessionConfig {
+            bind_device: Some("wg0".to_owned()),
+            ..Default::default()
+        };
+        let opts = build_options(&config);
+        assert_eq!(opts.bind_device_name.as_deref(), Some("wg0"));
+        assert!(opts.dht.is_some());
+        assert!(opts.listen.is_some());
+        assert_eq!(
+            build_options(&SessionConfig::default()).bind_device_name,
+            None
+        );
+    }
+
+    #[test]
+    fn offline_turns_every_network_feature_off() {
+        let opts = build_options(&SessionConfig {
+            offline: true,
+            ..Default::default()
+        });
+        assert!(opts.dht.is_none());
+        assert!(opts.disable_trackers);
+        assert!(opts.disable_local_service_discovery);
+        assert!(opts.listen.is_none());
+    }
+
+    #[test]
+    fn from_settings_leaves_the_binding_to_the_caller() {
+        let settings = crate::store::Settings {
+            vpn_only: true,
+            vpn_adapter: "wg0".to_owned(),
+            ..Default::default()
+        };
+        let config = SessionConfig::from_settings(&settings);
+        assert_eq!(config.bind_device, None);
+        assert!(!config.offline);
     }
 }

@@ -73,7 +73,7 @@ Keep assignments in the task tracker or agent chat so parallel agents don't all 
 
 ## Windows integration and convenience
 
-- [ ] **PT-31 · VPN adapter binding** — Let users select an adapter and define what stops on disconnection and when transfers resume. Confirm traffic coverage and test adapter loss, startup without the adapter and reconnection.
+- [x] **PT-31 · VPN adapter binding** — Let users select an adapter and define what stops on disconnection and when transfers resume. Confirm traffic coverage and test adapter loss, startup without the adapter and reconnection.
 - [ ] **PT-32 · App lock** — Offer an optional PIN or password before revealing downloads. Decide when to relock and what the tray and notifications may reveal while locked.
 - [ ] **PT-33 · Taskbar progress** — Show aggregate download progress on the Windows taskbar and update it for paused, error and idle states.
 - [ ] **PT-34 · After-download actions** — Offer sleep, hibernate, shutdown or quit when the queue finishes. Define how seeding and errors affect completion and provide a cancellable countdown.

@@ -106,6 +106,17 @@ Library side (`third-party/rqbit` fork): `mse.rs` implements message stream encr
 
 Not built: BitTorrent v2 / hybrid torrents (BEP 52). The fork has no SHA-256 merkle tree hashing, hash requests or v2 info-hash handling, which is a rewrite of the piece layer rather than a feature. The web UI, terminal UI and remote CLI were left out on purpose.
 
+### Only download while the VPN is connected
+
+Settings, Advanced: "Only download while my VPN is connected", "VPN connection" (auto-detect or an adapter by name) and "Pause feed checks too" (on by default). All need a restart, and a "Restart now" button appears after saving.
+
+- Peer and DHT sockets, UDP trackers, HTTP trackers, web seeds, proxy connections and the incoming listeners are bound to the adapter. Linux and macOS bind to the interface. Windows steers outgoing sockets to the interface, binds listening and receiving sockets and HTTP clients to the adapter's IPv4 address, and turns local peer discovery off. A proxy on this computer is reached over loopback, unbound.
+- With no adapter, or one that cannot be bound, the session starts offline; it never falls back to an unbound networked session. Any other start failure (a port in use, for example) is reported as it is without this setting and causes no restart. UPnP and NAT-PMP are off. An adapter that could not be bound is tried again (by restarting) after it has gone away and come back, or after 5 minutes. On Windows the check binds a test socket to the adapter's current IPv4 address; without one it counts as a VPN problem.
+- When the connection drops, running, queued and seeding jobs pause within about 6 s. A torrent that fails to stop is tried again every second. The ids are kept in `vpn-paused.json`, so exactly those resume later, also after a restart and still force-started if they were; jobs the user paused, including a pause made while the VPN is away, stay paused.
+- On Linux and macOS, when the same connection returns, downloads resume. A new interface or address, a start without the VPN, or on Windows any return after a drop (sockets bound to a removed address can stay dead, even when the same interface and address come back), restarts the app once no files are being moved or deleted. At most 3 automatic restarts in 10 minutes (`vpn-restarts.json`); then the user is asked to restart, and the app restarts by itself once the limit allows it.
+- "Pause feed checks too" holds feeds, list downloads and update checks to the VPN. Off, they use the normal connection. .torrent files are held to the VPN either way, through the configured proxy. While the VPN is away, feed and series downloads of .torrent files wait without counting as failed attempts.
+- Known gap: name lookups use the system resolver.
+
 ## Alternatives Considered
 
 Kept: managed Rust torrent core for direct peer-cap and queue control with no C++ toolchain.

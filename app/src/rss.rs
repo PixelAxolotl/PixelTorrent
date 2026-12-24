@@ -1,6 +1,9 @@
 use crate::store::{Feed, Store, StoreError};
 use std::time::{SystemTime, UNIX_EPOCH};
 
+use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::Arc;
+
 pub trait Http {
     fn fetch(&self, url: &str) -> Result<String, String>;
 }
@@ -8,6 +11,8 @@ pub trait Http {
 pub struct RealHttp {
     rt: tokio::runtime::Runtime,
     client: reqwest::Client,
+    /// `true` = fetches allowed. Closed while the VPN is down.
+    gate: Arc<AtomicBool>,
 }
 
 const MAX_BODY: usize = 1_048_576;
@@ -43,14 +48,135 @@ impl FetchError {
     }
 }
 
+/// What ties an HTTP client to the VPN adapter.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct HttpBinding {
+    /// Adapter name; used on Linux and macOS.
+    pub interface: String,
+    /// The adapter's address; used elsewhere (Windows).
+    pub addr: std::net::IpAddr,
+}
+
+/// Message of a fetch refused because the gate is closed.
+pub const WAITING_FOR_VPN: &str = "waiting for VPN";
+
+/// Proxy, VPN binding and gate for downloads of .torrent files.
+type AppNetwork = (Option<String>, Option<HttpBinding>, Arc<AtomicBool>);
+static APP_NETWORK: std::sync::OnceLock<AppNetwork> = std::sync::OnceLock::new();
+
+/// Set once at startup for [`RealHttp::for_app`].
+pub fn set_app_network(
+    proxy_url: Option<&str>,
+    binding: Option<HttpBinding>,
+    gate: Arc<AtomicBool>,
+) {
+    let _ = APP_NETWORK.set((proxy_url.map(str::to_owned), binding, gate));
+}
+
+/// The app's two HTTP clients. They are one client unless "Only download
+/// while my VPN is connected" is on with "Pause feed checks too" off.
+#[derive(Clone)]
+pub struct AppHttp {
+    /// Feeds, tracker list, blocklist and update checks.
+    pub general: Arc<RealHttp>,
+    /// .torrent files: held to the VPN whenever the kill switch is on.
+    pub torrents: Arc<RealHttp>,
+}
+
+impl AppHttp {
+    /// `vpn` is set when the kill switch is on: the adapter binding (None
+    /// when it cannot be bound) and the gate. `hold_general` is "Pause feed
+    /// checks too".
+    pub fn new(
+        proxy_url: Option<&str>,
+        vpn: Option<(Option<&HttpBinding>, Arc<AtomicBool>)>,
+        hold_general: bool,
+    ) -> Result<Self, String> {
+        // One cookie jar, so a bot-protection cookie serves both.
+        let jar = Arc::new(reqwest::cookie::Jar::default());
+        let Some((binding, gate)) = vpn else {
+            let http = Arc::new(RealHttp::build(proxy_url, Bind::None, jar)?);
+            return Ok(Self {
+                general: http.clone(),
+                torrents: http,
+            });
+        };
+        let bind = binding.map_or(Bind::None, Bind::Adapter);
+        let mut torrents = RealHttp::build(proxy_url, bind, jar.clone())?;
+        torrents.set_network_gate(gate);
+        let torrents = Arc::new(torrents);
+        let general = if hold_general {
+            torrents.clone()
+        } else {
+            Arc::new(RealHttp::build(proxy_url, Bind::None, jar)?)
+        };
+        Ok(Self { general, torrents })
+    }
+}
+
+enum Bind<'a> {
+    None,
+    Address(std::net::IpAddr),
+    Adapter(&'a HttpBinding),
+}
+
 impl RealHttp {
     pub fn new() -> Result<Self, String> {
         Self::with_proxy(None)
     }
 
+    /// For one-off downloads inside the library: the app's proxy, and held to
+    /// the VPN like the app's client.
+    pub fn for_app() -> Result<Self, String> {
+        match APP_NETWORK.get() {
+            Some((proxy, binding, gate)) => {
+                let mut http = Self::with_binding(proxy.as_deref(), binding.as_ref())?;
+                http.set_network_gate(gate.clone());
+                Ok(http)
+            }
+            None => Self::new(),
+        }
+    }
+
+    /// False while the gate is closed: every fetch would fail.
+    pub fn is_open(&self) -> bool {
+        self.gate.load(Ordering::SeqCst)
+    }
+
     /// Build the client with an optional `socks5://` or `http://` proxy.
     /// Empty/None disables proxying.
     pub fn with_proxy(proxy_url: Option<&str>) -> Result<Self, String> {
+        Self::with_options(proxy_url, None)
+    }
+
+    /// Like `with_proxy`, and bind outgoing connections to `local_addr`.
+    pub fn with_options(
+        proxy_url: Option<&str>,
+        local_addr: Option<std::net::IpAddr>,
+    ) -> Result<Self, String> {
+        let bind = local_addr.map_or(Bind::None, Bind::Address);
+        Self::build(proxy_url, bind, Arc::default())
+    }
+
+    /// Like `with_proxy`, and hold outgoing connections to the VPN adapter:
+    /// by interface on Linux and macOS (an address does not choose the route
+    /// there), by local address on Windows. It is fixed when the client is
+    /// built, so after a reconnect on a new address the app must restart.
+    /// Known gap: name lookups go through the system resolver and cannot be
+    /// bound to the adapter.
+    pub fn with_binding(
+        proxy_url: Option<&str>,
+        binding: Option<&HttpBinding>,
+    ) -> Result<Self, String> {
+        let bind = binding.map_or(Bind::None, Bind::Adapter);
+        Self::build(proxy_url, bind, Arc::default())
+    }
+
+    fn build(
+        proxy_url: Option<&str>,
+        bind: Bind,
+        jar: Arc<reqwest::cookie::Jar>,
+    ) -> Result<Self, String> {
         let rt = tokio::runtime::Builder::new_current_thread()
             .enable_all()
             .build()
@@ -69,14 +195,37 @@ impl RealHttp {
             .default_headers(headers)
             // DDoS-Guard (nyaa.si) sets __ddg* challenge cookies on its 403 and
             // expects them back: keep one jar for the app session.
-            .cookie_store(true)
+            .cookie_provider(jar)
             .timeout(std::time::Duration::from_secs(15));
         if let Some(url) = proxy_url.map(str::trim).filter(|u| !u.is_empty()) {
             let proxy = reqwest::Proxy::all(url).map_err(|e| format!("invalid proxy URL: {e}"))?;
             builder = builder.proxy(proxy);
         }
+        // A proxy from the environment or the OS settings could take the
+        // traffic around the adapter.
+        if matches!(bind, Bind::Adapter(_)) && proxy_url.is_none_or(|u| u.trim().is_empty()) {
+            builder = builder.no_proxy();
+        }
+        builder = match bind {
+            Bind::None => builder,
+            Bind::Address(addr) => builder.local_address(addr),
+            #[cfg(any(target_os = "linux", target_os = "macos"))]
+            Bind::Adapter(to) => builder.interface(&to.interface),
+            #[cfg(not(any(target_os = "linux", target_os = "macos")))]
+            Bind::Adapter(to) => builder.local_address(to.addr),
+        };
         let client = builder.build().map_err(|e| e.to_string())?;
-        Ok(Self { rt, client })
+        Ok(Self {
+            rt,
+            client,
+            gate: Arc::new(AtomicBool::new(true)),
+        })
+    }
+
+    /// Share a gate (`true` = open). While it is closed every fetch fails
+    /// with "waiting for VPN" without touching the network.
+    pub fn set_network_gate(&mut self, gate: Arc<AtomicBool>) {
+        self.gate = gate;
     }
 
     pub fn fetch_bytes(&self, url: &str) -> Result<Vec<u8>, String> {
@@ -86,6 +235,15 @@ impl RealHttp {
     /// Fetch one .torrent, keeping the HTTP status of a failure.
     pub fn fetch_torrent(&self, url: &str) -> Result<Vec<u8>, FetchError> {
         self.fetch_with_status(url, MAX_BODY)
+    }
+
+    /// [`Self::fetch_torrent`] for background loops: `None` when the gate is
+    /// closed, which is not a failed attempt.
+    pub fn fetch_torrent_unless_gated(&self, url: &str) -> Option<Result<Vec<u8>, FetchError>> {
+        match self.fetch_torrent(url) {
+            Err(e) if e.message == WAITING_FOR_VPN => None,
+            result => Some(result),
+        }
     }
 
     /// Fetch with an explicit body cap (used for blocklists, which are much
@@ -99,6 +257,9 @@ impl RealHttp {
             tokio::runtime::Handle::try_current().is_err(),
             "RealHttp::fetch_bytes must not run inside a Tokio runtime"
         );
+        if !self.gate.load(Ordering::SeqCst) {
+            return Err(FetchError::other(WAITING_FOR_VPN));
+        }
         self.rt.block_on(async {
             // The first response may carry the challenge cookie, so a 403 is
             // retried once with the jar before reporting the refusal.

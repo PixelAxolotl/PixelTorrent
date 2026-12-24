@@ -81,6 +81,36 @@ where
     out
 }
 
+/// The arguments for the app restarting itself: the switches of this run,
+/// without the links (they are kept in the store) or a screenshot run, and
+/// `--minimized` as the window is now.
+pub fn restart_args(args: &[String], minimized: bool) -> Vec<String> {
+    let mut out: Vec<String> = args
+        .iter()
+        .filter(|a| {
+            let one = parse_args([a.as_str()]);
+            one.items.is_empty() && !one.minimized && !one.screenshots
+        })
+        .cloned()
+        .collect();
+    if minimized {
+        out.push("--minimized".to_owned());
+    }
+    out
+}
+
+/// Start the app again. Call it last in `main`: the new copy waits for this
+/// one to exit before it takes over.
+pub fn respawn(args: &[String]) -> io::Result<()> {
+    // Inside an AppImage the running binary's mount goes away with us.
+    let exe = match std::env::var_os("APPIMAGE") {
+        Some(path) => PathBuf::from(path),
+        None => std::env::current_exe()?,
+    };
+    std::process::Command::new(exe).args(args).spawn()?;
+    Ok(())
+}
+
 /// A `.torrent` argument: a plain path or a `file://` URL from a desktop
 /// entry (`%U`), decoded before the extension check.
 fn torrent_path_arg(arg: &str) -> Option<PathBuf> {

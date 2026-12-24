@@ -31,7 +31,7 @@ use pixeltorrent::peersession::{own_dht_file, ListedFile, PeerSession, SessionCo
 use pixeltorrent::quiet;
 use pixeltorrent::reattach::{self, Action};
 use pixeltorrent::release;
-use pixeltorrent::rss::{self, NewLink, RealHttp};
+use pixeltorrent::rss::{self, AppHttp, NewLink, RealHttp};
 use pixeltorrent::rules::{self, DownloadRule, FacetFilter, SimpleFacets};
 use pixeltorrent::series::{record_episode, FollowStart, JobAction};
 use pixeltorrent::series_poll;
@@ -39,6 +39,7 @@ use pixeltorrent::stats;
 use pixeltorrent::store::{CachedEntry, ContentLayout, Feed, Settings, Store, UiPrefs};
 use pixeltorrent::tags::Tags;
 use pixeltorrent::trackers;
+use pixeltorrent::vpn::{self, Resolution, VpnEvent};
 mod platform;
 #[cfg(unix)]
 use pixeltorrent::desktop;
@@ -70,6 +71,8 @@ struct Shared {
     backend: PeerSession,
     /// Used by the worker (and its fetch threads) only, never on the UI thread.
     http: Arc<RealHttp>,
+    /// For .torrent files; see `rss::AppHttp`.
+    torrent_http: Arc<RealHttp>,
     /// Sends UI requests (hit download) to the worker loop.
     requests: Mutex<Option<Sender<WorkerRequest>>>,
     files: Mutex<Option<FileDialogState>>,
@@ -117,6 +120,15 @@ struct Shared {
     /// A PIN is being hashed, or a wrong one waits.
     unlock_busy: AtomicBool,
     lock_failures: AtomicU32,
+    /// `false` while the VPN kill switch holds the network back.
+    vpn_gate: Arc<AtomicBool>,
+    /// (only with VPN, adapter, pause feeds) this run started with.
+    vpn_applied: (bool, String, bool),
+    /// The monitor asks for a restart; the worker does it when nothing moves.
+    vpn_restart: vpn::PendingRestart,
+    /// Start again after quitting, and whether without a window.
+    restart: AtomicBool,
+    restart_minimized: AtomicBool,
 }
 
 impl Shared {
@@ -360,7 +372,7 @@ fn job_row(job: &Job, tags: &Tags, selected: bool) -> JobRow {
         id: job.id.clone().into(),
         name: job.name.clone().into(),
         state: state_text(&job.state).into(),
-        is_paused: job.state == JobState::Paused,
+        is_paused: job.is_user_paused(),
         progress: (job.progress / 100.0).clamp(0.0, 1.0),
         progress_text: format!("{:.1}%", job.progress).into(),
         info: info.into(),
@@ -535,7 +547,7 @@ fn apply_view(
         && selection.ids.iter().all(|id| {
             jobs.iter()
                 .find(|j| &j.id == id)
-                .is_some_and(|j| j.state == JobState::Paused)
+                .is_some_and(|j| j.is_user_paused())
         });
     window.set_selected_paused(selected_paused);
     selection
@@ -1421,7 +1433,7 @@ fn detail_view(engine: &Engine<PeerSession>, tags: &Tags, id: &str) -> Option<De
         peers,
         trackers,
         files,
-        paused: j.state == JobState::Paused,
+        paused: j.is_user_paused(),
     })
 }
 
@@ -4206,6 +4218,17 @@ fn push_settings_to_ui(window: &Main, settings: &Settings) {
     window.set_natpmp_enabled(settings.natpmp_enabled);
     window.set_proxy_url(settings.proxy_url.clone().into());
     window.set_proxy_all(settings.proxy_all);
+    window.set_vpn_only(settings.vpn_only);
+    window.set_vpn_pause_feeds(settings.vpn_pause_feeds);
+    let choices = vpn::adapter_choices(&settings.vpn_adapter, &vpn::list_adapters());
+    let selected = vpn::choice_index(&settings.vpn_adapter, &choices).unwrap_or(0);
+    let (labels, values): (Vec<SharedString>, Vec<SharedString>) = choices
+        .into_iter()
+        .map(|(label, value)| (label.into(), value.into()))
+        .unzip();
+    window.set_vpn_adapter_labels(ModelRc::new(Rc::new(VecModel::from(labels))));
+    window.set_vpn_adapter_values(ModelRc::new(Rc::new(VecModel::from(values))));
+    window.set_vpn_adapter_index(selected as i32);
     window.set_blocklist_enabled(settings.blocklist_enabled);
     window.set_blocklist_path(settings.blocklist_path.clone().into());
     window.set_geoip_enabled(settings.geoip_enabled);
@@ -4327,15 +4350,7 @@ fn run_status_bulk(window: &Main, shared: &Arc<Shared>, key: &str, start: bool) 
     let ids: Vec<String> = jobs
         .iter()
         .filter(|j| {
-            visible.iter().any(|id| id == &j.id)
-                && if start {
-                    matches!(j.state, JobState::Paused | JobState::Error)
-                } else {
-                    matches!(
-                        j.state,
-                        JobState::Active | JobState::Queued | JobState::Checking
-                    )
-                }
+            visible.iter().any(|id| id == &j.id) && if start { j.can_start() } else { j.can_stop() }
         })
         .map(|j| j.id.clone())
         .collect();
@@ -4679,6 +4694,85 @@ fn quit_app(shared: &Arc<Shared>) {
     #[cfg(windows)]
     drop(tray);
     let _ = slint::quit_event_loop();
+}
+
+/// Quit like the Quit menu does, then start again as the window was.
+fn restart_app(shared: &Arc<Shared>) {
+    let main = lock_main(shared).clone().and_then(|w| w.upgrade());
+    let minimized = main.is_some_and(|w| !on_screen(&w));
+    shared.restart_minimized.store(minimized, Ordering::SeqCst);
+    shared.restart.store(true, Ordering::SeqCst);
+    quit_app(shared);
+}
+
+/// Status line and, when wanted, a notification about the VPN.
+fn vpn_notice(shared: &Arc<Shared>, text: &str) {
+    log::warn!("vpn: {text}");
+    post_status(shared, text.to_owned());
+    let wanted = lock_store(shared)
+        .load_settings()
+        .is_ok_and(|s| s.quiet.notify_errors);
+    if wanted {
+        tray_notify(shared, "PixelTorrent", text, false);
+    }
+}
+
+/// Runs on the monitor thread.
+fn handle_vpn_events(shared: &Arc<Shared>, events: &[VpnEvent]) {
+    for event in events {
+        let action = vpn::apply_event(&mut lock_engine(shared), event);
+        match action {
+            // The worker restarts when nothing is being moved or deleted.
+            vpn::Action::Restart => shared.vpn_restart.request(),
+            _ => vpn_notice(shared, action.message()),
+        }
+        if action == vpn::Action::Resumed {
+            if let Some(tx) = shared
+                .requests
+                .lock()
+                .unwrap_or_else(|e| e.into_inner())
+                .as_ref()
+            {
+                let _ = tx.send(WorkerRequest::PollFeeds(None));
+            }
+        }
+    }
+}
+
+/// The restart the monitor asked for, once no files are on the move.
+fn restart_for_vpn_when_idle(shared: &Arc<Shared>) {
+    if !shared.vpn_restart.is_pending() || Arc::strong_count(&shared.removing) > 1 {
+        return;
+    }
+    {
+        let engine = lock_engine(shared);
+        if engine.jobs().iter().any(|j| engine.is_moving(&j.id)) {
+            return;
+        }
+    }
+    let step = shared
+        .vpn_restart
+        .step(&lock_store(shared), rss::now_unix());
+    match step {
+        vpn::RestartStep::Wait => {}
+        vpn::RestartStep::Restart => {
+            vpn_notice(shared, vpn::Action::Restart.message());
+            let shared = shared.clone();
+            let _ = slint::invoke_from_event_loop(move || restart_app(&shared));
+        }
+        vpn::RestartStep::TellUser => {
+            vpn_notice(
+                shared,
+                "VPN is back. Restart PixelTorrent to carry on downloading.",
+            );
+            let main = lock_main(shared).clone();
+            let _ = slint::invoke_from_event_loop(move || {
+                if let Some(w) = main.and_then(|w| w.upgrade()) {
+                    w.set_vpn_restart_needed(true);
+                }
+            });
+        }
+    }
 }
 
 fn now_ms() -> u64 {
@@ -5192,7 +5286,7 @@ fn quiet_tick(shared: &Arc<Shared>, state: &mut QuietState, tick: u64) {
         tray_notify(shared, &n.title, &n.body, n.warning);
     }
 
-    if tick % 60 == 7 && !BACKGROUND_BUSY.swap(true, Ordering::SeqCst) {
+    if tick % 60 == 7 && shared.http.is_open() && !BACKGROUND_BUSY.swap(true, Ordering::SeqCst) {
         let shared = shared.clone();
         std::thread::spawn(move || {
             background_chores(&shared);
@@ -5700,13 +5794,38 @@ fn main() {
         Ok(plan) => plan,
         Err(e) => fatal(format!("invalid proxy settings: {e}")),
     };
-    let http = Arc::new(match RealHttp::with_proxy(proxy_plan.http_proxy_url()) {
-        Ok(h) => {
+    // The VPN kill switch: resolved before anything opens a connection.
+    let vpn_gate = Arc::new(AtomicBool::new(true));
+    let vpn_resolution = settings
+        .vpn_only
+        .then(|| vpn::resolve(&settings.vpn_adapter, &vpn::list_adapters()));
+    if let Some(res) = &vpn_resolution {
+        vpn_gate.store(matches!(res, Resolution::Found(_)), Ordering::SeqCst);
+        log::info!("vpn: only downloading over the VPN, found: {res:?}");
+    }
+    // .torrent files are always held to the VPN; feeds and the rest only with
+    // "Pause feed checks too".
+    let http_binding = vpn_resolution
+        .as_ref()
+        .and_then(|res| vpn::http_binding(res, proxy_plan.http_proxy_url()));
+    let app_vpn = vpn_resolution
+        .as_ref()
+        .map(|_| (http_binding.as_ref(), vpn_gate.clone()));
+    let AppHttp {
+        general: http,
+        torrents: torrent_http,
+    } = match AppHttp::new(
+        proxy_plan.http_proxy_url(),
+        app_vpn,
+        settings.vpn_pause_feeds,
+    ) {
+        Ok(clients) => {
             log::info!("http client ready");
-            h
+            clients
         }
         Err(e) => fatal(format!("cannot start http client: {e}")),
-    });
+    };
+    rss::set_app_network(proxy_plan.http_proxy_url(), http_binding, vpn_gate.clone());
     let mut startup_network_problems: Vec<String> = Vec::new();
     // Enabled is the only switch; old URL-only settings stay off.
     let blocklist_active = settings.blocklist_enabled;
@@ -5717,9 +5836,12 @@ fn main() {
         // With automatic refresh a young saved copy is reused (one download
         // per interval) and an old one still beats blocking every peer when
         // the network is down.
-        let prepared: Result<Option<PathBuf>, String> = if settings.quiet.blocklist_auto_update
-            && !url.is_empty()
-        {
+        let from_web = !url.is_empty() || settings.blocklist_path.trim().starts_with("http");
+        let prepared: Result<Option<PathBuf>, String> = if from_web && !http.is_open() {
+            // Waiting for the VPN: the session is offline, so keep the saved
+            // copy. Downloading is tried again at the restart.
+            Ok(Some(out.clone()).filter(|p| p.is_file()))
+        } else if settings.quiet.blocklist_auto_update && !url.is_empty() {
             let max_age = Duration::from_secs(
                 u64::from(settings.quiet.blocklist_update_days.max(1)) * 86_400,
             );
@@ -5791,18 +5913,34 @@ fn main() {
     session_config.geoip = geoip;
     session_config.fastresume_dir = Some(data_dir().join("fastresume"));
     session_config.dht_file = Some(own_dht_file(&dir, platform::shared_dht_file(&dir)));
-    let backend =
-        match PeerSession::new_with_config(settings.save_path.clone().into(), session_config) {
-            Ok(b) => {
-                log::info!("torrent session started: save_path={}", settings.save_path);
-                for problem in [b.dht_problem(), b.utp_problem()].into_iter().flatten() {
-                    log::error!("{problem}");
-                    startup_network_problems.push(problem.to_owned());
-                }
-                b
+    let save_dir = PathBuf::from(&settings.save_path);
+    let started = match &vpn_resolution {
+        Some(res) => vpn::start_session(session_config, res, vpn::check_binding, |config| {
+            PeerSession::new_with_config(save_dir.clone(), config)
+        })
+        .map(|(backend, guard, problem)| (backend, Some(guard), problem)),
+        None => PeerSession::new_with_config(save_dir.clone(), session_config)
+            .map(|backend| (backend, None, None)),
+    };
+    let (mut backend, vpn_guard) = match started {
+        Ok((b, guard, problem)) => {
+            if let Some(problem) = problem {
+                log::error!("{problem}");
+                startup_network_problems.push(problem);
             }
-            Err(e) => fatal(format!("cannot start torrent session: {e}")),
-        };
+            log::info!("torrent session started: save_path={}", settings.save_path);
+            for problem in [b.dht_problem(), b.utp_problem()].into_iter().flatten() {
+                log::error!("{problem}");
+                startup_network_problems.push(problem.to_owned());
+            }
+            (b, guard)
+        }
+        Err(e) => fatal(format!("cannot start torrent session: {e}")),
+    };
+    if let Some(guard) = &vpn_guard {
+        vpn_gate.store(guard.is_open(), Ordering::SeqCst);
+    }
+    backend.set_network_gate(vpn_gate.clone());
     // Speed caps are session-live (the session build does not apply them).
     {
         let (down, up) = commands::effective_caps(&settings);
@@ -5823,6 +5961,8 @@ fn main() {
         settings.seed_time_mins.saturating_mul(60),
         settings.seed_remove,
     );
+    // Before loading, so nothing starts while the VPN is away.
+    engine.set_network_gate(vpn_gate.clone());
     let resume_warnings = match engine.load_resumes() {
         Ok(warnings) => warnings,
         Err(e) => {
@@ -5844,6 +5984,11 @@ fn main() {
             Some(format!("relocation recovery failed: {}", e.message))
         }
     };
+    // What the VPN paused in an earlier run; does nothing while it is away.
+    let vpn_resumed = engine.resume_after_vpn();
+    if vpn_resumed > 0 {
+        log::info!("vpn: resumed {vpn_resumed} downloads");
+    }
     log::info!(
         "resumes loaded: jobs={} warnings={}",
         engine.jobs().len(),
@@ -5886,6 +6031,7 @@ fn main() {
         store: Mutex::new(store),
         backend,
         http,
+        torrent_http,
         requests: Mutex::new(Some(request_tx)),
         files: Mutex::new(None),
         files_window: Mutex::new(None),
@@ -5919,6 +6065,15 @@ fn main() {
         gate: applock::Gate::new(initial_lock.enabled),
         unlock_busy: AtomicBool::new(false),
         lock_failures: AtomicU32::new(0),
+        vpn_gate,
+        vpn_applied: (
+            settings.vpn_only,
+            settings.vpn_adapter.clone(),
+            settings.vpn_pause_feeds,
+        ),
+        vpn_restart: Default::default(),
+        restart: AtomicBool::new(false),
+        restart_minimized: AtomicBool::new(false),
     });
 
     {
@@ -8052,6 +8207,7 @@ fn main() {
             let Some(w) = weak.upgrade() else { return };
             let mut engine = lock_engine(&shared);
             let store = lock_store(&shared);
+            let stored = store.load_settings().unwrap_or_default();
             let input = commands::SettingsInput {
                 poll_secs: w.get_poll_secs().to_string(),
                 save_path: w.get_save_path().to_string(),
@@ -8079,6 +8235,12 @@ fn main() {
                 natpmp_enabled: w.get_natpmp_enabled(),
                 proxy_url: w.get_proxy_url().to_string(),
                 proxy_all: w.get_proxy_all(),
+                vpn_only: w.get_vpn_only(),
+                vpn_adapter: usize::try_from(w.get_vpn_adapter_index())
+                    .ok()
+                    .and_then(|i| w.get_vpn_adapter_values().row_data(i))
+                    .map_or(stored.vpn_adapter, |name| name.to_string()),
+                vpn_pause_feeds: w.get_vpn_pause_feeds(),
                 blocklist_enabled: w.get_blocklist_enabled(),
                 blocklist_path: w.get_blocklist_path().to_string(),
                 geoip_enabled: w.get_geoip_enabled(),
@@ -8090,6 +8252,13 @@ fn main() {
             match commands::apply_settings(&mut engine, &store, &input) {
                 Ok(saved) => {
                     push_settings_to_ui(&w, &saved);
+                    let (only, adapter, feeds) = &shared.vpn_applied;
+                    w.set_vpn_restart_needed(
+                        saved.vpn_only != *only
+                            || saved.vpn_only
+                                && (saved.vpn_adapter != *adapter
+                                    || saved.vpn_pause_feeds != *feeds),
+                    );
                     lock_view(&shared).prefs = saved.ui;
                     w.set_status("Settings saved".into());
                     refresh(&w, &shared, &engine, &store);
@@ -8658,7 +8827,7 @@ fn main() {
                 while let Ok(request) = request_rx.try_recv() {
                     match request {
                         WorkerRequest::FetchHit { link, layout } => {
-                            let http = shared.http.clone();
+                            let http = shared.torrent_http.clone();
                             let tx = event_tx.clone();
                             std::thread::spawn(move || {
                                 let result = http.fetch_bytes(&link);
@@ -8833,6 +9002,12 @@ fn main() {
                     save_stats_if_dirty(&shared);
                 }
                 quiet_tick(&shared, &mut quiet_state, tick);
+                restart_for_vpn_when_idle(&shared);
+                // Without the VPN nothing is asked for; a manual refresh says so.
+                let vpn_open = shared.vpn_gate.load(Ordering::SeqCst);
+                if answers.is_some() && !shared.http.is_open() {
+                    problems.push("waiting for VPN".to_owned());
+                }
                 let poll_secs = lock_store(&shared)
                     .load_settings()
                     .map(|s| s.poll_secs)
@@ -8848,9 +9023,11 @@ fn main() {
                     // Tracker refresh: read the URL under the store lock,
                     // fetch with no lock, then save under the store lock.
                     let now = rss::now_unix();
-                    let stale = {
+                    let stale = if shared.http.is_open() {
                         let store = lock_store(&shared);
                         trackers::stale_url(&store, now)
+                    } else {
+                        Ok(None)
                     };
                     match stale {
                         Ok(Some(url)) => {
@@ -8939,7 +9116,11 @@ fn main() {
                 // off the engine lock so admission can attach from the
                 // cached torrent bytes instead of waiting on the network.
                 {
-                    let queued = lock_engine(&shared).queued_sources();
+                    let queued = if vpn_open {
+                        lock_engine(&shared).queued_sources()
+                    } else {
+                        Vec::new()
+                    };
                     let queued_ids: HashSet<String> =
                         queued.iter().map(|(id, _)| id.clone()).collect();
                     job_tries.retain(|id, _| queued_ids.contains(id));
@@ -8968,7 +9149,7 @@ fn main() {
                 }
                 // What is in `problems` from here on belongs to the poll.
                 let before_poll = problems.len();
-                if poll_now || tick.is_multiple_of(poll_secs) {
+                if (poll_now || tick.is_multiple_of(poll_secs)) && shared.http.is_open() {
                     let now = rss::now_unix();
                     // Migrate legacy per-feed fields before matching, so the
                     // legacy fallback only ever sees converted feeds.
@@ -9116,6 +9297,8 @@ fn main() {
                     }
                     let mut ready: Vec<(&NewLink, Option<Vec<u8>>)> = Vec::new();
                     let mut failed: Vec<(String, String)> = Vec::new();
+                    // Not fetched because the VPN is away: no failed attempt.
+                    let mut gated: Vec<&NewLink> = Vec::new();
                     let mut poll_records: Vec<DecisionRecord> = Vec::new();
                     let record_now = now;
                     let mut push_record =
@@ -9144,10 +9327,15 @@ fn main() {
                         if item.link.starts_with("magnet:") {
                             ready.push((item, None));
                         } else {
-                            match shared.http.fetch_bytes(&item.link) {
-                                Ok(bytes) => ready.push((item, Some(bytes))),
-                                Err(e) => {
-                                    problems.push(format!("feed {}: {}", item.feed_id, e));
+                            match shared.torrent_http.fetch_torrent_unless_gated(&item.link) {
+                                None => {
+                                    // Unstaged below, so a later poll takes it.
+                                    gated.push(item);
+                                    failed.push((item.feed_id.clone(), item.key.clone()));
+                                }
+                                Some(Ok(bytes)) => ready.push((item, Some(bytes))),
+                                Some(Err(e)) => {
+                                    problems.push(format!("feed {}: {}", item.feed_id, e.message));
                                     failed.push((item.feed_id.clone(), item.key.clone()));
                                     push_record(
                                         item,
@@ -9178,11 +9366,12 @@ fn main() {
                         }
                     }
                     for link in &hold_links {
-                        match shared.http.fetch_bytes(link) {
-                            Ok(bytes) => {
+                        match shared.torrent_http.fetch_torrent_unless_gated(link) {
+                            None => {}
+                            Some(Ok(bytes)) => {
                                 hold_bytes.insert(link.clone(), bytes);
                             }
-                            Err(e) => problems.push(format!("series hold: {e}")),
+                            Some(Err(e)) => problems.push(format!("series hold: {}", e.message)),
                         }
                     }
                     // Prefetch torrent bytes for explicit requests (snapshot
@@ -9227,11 +9416,13 @@ fn main() {
                         }
                     }
                     for link in &explicit_links {
-                        match shared.http.fetch_torrent(link) {
-                            Ok(bytes) => {
+                        match shared.torrent_http.fetch_torrent_unless_gated(link) {
+                            // Neither fetched nor failed: the request waits.
+                            None => {}
+                            Some(Ok(bytes)) => {
                                 explicit_bytes.insert(link.clone(), bytes);
                             }
-                            Err(e) => {
+                            Some(Err(e)) => {
                                 problems.push(format!("series explicit download: {}", e.message));
                                 explicit_failed_links.insert(link.clone(), e.is_permanent());
                             }
@@ -9316,6 +9507,30 @@ fn main() {
                                 &scanned_ids,
                             ) {
                                 dirty.insert(idx);
+                            }
+                            // Their one scan is used up: keep followed
+                            // releases that could not be fetched queued.
+                            for item in &gated {
+                                let backfill = backfill_keys.contains(&(
+                                    item.feed_id.clone(),
+                                    item.key.clone(),
+                                    item.link.clone(),
+                                    item.title.clone(),
+                                )) && !live_keys
+                                    .contains(&(item.feed_id.clone(), item.key.clone()));
+                                if !backfill {
+                                    continue;
+                                }
+                                if let Some(plan) =
+                                    series_poll::plan_for_item(&working, &feeds, item, now)
+                                {
+                                    if series_poll::queue_held_back_item(
+                                        &mut working[plan.series_index],
+                                        item,
+                                    ) {
+                                        dirty.insert(plan.series_index);
+                                    }
+                                }
                             }
                             let mut fired_rules: HashSet<String> = HashSet::new();
                             let mut handled: HashSet<(String, String)> = HashSet::new();
@@ -10288,6 +10503,25 @@ fn main() {
     }
 
     accept_dropped_torrents(&window, &shared);
+    {
+        let shared = shared.clone();
+        window.on_restart_app(move || restart_app(&shared));
+    }
+    let _vpn_monitor = vpn_guard.and_then(|guard| {
+        let events = shared.clone();
+        vpn::spawn_monitor(
+            settings.vpn_adapter.clone(),
+            guard,
+            shared.vpn_gate.clone(),
+            move |list| handle_vpn_events(&events, list),
+        )
+        .inspect_err(|e| {
+            // Without it a drop would go unnoticed: stay closed.
+            shared.vpn_gate.store(false, Ordering::SeqCst);
+            log::error!("vpn: cannot watch the connection: {e}");
+        })
+        .ok()
+    });
     #[cfg(unix)]
     let _minimize_watch = watch_minimized(&window, &shared);
 
@@ -10421,6 +10655,15 @@ fn main() {
         .take();
     if let Some(guard) = guard {
         guard.lock_until_exit();
+    }
+    if shared.restart.load(Ordering::SeqCst) {
+        let minimized = shared.restart_minimized.load(Ordering::SeqCst);
+        if let Err(e) = instance::respawn(&instance::restart_args(&raw_args, minimized)) {
+            error_box(
+                "PixelTorrent could not restart",
+                &format!("Please start PixelTorrent again: {e}"),
+            );
+        }
     }
 }
 

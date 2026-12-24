@@ -305,6 +305,17 @@ pub struct Settings {
     /// a socks5:// or socks5h:// proxy; ignored when `proxy_url` is empty.
     #[serde(default = "default_true")]
     pub proxy_all: bool,
+    /// Kill switch: only download while a VPN adapter is connected. Peer,
+    /// tracker and DHT traffic is bound to that adapter.
+    #[serde(default)]
+    pub vpn_only: bool,
+    /// Adapter name to bind to; empty means auto-detect a VPN adapter.
+    #[serde(default)]
+    pub vpn_adapter: String,
+    /// With `vpn_only`, also hold feed checks and the app's other downloads
+    /// to the VPN.
+    #[serde(default = "default_true")]
+    pub vpn_pause_feeds: bool,
     #[serde(default)]
     pub blocklist_enabled: bool,
     /// Local blocklist file (PeerGuardian, eMule DAT, plain IP/CIDR).
@@ -361,6 +372,9 @@ impl Default for Settings {
             natpmp_enabled: false,
             proxy_url: String::new(),
             proxy_all: true,
+            vpn_only: false,
+            vpn_adapter: String::new(),
+            vpn_pause_feeds: true,
             blocklist_enabled: false,
             blocklist_path: String::new(),
             geoip_enabled: false,
@@ -768,6 +782,47 @@ impl Store {
             }
         }
         notes
+    }
+
+    /// Jobs the VPN kill switch paused, so that a later run resumes exactly
+    /// those. An empty list removes the file.
+    pub fn save_vpn_paused(&self, ids: &[String]) -> Result<(), StoreError> {
+        self.save_or_remove("vpn-paused.json", ids)
+    }
+
+    pub fn load_vpn_paused(&self) -> Vec<String> {
+        self.load_list("vpn-paused.json")
+    }
+
+    /// When the app last restarted itself for the VPN (Unix seconds).
+    pub fn save_vpn_restarts(&self, times: &[u64]) -> Result<(), StoreError> {
+        self.save_or_remove("vpn-restarts.json", times)
+    }
+
+    pub fn load_vpn_restarts(&self) -> Vec<u64> {
+        self.load_list("vpn-restarts.json")
+    }
+
+    fn save_or_remove<T: Serialize>(&self, name: &str, items: &[T]) -> Result<(), StoreError> {
+        let path = self.dir.join(name);
+        if !items.is_empty() {
+            return Self::write_synced(&path, &serde_json::to_vec(items)?);
+        }
+        match fs::remove_file(&path) {
+            Err(e) if e.kind() != io::ErrorKind::NotFound => Err(e.into()),
+            _ => Ok(()),
+        }
+    }
+
+    fn load_list<T: serde::de::DeserializeOwned>(&self, name: &str) -> Vec<T> {
+        let path = self.dir.join(name);
+        let Ok(Some(bytes)) = Self::read_optional(&path) else {
+            return Vec::new();
+        };
+        serde_json::from_slice(&bytes).unwrap_or_else(|e| {
+            log::warn!("store: {} is damaged, ignored: {e}", path.display());
+            Vec::new()
+        })
     }
 
     fn waiting_adds_path(&self) -> PathBuf {

@@ -30,6 +30,15 @@ jobs:
         run: cargo build --all-targets --locked
       - name: Test (offline; live_net tests are #[ignore])
         run: cargo test --locked --no-fail-fast
+      # A ready debug build, so trying a branch does not need a local build.
+      - name: Upload debug exe
+        if: ${{ !cancelled() }}
+        uses: actions/upload-artifact@v4
+        with:
+          name: PixelTorrent-debug
+          path: app/target/debug/pixeltorrent.exe
+          if-no-files-found: warn
+          retention-days: 7
 
   linux:
     runs-on: ubuntu-24.04

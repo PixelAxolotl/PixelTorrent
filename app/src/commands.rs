@@ -36,6 +36,7 @@ impl From<EngineError> for CmdError {
             EngineError::NotReady(_) => CmdError::new("not_ready", e.to_string()),
             EngineError::Backend(_) => CmdError::new("backend_fail", e.to_string()),
             EngineError::Refused(_) => CmdError::new("refused", e.to_string()),
+            EngineError::NetworkDown => CmdError::new("network_down", e.to_string()),
             EngineError::BadResume(_) | EngineError::Store(_) => {
                 CmdError::new("store_fail", e.to_string())
             }
@@ -102,6 +103,7 @@ fn field_label(field: &str) -> &str {
         "blocklist_path" => "Blocklist file or URL",
         "blocklist" => "Blocklist",
         "proxy_url" => "Proxy",
+        "vpn_adapter" => "VPN adapter",
         "geoip_db_path" => "GeoIP database path",
         "tracker_list_url" => "Tracker list URL",
         other => other,
@@ -327,6 +329,9 @@ pub struct SettingsInput {
     pub natpmp_enabled: bool,
     pub proxy_url: String,
     pub proxy_all: bool,
+    pub vpn_only: bool,
+    pub vpn_adapter: String,
+    pub vpn_pause_feeds: bool,
     pub blocklist_enabled: bool,
     pub blocklist_path: String,
     pub geoip_enabled: bool,
@@ -409,6 +414,9 @@ pub fn apply_settings<B: crate::engine::Backend>(
     settings.natpmp_enabled = input.natpmp_enabled;
     settings.proxy_url = input.proxy_url.trim().to_owned();
     settings.proxy_all = input.proxy_all;
+    settings.vpn_only = input.vpn_only;
+    settings.vpn_adapter = input.vpn_adapter.trim().to_owned();
+    settings.vpn_pause_feeds = input.vpn_pause_feeds;
     settings.blocklist_enabled = input.blocklist_enabled;
     settings.blocklist_path = input.blocklist_path.trim().to_owned();
     settings.blocklist_url = input.blocklist_url.trim().to_owned();
@@ -682,13 +690,10 @@ pub fn bulk_status_counts(jobs: &[Job], ids: &[String]) -> BulkStatusCounts {
             continue;
         };
         counts.total += 1;
-        if matches!(job.state, JobState::Paused | JobState::Error) {
+        if job.can_start() {
             counts.startable += 1;
         }
-        if matches!(
-            job.state,
-            JobState::Active | JobState::Queued | JobState::Checking
-        ) {
+        if job.can_stop() {
             counts.stoppable += 1;
         }
     }
@@ -1095,18 +1100,18 @@ pub fn format_speed(bytes_per_sec: u64) -> String {
 }
 
 fn paused_unfinished(job: &Job) -> bool {
-    job.state == JobState::Paused && !job.is_finished()
+    job.is_user_paused() && !job.is_finished()
+}
+
+/// What "Pause all" pauses: running work, and what the VPN paused (which
+/// would otherwise start again by itself).
+fn pause_all_applies(job: &Job) -> bool {
+    job.can_stop() && !(job.waits_for_vpn() && job.is_finished())
 }
 
 /// True when there is something paused and nothing runnable left to pause.
 pub fn all_jobs_paused(jobs: &[Job]) -> bool {
-    jobs.iter().any(paused_unfinished)
-        && !jobs.iter().any(|j| {
-            matches!(
-                j.state,
-                JobState::Active | JobState::Queued | JobState::Checking
-            )
-        })
+    jobs.iter().any(paused_unfinished) && !jobs.iter().any(pause_all_applies)
 }
 
 /// Tray tooltip: "Paused" when the unfinished work is paused, otherwise live
@@ -1144,12 +1149,7 @@ pub fn toggle_pause_all<B: crate::engine::Backend>(engine: &mut Engine<B>) -> Re
             engine.resume(&job.id).map_err(CmdError::from)?;
         }
     } else {
-        for job in jobs.iter().filter(|j| {
-            matches!(
-                j.state,
-                JobState::Active | JobState::Queued | JobState::Checking
-            )
-        }) {
+        for job in jobs.iter().filter(|j| pause_all_applies(j)) {
             engine.pause(&job.id).map_err(CmdError::from)?;
         }
     }
@@ -3004,6 +3004,8 @@ pub fn save_settings(store: &Store, settings: &Settings) -> Result<(), CmdError>
     }
     crate::net::proxy_plan(&settings.proxy_url, settings.proxy_all)
         .map_err(|e| bad_settings("proxy_url", &e))?;
+    crate::vpn::validate_adapter_name(&settings.vpn_adapter)
+        .map_err(|e| bad_settings("vpn_adapter", &e))?;
     if settings.blocklist_enabled {
         let path = settings.blocklist_path.trim();
         let url = settings.blocklist_url.trim();

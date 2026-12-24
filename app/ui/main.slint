@@ -1853,6 +1853,14 @@ export component Main inherits Window {
     in-out property <bool> natpmp-enabled: false;
     in-out property <string> proxy-url;
     in-out property <bool> proxy-all: true;
+    in-out property <bool> vpn-only: false;
+    in-out property <bool> vpn-pause-feeds: true;
+    in-out property <[string]> vpn-adapter-labels;
+    // The stored name behind each label.
+    in-out property <[string]> vpn-adapter-values;
+    in-out property <int> vpn-adapter-index;
+    in property <bool> vpn-restart-needed;
+    callback restart-app();
     in-out property <bool> blocklist-enabled: false;
     in-out property <string> blocklist-path;
     in-out property <bool> geoip-enabled: false;
@@ -6723,6 +6731,48 @@ export component Main inherits Window {
                                             text: "Send all traffic through the proxy, and stop if it fails *";
                                             checked <=> root.proxy-all;
                                             tip: "Block traffic instead of going direct if the proxy fails. Needs a restart.";
+                                        }
+                                        PtCheck {
+                                            text: "Only download while my VPN is connected *";
+                                            checked <=> root.vpn-only;
+                                            tip: "Stop all torrent traffic when the VPN disconnects, and carry on when it is back. Needs a restart.";
+                                        }
+                                        HorizontalLayout {
+                                            spacing: 10px;
+                                            Text {
+                                                text: "VPN connection *";
+                                                width: 240px;
+                                                font-size: 12px;
+                                                color: Theme.text-muted;
+                                                vertical-alignment: center;
+                                                wrap: word-wrap;
+                                            }
+                                            ComboBox {
+                                                horizontal-stretch: 1;
+                                                enabled: root.vpn-only;
+                                                model: root.vpn-adapter-labels;
+                                                current-index <=> root.vpn-adapter-index;
+                                            }
+                                        }
+                                        PtCheck {
+                                            text: "Pause feed checks too *";
+                                            checked <=> root.vpn-pause-feeds;
+                                            tip: "Also check feeds and download lists only through the VPN. Needs a restart.";
+                                        }
+                                        Hint {
+                                            text: "PixelTorrent uses only the VPN connection for torrents. If the VPN drops, downloads pause; when it is back they resume, and PixelTorrent may restart itself to reconnect.";
+                                        }
+                                        if root.vpn-restart-needed: HorizontalLayout {
+                                            spacing: 10px;
+                                            Hint {
+                                                text: "Restart PixelTorrent to use the new VPN settings.";
+                                                vertical-alignment: center;
+                                                horizontal-stretch: 1;
+                                            }
+                                            PtButton {
+                                                text: "Restart now";
+                                                clicked => { root.restart-app(); }
+                                            }
                                         }
                                         Text {
                                             text: "Finding peers";

@@ -43,5 +43,6 @@ pub mod trackers;
 #[cfg(windows)]
 pub mod tray;
 pub mod verification;
+pub mod vpn;
 #[cfg(windows)]
 pub mod winreg;
