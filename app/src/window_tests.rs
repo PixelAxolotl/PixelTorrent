@@ -173,6 +173,36 @@ fn esc_keeps_working_in_the_presets_dialog_after_ticking_a_show() {
     let _ = std::fs::remove_dir_all(&dir);
 }
 
+/// The PIN can be accepted just after the window was minimized: it stays locked.
+#[test]
+fn a_minimized_window_is_not_on_screen_and_stays_locked() {
+    let ui = Ui::new();
+    let gate = applock::Gate::new(true);
+    assert!(on_screen(&ui.main));
+    ui.main.window().set_minimized(true);
+    assert!(!on_screen(&ui.main));
+    assert!(!gate.unlock(on_screen(&ui.main)));
+    ui.main.window().set_minimized(false);
+    assert!(gate.unlock(on_screen(&ui.main)));
+}
+
+#[cfg(windows)]
+#[test]
+fn only_minimizing_counts_as_minimizing() {
+    use slint::winit_030::winit::dpi::PhysicalSize;
+    use slint::winit_030::winit::event::WindowEvent;
+    assert!(tells_minimized(&WindowEvent::Resized(PhysicalSize::new(
+        0, 0
+    ))));
+    for event in [
+        WindowEvent::Resized(PhysicalSize::new(WIDTH, HEIGHT)),
+        WindowEvent::Focused(false),
+        WindowEvent::Occluded(true),
+    ] {
+        assert!(!tells_minimized(&event), "{event:?}");
+    }
+}
+
 /// Every place that listens for Esc, one at a time, and the lock over all of them.
 #[test]
 fn esc_and_the_lock_close_only_what_is_on_top() {

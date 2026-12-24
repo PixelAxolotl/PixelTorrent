@@ -1,9 +1,8 @@
 name: CI
 on:
-  push:
-    branches:
-      - main
+  # Not on pushes to main: a merge would test the pull request's code again.
   pull_request:
+  workflow_dispatch:
 
 concurrency:
   group: ci-${{ github.ref }}

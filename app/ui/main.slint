@@ -1862,6 +1862,7 @@ export component Main inherits Window {
     in-out property <bool> q-notify-complete: false;
     in-out property <bool> q-notify-errors: true;
     in property <bool> tray-available;
+    in property <bool> minimize-reported: true;
     in property <bool> can-register;
     in-out property <bool> q-to-tray: false;
     in-out property <bool> q-autostart: false;
@@ -6051,7 +6052,7 @@ export component Main inherits Window {
                                     SettingsHeader { title: "App lock"; }
                                     SectionCard {
                                         Text {
-                                            text: "App lock hides the window's contents; it is a privacy screen, not encryption. It locks when PixelTorrent starts" + (root.tray-available ? ", when you reopen the window from the tray" : "") + " and when you choose Lock now.";
+                                            text: "App lock hides the window's contents; it is a privacy screen, not encryption. It locks when PixelTorrent starts" + (root.minimize-reported ? ", when you minimize the window" : "") + (root.tray-available ? ", when the window is hidden in the tray" : "") + " and when you choose Lock now." + (root.minimize-reported ? "" : " This desktop does not tell apps when a window is minimized, so minimizing does not lock it.");
                                             font-size: 12px;
                                             color: Theme.text-muted;
                                             wrap: word-wrap;

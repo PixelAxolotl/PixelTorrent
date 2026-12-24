@@ -56,6 +56,97 @@ pub fn qb_dir() -> Option<String> {
     super::commands::default_qb_dir(root.to_str())
 }
 
+/// Windows keeps the last frame of a minimized window: it shows in the taskbar
+/// preview and when the window opens again. Hide that frame until a new one is
+/// on screen. Call on the thread of the window.
+#[cfg(windows)]
+pub fn hide_minimized_frame(hwnd: windows_sys::Win32::Foundation::HWND) {
+    use windows_sys::Win32::Foundation::{HWND, LPARAM, LRESULT, WPARAM};
+    use windows_sys::Win32::Graphics::Dwm::{
+        DwmSetWindowAttribute, DWMWA_FORCE_ICONIC_REPRESENTATION, DWMWA_TRANSITIONS_FORCEDISABLED,
+    };
+    use windows_sys::Win32::Graphics::Gdi::InvalidateRect;
+    use windows_sys::Win32::UI::Shell::{DefSubclassProc, RemoveWindowSubclass, SetWindowSubclass};
+    use windows_sys::Win32::UI::WindowsAndMessaging::{
+        GetWindowLongW, KillTimer, SetLayeredWindowAttributes, SetTimer, SetWindowLongW,
+        GWL_EXSTYLE, LWA_ALPHA, WM_NCDESTROY, WM_QUERYOPEN, WM_TIMER, WS_EX_LAYERED,
+    };
+
+    const ID: usize = 0x5054_4C4B;
+    // Windows can drop the first frames after a restore, so draw a few unseen
+    // and go on for a second.
+    const UNSEEN_FRAMES: usize = 3;
+    const FRAMES: usize = 25;
+    const FRAME_MS: u32 = 40;
+
+    unsafe fn icon_instead_of_frame(hwnd: HWND, on: bool) {
+        let on = i32::from(on);
+        for attribute in [
+            DWMWA_FORCE_ICONIC_REPRESENTATION,
+            DWMWA_TRANSITIONS_FORCEDISABLED,
+        ] {
+            DwmSetWindowAttribute(hwnd, attribute as u32, (&raw const on).cast(), 4);
+        }
+    }
+
+    // Not DWMWA_CLOAK or alpha 0: what is drawn in such a window is lost.
+    unsafe fn set_transparent(hwnd: HWND, on: bool) {
+        let style = GetWindowLongW(hwnd, GWL_EXSTYLE);
+        let layered = WS_EX_LAYERED as i32;
+        if on {
+            SetWindowLongW(hwnd, GWL_EXSTYLE, style | layered);
+            SetLayeredWindowAttributes(hwnd, 0, 1, LWA_ALPHA);
+        } else {
+            SetLayeredWindowAttributes(hwnd, 0, 255, LWA_ALPHA);
+            SetWindowLongW(hwnd, GWL_EXSTYLE, style & !layered);
+        }
+    }
+
+    unsafe extern "system" fn proc(
+        hwnd: HWND,
+        msg: u32,
+        wparam: WPARAM,
+        lparam: LPARAM,
+        _: usize,
+        drawn: usize,
+    ) -> LRESULT {
+        match msg {
+            // Without the timer nothing would show the window again.
+            WM_QUERYOPEN if SetTimer(hwnd, ID, FRAME_MS, None) != 0 => {
+                set_transparent(hwnd, true);
+            }
+            WM_TIMER if wparam == ID => {
+                if drawn == UNSEEN_FRAMES {
+                    set_transparent(hwnd, false);
+                    icon_instead_of_frame(hwnd, false);
+                }
+                if drawn < FRAMES {
+                    InvalidateRect(hwnd, std::ptr::null(), 0);
+                    SetWindowSubclass(hwnd, Some(proc), ID, drawn + 1);
+                } else {
+                    KillTimer(hwnd, ID);
+                    RemoveWindowSubclass(hwnd, Some(proc), ID);
+                }
+                return 0;
+            }
+            WM_NCDESTROY => {
+                RemoveWindowSubclass(hwnd, Some(proc), ID);
+            }
+            _ => {}
+        }
+        DefSubclassProc(hwnd, msg, wparam, lparam)
+    }
+
+    // SAFETY: a live window of this thread; `proc` takes itself off again.
+    unsafe {
+        // Still running when the window is minimized again right away.
+        KillTimer(hwnd, ID);
+        if SetWindowSubclass(hwnd, Some(proc), ID, 0) != 0 {
+            icon_instead_of_frame(hwnd, true);
+        }
+    }
+}
+
 #[cfg(windows)]
 pub fn open(path: &Path, select: bool) -> io::Result<()> {
     use std::os::windows::process::CommandExt;

@@ -1076,7 +1076,17 @@ fn lock_launched(shared: &Arc<Shared>) -> Tracked<'_, Vec<instance::LaunchItem>>
 }
 
 fn on_screen(window: &Main) -> bool {
-    window.window().is_visible() && !window.window().is_minimized()
+    window.window().is_visible() && !is_minimized(window)
+}
+
+/// Asks the desktop first: on X11 Slint does not hear about minimizing.
+fn is_minimized(window: &Main) -> bool {
+    minimized_on_desktop(window).unwrap_or_else(|| window.window().is_minimized())
+}
+
+/// None when the desktop does not say, as on Wayland.
+fn minimized_on_desktop(window: &Main) -> Option<bool> {
+    window.window().with_winit_window(|w| w.is_minimized())?
 }
 
 /// Show what waited for the status bar to be on screen, if it is now.
@@ -4535,25 +4545,27 @@ fn accept_dropped_torrents(window: &Main, shared: &Arc<Shared>) {
             shared.focused.store(*focused, Ordering::SeqCst);
             shared.focus_changed_ms.store(now_ms(), Ordering::SeqCst);
         }
-        // A zero-sized resize is how Windows reports minimizing.
         #[cfg(windows)]
-        if let WindowEvent::Resized(size) = event {
-            if (size.width == 0 || size.height == 0)
-                && shared.to_tray.load(Ordering::Relaxed)
+        if tells_minimized(event) {
+            let to_tray = shared.to_tray.load(Ordering::Relaxed)
                 && shared
                     .tray
                     .lock()
                     .unwrap_or_else(|e| e.into_inner())
-                    .is_some()
-            {
-                let weak = weak.clone();
-                let shared = shared.clone();
-                let _ = slint::invoke_from_event_loop(move || {
-                    if let Some(w) = weak.upgrade() {
-                        hide_main_window(&w, &shared);
-                    }
-                });
-            }
+                    .is_some();
+            let weak = weak.clone();
+            let shared = shared.clone();
+            let _ = slint::invoke_from_event_loop(move || {
+                let Some(w) = weak.upgrade() else { return };
+                if to_tray {
+                    hide_main_window(&w, &shared);
+                    return;
+                }
+                lock_window(&w, &shared);
+                if shared.is_locked() && is_minimized(&w) {
+                    hide_minimized_frame(&w);
+                }
+            });
         }
         if let WindowEvent::DroppedFile(path) = event {
             let path = path.clone();
@@ -4574,6 +4586,43 @@ fn accept_dropped_torrents(window: &Main, shared: &Arc<Shared>) {
         }
         EventResult::Propagate
     });
+}
+
+/// A zero-sized resize is how Windows reports minimizing, whatever caused it.
+#[cfg(windows)]
+fn tells_minimized(event: &WindowEvent) -> bool {
+    matches!(event, WindowEvent::Resized(size) if size.width == 0 || size.height == 0)
+}
+
+#[cfg(windows)]
+fn hide_minimized_frame(window: &Main) {
+    use slint::winit_030::winit::raw_window_handle::{HasWindowHandle, RawWindowHandle};
+    window.window().with_winit_window(|w| {
+        if let Ok(RawWindowHandle::Win32(handle)) = w.window_handle().map(|h| h.as_raw()) {
+            platform::hide_minimized_frame(handle.hwnd.get() as _);
+        }
+    });
+}
+
+/// Lock when the window is minimized. X11 sends no event for it, so ask.
+#[cfg(unix)]
+fn watch_minimized(window: &Main, shared: &Arc<Shared>) -> slint::Timer {
+    let weak = window.as_weak();
+    let shared = shared.clone();
+    let timer = slint::Timer::default();
+    let every = Duration::from_millis(500);
+    timer.start(slint::TimerMode::Repeated, every, move || {
+        let Some(w) = weak.upgrade() else { return };
+        if !w.window().is_visible() {
+            return;
+        }
+        let minimized = minimized_on_desktop(&w);
+        w.set_minimize_reported(minimized.is_some());
+        if minimized == Some(true) {
+            lock_window(&w, &shared);
+        }
+    });
+    timer
 }
 
 /// Save engine and stats state; shared by every way of leaving the app.
@@ -4644,7 +4693,7 @@ fn now_ms() -> u64 {
 fn show_main_window(shared: &Arc<Shared>) {
     let main = lock_main(shared).clone().and_then(|w| w.upgrade());
     if let Some(w) = main {
-        if !w.window().is_visible() || w.window().is_minimized() {
+        if !on_screen(&w) {
             lock_window(&w, shared);
         }
         w.window().set_minimized(false);
@@ -4728,7 +4777,7 @@ fn toggle_main_window(shared: &Arc<Shared>) {
     let changed = shared.focus_changed_ms.load(Ordering::SeqCst);
     let lost_recently = !focused && changed > 0 && now_ms().saturating_sub(changed) < 300;
     let in_front = focused || lost_recently;
-    if w.window().is_visible() && !w.window().is_minimized() && in_front {
+    if on_screen(&w) && in_front {
         hide_main_window(&w, shared);
     } else {
         show_main_window(shared);
@@ -4768,10 +4817,10 @@ fn change_lock(
             w.set_lock_new("".into());
             w.set_lock_confirm("".into());
             w.set_lock_message(done.into());
-            // The window may have been hidden while the PIN was hashed.
+            // The window may have been hidden or minimized while the PIN was hashed.
             if !enabled && shared.is_locked() {
                 unlock_window(&w, &shared);
-            } else if !w.window().is_visible() {
+            } else if !on_screen(&w) {
                 lock_window(&w, &shared);
             }
         });
@@ -10239,6 +10288,8 @@ fn main() {
     }
 
     accept_dropped_torrents(&window, &shared);
+    #[cfg(unix)]
+    let _minimize_watch = watch_minimized(&window, &shared);
 
     automation_ui::wire(&window, &shared);
 

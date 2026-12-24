@@ -24,16 +24,14 @@ Open items that are wanted but not built yet. Shipped work and past plans are su
 - An episode of a batch that has its own earlier, removed download can stay listed as "Removed before it finished".
 - A file of the same size that is put in place of a torrent's own file before Delete data is confirmed is deleted with it.
 - Links that wait for the Add window are saved as plain text, also with the app lock on, and lose their chosen folder, ticks and speed group at a restart.
+- With a fixed listen port that another program holds, uTP can be off without a message.
 - `--screenshots` does not include the Add window or the Backup and Restore buttons.
-
-## To decide
-
-- Should minimizing to the taskbar lock the app when "minimize to tray" is off? Today it does not; Settings says when it locks.
 
 ## Not tested yet
 
 - Downloads from real internet peers, and importing a real qBittorrent library.
 - The window on Linux and macOS (CI only builds the app and runs the tests there).
+- Locking when the window is minimized on macOS and Linux with X11, and whether the old content shows for a moment there when it is restored.
 - "Start at login" and opening `.torrent` files and magnet links from Windows.
 - A real network drive that is slow or goes offline (only simulated), and Windows shutting down during a delete.
 - Upgrading a profile written by the version before round 3 in the running app (only covered by tests).
@@ -42,8 +40,6 @@ Open items that are wanted but not built yet. Shipped work and past plans are su
 
 - Do not go back to a version before round 3 after using it: the old version drops skips and removal marks when it saves the history file.
 - Try the new build with real data, then delete the backup in `%LOCALAPPDATA%\PixelTorrent-backup-2026-12-24`.
-- After round 3 is merged: merge `fix/round-3` into the rqbit fork's `main`, then delete local branches `feat/add-speed-group`, `feat/round-2-missing` and `feat/round-3*`. Keep `feat/round-2-library` and `feat/protocol-support`.
-- Drop the stash `settings-scroll-backup`: checked, all of it is already in the app.
 
 ## Suggested order
 
