@@ -926,8 +926,11 @@ fn extract_title(raw: &str, group: Option<&str>, has_ep: bool) -> Option<String>
     while let Some(last) = toks.last() {
         let up = last.to_ascii_uppercase();
         let bare = !up.is_empty() && up.bytes().all(|b| b.is_ascii_digit());
-        let is_marker =
-            parse_episode_token(&up).is_some() || is_season_token(&up) || is_versioned_episode(&up);
+        // A range ("S01E01-E12") is a marker too.
+        let is_marker = up
+            .split('-')
+            .any(|p| parse_episode_token(p).is_some() || is_season_token(p))
+            || is_versioned_episode(&up);
         if past_marker {
             let year_like = bare
                 && up.len() == 4
@@ -1073,6 +1076,63 @@ pub fn episode_label(parsed: &ParsedRelease) -> Option<String> {
         Some(s) => Some(format!("S{s:02} {list}")),
         None => Some(list),
     }
+}
+
+/// Short name for the torrent list ("Show  S01 E07"), in the same shape as
+/// the RSS search headings. A name that does not clearly read as a video
+/// release (a disc image, an archive, an unknown pattern) is returned as is.
+pub fn display_name(raw: &str) -> String {
+    let parsed = parse(raw);
+    let tagged = parsed.resolution.is_some() || parsed.source.is_some();
+    // "SnnEnn" and "Snn" speak for themselves. A bare number only counts as
+    // an episode next to a release group or video tags.
+    let episodic = parsed.season.is_some()
+        || (!parsed.episodes.is_empty()
+            && (tagged || parsed.video_codec.is_some() || parsed.group.is_some()));
+    let movie = parsed.episodes.is_empty() && tagged && parsed.year.is_some();
+    let Some(title) = parsed.title.as_deref() else {
+        return raw.to_owned();
+    };
+    if episodic {
+        if let Some(label) = list_episode_label(&parsed) {
+            return format!("{title}  {label}");
+        }
+    }
+    if movie {
+        return title.to_owned();
+    }
+    raw.to_owned()
+}
+
+/// [`episode_label`] with long runs shortened ("S01 E01-E12") and every
+/// named season of a pack kept.
+fn list_episode_label(parsed: &ParsedRelease) -> Option<String> {
+    if parsed.pack_seasons.len() > 1 {
+        let seasons: Vec<String> = parsed
+            .pack_seasons
+            .iter()
+            .map(|s| format!("S{s:02}"))
+            .collect();
+        return Some(seasons.join(", "));
+    }
+    let mut eps = parsed.season_episodes.clone();
+    eps.sort_unstable();
+    eps.dedup();
+    if let [(season, first), .., (last_season, last)] = eps[..] {
+        let run = eps.len() > 2
+            && season == last_season
+            && eps
+                .windows(2)
+                .all(|w| w[0].1.checked_add(1) == Some(w[1].1));
+        if run {
+            let range = format!("E{first:02}-E{last:02}");
+            return Some(match season {
+                Some(s) => format!("S{s:02} {range}"),
+                None => range,
+            });
+        }
+    }
+    episode_label(parsed)
 }
 
 fn source_label(src: &str) -> String {

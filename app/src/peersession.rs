@@ -141,6 +141,17 @@ pub struct ListedFile {
     pub len: u64,
 }
 
+/// A BEP 47 padding file, `.pad/<size>`. It only lines the next file up with
+/// a piece, so the file lists leave it out.
+pub fn is_padding_path(path: &str) -> bool {
+    let mut parts = path.split(['/', '\\']);
+    matches!(
+        (parts.next(), parts.next(), parts.next()),
+        (Some(".pad"), Some(size), None)
+            if !size.is_empty() && size.bytes().all(|b| b.is_ascii_digit())
+    )
+}
+
 pub fn list_files_from_bytes(bytes: &[u8]) -> Result<Vec<ListedFile>, String> {
     let meta = librqbit::torrent_from_bytes(bytes).map_err(|e| e.to_string())?;
     let info = meta.info.data.validate().map_err(|e| e.to_string())?;

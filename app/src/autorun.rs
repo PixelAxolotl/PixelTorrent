@@ -301,6 +301,39 @@ pub fn handle_completions<B: Backend>(
     notes
 }
 
+/// Put the episodes that were already finished when the library was turned on,
+/// or moved, into it. Adding one that is there already does nothing. Blocks on
+/// the disk: call it with no lock held.
+pub fn backfill_library<B: Backend>(engine: &Mutex<Engine<B>>, store: &Store) -> Vec<String> {
+    let finished: Vec<_> = {
+        let engine = lock(engine);
+        engine
+            .jobs()
+            .into_iter()
+            .filter(|job| job.is_finished() && !engine.is_moving(&job.id))
+            .collect()
+    };
+    let mut told = Vec::new();
+    for job in finished {
+        // One torrent at a time, so the engine is free while files are linked.
+        let place = lock(engine).location_context(&job.id).ok();
+        let Some(place) = place else {
+            continue;
+        };
+        told.extend(organize::add_finished(
+            store,
+            &Finished {
+                id: &job.id,
+                name: &job.name,
+                dir: &place.content_dir,
+                torrent: place.bytes.as_deref(),
+                selected: place.selected.as_ref(),
+            },
+        ));
+    }
+    told
+}
+
 /// Before the completion counts as dealt with, so after a crash it is done again.
 fn add_to_library<B: Backend>(
     engine: &Mutex<Engine<B>>,

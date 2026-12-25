@@ -44,6 +44,16 @@ pub trait ScheduleSource {
         from_unix: u64,
         to_unix: u64,
     ) -> Result<Vec<AiringEpisode>, String>;
+
+    /// Every anime airing in `[from_unix, to_unix]`, for the calendar's
+    /// "All" view: the shows (adult ones left out) and their episodes.
+    fn airing_all(
+        &self,
+        _from_unix: u64,
+        _to_unix: u64,
+    ) -> Result<(Vec<AnilistShow>, Vec<AiringEpisode>), String> {
+        Ok((Vec::new(), Vec::new()))
+    }
 }
 
 /// True when the cache is old enough to refresh. Never when AniList is off;
@@ -193,6 +203,20 @@ pub fn parse_airing_page(json: &str) -> Result<(Vec<AiringEpisode>, bool), Strin
     Ok((eps, has_next(page)))
 }
 
+/// Shows named by a `Page { airingSchedules { media } }` response.
+pub fn parse_airing_media(json: &str) -> Result<Vec<AnilistShow>, String> {
+    let root = parse_root(json)?;
+    Ok(page_of(&root)?
+        .get("airingSchedules")
+        .and_then(Value::as_array)
+        .into_iter()
+        .flatten()
+        .filter_map(|s| s.get("media"))
+        .filter(|m| m.get("isAdult").and_then(Value::as_bool) != Some(true))
+        .filter_map(parse_media)
+        .collect())
+}
+
 pub fn parse_airing(json: &str) -> Result<Vec<AiringEpisode>, String> {
     parse_airing_page(json).map(|(e, _)| e)
 }
@@ -216,6 +240,15 @@ fn seasonal_query() -> String {
 }
 
 const AIRING_QUERY: &str = "query($ids: [Int], $from: Int, $to: Int, $page: Int) { Page(page: $page, perPage: 50) { pageInfo { hasNextPage } airingSchedules(mediaId_in: $ids, airingAt_greater: $from, airingAt_lesser: $to, sort: TIME) { mediaId episode airingAt } } }";
+
+fn all_airing_query() -> String {
+    format!(
+        "query($from: Int, $to: Int, $page: Int) {{ Page(page: $page, perPage: 50) {{ pageInfo {{ hasNextPage }} airingSchedules(airingAt_greater: $from, airingAt_lesser: $to, sort: TIME) {{ mediaId episode airingAt media {{ isAdult {MEDIA_FIELDS} }} }} }} }}"
+    )
+}
+
+/// A week holds a few hundred episodes at 50 a page.
+const MAX_ALL_PAGES: u32 = 10;
 
 // ---------------------------------------------------------------------------
 // HTTP client
@@ -454,6 +487,32 @@ impl ScheduleSource for AnilistClient {
         all.sort_by_key(|e| (e.air_unix, e.anilist_id, e.episode));
         all.dedup();
         Ok(all)
+    }
+
+    fn airing_all(
+        &self,
+        from_unix: u64,
+        to_unix: u64,
+    ) -> Result<(Vec<AnilistShow>, Vec<AiringEpisode>), String> {
+        let from = from_unix.saturating_sub(1);
+        let to = to_unix.saturating_add(1);
+        let (mut shows, mut episodes) = (Vec::<AnilistShow>::new(), Vec::new());
+        let query = all_airing_query();
+        for page in 1..=MAX_ALL_PAGES {
+            let text = self.post(&query, json!({ "from": from, "to": to, "page": page }))?;
+            let (eps, more) = parse_airing_page(&text)?;
+            for show in parse_airing_media(&text)? {
+                if !shows.iter().any(|s| s.anilist_id == show.anilist_id) {
+                    shows.push(show);
+                }
+            }
+            episodes.extend(eps);
+            if !more {
+                break;
+            }
+        }
+        episodes.retain(|e| shows.iter().any(|s| s.anilist_id == e.anilist_id));
+        Ok((shows, episodes))
     }
 }
 

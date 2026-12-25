@@ -9,7 +9,7 @@ use crate::{
 use pixeltorrent::anilist::{self, AnilistClient, ScheduleSource};
 use pixeltorrent::automation::local_offset_secs;
 use pixeltorrent::calendar::{self, FollowPlan, Inputs};
-use pixeltorrent::calendar_model::{AnilistShow, CalendarEntry};
+use pixeltorrent::calendar_model::{AiringEpisode, AnilistShow, CalendarEntry};
 use pixeltorrent::net::ProxyPlan;
 use pixeltorrent::{following, missing, rss};
 use slint::{ComponentHandle, Image, ModelRc, SharedString, VecModel};
@@ -24,6 +24,17 @@ use std::time::Duration;
 const TAB: i32 = 4;
 /// How long a failed AniList fetch waits before trying on its own again.
 const RETRY_SECS: u64 = 5 * 60;
+/// Covers fetched per round, so a full week fills in as it goes.
+const POSTERS_PER_ROUND: usize = 24;
+
+/// Everything airing in one week, for the "All" view. Kept in memory only.
+#[derive(Clone, Default)]
+struct AllWeek {
+    fetched_at: u64,
+    attempted: u64,
+    shows: Vec<AnilistShow>,
+    airing: Vec<AiringEpisode>,
+}
 
 #[derive(Default)]
 pub struct State(Mutex<Inner>);
@@ -35,6 +46,10 @@ struct Inner {
     /// Set when the VPN kill switch holds feed checks.
     vpn: Option<Vpn>,
     week_offset: i32,
+    /// "All" view; every start opens on "Bookmarked".
+    show_all: bool,
+    /// By the week's start.
+    all: HashMap<u64, AllWeek>,
     selected: Option<String>,
     /// The last snapshot drawn, for the panel actions.
     inputs: Option<Arc<Inputs>>,
@@ -105,17 +120,30 @@ fn model<T: Clone + 'static>(items: Vec<T>) -> ModelRc<T> {
 }
 
 fn build(shared: &Arc<Shared>) -> Result<Built, String> {
-    let offset = state(shared).week_offset;
+    let (offset, show_all) = {
+        let s = state(shared);
+        (s.week_offset, s.show_all)
+    };
     let jobs = {
         let engine = lock_engine(shared);
         missing::jobs_snapshot(&engine.jobs())
     };
-    let inputs = {
+    let mut inputs = {
         let store = lock_store(shared);
         Inputs::load(&store, jobs, rss::now_unix()).map_err(|e| e.message)?
     };
     let tz = &local_offset_secs;
-    let entries = calendar::week_entries(&inputs, offset, tz);
+    if show_all {
+        let start = calendar::week_bounds(inputs.now, offset, tz).0;
+        if let Some(week) = state(shared).all.get(&start) {
+            inputs.all = week.shows.clone();
+            inputs.all_airing = week.airing.clone();
+        }
+    }
+    let mut entries = calendar::week_entries(&inputs, offset, tz);
+    if !show_all {
+        entries.retain(|e| calendar::is_bookmarked(&inputs, e));
+    }
     let week = calendar::week_from(&inputs, offset, tz, &entries);
     let dir = poster_dir();
     let posters = week
@@ -260,6 +288,7 @@ fn day_rows(week: &calendar::Week, posters: &[Option<PathBuf>]) -> Vec<CalDay> {
                         service_color: color,
                         badge: c.badge.into(),
                         followed: c.followed,
+                        bookmarked: c.bookmarked,
                         estimated: c.estimated,
                         has_poster: image.is_some(),
                         poster: image.unwrap_or_default(),
@@ -307,9 +336,14 @@ fn apply(window: &Main, shared: &Arc<Shared>, built: Result<Built, String>) {
         cal.set_range(built.week.range.clone().into());
     }
     set_clock(window, built.week.start);
-    cal.set_anilist(built.inputs.watch.anilist_enabled);
+    let on = built.inputs.watch.anilist_enabled;
+    let show_all = state(shared).show_all;
+    cal.set_anilist(on);
+    cal.set_show_all(show_all);
     cal.set_note(
-        if built.week.beyond_schedule && built.inputs.watch.anilist_enabled {
+        if show_all && !on {
+            "Turn on the AniList schedule to see every show airing this week."
+        } else if !show_all && built.week.beyond_schedule && on {
             "AniList times are only loaded for two weeks back and five weeks ahead."
         } else {
             ""
@@ -360,6 +394,7 @@ fn show_panel(window: &Main, shared: &Arc<Shared>) {
         show_auto: p.show_auto,
         auto_follow: p.auto_follow,
         listed: p.listed,
+        bookmarked: p.bookmarked,
     });
     cal.set_feed_rows(model(
         p.rows
@@ -462,11 +497,23 @@ fn maybe_fetch(window: &Main, shared: &Arc<Shared>) {
         let refresh_due = s.force
             || (anilist::needs_refresh(inputs.cache.fetched_at, now, true)
                 && now.saturating_sub(s.last_attempt) >= RETRY_SECS);
-        let posters: Vec<(u64, String)> = calendar::missing_posters(&poster_dir(), &inputs.watch)
-            .into_iter()
-            .filter(|(id, _)| !s.bad_posters.contains(id))
-            .collect();
-        if !refresh_due && posters.is_empty() {
+        let dir = poster_dir();
+        let mut posters = calendar::missing_posters(&dir, &inputs.watch);
+        let mut all_week = None;
+        if s.show_all {
+            let (from, to) = calendar::week_bounds(now, s.week_offset, &local_offset_secs);
+            let known = s.all.get(&from).cloned().unwrap_or_default();
+            if anilist::needs_refresh(known.fetched_at, now, true)
+                && now.saturating_sub(known.attempted) >= RETRY_SECS
+            {
+                all_week = Some((from, to));
+            }
+            posters.extend(calendar::missing_show_posters(&dir, &inputs.all));
+        }
+        let mut seen = HashSet::new();
+        posters.retain(|(id, _)| !s.bad_posters.contains(id) && seen.insert(*id));
+        posters.truncate(POSTERS_PER_ROUND);
+        if !refresh_due && all_week.is_none() && posters.is_empty() {
             return;
         }
         s.fetching = true;
@@ -474,12 +521,16 @@ fn maybe_fetch(window: &Main, shared: &Arc<Shared>) {
             s.force = false;
             s.last_attempt = now;
         }
-        (s.proxy.clone(), inputs, refresh_due, posters)
+        if let Some((from, _)) = all_week {
+            s.all.entry(from).or_default().attempted = now;
+        }
+        (s.proxy.clone(), inputs, refresh_due, all_week, posters)
     };
     show_status(window, shared);
     let shared = shared.clone();
     std::thread::spawn(move || {
-        let (proxy, inputs, refresh_due, posters) = job;
+        let (proxy, inputs, refresh_due, all_week, posters) = job;
+        let mut fetched_all = None;
         let mut error = None;
         let mut bad = Vec::new();
         match gated_client(&proxy, &shared) {
@@ -500,6 +551,20 @@ fn maybe_fetch(window: &Main, shared: &Arc<Shared>) {
                         Ok(_) => String::new(),
                         Err(e) => format!("{e}. Showing what was loaded before."),
                     });
+                }
+                if let Some((from, to)) = all_week.filter(|_| allowed(&shared)) {
+                    match client.airing_all(from, to) {
+                        Ok((shows, airing)) => {
+                            let week = AllWeek {
+                                fetched_at: now,
+                                attempted: now,
+                                shows,
+                                airing,
+                            };
+                            fetched_all = Some((from, week));
+                        }
+                        Err(e) => error = Some(format!("Cannot load every show: {e}")),
+                    }
                 }
                 for (id, url) in posters {
                     if !allowed(&shared) {
@@ -524,6 +589,10 @@ fn maybe_fetch(window: &Main, shared: &Arc<Shared>) {
                 let mut s = state(&shared);
                 s.fetching = false;
                 s.bad_posters.extend(bad);
+                // Not kept if AniList was turned off meanwhile.
+                if let Some((from, week)) = fetched_all.filter(|_| allowed(&shared)) {
+                    s.all.insert(from, week);
+                }
                 if let Some(e) = error {
                     if !e.is_empty() {
                         log::warn!("calendar: {e}");
@@ -628,10 +697,37 @@ pub fn wire(window: &Main, shared: &Arc<Shared>) -> slint::Timer {
             s.bad_posters.clear();
             s.search = None;
             s.search_generation += 1;
+            s.all.clear();
         }
         w.global::<crate::Cal>().set_anilist(on);
         change(&w, &shared, |store| {
             calendar::set_anilist_enabled(store, on)
+        });
+    });
+    on!(on_set_view, |w, shared, all| {
+        {
+            let mut s = state(&shared);
+            s.show_all = all;
+            s.error.clear();
+        }
+        w.global::<crate::Cal>().set_show_all(all);
+        refresh(&shared);
+    });
+    on!(on_bookmark, |w, shared, key| {
+        let found = {
+            let s = state(&shared);
+            s.inputs.clone().zip(
+                s.entries
+                    .iter()
+                    .find(|e| calendar::entry_key(e) == key.as_str())
+                    .cloned(),
+            )
+        };
+        let Some((inputs, entry)) = found else { return };
+        // A newly listed show needs its air times kept.
+        state(&shared).force = true;
+        change(&w, &shared, |store| {
+            calendar::toggle_bookmark(store, &inputs, &entry)
         });
     });
     on!(on_open_add, |w, shared| {

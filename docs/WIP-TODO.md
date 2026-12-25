@@ -4,18 +4,13 @@ Open items that are wanted but not built yet. Shipped work and past plans are su
 
 ## Bigger features
 
-- **Tidy library follow-ups** (PT-03 itself is built, see the design): add episodes that finished earlier ("Organize now"), try again when the library folder was not there, show the library file in the Episodes window, files with two episodes, a choice between link and copy, and copying to another drive on a thread of its own.
+- **Tidy library follow-ups** (PT-03 itself is built, see the design): try again when the library folder was not there, show the library file in the Episodes window, files with two episodes, a choice between link and copy, and copying to another drive on a thread of its own.
 - **Creating v2 / hybrid torrents**: Create torrent makes v1 only.
 - **LEDBAT for uTP**: optional. `librqbit-utp` 0.7 (a crates.io crate, not part of the fork) only has CUBIC, and its controllers cannot be replaced from outside. It needs a fork of that crate, or support upstream. An earlier version was lost with rqbit commit `c949afb`; the plan is on branch `feat/protocol-support`.
 - **Calendar follow-ups**: Sub/Dub labels (AniList has no such data); matching releases that number a later season when the show is not followed yet (only season 1 or no season is matched).
 
 ## Known small issues
 
-- Calendar: the "now" time bubble covers part of the day line and the marker line.
-- Follow dialog: "No preference" under Preferred codec still prefers the codec of the release you followed from.
-- Windows: `--screenshots` fails on the Add window; the other screens are saved.
-
-- Hybrid torrents list their `.pad` padding files among the files.
 - A hybrid already added from its `.torrent` or `btih` link is not recognised as a duplicate when added again from a `btmh`-only magnet.
 
 ## Seen in testing, not confirmed as bugs
@@ -29,7 +24,8 @@ Real downloads on Windows with the Fast extension (2026-12-25), with no earlier 
 ## Not tested yet
 
 - On Windows by hand: window look, tray, minimizing, lock on minimize, Start at login and the tidy library.
-
+- The fixes made after testing (calendar views and bookmarks, the Add window in `--screenshots`, Follow, tidy library, layout and wording) on Windows.
+- Clicking the bookmark of a followed show in the running app.
 - The Fast extension (BEP 6) with clients other than libtorrent 2.1 (local peers, and a few real downloads).
 - VPN kill switch: packet capture on Windows (a Mullvad disconnect paused and resumed downloads, checked by sampling), RSS checks during a drop. DNS lookups are not bound to the adapter.
 - The tidy library with a real second drive or one without hard links (only simulated).
@@ -48,5 +44,4 @@ Real downloads on Windows with the Fast extension (2026-12-25), with no earlier 
 
 ## Suggested order
 
-1. Fix the issues found in testing, in one round.
-2. Check by hand on Windows what is listed under Not tested yet.
+1. Check by hand on Windows what is listed under Not tested yet.

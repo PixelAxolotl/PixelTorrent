@@ -534,3 +534,54 @@ fn refresh_result_says_updated_or_how_many_failed() {
     assert_eq!(refresh_result(1, 1), "1 of 1 feed failed to update");
     assert_eq!(refresh_result(3, 2), "2 of 3 feeds failed to update");
 }
+
+#[test]
+fn torrent_list_shows_short_names_and_keeps_unknown_ones() {
+    use pixeltorrent::release::display_name;
+    for (raw, shown) in [
+        (
+            "[SubsPlease] Sousou no Frieren - 07 (1080p) [ABCD1234].mkv",
+            "Sousou no Frieren  E07",
+        ),
+        (
+            "Show.Name.S02E05.1080p.WEB-DL.AAC2.0.H.264-GRP",
+            "Show Name  S02 E05",
+        ),
+        ("[Group] Show S01E01-E12 [1080p]", "Show  S01 E01-E12"),
+        ("[Group] Show S02 Complete (1080p)", "Show  S02 batch"),
+        (
+            "[Group] Kaiju No 8 S01E01-E12 [1080p]",
+            "Kaiju No 8  S01 E01-E12",
+        ),
+        ("Some.Movie.2023.1080p.BluRay.x264-GRP", "Some Movie 2023"),
+    ] {
+        assert_eq!(display_name(raw), shown, "{raw}");
+    }
+    for raw in [
+        "ubuntu-24.04-desktop-amd64.iso",
+        "archlinux-2026.12.01-x86_64.iso",
+        "Big Buck Bunny",
+        "Area 51",
+        "My Holiday Photos 2023",
+        "3f786850e387550fdab836ed7e6dc881de23001b",
+    ] {
+        assert_eq!(display_name(raw), raw);
+    }
+}
+
+#[test]
+fn torrent_list_sorts_and_searches_by_the_short_name() {
+    let jobs = vec![
+        job("z", "[Zed] Alpha Show - 02 [1080p].mkv", JobState::Active),
+        job("a", "[Ace] Beta Show - 01 [1080p].mkv", JobState::Active),
+    ];
+    let ids = |needle: &str| -> Vec<String> {
+        query_jobs(&jobs, needle, StatusFilter::All, SortField::Name, false)
+            .into_iter()
+            .map(|j| j.id)
+            .collect()
+    };
+    assert_eq!(ids(""), ["z", "a"]);
+    assert_eq!(ids("alpha show  e02"), ["z"]);
+    assert_eq!(ids("[ace]"), ["a"]);
+}

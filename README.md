@@ -25,7 +25,7 @@ It also works as a straightforward everyday client. You get a queue with speed l
 - **Line up a queue and control speed.** Pick how many downloads run at once, reorder waiting torrents, set per-torrent and total connection limits, and cap upload and download speeds. A speed pill in the top bar switches between Normal and Reduced presets.
 - **Seed on your own terms.** Stop seeding at a share ratio, after a number of minutes, or whichever comes first. A goal can pause the torrent, or remove it from the list while keeping its files.
 - **Follow shows from RSS feeds.** Add one or more feeds, let PixelTorrent sort items into shows, and press Follow. A preview lets you pick all cached episodes, future episodes only, or a starting episode before confirming. After that, new episodes download automatically, with an optional quality ceiling, per-show folders, and tags.
-- **See what airs when.** A weekly calendar shows your followed shows, with optional air times and posters from AniList (off until you turn it on).
+- **See what airs when.** A weekly calendar shows your bookmarked and followed shows, or everything airing that week, with optional air times and posters from AniList (off until you turn it on).
 - **Keep track of episodes.** See what was downloaded, spot gaps, fetch or skip missing episodes, share quality presets between shows, and optionally have finished episodes appear in a tidy `Show/Season` library.
 - **Automate picks with RSS Downloader rules.** Build simple checkbox rules or advanced rules with show names, episode patterns, quality, source, codecs, release group, include/exclude text, regex, custom save path, and layout. A live preview shows which cached releases match.
 - **Search what your feeds already found.** Search is offline against your cached feed releases. Results group by show and episode, highlight a recommended release, and let you narrow by quality, video, audio, source, group, and tag.
@@ -92,7 +92,7 @@ The top bar switches between five views. The Torrents and Following tabs carry c
 |---|---|
 | **Torrents** | The main download list. Paste or drop torrents at the top, filter by name, pause or resume, open Files, reorder the queue, Remove or Delete data, and switch between compact and expanded rows. The left sidebar filters by All, Downloading, Seeding, Finished, or Needs attention, plus tags. Sort by any column from the menu and show or hide columns. |
 | **Following** | Your RSS feeds and everything they contain. Tabs: All items (the raw cached releases, the default), Unread, Following (shows you follow), All shows (everything found in the feed), and Not recognised (items without a show or episode). Manage feeds, follow or unfollow shows, assign loose items with Choose show, and open RSS Downloader. |
-| **Calendar** | A week of episodes for your followed shows and calendar list. |
+| **Calendar** | A week of episodes: your bookmarked and followed shows, or everything airing. |
 | **Search** | Offline search over cached feed releases. Results are grouped by show and episode with a Recommended pick and an expandable list of other releases. Chips filter by Quality, Video, Audio, Source, Group, and Tags. |
 | **Settings** | One long page: downloads, import, feeds, speed and seeding, appearance, background behaviour, app lock, statistics, automation, schedule, transfers, torrent creation and advanced network options. |
 

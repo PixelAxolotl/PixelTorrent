@@ -574,10 +574,26 @@ pub struct FollowOptions {
     pub start: crate::series::FollowStart,
     pub from: Option<(Option<u32>, u32)>,
     /// Preferred video codec chosen in the dialog (`HEVC`, `H.264`, `AV1`).
-    /// `None` is "No preference": the show keeps what it takes from the
-    /// release it was followed from, as before. It is a soft preference,
-    /// never a filter.
+    /// An empty string is "No preference". `None` asks for nothing: the show
+    /// keeps what it has, or takes it from the release it was followed from.
+    /// It is a soft preference, never a filter.
     pub codec: Option<String>,
+}
+
+/// The codec the Follow dialog opens with: the followed show's own, else the
+/// one of the release it is followed from. Empty is "No preference".
+pub fn dialog_codec(store: &Store, show: &str, release: &str, series_id: Option<&str>) -> String {
+    let id = series_id
+        .map(str::to_owned)
+        .unwrap_or_else(|| series_id_for(show.trim()));
+    let saved = store
+        .load_series()
+        .ok()
+        .and_then(|all| all.into_iter().find(|s| s.id == id));
+    match saved {
+        Some(series) => series.profile.preferred_codec,
+        None => release::parse(release).video_codec.unwrap_or_default(),
+    }
 }
 
 /// Video codecs offered in the Follow dialog, as the release parser names them.
@@ -800,7 +816,7 @@ fn build_follow_series(
     }
     // A codec picked in the dialog replaces the one inherited from the
     // release. Both preview and confirm build the series here, so they agree.
-    if let Some(c) = codec.map(str::trim).filter(|c| !c.is_empty()) {
+    if let Some(c) = codec.map(str::trim) {
         series.profile.preferred_codec = c.to_owned();
     }
     Ok(series)

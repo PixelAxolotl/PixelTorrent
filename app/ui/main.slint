@@ -1292,14 +1292,21 @@ component ChoiceChips inherits Rectangle {
     in property <bool> enabled: true;
     callback changed(string);
 
-    height: 26px;
+    height: 28px;
     background: transparent;
     opacity: root.enabled ? 1.0 : 0.45;
 
     HorizontalLayout {
         spacing: 4px;
         alignment: start;
-        for opt in root.options: PtChip {
+        // Plain choices are buttons; the tag-colored kinds stay chips.
+        for opt in root.kind == "other" ? root.options : []: PtButton {
+            text: opt;
+            compact: true;
+            selected: opt == root.value;
+            clicked => { if (root.enabled) { root.changed(opt); } }
+        }
+        for opt in root.kind == "other" ? [] : root.options: PtChip {
             text: opt;
             kind: root.kind;
             selected: opt == root.value;
@@ -1739,6 +1746,7 @@ export struct CalCard {
     service-color: color,
     badge: string,
     followed: bool,
+    bookmarked: bool,
     estimated: bool,
     has-poster: bool,
     poster: image,
@@ -1767,6 +1775,7 @@ export struct CalEntry {
     show-auto: bool,
     auto-follow: bool,
     listed: bool,
+    bookmarked: bool,
 }
 
 export struct CalResult {
@@ -1783,6 +1792,8 @@ export global Cal {
     // Seconds since the start of the shown week.
     in property <int> now;
     in property <bool> anilist;
+    // The "All" view; off is "Bookmarked".
+    in property <bool> show-all;
     in property <bool> busy;
     in property <string> error;
     in property <string> note;
@@ -1797,6 +1808,8 @@ export global Cal {
     callback refresh();
     callback shift(int);
     callback set-anilist(bool);
+    callback set-view(bool);
+    callback bookmark(string);
     callback open-add();
     callback find(string);
     callback add(string);
@@ -1835,14 +1848,15 @@ component CalPill inherits Rectangle {
 component CalNow inherits Rectangle {
     height: 22px;
     Rectangle {
-        x: 0;
+        x: 4px;
         y: 10px;
-        width: parent.width;
+        width: parent.width - 4px;
         height: 2px;
         background: Theme.accent;
     }
     Rectangle {
-        x: 0;
+        // Clear of the timeline, which it would otherwise cut.
+        x: 12px;
         width: label.preferred-width + 20px;
         border-radius: 11px;
         background: Theme.accent;
@@ -1918,8 +1932,8 @@ component CalCardView inherits Rectangle {
         Rectangle {
             x: 4px;
             y: 4px;
-            width: 74px;
-            height: 106px;
+            width: 52px;
+            height: 76px;
             Rectangle {
                 border-radius: Theme.radius;
                 background: Theme.surface-alt;
@@ -1943,10 +1957,10 @@ component CalCardView inherits Rectangle {
             }
             // Dashed outline for a time that is only expected.
             if root.card.estimated: Rectangle {
-                for i in 6: CalDash { x: 2px + i * 12px; y: 0; width: 7px; height: 1px; }
-                for i in 6: CalDash { x: 2px + i * 12px; y: parent.height - 1px; width: 7px; height: 1px; }
-                for i in 9: CalDash { y: 2px + i * 12px; x: 0; height: 7px; width: 1px; }
-                for i in 9: CalDash { y: 2px + i * 12px; x: parent.width - 1px; height: 7px; width: 1px; }
+                for i in 4: CalDash { x: 2px + i * 12px; y: 0; width: 7px; height: 1px; }
+                for i in 4: CalDash { x: 2px + i * 12px; y: parent.height - 1px; width: 7px; height: 1px; }
+                for i in 6: CalDash { y: 2px + i * 12px; x: 0; height: 7px; width: 1px; }
+                for i in 6: CalDash { y: 2px + i * 12px; x: parent.width - 1px; height: 7px; width: 1px; }
             }
             if root.card.service-letters != "": Rectangle {
                 x: -3px;
@@ -1966,10 +1980,10 @@ component CalCardView inherits Rectangle {
             }
         }
         Text {
-            x: 86px;
+            x: 62px;
             y: 4px;
-            width: parent.width - 90px;
-            height: 36px;
+            width: parent.width - 66px;
+            height: 46px;
             text: root.card.title;
             font-size: 12px;
             font-weight: 600;
@@ -1979,10 +1993,10 @@ component CalCardView inherits Rectangle {
             vertical-alignment: top;
         }
         Text {
-            x: 86px;
-            y: 44px;
-            width: parent.width - 90px;
-            height: 32px;
+            x: 62px;
+            y: 52px;
+            width: parent.width - 66px;
+            height: 30px;
             text: "EP" + root.card.episode + (root.card.service != "" ? " · " + root.card.service : "") + (root.card.estimated ? " · est." : "");
             font-size: 11px;
             color: Theme.text-muted;
@@ -1990,21 +2004,8 @@ component CalCardView inherits Rectangle {
             overflow: elide;
             vertical-alignment: top;
         }
-        // Following bookmark.
-        Path {
-            x: 86px;
-            y: 88px;
-            width: 14px;
-            height: 18px;
-            viewbox-width: 24;
-            viewbox-height: 28;
-            commands: "M3 2 L21 2 L21 26 L12 20 L3 26 Z";
-            fill: root.card.followed ? Theme.success : transparent;
-            stroke: root.card.followed ? Theme.success : Theme.text-dim;
-            stroke-width: 1px;
-        }
         if root.card.badge == "done": Rectangle {
-            x: parent.width - 28px;
+            x: 4px;
             y: 87px;
             width: 20px;
             height: 20px;
@@ -2019,7 +2020,7 @@ component CalCardView inherits Rectangle {
             }
         }
         if root.card.badge != "done" && root.card.badge != "": CalPill {
-            x: parent.width - self.width - 4px;
+            x: 4px;
             y: 88px;
             text: root.card.badge == "downloading" ? "Downloading"
                 : root.card.badge == "held" ? "Out, held"
@@ -2031,6 +2032,43 @@ component CalCardView inherits Rectangle {
         ta := TouchArea {
             mouse-cursor: pointer;
             clicked => { Cal.open(root.card.key); }
+        }
+        // The bookmark, above the card's own click area.
+        Rectangle {
+            x: parent.width - 30px;
+            y: 83px;
+            width: 28px;
+            height: 28px;
+            border-radius: Theme.radius;
+            background: mark.has-hover || mark-focus.has-focus ? Theme.surface-alt : transparent;
+            Path {
+                x: 7px;
+                y: 5px;
+                width: 14px;
+                height: 18px;
+                viewbox-width: 24;
+                viewbox-height: 28;
+                commands: "M3 2 L21 2 L21 26 L12 20 L3 26 Z";
+                fill: root.card.bookmarked ? Theme.success : transparent;
+                stroke: root.card.bookmarked ? Theme.success : Theme.text-dim;
+                stroke-width: 1px;
+            }
+            mark-focus := FocusScope {
+                key-pressed(event) => {
+                    if event.text == " " || event.text == Key.Return {
+                        Cal.bookmark(root.card.key);
+                        return accept;
+                    }
+                    return reject;
+                }
+            }
+            mark := TouchArea {
+                mouse-cursor: pointer;
+                clicked => { Cal.bookmark(root.card.key); }
+            }
+            accessible-role: AccessibleRole.button;
+            accessible-label: (root.card.bookmarked ? "Remove bookmark from " : "Bookmark ") + root.card.title;
+            accessible-action-default => { Cal.bookmark(root.card.key); }
         }
     }
 
@@ -2161,7 +2199,10 @@ component CalPanel inherits Rectangle {
                     text: "MY LIST";
                     font-weight: 700;
                 }
-                HorizontalLayout {
+                if !Cal.entry.listed && !Cal.entry.followed: CalText {
+                    text: "Not on your list. Bookmark it on the calendar to keep it.";
+                }
+                if Cal.entry.listed || Cal.entry.followed: HorizontalLayout {
                     alignment: start;
                     PtButton {
                         text: !Cal.entry.followed ? "Remove from my list"
@@ -2171,7 +2212,7 @@ component CalPanel inherits Rectangle {
                         clicked => { Cal.remove(); }
                     }
                 }
-                CalText {
+                if Cal.entry.listed || Cal.entry.followed: CalText {
                     text: Cal.entry.followed ? "Stops automatic downloads. Downloaded files stay." : "It can be added again from AniList.";
                 }
             }
@@ -2294,6 +2335,18 @@ component CalendarPage inherits Rectangle {
                 color: Theme.text-muted;
                 vertical-alignment: center;
             }
+            PtButton {
+                text: "Bookmarked";
+                compact: true;
+                selected: !Cal.show-all;
+                clicked => { Cal.set-view(false); }
+            }
+            PtButton {
+                text: "All";
+                compact: true;
+                selected: Cal.show-all;
+                clicked => { Cal.set-view(true); }
+            }
             Rectangle { horizontal-stretch: 1; }
             if Cal.busy: Text {
                 text: "Asking AniList…";
@@ -2352,8 +2405,8 @@ component CalendarPage inherits Rectangle {
                 horizontal-stretch: 1;
                 HorizontalLayout {
                     for day in Cal.days: VerticalLayout {
-                        min-width: 200px;
-                        preferred-width: 200px;
+                        min-width: 160px;
+                        preferred-width: 160px;
                         horizontal-stretch: 1;
                         alignment: start;
                         padding-bottom: 12px;
@@ -4531,7 +4584,7 @@ export component Main inherits Window {
                                     if root.feed-view != 2 && root.show-cards.length == 0: EmptyState {
                                         vertical-stretch: 1;
                                         title: root.feed-view == 0 ? "You are not following anything yet" : "No shows found";
-                                        subtitle: root.feed-view == 0 ? "Open All shows and press Follow." : "Press Update all to fetch the feed.";
+                                        subtitle: root.feed-view == 0 ? "Open Shows and press Follow." : "Press Update all to fetch the feed.";
                                     }
                                     if root.feed-view != 2 && root.show-cards.length > 0: ListView {
                                         for card in root.show-cards: FeedRowShell {
@@ -5258,12 +5311,9 @@ export component Main inherits Window {
                         Rectangle {
                             x: (parent.width - self.width) / 2;
                             y: (parent.height - self.height) / 2;
-                            width: parent.width - 40px;
-                            height: parent.height - 24px;
+                            width: parent.width;
+                            height: parent.height;
                             background: Theme.surface;
-                            border-width: 1px;
-                            border-color: Theme.border;
-                            border-radius: Theme.radius-lg;
                             clip: true;
 
                             VerticalLayout {
@@ -6194,7 +6244,7 @@ export component Main inherits Window {
                                     root.settings-jump = -1;
                                     self.jumped-to = -clamp(self.section-y(n) - 16px, 0px, max(0px, self.content-height - self.visible-height));
                                     self.content-y = self.jumped-to;
-                                    root.settings-section = n;
+                                    root.settings-section = n == 100 ? 13 : n; // Backup sits in Background
                                 }
                             }
                             changed jump => { self.go(); }
@@ -6412,7 +6462,7 @@ export component Main inherits Window {
                                     SettingsHeader { title: "Speed"; }
                                     SectionCard {
                                         Text {
-                                            text: "0 means no limit. Saved limits apply to running downloads right away; slow-mode limits apply while slow mode is on.";
+                                            text: "0 means no limit. Saved limits apply to running downloads right away; Reduced limits apply while Reduced mode is on.";
                                             font-size: 11px;
                                             color: Theme.text-dim;
                                             wrap: word-wrap;
@@ -6450,7 +6500,7 @@ export component Main inherits Window {
                                             }
                                         }
                                         Text {
-                                            text: "Slow mode";
+                                            text: "Reduced mode";
                                             font-size: 12px;
                                             font-weight: 700;
                                             color: Theme.text;
@@ -6464,7 +6514,7 @@ export component Main inherits Window {
                                         HorizontalLayout {
                                             spacing: 10px;
                                             Text {
-                                                text: "Download limit in slow mode (KiB/s)";
+                                                text: "Download limit in Reduced mode (KiB/s)";
                                                 width: 240px;
                                                 font-size: 12px;
                                                 color: Theme.text-muted;
@@ -6474,13 +6524,13 @@ export component Main inherits Window {
                                             PtInput {
                                                 text <=> root.alt-down-cap;
                                                 horizontal-stretch: 1;
-                                                tip: "Download limit while slow mode is on, in KiB/s (1 KiB = 1024 bytes). 0 = no limit. Range 0-1000000.";
+                                                tip: "Download limit while Reduced mode is on, in KiB/s (1 KiB = 1024 bytes). 0 = no limit. Range 0-1000000.";
                                             }
                                         }
                                         HorizontalLayout {
                                             spacing: 10px;
                                             Text {
-                                                text: "Upload limit in slow mode (KiB/s)";
+                                                text: "Upload limit in Reduced mode (KiB/s)";
                                                 width: 240px;
                                                 font-size: 12px;
                                                 color: Theme.text-muted;
@@ -6490,11 +6540,11 @@ export component Main inherits Window {
                                             PtInput {
                                                 text <=> root.alt-up-cap;
                                                 horizontal-stretch: 1;
-                                                tip: "Upload limit while slow mode is on, in KiB/s (1 KiB = 1024 bytes). 0 = no limit. Range 0-1000000.";
+                                                tip: "Upload limit while Reduced mode is on, in KiB/s (1 KiB = 1024 bytes). 0 = no limit. Range 0-1000000.";
                                             }
                                         }
                                         Text {
-                                            text: root.speed-reduced ? "Slow mode is on now." : "Slow mode is off now.";
+                                            text: root.speed-reduced ? "Reduced mode is on now." : "Reduced mode is off now.";
                                             font-size: 11px;
                                             color: Theme.text-dim;
                                         }
@@ -7393,7 +7443,7 @@ export component Main inherits Window {
                                         HorizontalLayout {
                                             spacing: 10px;
                                             Text {
-                                                text: "Port for incoming connections (0 = random) *";
+                                                text: "Incoming port (0 = random) *";
                                                 width: 240px;
                                                 font-size: 12px;
                                                 color: Theme.text-muted;

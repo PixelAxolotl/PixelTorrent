@@ -30,6 +30,7 @@ What was planned, what shipped, and what is still open. The detailed per-slice p
 | 2026-12-25 | Preferred codec choice in the Follow dialog | `DOCS.md` 1.5 |
 | 2026-12-25 | Small fixes: Locate no longer held up by an offline drive, shows follow a feed whose address changed, speed group restored by Locate, running batches not listed as removed, message when uTP cannot start | `docs/WIP-TODO.md` for what is left |
 | 2026-12-25 | A minimized window stays on the taskbar | `DOCS.md` 1.1 |
+| 2026-12-25 | Calendar bookmarks with Bookmarked and All views; Follow "No preference" means none; the tidy library adds already finished episodes; layout and wording fixes | `DOCS.md` 1.2 and 1.5 |
 
 The anime-automation plan's TVDB metadata lookup and per-series caps were not built.
 

@@ -139,14 +139,14 @@ fn validation_boundaries() {
                 alt_down_cap_kbps: 1_000_001,
                 ..good.clone()
             },
-            "Slow mode download limit",
+            "Reduced mode download limit",
         ),
         (
             Settings {
                 alt_up_cap_kbps: 1_000_001,
                 ..good.clone()
             },
-            "Slow mode upload limit",
+            "Reduced mode upload limit",
         ),
         (
             Settings {

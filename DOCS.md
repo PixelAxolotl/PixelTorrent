@@ -77,11 +77,11 @@ The Following view manages feeds and show automation.
 
 ### Calendar
 
-A week of episodes, Sunday to Saturday, in local time, with today highlighted, a "now" marker and a countdown for episodes less than three days away. It shows the shows on your list (added from AniList) and the shows you follow. The arrows move a week; Today comes back.
+A week of episodes, Sunday to Saturday, in local time, with today highlighted, a "now" marker and a countdown for episodes less than three days away. It opens on **Bookmarked**: the shows on your list (added from AniList) and the shows you follow. **All** adds every other show AniList has airing that week (AniList must be on; adult titles are left out). Press the bookmark on a card to keep a show or take it off. Bookmarking downloads nothing, and taking the bookmark off a followed show only hides it: it stays followed. The arrows move a week; Today comes back.
 
-- **AniList is off by default** and nothing is requested while it is off; only expected times of followed shows appear (faded, dashed, "est."), learned from past feed releases. Turning it on sends the names you search for and the shows on your list to AniList (anilist.co) for air times and posters, using the same proxy settings as feeds (a changed proxy applies after a restart). The button at the top turns it off again. Times are loaded from two weeks back to five weeks ahead and refreshed at most every 30 minutes while the tab is open; if a request fails, what was loaded before stays.
+- **AniList is off by default** and nothing is requested while it is off; only expected times of followed shows appear (faded, dashed, "est."), learned from past feed releases. Turning it on sends the names you search for and the shows on your list to AniList (anilist.co) for air times and posters (All also asks for everything airing in the shown week and fetches those posters), using the same proxy settings as feeds (a changed proxy applies after a restart). The button at the top turns it off again. Times are loaded from two weeks back to five weeks ahead and refreshed at most every 30 minutes while the tab is open; if a request fails, what was loaded before stays.
 - **+ Add from AniList** lists this season's shows and searches by name. Add to calendar puts a show on your list; it downloads nothing.
-- **Card labels:** a tick (downloaded), Downloading, "Out, held" (in a feed, not downloaded), "In your feeds" (out, not followed), Watching (on your list, not followed). The bookmark is filled for followed shows.
+- **Card labels:** a tick (downloaded), Downloading, "Out, held" (in a feed, not downloaded), "In your feeds" (out, not followed), Watching (on your list, not followed). The bookmark is filled for bookmarked shows.
 - **Press an episode** to see which feeds carry it. Follow from this feed and Switch to this feed open the usual Follow preview; a switched show downloads from that feed only (the preview says when other feeds are dropped) and keeps its starting episode. Before an episode is out you can tick "Follow automatically when a feed has it" (that episode and later ones are downloaded; old releases of the same name in a feed are ignored) or Follow now (any feed). Remove from my list also unfollows; downloaded files stay.
 
 ### Search
@@ -158,7 +158,7 @@ At startup PixelTorrent looks for each downloaded file. A torrent whose files we
 - The speed pill in the top-right corner shows the current mode and live speeds. Left-click toggles between Normal and Reduced. Right-click opens the speed preset popup, where all four caps can be edited. `Speed settings.` jumps to the Speed section of Settings; `Save presets` persists the edits.
 - Speed changes apply to running torrents immediately.
 - Settings > Schedule can replace the Normal limits by day and time, and give named groups of torrents a shared speed budget; see [1.10](#110-settings).
-- Settings > Speed keeps separate Normal and Reduced caps. The status text confirms whether Slow mode is on or off.
+- Settings > Speed keeps separate Normal and Reduced caps. The status text confirms whether Reduced mode is on or off.
 
 ### Seeding Goals
 
@@ -198,7 +198,7 @@ PixelTorrent starts caching items right after you add a feed; nothing downloads 
 - Choose **All cached episodes**, **Future episodes only**, or **Starting from episode** (accepts `3`, `03`, `S01E03`, or `1x03`). The preview updates as you change the choice and shows the releases that would enter the queue and the skipped count. Confirm saves the follow and queue; Cancel leaves both untouched.
 - The starting point is remembered: later polls never add episodes before it, and a batch release crossing the cutoff is skipped. Episodes already downloaded are never fetched again.
 - A new follow starts with the format of the release you pressed it on (version such as OV or DUB, codecs, source, resolution), so it keeps fetching what you chose. A show that is already followed keeps its settings.
-- **Preferred codec** (No preference, HEVC, H.264, AV1) is a soft choice saved with the show: it wins between releases of equal quality, the other codec is skipped with a reason, and an episode that only exists in another codec still downloads. With No preference, the format of the release you followed from still applies.
+- **Preferred codec** (No preference, HEVC, H.264, AV1) is a soft choice saved with the show: it wins between releases of equal quality, the other codec is skipped with a reason, and an episode that only exists in another codec still downloads. The dialog opens on the codec of the release you followed from; choose No preference to have none.
 - The followed show also appears in the RSS Downloader as an editable entry; change its format there (see [1.6](#16-rss-downloader-rules)). Changes only affect future downloads. The resolution on a followed show is a ceiling, not an exact match.
 - If several releases for the same new episode appear together, PixelTorrent tries the best-quality one first, respecting the feed's quality ceiling, and holds the remaining releases as fallbacks.
 - Clicking Following next to a followed show asks whether to Keep in RSS Downloader (stop downloading new episodes but keep the entry so you can tweak it or follow again) or Remove from it too. It never removes existing torrents or cached entries.
@@ -370,8 +370,8 @@ The qBittorrent import controls. See [1.11 Importing from qBittorrent](#111-impo
 ### Speed
 
 - **Download limit / Upload limit:** live caps in KiB/s for the active Normal mode (1024 bytes per second). 0 means no limit.
-- **Slow mode status:** shows whether reduced speed mode is on now or off now.
-- **Download limit in slow mode / Upload limit in slow mode:** caps for Reduced mode in KiB/s (1024 bytes per second).
+- **Reduced mode status:** shows whether reduced speed mode is on now or off now.
+- **Download limit in Reduced mode / Upload limit in Reduced mode:** caps for Reduced mode in KiB/s (1024 bytes per second).
 - The speed pill at the top right switches between the two modes.
 
 ### Seeding
@@ -404,7 +404,7 @@ Read-only lifetime and session statistics; see [1.13 Appearance, Statistics, and
 
 - **Watch folder:** `.torrent` files dropped into it are added with the default folder and layout, then renamed `.added` or `.failed`.
 - **When a download finishes:** move it to another folder (it keeps seeding from there) and run a command. `%N` is the name, `%F` the folder, `%I` the info hash, `%Z` the size.
-- **Tidy library** (off by default): finished episodes of followed shows also appear in a library folder as `Show/Season 01/Show - S01E02.mkv`. The torrent keeps its own files and goes on seeding. On the same drive both names are one file, so editing it in the library changes what is seeded; on another drive it is a copy. The library folder must not be, contain or sit inside a folder torrents use. Episodes that finished before you turned it on are not added.
+- **Tidy library** (off by default): finished episodes of followed shows also appear in a library folder as `Show/Season 01/Show - S01E02.mkv`. The torrent keeps its own files and goes on seeding. On the same drive both names are one file, so editing it in the library changes what is seeded; on another drive it is a copy. The library folder must not be, contain or sit inside a folder torrents use. Turning it on, or choosing another folder, also adds the finished episodes of torrents still in your list.
 
 ### Schedule
 
@@ -428,7 +428,7 @@ The note at the top reads: `You can ignore everything here. The defaults work fo
 | Setting | Default | Notes |
 |---|---|---|
 | `Let other people connect to you *` | On | Enables incoming connections. Restart required. |
-| `Port for incoming connections (0 = random) *` | 0 | 0 lets the system choose; a fixed port needs a restart. |
+| `Incoming port (0 = random) *` | 0 | 0 lets the system choose; a fixed port needs a restart. |
 | `Open the port on your router automatically (UPnP) *` | Off | Restart required. |
 | `Open the port with NAT-PMP *` | Off | Restart required. |
 | `Use IPv4 only *` | Off | Restart required. |

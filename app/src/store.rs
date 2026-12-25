@@ -580,6 +580,10 @@ pub struct CalendarWatch {
     /// AniList lookups are off until the user turns them on.
     #[serde(default)]
     pub anilist_enabled: bool,
+    /// Followed series the user took the bookmark off: still followed, but
+    /// only on the calendar's "All" view.
+    #[serde(default)]
+    pub hidden_series: Vec<String>,
 }
 
 /// Last AniList results. A cache only: not in backups, safe to delete.

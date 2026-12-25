@@ -453,3 +453,23 @@ fn season_pack_respects_the_cutoff_and_mixed_numbering_is_reported() {
         "mixed-numbering"
     );
 }
+
+#[test]
+fn dialog_codec_opens_on_the_release_and_no_preference_clears_it() {
+    let (store, id) = fresh_store();
+    let release = "[Sub] Quiet Harbor - 01 [1080p][HEVC]";
+    seed(&store, &id, &[entry(release, 10)]);
+    let codec = following::dialog_codec(&store, "Quiet Harbor", release, None);
+    assert_eq!(codec, "HEVC");
+
+    let none = FollowOptions {
+        codec: Some(String::new()),
+        ..opts(FollowStart::AllCached, None)
+    };
+    commands::confirm_follow(&store, &id, "Quiet Harbor", release, &none, 1000).unwrap();
+    let series = store.load_series().unwrap().remove(0);
+    assert_eq!(series.profile.preferred_codec, "");
+    // Opened again, it shows what was saved rather than the release's codec.
+    let codec = following::dialog_codec(&store, "Quiet Harbor", release, None);
+    assert_eq!(codec, "");
+}

@@ -90,8 +90,8 @@ fn field_label(field: &str) -> &str {
         "save_path" => "Default save path",
         "down-cap" | "down_cap_kbps" => "Download limit",
         "up-cap" | "up_cap_kbps" => "Upload limit",
-        "alt-down-cap" | "alt_down_cap_kbps" => "Slow mode download limit",
-        "alt-up-cap" | "alt_up_cap_kbps" => "Slow mode upload limit",
+        "alt-down-cap" | "alt_down_cap_kbps" => "Reduced mode download limit",
+        "alt-up-cap" | "alt_up_cap_kbps" => "Reduced mode upload limit",
         "per-torrent-cap" | "per_torrent_cap" => "Peer connections per torrent",
         "total-cap" | "total_cap" => "Total peer connections",
         "max-active" | "max_active" => "Active downloads",
@@ -952,22 +952,29 @@ pub fn query_jobs(
 ) -> Vec<Job> {
     use std::cmp::Ordering;
     let needle = text_filter.to_lowercase();
-    let mut out: Vec<Job> = jobs
+    // The list shows the short name, so it is what sorts; a search matches
+    // that or the full name.
+    let mut keyed: Vec<(String, Job)> = jobs
         .iter()
         .filter(|j| matches_status(j, status))
-        .filter(|j| needle.is_empty() || j.name.to_lowercase().contains(&needle))
-        .cloned()
+        .filter_map(|j| {
+            let shown = crate::release::display_name(&j.name).to_lowercase();
+            let hit = needle.is_empty()
+                || shown.contains(&needle)
+                || j.name.to_lowercase().contains(&needle);
+            hit.then(|| (shown, j.clone()))
+        })
         .collect();
     if sort_by == SortField::Queue {
         if desc {
-            out.reverse();
+            keyed.reverse();
         }
-        return out;
+        return keyed.into_iter().map(|(_, j)| j).collect();
     }
-    out.sort_by(|a, b| {
+    keyed.sort_by(|(shown_a, a), (shown_b, b)| {
         let primary = match sort_by {
             SortField::Queue => Ordering::Equal,
-            SortField::Name => a.name.to_lowercase().cmp(&b.name.to_lowercase()),
+            SortField::Name => shown_a.cmp(shown_b),
             SortField::Status => state_rank(a.state).cmp(&state_rank(b.state)),
             SortField::Size => a.size_bytes.cmp(&b.size_bytes),
             SortField::Progress => a.progress.total_cmp(&b.progress),
@@ -984,10 +991,11 @@ pub fn query_jobs(
             primary.reverse()
         };
         oriented
+            .then_with(|| shown_a.cmp(shown_b))
             .then_with(|| a.name.to_lowercase().cmp(&b.name.to_lowercase()))
             .then_with(|| a.id.cmp(&b.id))
     });
-    out
+    keyed.into_iter().map(|(_, j)| j).collect()
 }
 
 /// Persist UI preferences without touching the rest of the settings.

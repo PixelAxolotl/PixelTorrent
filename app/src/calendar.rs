@@ -38,6 +38,10 @@ pub struct Inputs {
     pub history: EpisodeHistory,
     pub jobs: Vec<JobSnap>,
     pub now: u64,
+    /// Everything else airing in the shown week. Only filled for the "All"
+    /// view; none of it is saved unless bookmarked.
+    pub all: Vec<AnilistShow>,
+    pub all_airing: Vec<AiringEpisode>,
 }
 
 impl Inputs {
@@ -56,6 +60,8 @@ impl Inputs {
             },
             jobs,
             now,
+            all: Vec::new(),
+            all_airing: Vec::new(),
         })
     }
 
@@ -121,14 +127,40 @@ fn bounds(now: u64, offset: i32, tz: &dyn Fn(u64) -> i64) -> (u64, u64) {
     (day_start(sunday, tz), day_start(sunday + 7, tz))
 }
 
+/// UTC seconds of the start and end of the week `offset` weeks from now.
+pub fn week_bounds(now: u64, offset: i32, tz: &dyn Fn(u64) -> i64) -> (u64, u64) {
+    bounds(now, offset, tz)
+}
+
 /// The week's entries, sorted by air time. With AniList off only the learned
 /// rhythm of followed shows is used.
 pub fn week_entries(inputs: &Inputs, offset: i32, tz: &dyn Fn(u64) -> i64) -> Vec<CalendarEntry> {
     let (start, end) = bounds(inputs.now, offset, tz);
+    let extra: Vec<WatchedShow> = inputs
+        .all
+        .iter()
+        .filter(|a| listed(inputs, a.anilist_id).is_none())
+        .map(watched_show)
+        .collect();
+    let mut airing = Vec::new();
+    if inputs.watch.anilist_enabled {
+        airing.extend_from_slice(&inputs.cache.episodes);
+        // The week's full schedule also covers a show bookmarked from it that
+        // the list's own fetch has not reached yet.
+        let cached = |id: u64| inputs.cache.episodes.iter().any(|c| c.anilist_id == id);
+        airing.extend(
+            inputs
+                .all_airing
+                .iter()
+                .filter(|e| !cached(e.anilist_id))
+                .cloned(),
+        );
+    }
     let watched: Vec<WatchedShow> = inputs
         .watch
         .shows
         .iter()
+        .chain(extra.iter().filter(|_| inputs.watch.anilist_enabled))
         .map(|w| WatchedShow {
             series_id: series_of(w, &inputs.series).map(|s| s.id.clone()),
             ..w.clone()
@@ -152,16 +184,68 @@ pub fn week_entries(inputs: &Inputs, offset: i32, tz: &dyn Fn(u64) -> i64) -> Ve
         now_unix: inputs.now,
         tz_offset_secs: tz(start),
         watched: &watched,
-        airing: if inputs.watch.anilist_enabled {
-            &inputs.cache.episodes
-        } else {
-            &[]
-        },
+        airing: &airing,
         series: &inputs.series,
         feeds: &feeds,
         history: &inputs.history,
         jobs: &inputs.jobs,
     })
+}
+
+/// The entry for an AniList show on the user's list.
+fn listed(inputs: &Inputs, anilist_id: u64) -> Option<&WatchedShow> {
+    inputs
+        .watch
+        .shows
+        .iter()
+        .find(|w| anilist_id != 0 && w.anilist_id == anilist_id)
+}
+
+fn watched_show(show: &AnilistShow) -> WatchedShow {
+    WatchedShow {
+        anilist_id: show.anilist_id,
+        title: show.title.clone(),
+        aliases: show.aliases.clone(),
+        auto_follow: false,
+        series_id: None,
+        service: show.services.first().cloned(),
+        poster_url: show.poster_url.clone(),
+    }
+}
+
+/// Bookmarked shows make up the calendar's default view: the listed and the
+/// followed ones, less the followed ones the user took the bookmark off.
+pub fn is_bookmarked(inputs: &Inputs, e: &CalendarEntry) -> bool {
+    if e.followed {
+        !e.series_id
+            .as_ref()
+            .is_some_and(|id| inputs.watch.hidden_series.contains(id))
+    } else {
+        listed(inputs, e.anilist_id).is_some()
+    }
+}
+
+/// Click on a card's bookmark. Never starts or stops a download: a followed
+/// show stays followed, and another one is only put on or taken off the list.
+pub fn toggle_bookmark(store: &Store, inputs: &Inputs, e: &CalendarEntry) -> Result<(), CmdError> {
+    match &e.series_id {
+        Some(id) if e.followed => {
+            let hide = is_bookmarked(inputs, e);
+            edit_watch(store, |w| {
+                w.hidden_series.retain(|h| h != id);
+                if hide {
+                    w.hidden_series.push(id.clone());
+                }
+            })
+        }
+        _ if listed(inputs, e.anilist_id).is_some() => {
+            edit_watch(store, |w| w.shows.retain(|s| s.anilist_id != e.anilist_id))
+        }
+        _ => match inputs.all.iter().find(|a| a.anilist_id == e.anilist_id) {
+            Some(show) => add_show(store, show),
+            None => Ok(()),
+        },
+    }
 }
 
 /// Identifies one card across rebuilds.
@@ -199,6 +283,7 @@ pub struct Card {
     pub badge: &'static str,
     pub followed: bool,
     pub estimated: bool,
+    pub bookmarked: bool,
     pub anilist_id: u64,
 }
 
@@ -299,7 +384,12 @@ pub fn week_from(
             key: entry_key(e),
             time: clock(e.air_unix, tz),
             at: e.air_unix as i64 - start as i64,
-            badge: badge(e),
+            // "Watching" means on the list; other shows carry no label.
+            badge: match badge(e) {
+                "watching" if listed(inputs, e.anilist_id).is_none() => "",
+                label => label,
+            },
+            bookmarked: is_bookmarked(inputs, e),
             title: e.title.clone(),
             episode: e.episode,
             service: e.service.clone().unwrap_or_default(),
@@ -342,6 +432,7 @@ pub struct Panel {
     pub anilist_id: u64,
     pub series_id: Option<String>,
     pub listed: bool,
+    pub bookmarked: bool,
 }
 
 /// The side panel for one entry.
@@ -396,6 +487,7 @@ pub fn panel(inputs: &Inputs, e: &CalendarEntry, tz: &dyn Fn(u64) -> i64) -> Pan
         anilist_id: e.anilist_id,
         series_id: e.series_id.clone(),
         listed: listed.is_some(),
+        bookmarked: is_bookmarked(inputs, e),
     }
 }
 
@@ -406,6 +498,8 @@ pub struct FollowPlan {
     /// Show title handed to the dialog.
     pub show: String,
     pub extra: FollowExtra,
+    /// An "All" view show that goes on the list once it is followed.
+    pub new_show: Option<AnilistShow>,
 }
 
 /// `feed_id` empty means every feed; `release` is that feed's release title
@@ -420,7 +514,19 @@ pub fn follow_plan(inputs: &Inputs, panel: &Panel, release_title: &str) -> Follo
         .series_id
         .as_deref()
         .and_then(|id| inputs.series.iter().find(|s| s.id == id));
-    plan_for(listed, series, &panel.title, release_title)
+    let new_show = listed
+        .is_none()
+        .then(|| inputs.all.iter().find(|a| a.anilist_id == panel.anilist_id))
+        .flatten();
+    let watched = new_show.map(watched_show);
+    let mut plan = plan_for(
+        listed.or(watched.as_ref()),
+        series,
+        &panel.title,
+        release_title,
+    );
+    plan.new_show = new_show.cloned();
+    plan
 }
 
 fn plan_for(
@@ -449,6 +555,7 @@ fn plan_for(
             aliases,
             only_this_feed: true,
         },
+        new_show: None,
     }
 }
 
@@ -732,11 +839,30 @@ pub fn missing_posters(dir: &Path, watch: &CalendarWatch) -> Vec<(u64, String)> 
     if !watch.anilist_enabled {
         return Vec::new();
     }
-    watch
-        .shows
-        .iter()
-        .filter(|s| poster_file(dir, s.anilist_id).is_none())
-        .filter_map(|s| Some((s.anilist_id, s.poster_url.clone()?)))
+    wanted_posters(
+        dir,
+        watch
+            .shows
+            .iter()
+            .map(|s| (s.anilist_id, s.poster_url.as_ref())),
+    )
+}
+
+/// The same for the shows of the "All" view.
+pub fn missing_show_posters(dir: &Path, shows: &[AnilistShow]) -> Vec<(u64, String)> {
+    wanted_posters(
+        dir,
+        shows.iter().map(|s| (s.anilist_id, s.poster_url.as_ref())),
+    )
+}
+
+fn wanted_posters<'a>(
+    dir: &Path,
+    shows: impl Iterator<Item = (u64, Option<&'a String>)>,
+) -> Vec<(u64, String)> {
+    shows
+        .filter(|(id, _)| poster_file(dir, *id).is_none())
+        .filter_map(|(id, url)| Some((id, url?.clone())))
         .filter(|(_, url)| anilist::is_anilist_url(url))
         .collect()
 }

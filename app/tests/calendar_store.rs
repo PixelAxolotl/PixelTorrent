@@ -35,6 +35,7 @@ fn watch(on: bool) -> CalendarWatch {
     CalendarWatch {
         shows: vec![show(1), show(2)],
         anilist_enabled: on,
+        hidden_series: Vec::new(),
     }
 }
 

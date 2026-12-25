@@ -12,6 +12,7 @@ use pixeltorrent::lockcheck::{self, Lock, Tracked};
 use pixeltorrent::store::Store;
 use slint::{ComponentHandle, Model, ModelRc, SharedString, VecModel};
 use std::rc::Rc;
+use std::sync::atomic::Ordering;
 use std::sync::Arc;
 use std::time::Instant;
 
@@ -336,7 +337,16 @@ pub fn wire(window: &Main, shared: &Arc<Shared>) {
                 let engine = lock_engine(&shared);
                 let store = lock_store(&shared);
                 let (on, dir) = (w.get_library_enabled(), w.get_library_dir());
-                library_folders::choose(&engine, &store, on, &dir).map(|_| ())
+                let before = LibraryFolders::load(&store)
+                    .ok()
+                    .and_then(|f| f.current.filter(|_| f.enabled));
+                let after = library_folders::choose(&engine, &store, on, &dir)?;
+                let after = after.current.filter(|_| after.enabled);
+                // Newly on, or a new folder: what already finished goes in too.
+                if after.is_some() && before.map(|f| f.path) != after.map(|f| f.path) {
+                    shared.library_backfill.store(true, Ordering::SeqCst);
+                }
+                Ok(())
             });
             match saved {
                 Ok(()) => {

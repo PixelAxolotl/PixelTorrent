@@ -81,6 +81,8 @@ struct Shared {
     main_window: Mutex<Option<slint::Weak<Main>>>,
     add: Mutex<AddQueue>,
     add_window: Mutex<Option<slint::Weak<AddWindow>>>,
+    /// Set when the library was turned on or moved; the worker fills it.
+    library_backfill: AtomicBool,
     /// Calendar tab view state; leaf lock.
     calendar: calendar_ui::State,
     /// Speed group chosen at add time, by torrent id; applied on the next tick.
@@ -373,7 +375,7 @@ fn job_row(job: &Job, tags: &Tags, selected: bool) -> JobRow {
     };
     JobRow {
         id: job.id.clone().into(),
-        name: job.name.clone().into(),
+        name: release::display_name(&job.name).into(),
         state: state_text(&job.state).into(),
         is_paused: job.is_user_paused(),
         progress: (job.progress / 100.0).clamp(0.0, 1.0),
@@ -680,13 +682,17 @@ fn open_follow_dialog(
     (start, from): (FollowStart, String),
 ) {
     w.set_follow_feed_id(feed_id);
+    let (show_name, release_name) = (show.to_string(), release.to_string());
     w.set_follow_title(show);
     w.set_follow_release(release);
     w.set_follow_start(start.as_str().into());
     w.set_follow_from_episode(from.into());
-    w.set_follow_codec("".into());
+    let series_id = calendar_ui::follow_context(shared).and_then(|p| p.extra.series_id);
     {
         let store = lock_store(shared);
+        let codec =
+            following::dialog_codec(&store, &show_name, &release_name, series_id.as_deref());
+        w.set_follow_codec(codec.into());
         refresh_follow_preview(w, shared, &store);
     }
     w.set_follow_open(true);
@@ -708,10 +714,15 @@ fn follow_options(
     from: &str,
     codec: &str,
 ) -> Result<following::FollowOptions, String> {
-    let codec = following::FOLLOW_CODECS
-        .iter()
-        .find(|c| c.eq_ignore_ascii_case(codec.trim()))
-        .map(|c| (*c).to_owned());
+    // Empty is "No preference"; a saved codec the dialog has no button for
+    // is left as it is.
+    let codec = match codec.trim() {
+        "" => Some(String::new()),
+        chosen => following::FOLLOW_CODECS
+            .iter()
+            .find(|c| c.eq_ignore_ascii_case(chosen))
+            .map(|c| (*c).to_owned()),
+    };
     let start = FollowStart::from_label(start).unwrap_or(FollowStart::AllCached);
     let from = if start == FollowStart::FromEpisode {
         Some(
@@ -1043,6 +1054,7 @@ fn push_files_to_add(w: &AddWindow, state: &FileDialogState) {
         .files
         .iter()
         .enumerate()
+        .filter(|(_, f)| !pixeltorrent::peersession::is_padding_path(&f.path))
         .map(|(i, f)| FileRow {
             index: i as i32,
             path: f.path.clone().into(),
@@ -1056,7 +1068,10 @@ fn push_files_to_add(w: &AddWindow, state: &FileDialogState) {
         .files
         .iter()
         .enumerate()
-        .filter(|(i, _)| state.checked.get(*i).copied().unwrap_or(false))
+        .filter(|(i, f)| {
+            state.checked.get(*i).copied().unwrap_or(false)
+                && !pixeltorrent::peersession::is_padding_path(&f.path)
+        })
         .map(|(_, f)| f.len)
         .sum();
     w.set_files_selected_size(format!("selected: {}", fmt_size(total)).into());
@@ -1069,6 +1084,7 @@ fn push_files_to_ui(w: &FilesWindow, state: &FileDialogState) {
         .files
         .iter()
         .enumerate()
+        .filter(|(_, f)| !pixeltorrent::peersession::is_padding_path(&f.path))
         .map(|(i, f)| FileRow {
             index: i as i32,
             path: f.path.clone().into(),
@@ -1082,7 +1098,10 @@ fn push_files_to_ui(w: &FilesWindow, state: &FileDialogState) {
         .files
         .iter()
         .enumerate()
-        .filter(|(i, _)| state.checked.get(*i).copied().unwrap_or(false))
+        .filter(|(i, f)| {
+            state.checked.get(*i).copied().unwrap_or(false)
+                && !pixeltorrent::peersession::is_padding_path(&f.path)
+        })
         .map(|(_, f)| f.len)
         .sum();
     w.set_files_selected_size(format!("selected: {}", fmt_size(total)).into());
@@ -1464,6 +1483,7 @@ fn detail_view(engine: &Engine<PeerSession>, tags: &Tags, id: &str) -> Option<De
     let files = d
         .files
         .iter()
+        .filter(|f| !pixeltorrent::peersession::is_padding_path(&f.name))
         .map(|f| DetailFileRow {
             index: f.index as i32,
             name: f.name.clone().into(),
@@ -6175,6 +6195,7 @@ fn main() {
         http,
         torrent_http,
         requests: Mutex::new(Some(request_tx)),
+        library_backfill: AtomicBool::new(false),
         files: Mutex::new(None),
         files_window: Mutex::new(None),
         main_window: Mutex::new(None),
@@ -8793,6 +8814,11 @@ fn main() {
             ) {
                 Ok((series_id, preview)) => {
                     if let Some(plan) = calendar.filter(|p| p.anilist_id != 0) {
+                        if let Some(show) = &plan.new_show {
+                            if let Err(e) = pixeltorrent::calendar::add_show(&store, show) {
+                                report_cmd_error(&w, "calendar", &e);
+                            }
+                        }
                         if let Err(e) = pixeltorrent::calendar::link_followed(
                             &store,
                             plan.anilist_id,
@@ -9139,6 +9165,9 @@ fn main() {
                         &autorun_store,
                         &auto,
                     ));
+                    if shared.library_backfill.swap(false, Ordering::SeqCst) {
+                        problems.extend(autorun::backfill_library(&shared.engine, &autorun_store));
+                    }
                     if auto.watch_enabled && tick.is_multiple_of(5) {
                         let dir = PathBuf::from(auto.watch_dir.trim());
                         for outcome in

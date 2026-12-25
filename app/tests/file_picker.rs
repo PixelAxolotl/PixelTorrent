@@ -42,3 +42,13 @@ fn single_file_torrent_lists_one_entry() {
 fn garbage_bytes_rejected() {
     assert!(list_files_from_bytes(b"d3:foo3:bare").is_err());
 }
+
+#[test]
+fn only_padding_files_count_as_padding() {
+    use pixeltorrent::peersession::is_padding_path;
+    assert!(is_padding_path(".pad/1234"));
+    assert!(is_padding_path(".pad\\1234"));
+    assert!(!is_padding_path(".pad/notes.txt"));
+    assert!(!is_padding_path("Show/.pad/1234"));
+    assert!(!is_padding_path(".pad"));
+}
