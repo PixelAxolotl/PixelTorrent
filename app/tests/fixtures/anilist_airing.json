@@ -1,0 +1,12 @@
+{
+  "data": {
+    "Page": {
+      "pageInfo": { "hasNextPage": false },
+      "airingSchedules": [
+        { "id": 1, "mediaId": 171018, "episode": 5, "airingAt": 1760000000 },
+        { "id": 2, "mediaId": 154587, "episode": 3, "airingAt": 1759900000 },
+        { "id": 3, "mediaId": 171018, "episode": 6, "airingAt": 1760604800 }
+      ]
+    }
+  }
+}

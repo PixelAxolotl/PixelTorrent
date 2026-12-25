@@ -1,0 +1,25 @@
+{
+  "data": {
+    "Page": {
+      "pageInfo": { "hasNextPage": true },
+      "media": [
+        {
+          "id": 171018,
+          "title": { "romaji": "Dandadan", "english": "DAN DA DAN", "native": "ダンダダン" },
+          "synonyms": ["Dandadan 2nd Season"],
+          "episodes": 12,
+          "coverImage": { "large": "https://s4.anilist.co/file/anilistcdn/media/anime/cover/large/bx171018.jpg" },
+          "externalLinks": [{ "site": "Crunchyroll", "type": "STREAMING" }]
+        },
+        {
+          "id": 20,
+          "title": { "romaji": "Naruto", "english": "Naruto", "native": "NARUTO -ナルト-" },
+          "synonyms": [],
+          "episodes": null,
+          "coverImage": { "large": null },
+          "externalLinks": []
+        }
+      ]
+    }
+  }
+}

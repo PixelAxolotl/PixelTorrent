@@ -1727,6 +1727,691 @@ export component DesktopTray inherits SystemTrayIcon {
     }
 }
 
+// Airing calendar data, filled by calendar_ui.rs.
+export struct CalCard {
+    key: string,
+    time: string,
+    at: int,
+    title: string,
+    episode: int,
+    service: string,
+    service-letters: string,
+    service-color: color,
+    badge: string,
+    followed: bool,
+    estimated: bool,
+    has-poster: bool,
+    poster: image,
+}
+
+export struct CalDay {
+    name: string,
+    date: string,
+    today: bool,
+    now-index: int,
+    cards: [CalCard],
+}
+
+export struct CalFeedRow {
+    feed-id: string,
+    name: string,
+    release: string,
+    this-feed: bool,
+}
+
+export struct CalEntry {
+    title: string,
+    subtitle: string,
+    followed: bool,
+    future: bool,
+    show-auto: bool,
+    auto-follow: bool,
+    listed: bool,
+}
+
+export struct CalResult {
+    id: string,
+    title: string,
+    detail: string,
+    added: bool,
+}
+
+export global Cal {
+    in property <[CalDay]> days;
+    in property <string> range;
+    in property <string> now-label;
+    // Seconds since the start of the shown week.
+    in property <int> now;
+    in property <bool> anilist;
+    in property <bool> busy;
+    in property <string> error;
+    in property <string> note;
+    // 0 closed, 1 an episode, 2 add from AniList.
+    in-out property <int> panel;
+    in property <string> selected;
+    in property <CalEntry> entry;
+    in property <[CalFeedRow]> feed-rows;
+    in property <[CalResult]> results;
+    in property <string> results-title;
+    in-out property <string> search;
+    callback refresh();
+    callback shift(int);
+    callback set-anilist(bool);
+    callback open-add();
+    callback find(string);
+    callback add(string);
+    callback open(string);
+    callback close();
+    callback follow(string, string);
+    callback unfollow();
+    callback remove();
+    callback set-auto(bool);
+}
+
+component CalText inherits Text {
+    font-size: 11px;
+    color: Theme.text-muted;
+    wrap: word-wrap;
+}
+
+component CalPill inherits Rectangle {
+    in property <string> text;
+    in property <color> tint: Theme.text-muted;
+    height: 18px;
+    width: label.preferred-width + 14px;
+    border-radius: 9px;
+    border-width: 1px;
+    border-color: root.tint.with-alpha(0.6);
+    label := Text {
+        text: root.text;
+        font-size: 10px;
+        font-weight: 600;
+        color: root.tint;
+        horizontal-alignment: center;
+        vertical-alignment: center;
+    }
+}
+
+component CalNow inherits Rectangle {
+    height: 22px;
+    Rectangle {
+        x: 0;
+        y: 10px;
+        width: parent.width;
+        height: 2px;
+        background: Theme.accent;
+    }
+    Rectangle {
+        x: 0;
+        width: label.preferred-width + 20px;
+        border-radius: 11px;
+        background: Theme.accent;
+        label := Text {
+            text: Cal.now-label;
+            font-size: 11px;
+            font-weight: 700;
+            color: Theme.on-accent;
+            horizontal-alignment: center;
+            vertical-alignment: center;
+        }
+    }
+}
+
+component CalDash inherits Rectangle {
+    background: Theme.text-muted;
+}
+
+component CalCardView inherits Rectangle {
+    in property <CalCard> card;
+    private property <int> left: root.card.at - Cal.now;
+
+    pure function two(n: int) -> string {
+        return (n < 10 ? "0" : "") + n;
+    }
+    pure function countdown(s: int) -> string {
+        return (s >= 86400 ? floor(s / 86400) + "d " : "")
+            + two(floor(mod(s, 86400) / 3600)) + "h "
+            + two(floor(mod(s, 3600) / 60)) + "m "
+            + two(mod(s, 60)) + "s";
+    }
+
+    height: 142px;
+
+    // Timeline dot.
+    Rectangle {
+        x: 0;
+        y: 6px;
+        width: 8px;
+        height: 8px;
+        border-radius: 4px;
+        background: root.card.followed ? Theme.accent : Theme.border;
+    }
+    Text {
+        x: 16px;
+        y: 0;
+        height: 20px;
+        text: root.card.time;
+        font-size: 14px;
+        color: Theme.text;
+        vertical-alignment: center;
+    }
+    if root.left > 0 && root.left < 259200: Text {
+        x: 64px;
+        y: 0;
+        height: 20px;
+        text: root.countdown(root.left);
+        font-size: 11px;
+        color: Theme.text-dim;
+        vertical-alignment: center;
+    }
+
+    body := Rectangle {
+        x: 12px;
+        y: 22px;
+        width: parent.width - 16px;
+        height: 114px;
+        border-radius: Theme.radius-lg;
+        border-width: 1px;
+        border-color: Cal.selected == root.card.key ? Theme.accent : ta.has-hover ? Theme.border : transparent;
+        background: Cal.selected == root.card.key ? Theme.surface-selected : ta.has-hover ? Theme.surface-hover : transparent;
+
+        Rectangle {
+            x: 4px;
+            y: 4px;
+            width: 74px;
+            height: 106px;
+            Rectangle {
+                border-radius: Theme.radius;
+                background: Theme.surface-alt;
+                border-width: 1px;
+                border-color: Theme.border-subtle;
+                clip: true;
+                opacity: root.card.estimated ? 0.5 : 1;
+                if root.card.has-poster: Image {
+                    width: parent.width;
+                    height: parent.height;
+                    source: root.card.poster;
+                    image-fit: cover;
+                }
+                if !root.card.has-poster: Text {
+                    text: "No poster";
+                    font-size: 10px;
+                    color: Theme.text-dim;
+                    horizontal-alignment: center;
+                    vertical-alignment: center;
+                }
+            }
+            // Dashed outline for a time that is only expected.
+            if root.card.estimated: Rectangle {
+                for i in 6: CalDash { x: 2px + i * 12px; y: 0; width: 7px; height: 1px; }
+                for i in 6: CalDash { x: 2px + i * 12px; y: parent.height - 1px; width: 7px; height: 1px; }
+                for i in 9: CalDash { y: 2px + i * 12px; x: 0; height: 7px; width: 1px; }
+                for i in 9: CalDash { y: 2px + i * 12px; x: parent.width - 1px; height: 7px; width: 1px; }
+            }
+            if root.card.service-letters != "": Rectangle {
+                x: -3px;
+                y: parent.height - self.height + 3px;
+                width: 26px;
+                height: 26px;
+                border-radius: 13px;
+                background: #101114;
+                Text {
+                    text: root.card.service-letters;
+                    font-size: 10px;
+                    font-weight: 700;
+                    color: root.card.service-color;
+                    horizontal-alignment: center;
+                    vertical-alignment: center;
+                }
+            }
+        }
+        Text {
+            x: 86px;
+            y: 4px;
+            width: parent.width - 90px;
+            height: 36px;
+            text: root.card.title;
+            font-size: 12px;
+            font-weight: 600;
+            color: Theme.text;
+            wrap: word-wrap;
+            overflow: elide;
+            vertical-alignment: top;
+        }
+        Text {
+            x: 86px;
+            y: 44px;
+            width: parent.width - 90px;
+            height: 32px;
+            text: "EP" + root.card.episode + (root.card.service != "" ? " · " + root.card.service : "") + (root.card.estimated ? " · est." : "");
+            font-size: 11px;
+            color: Theme.text-muted;
+            wrap: word-wrap;
+            overflow: elide;
+            vertical-alignment: top;
+        }
+        // Following bookmark.
+        Path {
+            x: 86px;
+            y: 88px;
+            width: 14px;
+            height: 18px;
+            viewbox-width: 24;
+            viewbox-height: 28;
+            commands: "M3 2 L21 2 L21 26 L12 20 L3 26 Z";
+            fill: root.card.followed ? Theme.success : transparent;
+            stroke: root.card.followed ? Theme.success : Theme.text-dim;
+            stroke-width: 1px;
+        }
+        if root.card.badge == "done": Rectangle {
+            x: parent.width - 28px;
+            y: 87px;
+            width: 20px;
+            height: 20px;
+            border-radius: 10px;
+            background: Theme.success;
+            PtTick {
+                x: 4px;
+                y: 4px;
+                width: 12px;
+                height: 12px;
+                tick-color: Theme.surface;
+            }
+        }
+        if root.card.badge != "done" && root.card.badge != "": CalPill {
+            x: parent.width - self.width - 4px;
+            y: 88px;
+            text: root.card.badge == "downloading" ? "Downloading"
+                : root.card.badge == "held" ? "Out, held"
+                : root.card.badge == "feeds" ? "In your feeds"
+                : "Watching";
+            tint: root.card.badge == "downloading" || root.card.badge == "feeds" ? Theme.info
+                : root.card.badge == "held" ? Theme.warning : Theme.text-muted;
+        }
+        ta := TouchArea {
+            mouse-cursor: pointer;
+            clicked => { Cal.open(root.card.key); }
+        }
+    }
+
+    accessible-role: AccessibleRole.button;
+    accessible-label: root.card.time + " " + root.card.title + " episode " + root.card.episode;
+    accessible-action-default => { Cal.open(root.card.key); }
+}
+
+component CalPanel inherits Rectangle {
+    width: 340px;
+    background: Theme.surface;
+    border-width: 1px;
+    border-color: Theme.border;
+    border-radius: Theme.radius-lg;
+
+    VerticalLayout {
+        padding: 12px;
+        spacing: 8px;
+
+        HorizontalLayout {
+            spacing: 8px;
+            Text {
+                text: Cal.panel == 2 ? "Add from AniList" : Cal.entry.title;
+                font-size: 14px;
+                font-weight: 700;
+                color: Theme.text;
+                wrap: word-wrap;
+                horizontal-stretch: 1;
+            }
+            VerticalLayout {
+                alignment: start;
+                PtButton {
+                    text: "×";
+                    compact: true;
+                    variant: "ghost";
+                    clicked => { Cal.close(); }
+                }
+            }
+        }
+
+        if Cal.panel == 1: ScrollView {
+            VerticalLayout {
+                alignment: start;
+                spacing: 8px;
+                padding-right: 10px;
+                CalText { text: Cal.entry.subtitle; }
+                if Cal.entry.followed: CalText { text: "Following. New episodes download on their own."; }
+                CalText {
+                    text: "YOUR RSS FEEDS";
+                    font-weight: 700;
+                }
+                if Cal.entry.future: CalText { text: "Not out yet. The episode appears here when one of your feeds carries it."; }
+                if Cal.feed-rows.length == 0: CalText { text: "You have no RSS feeds. Add one on the Following tab."; }
+                for row in Cal.feed-rows: Rectangle {
+                    border-width: 1px;
+                    border-color: Theme.border;
+                    border-radius: Theme.radius;
+                    background: Theme.surface-alt;
+                    VerticalLayout {
+                        padding: 8px;
+                        spacing: 6px;
+                        HorizontalLayout {
+                            spacing: 6px;
+                            alignment: start;
+                            Rectangle {
+                                y: (parent.height - self.height) / 2;
+                                width: 8px;
+                                height: 8px;
+                                border-radius: 4px;
+                                background: row.release != "" ? Theme.success : Theme.border;
+                            }
+                            Text {
+                                text: row.name;
+                                font-size: 12px;
+                                font-weight: 600;
+                                color: Theme.text;
+                            }
+                        }
+                        CalText {
+                            text: row.release != "" ? row.release : Cal.entry.future ? "Not in this feed yet." : "Not in this feed.";
+                            wrap: word-wrap;
+                        }
+                        if row.release != "" || row.this-feed: HorizontalLayout {
+                            alignment: start;
+                            spacing: 6px;
+                            if row.this-feed: VerticalLayout {
+                                alignment: center;
+                                CalPill {
+                                    text: "Following from this feed";
+                                    tint: Theme.info;
+                                }
+                            }
+                            if row.this-feed: PtButton {
+                                text: "Unfollow";
+                                compact: true;
+                                clicked => { Cal.unfollow(); }
+                            }
+                            if !row.this-feed: PtButton {
+                                text: Cal.entry.followed ? "Switch to this feed" : "Follow from this feed";
+                                compact: true;
+                                variant: Cal.entry.followed ? "secondary" : "primary";
+                                clicked => { Cal.follow(row.feed-id, row.release); }
+                            }
+                        }
+                    }
+                }
+                if Cal.entry.show-auto: PtCheck {
+                    text: "Follow automatically when a feed has it";
+                    checked: Cal.entry.auto-follow;
+                    toggled(v) => { Cal.set-auto(v); }
+                }
+                HorizontalLayout {
+                    alignment: start;
+                    spacing: 6px;
+                    if Cal.entry.future && !Cal.entry.followed && Cal.feed-rows.length > 0: PtButton {
+                        text: "Follow now (any feed)";
+                        compact: true;
+                        variant: "primary";
+                        clicked => { Cal.follow("", ""); }
+                    }
+                    if Cal.entry.followed: PtButton {
+                        text: "Unfollow";
+                        compact: true;
+                        clicked => { Cal.unfollow(); }
+                    }
+                }
+                CalText {
+                    text: "MY LIST";
+                    font-weight: 700;
+                }
+                HorizontalLayout {
+                    alignment: start;
+                    PtButton {
+                        text: !Cal.entry.followed ? "Remove from my list"
+                            : Cal.entry.listed ? "Unfollow and remove from my list" : "Unfollow and remove";
+                        compact: true;
+                        variant: "danger";
+                        clicked => { Cal.remove(); }
+                    }
+                }
+                CalText {
+                    text: Cal.entry.followed ? "Stops automatic downloads. Downloaded files stay." : "It can be added again from AniList.";
+                }
+            }
+        }
+
+        if Cal.panel == 2 && !Cal.anilist: VerticalLayout {
+            alignment: start;
+            spacing: 8px;
+            CalText { text: "AniList is off. Turning it on sends the show names you search for, and the shows on your list, to AniList (anilist.co)."; }
+            HorizontalLayout {
+                alignment: start;
+                PtButton {
+                    text: "Turn on AniList";
+                    compact: true;
+                    variant: "primary";
+                    clicked => { Cal.set-anilist(true); }
+                }
+            }
+        }
+        if Cal.panel == 2 && Cal.anilist: HorizontalLayout {
+            spacing: 6px;
+            PtInput {
+                placeholder-text: "Search AniList";
+                input-label: "Search AniList";
+                text <=> Cal.search;
+                horizontal-stretch: 1;
+                accepted(t) => { Cal.find(t); }
+            }
+            PtButton {
+                text: "Search";
+                compact: true;
+                clicked => { Cal.find(Cal.search); }
+            }
+        }
+        if Cal.panel == 2 && Cal.anilist: CalText {
+            text: Cal.results-title;
+            font-weight: 700;
+        }
+        if Cal.panel == 2 && Cal.anilist && Cal.error != "": CalText {
+            text: Cal.error;
+            color: Theme.danger;
+        }
+        if Cal.panel == 2 && Cal.anilist: ListView {
+            for item in Cal.results: Rectangle {
+                height: 52px;
+                HorizontalLayout {
+                    padding-right: 8px;
+                    spacing: 8px;
+                    VerticalLayout {
+                        alignment: center;
+                        horizontal-stretch: 1;
+                        Text {
+                            text: item.title;
+                            font-size: 12px;
+                            color: Theme.text;
+                            overflow: elide;
+                        }
+                        Text {
+                            text: item.detail;
+                            font-size: 10px;
+                            color: Theme.text-dim;
+                            overflow: elide;
+                        }
+                    }
+                    VerticalLayout {
+                        alignment: center;
+                        PtButton {
+                            text: item.added ? "Added" : "Add to calendar";
+                            compact: true;
+                            enabled: !item.added;
+                            clicked => { Cal.add(item.id); }
+                        }
+                    }
+                }
+                Rectangle {
+                    y: parent.height - 1px;
+                    height: 1px;
+                    width: parent.width;
+                    background: Theme.border-subtle;
+                }
+            }
+        }
+    }
+}
+
+component CalendarPage inherits Rectangle {
+    init => { Cal.refresh(); }
+
+    VerticalLayout {
+        padding: 12px;
+        spacing: 8px;
+
+        HorizontalLayout {
+            spacing: 8px;
+            Text {
+                text: "Calendar";
+                font-size: 18px;
+                font-weight: 700;
+                color: Theme.text;
+                vertical-alignment: center;
+            }
+            PtButton {
+                text: "<";
+                compact: true;
+                clicked => { Cal.shift(-1); }
+            }
+            PtButton {
+                text: "Today";
+                compact: true;
+                clicked => { Cal.shift(0); }
+            }
+            PtButton {
+                text: ">";
+                compact: true;
+                clicked => { Cal.shift(1); }
+            }
+            Text {
+                text: Cal.range;
+                font-size: 12px;
+                color: Theme.text-muted;
+                vertical-alignment: center;
+            }
+            Rectangle { horizontal-stretch: 1; }
+            if Cal.busy: Text {
+                text: "Asking AniList…";
+                font-size: 11px;
+                color: Theme.text-dim;
+                vertical-alignment: center;
+            }
+            PtButton {
+                text: Cal.anilist ? "AniList schedule: on" : "AniList schedule: off";
+                compact: true;
+                selected: Cal.anilist;
+                clicked => { Cal.set-anilist(!Cal.anilist); }
+            }
+            PtButton {
+                text: "+ Add from AniList";
+                compact: true;
+                variant: "primary";
+                clicked => { Cal.open-add(); }
+            }
+        }
+
+        if !Cal.anilist: Rectangle {
+            background: Theme.surface;
+            border-width: 1px;
+            border-color: Theme.border;
+            border-radius: Theme.radius;
+            HorizontalLayout {
+                padding: 8px;
+                spacing: 10px;
+                CalText {
+                    horizontal-stretch: 1;
+                    vertical-alignment: center;
+                    text: "AniList is off, so nothing is sent. Turning it on sends the show names you search for, and the shows on your list, to AniList (anilist.co) to get air times and posters. Until then only expected times of followed shows appear.";
+                }
+                VerticalLayout {
+                    alignment: center;
+                    PtButton {
+                        text: "Turn on AniList";
+                        compact: true;
+                        clicked => { Cal.set-anilist(true); }
+                    }
+                }
+            }
+        }
+        if Cal.error != "": CalText {
+            text: Cal.error;
+            color: Theme.warning;
+        }
+        if Cal.note != "": CalText { text: Cal.note; }
+
+        HorizontalLayout {
+            spacing: 8px;
+            vertical-stretch: 1;
+
+            week := ScrollView {
+                horizontal-stretch: 1;
+                HorizontalLayout {
+                    for day in Cal.days: VerticalLayout {
+                        min-width: 200px;
+                        preferred-width: 200px;
+                        horizontal-stretch: 1;
+                        alignment: start;
+                        padding-bottom: 12px;
+                        spacing: 6px;
+                        HorizontalLayout {
+                            alignment: start;
+                            spacing: 6px;
+                            padding-left: 2px;
+                            Text {
+                                text: day.name;
+                                font-size: 20px;
+                                color: day.today ? Theme.accent-text : Theme.text;
+                            }
+                            Text {
+                                text: day.date;
+                                font-size: 13px;
+                                font-weight: 600;
+                                color: day.today ? Theme.accent-text : Theme.text-muted;
+                                vertical-alignment: bottom;
+                            }
+                        }
+                        Rectangle {
+                            // The timeline.
+                            Rectangle {
+                                x: 3px;
+                                width: 2px;
+                                height: parent.height;
+                                background: day.today ? Theme.accent : Theme.border-subtle;
+                            }
+                            VerticalLayout {
+                                alignment: start;
+                                spacing: 4px;
+                                if day.cards.length == 0: Text {
+                                    text: "    Nothing scheduled";
+                                    font-size: 12px;
+                                    color: Theme.text-dim;
+                                    height: 24px;
+                                }
+                                for card[i] in day.cards: VerticalLayout {
+                                    spacing: 4px;
+                                    if day.now-index == i: CalNow {}
+                                    CalCardView { card: card; }
+                                }
+                                if day.now-index == day.cards.length: CalNow {}
+                            }
+                        }
+                    }
+                }
+            }
+            if Cal.panel != 0: CalPanel {}
+        }
+
+        CalText {
+            text: "Watching: on your list, not followed.  In your feeds: out, ready to follow.  Out, held: in a feed but not downloaded.  Faded, dashed poster: expected from past releases, not confirmed.";
+        }
+    }
+}
+
 export component Main inherits Window {
     default-font-family: "Zen Kaku Gothic New";
     in-out property <bool> dark-theme <=> Theme.dark;
@@ -2447,6 +3132,7 @@ export component Main inherits Window {
                 if root.feed-form-open { root.feed-form-open = false; root.feed-form-error = ""; return accept; }
                 if root.follow-open { root.follow-cancel(); return accept; }
                 if root.location-open { location-popup.close(); return accept; }
+                if root.active-tab == 4 && Cal.panel != 0 { Cal.close(); return accept; }
                 if root.remove-open { root.cancel-remove(); return accept; }
                 if root.active-tab == 0 && root.filter-text != "" {
                     root.filter-text = "";
@@ -2570,6 +3256,13 @@ export component Main inherits Window {
                                 clicked => { root.active-tab = 1; }
                             }
                             NavTab {
+                                label: "Calendar";
+                                active: root.active-tab == 4;
+                                underline: true;
+                                y: (parent.height - self.height) / 2;
+                                clicked => { root.active-tab = 4; }
+                            }
+                            NavTab {
                                 label: "Search";
                                 active: root.active-tab == 2;
                                 underline: true;
@@ -2630,6 +3323,9 @@ export component Main inherits Window {
             Rectangle {
                 vertical-stretch: 1;
                 background: Theme.bg;
+
+                // TAB 4: CALENDAR
+                if root.active-tab == 4: CalendarPage {}
 
                 // TAB 0: TORRENTS
                 if root.active-tab == 0: torrents := Rectangle {

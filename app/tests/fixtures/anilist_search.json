@@ -1,0 +1,35 @@
+{
+  "data": {
+    "Page": {
+      "pageInfo": { "hasNextPage": false },
+      "media": [
+        {
+          "id": 154587,
+          "title": {
+            "romaji": "Sousou no Frieren",
+            "english": "Frieren: Beyond Journey's End",
+            "native": "葬送のフリーレン"
+          },
+          "synonyms": ["Frieren at the Funeral", "Sousou no Frieren"],
+          "episodes": 28,
+          "coverImage": { "large": "https://s4.anilist.co/file/anilistcdn/media/anime/cover/large/bx154587.jpg" },
+          "externalLinks": [
+            { "site": "Crunchyroll", "type": "STREAMING" },
+            { "site": "Official Site", "type": "INFO" },
+            { "site": "Netflix", "type": "STREAMING" },
+            { "site": "Crunchyroll", "type": "STREAMING" },
+            { "site": "Twitter", "type": "SOCIAL" }
+          ]
+        },
+        {
+          "id": 99999,
+          "title": { "romaji": "Only Romaji", "english": null, "native": null },
+          "synonyms": [],
+          "episodes": null,
+          "coverImage": null,
+          "externalLinks": null
+        }
+      ]
+    }
+  }
+}

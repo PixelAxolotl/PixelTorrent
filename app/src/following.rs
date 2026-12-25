@@ -636,6 +636,8 @@ pub struct FollowPreview {
     /// The start cutoff after resolving a bare episode number against the
     /// show's numbering, as persisted when the follow is confirmed.
     pub resolved_from: Option<(u32, u32)>,
+    /// Confirming stops the show's downloads from its other feeds.
+    pub drops_feeds: bool,
 }
 
 impl FollowPreview {
@@ -674,35 +676,68 @@ impl FollowPreview {
             };
             text.push_str(&format!(" · {} {word} skipped", self.skipped_alternates));
         }
+        if self.drops_feeds {
+            text.push_str(" · this feed only, its other feeds are dropped");
+        }
         text
     }
 }
 
+/// What a Follow started from the calendar adds to the usual dialog. The
+/// default changes nothing.
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
+pub struct FollowExtra {
+    /// Update this series instead of the one named by the show title.
+    pub series_id: Option<String>,
+    /// Other names of the show, stored on the series.
+    pub aliases: Vec<String>,
+    /// Download from the chosen feed only (dropping the others).
+    pub only_this_feed: bool,
+}
+
 /// Build (without saving) the series a Follow dialog would create or update,
-/// including release-format inheritance for a brand new show.
+/// including release-format inheritance for a brand new show. An empty
+/// `feed_id` follows on every feed (only the calendar does that).
 fn build_follow_series(
     store: &Store,
     feed_id: &str,
     show: &str,
     release: &str,
-) -> Result<(Series, Feed), CmdError> {
+    extra: &FollowExtra,
+) -> Result<Series, CmdError> {
     let title = show.trim();
     if title.is_empty() {
         return Err(CmdError::new("bad_series", "show name must be non-empty"));
     }
-    let feed = store
-        .load_feeds()?
-        .into_iter()
-        .find(|f| f.id == feed_id)
-        .ok_or_else(|| CmdError::new("not_found", "feed not found"))?;
+    let feed = if feed_id.is_empty() {
+        None
+    } else {
+        Some(
+            store
+                .load_feeds()?
+                .into_iter()
+                .find(|f| f.id == feed_id)
+                .ok_or_else(|| CmdError::new("not_found", "feed not found"))?,
+        )
+    };
     let settings = store.load_settings()?;
     let picks = store.load_picks()?;
-    let id = series_id_for(title);
-    let existed = store.load_series()?.iter().any(|s| s.id == id);
-    let mut series = match store.load_series()?.into_iter().find(|s| s.id == id) {
+    let id = extra
+        .series_id
+        .clone()
+        .unwrap_or_else(|| series_id_for(title));
+    let found = store.load_series()?.into_iter().find(|s| s.id == id);
+    let existed = found.is_some();
+    let mut series = match found {
         Some(mut existing) => {
-            if !existing.feed_urls.is_empty() && !existing.feed_urls.contains(&feed.url) {
-                existing.feed_urls.push(feed.url.clone());
+            match &feed {
+                Some(f) if extra.only_this_feed => existing.feed_urls = vec![f.url.clone()],
+                Some(f) => {
+                    if !existing.feed_urls.is_empty() && !existing.feed_urls.contains(&f.url) {
+                        existing.feed_urls.push(f.url.clone());
+                    }
+                }
+                None => existing.feed_urls.clear(),
             }
             existing.monitored = true;
             existing
@@ -710,9 +745,11 @@ fn build_follow_series(
         None => {
             let mut series = Series::new(&id, title);
             series.exact = true;
-            series.feed_urls = vec![feed.url.clone()];
-            series.profile = quality_profile(&feed.follow_quality);
-            series.folder = show_folder(&feed.rule_dir, feed.show_folders, &settings, title);
+            if let Some(f) = &feed {
+                series.feed_urls = vec![f.url.clone()];
+                series.profile = quality_profile(&f.follow_quality);
+                series.folder = show_folder(&f.rule_dir, f.show_folders, &settings, title);
+            }
             series
         }
     };
@@ -720,6 +757,17 @@ fn build_follow_series(
     for (picked, target) in &picks {
         if show_key(target) == key && !series.aliases.iter().any(|a| show_key(a) == *picked) {
             series.aliases.push(picked.clone());
+        }
+    }
+    // A show that matches by substring would claim every title containing a
+    // short AniList synonym, so only whole-name shows take the extra names.
+    for alias in extra.aliases.iter().filter(|_| series.exact) {
+        let k = show_key(alias);
+        if !k.is_empty()
+            && k != show_key(&series.title)
+            && !series.aliases.iter().any(|a| show_key(a) == k)
+        {
+            series.aliases.push(alias.trim().to_owned());
         }
     }
     if !existed && !release.trim().is_empty() {
@@ -740,7 +788,7 @@ fn build_follow_series(
             }
         }
     }
-    Ok((series, feed))
+    Ok(series)
 }
 
 fn preview_from_series(
@@ -900,16 +948,47 @@ pub fn preview_follow(
     opts: &FollowOptions,
     now: u64,
 ) -> Result<FollowPreview, CmdError> {
+    preview_follow_with(
+        store,
+        feed_id,
+        show,
+        release,
+        opts,
+        now,
+        &FollowExtra::default(),
+    )
+}
+
+/// [`preview_follow`] with the calendar's additions.
+pub fn preview_follow_with(
+    store: &Store,
+    feed_id: &str,
+    show: &str,
+    release: &str,
+    opts: &FollowOptions,
+    now: u64,
+    extra: &FollowExtra,
+) -> Result<FollowPreview, CmdError> {
     if opts.start == crate::series::FollowStart::FromEpisode && opts.from.is_none() {
         return Err(CmdError::new(
             "bad_series",
             "choose a starting episode for this follow option",
         ));
     }
-    let (series, _) = build_follow_series(store, feed_id, show, release)?;
+    let series = build_follow_series(store, feed_id, show, release, extra)?;
     let feeds = store.load_feeds()?;
     let caches = store.load_all_entry_caches()?;
-    Ok(preview_from_series(&series, &feeds, &caches, opts, now))
+    let mut preview = preview_from_series(&series, &feeds, &caches, opts, now);
+    preview.drops_feeds = extra.only_this_feed
+        && store
+            .load_series()?
+            .iter()
+            .find(|s| s.id == series.id)
+            .is_some_and(|old| {
+                old.feed_urls.iter().any(|u| !series.feed_urls.contains(u))
+                    || (old.feed_urls.is_empty() && feeds.len() > 1)
+            });
+    Ok(preview)
 }
 
 /// Confirm Follow with the chosen options. The approved cached releases from
@@ -923,13 +1002,34 @@ pub fn confirm_follow(
     opts: &FollowOptions,
     now: u64,
 ) -> Result<(String, FollowPreview), CmdError> {
+    confirm_follow_with(
+        store,
+        feed_id,
+        show,
+        release,
+        opts,
+        now,
+        &FollowExtra::default(),
+    )
+}
+
+/// [`confirm_follow`] with the calendar's additions.
+pub fn confirm_follow_with(
+    store: &Store,
+    feed_id: &str,
+    show: &str,
+    release: &str,
+    opts: &FollowOptions,
+    now: u64,
+    extra: &FollowExtra,
+) -> Result<(String, FollowPreview), CmdError> {
     if opts.start == crate::series::FollowStart::FromEpisode && opts.from.is_none() {
         return Err(CmdError::new(
             "bad_series",
             "choose a starting episode for this follow option",
         ));
     }
-    let (mut series, _) = build_follow_series(store, feed_id, show, release)?;
+    let mut series = build_follow_series(store, feed_id, show, release, extra)?;
     let feeds = store.load_feeds()?;
     let caches = store.load_all_entry_caches()?;
     let preview = preview_from_series(&series, &feeds, &caches, opts, now);

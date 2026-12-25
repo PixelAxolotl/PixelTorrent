@@ -41,7 +41,7 @@ Keep assignments in the task tracker or agent chat so parallel agents don't all 
 - [x] **PT-05 · Why wasn't this downloaded?** (Small) — Expand Item Details with the deciding reason, such as a codec mismatch, an existing episode, a preferred release still pending or another release winning. Reuse the [series matcher](../app/src/series.rs).
 - [ ] **PT-06 · Download decision history** (Medium) — Show a chronological record of automatic adds, skips, holds and failures with the responsible show or rule. Preserve the original reason when preferences change.
 - [x] **PT-07 · Reusable quality profiles** (Medium) — Save named presets such as Anime 1080p or HEVC Preferred, assign them to several shows and preview which shows an edit will affect.
-- [ ] **PT-08 · Upcoming episodes calendar** (Large) — Show expected release dates for followed shows. Distinguish estimates from confirmed dates and handle skipped weeks, delays and unknown dates. Choose the schedule source before building.
+- [x] **PT-08 · Upcoming episodes calendar** (Large) — Show expected release dates for followed shows. Distinguish estimates from confirmed dates and handle skipped weeks, delays and unknown dates. Choose the schedule source before building.
 - [ ] **PT-09 · Per-show download settings** (Medium) — Let future downloads inherit a show's speed group, seeding goals and queue priority. Show which settings fall back to global defaults.
 - [ ] **PT-10 · Library awareness** (Large) — Scan user-selected folders for existing episodes. Preview matches, ask about ambiguous files and suppress duplicate downloads for confirmed matches without changing the originals.
 

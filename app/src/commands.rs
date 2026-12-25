@@ -3791,6 +3791,32 @@ pub fn confirm_follow(
     crate::following::confirm_follow(store, feed_id, show, release, opts, now)
 }
 
+/// [`preview_follow`] with the calendar's extra names and feed choice.
+pub fn preview_follow_with(
+    store: &Store,
+    feed_id: &str,
+    show: &str,
+    release: &str,
+    opts: &crate::following::FollowOptions,
+    now: u64,
+    extra: &crate::following::FollowExtra,
+) -> Result<crate::following::FollowPreview, CmdError> {
+    crate::following::preview_follow_with(store, feed_id, show, release, opts, now, extra)
+}
+
+/// [`confirm_follow`] with the calendar's extra names and feed choice.
+pub fn confirm_follow_with(
+    store: &Store,
+    feed_id: &str,
+    show: &str,
+    release: &str,
+    opts: &crate::following::FollowOptions,
+    now: u64,
+    extra: &crate::following::FollowExtra,
+) -> Result<(String, crate::following::FollowPreview), CmdError> {
+    crate::following::confirm_follow_with(store, feed_id, show, release, opts, now, extra)
+}
+
 /// Result of a Force recheck or repair.
 #[derive(Debug, Clone, Serialize)]
 pub struct RecheckOutcome {

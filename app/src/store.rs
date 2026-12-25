@@ -571,6 +571,28 @@ impl From<EpisodeHistoryWriteError> for StoreError {
     }
 }
 
+/// What the user watches on the airing calendar. In backups.
+#[derive(Debug, Clone, PartialEq, Eq, Default, Serialize, Deserialize)]
+pub struct CalendarWatch {
+    #[serde(default)]
+    pub shows: Vec<crate::calendar_model::WatchedShow>,
+    /// AniList lookups are off until the user turns them on.
+    #[serde(default)]
+    pub anilist_enabled: bool,
+}
+
+/// Last AniList results. A cache only: not in backups, safe to delete.
+#[derive(Debug, Clone, PartialEq, Eq, Default, Serialize, Deserialize)]
+pub struct CalendarCache {
+    #[serde(default)]
+    pub episodes: Vec<crate::calendar_model::AiringEpisode>,
+    #[serde(default)]
+    pub seasonal: Vec<crate::calendar_model::AnilistShow>,
+    /// Unix seconds of the last successful fetch; 0 means never.
+    #[serde(default)]
+    pub fetched_at: u64,
+}
+
 /// Quality presets as found on disk, mirroring episode history: missing,
 /// loaded, recovered from the spare copy while the main file is corrupt, or
 /// unreadable. Only a healthy load (missing or loaded) may reconcile links.
@@ -2328,6 +2350,7 @@ impl Store {
             ("rules", self.rules_path()),
             ("release picks", self.picks_path()),
             ("tags", self.tags_path()),
+            ("calendar watch", self.calendar_watch_path()),
         ]
     }
 
@@ -2375,6 +2398,90 @@ impl Store {
                 Err(e) => Err(StoreError::Io(e)),
             },
         }
+    }
+
+    fn calendar_watch_path(&self) -> PathBuf {
+        self.dir.join("calendar_watch.json")
+    }
+
+    fn calendar_cache_path(&self) -> PathBuf {
+        self.dir.join("calendar_cache.json")
+    }
+
+    /// Read a JSON file without ever writing: missing gives `None`, a corrupt
+    /// main file falls back to a good `.bak`, and when neither parses the
+    /// error names the file (the bytes stay as they are). The flag is true
+    /// when the value came from the `.bak`.
+    fn read_json_readonly<T: DeserializeOwned>(
+        path: &Path,
+    ) -> Result<Option<(T, bool)>, StoreError> {
+        let Some(bytes) = Self::read_optional(path)? else {
+            return Ok(None);
+        };
+        if let Ok(v) = serde_json::from_slice::<T>(&bytes) {
+            return Ok(Some((v, false)));
+        }
+        log::warn!(
+            "store: {} is corrupt; trying its backup copy",
+            path.display()
+        );
+        match Self::read_optional(&Self::backup_path(path))? {
+            Some(b) => serde_json::from_slice::<T>(&b)
+                .map(|v| Some((v, true)))
+                .map_err(|_| StoreError::Corrupt {
+                    path: path.to_path_buf(),
+                }),
+            None => Err(StoreError::Corrupt {
+                path: path.to_path_buf(),
+            }),
+        }
+    }
+
+    /// Save keeping the `.bak` of the last good file. A corrupt main file is
+    /// first set aside as `<stem>.unreadable-*.json`, and never rotated over
+    /// a good `.bak`.
+    fn write_json_guarded<T: DeserializeOwned + Serialize>(
+        &self,
+        stem: &str,
+        path: &Path,
+        value: &T,
+    ) -> Result<(), StoreError> {
+        let bytes = serde_json::to_vec_pretty(value)?;
+        match fs::read(path) {
+            Ok(cur) if serde_json::from_slice::<T>(&cur).is_ok() => {
+                Self::write_atomic(path, &bytes)
+            }
+            Ok(cur) => {
+                self.keep_damaged_copy(stem, &cur)?;
+                Self::write_synced(path, &bytes)
+            }
+            Err(e) if e.kind() == io::ErrorKind::NotFound => Self::write_synced(path, &bytes),
+            Err(e) => Err(StoreError::Io(e)),
+        }
+    }
+
+    /// Calendar shows and the AniList switch. Missing file means defaults
+    /// (nothing watched, AniList off); corrupt with no good `.bak` is an
+    /// error and the file is left alone. The `.bak` may be from before AniList
+    /// was turned off, so a list recovered from it always has AniList off.
+    pub fn load_calendar_watch(&self) -> Result<CalendarWatch, StoreError> {
+        let found = Self::read_json_readonly::<CalendarWatch>(&self.calendar_watch_path())?;
+        let (mut watch, recovered) = found.unwrap_or_default();
+        watch.anilist_enabled &= !recovered;
+        Ok(watch)
+    }
+
+    pub fn save_calendar_watch(&self, watch: &CalendarWatch) -> Result<(), StoreError> {
+        self.write_json_guarded("calendar_watch", &self.calendar_watch_path(), watch)
+    }
+
+    pub fn load_calendar_cache(&self) -> Result<CalendarCache, StoreError> {
+        let found = Self::read_json_readonly::<CalendarCache>(&self.calendar_cache_path())?;
+        Ok(found.unwrap_or_default().0)
+    }
+
+    pub fn save_calendar_cache(&self, cache: &CalendarCache) -> Result<(), StoreError> {
+        self.write_json_guarded("calendar_cache", &self.calendar_cache_path(), cache)
     }
 
     fn tags_path(&self) -> PathBuf {

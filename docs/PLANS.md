@@ -23,8 +23,9 @@ What was planned, what shipped, and what is still open. The detailed per-slice p
 | 2026-12-24 | Round 3: missing episodes (PT-01), app lock, selecting several torrents, speed group in the Add window, crash-safe backup restore, background Delete data with file checks, finish actions that survive a quit, Locate for hand-added torrents, Windows notices that stay in the notification list, macOS CI | `docs/designs/pixeltorrent.md` |
 | 2026-12-24 | BitTorrent v2 and hybrid torrents: engine support ported into the rqbit fork from ikatson/rqbit PR 748, plus magnet intake, checking and copy link in the app | `docs/designs/pixeltorrent.md` |
 | 2026-12-24 | VPN kill switch (PT-31): torrent traffic bound to the chosen adapter, downloads pause when it drops and resume when it returns | `docs/designs/pixeltorrent.md` (VPN) |
+| 2026-12-24 | Airing calendar (PT-08): Calendar tab, AniList schedule (off by default), my list, follow and auto-follow from the calendar | `DOCS.md` 1.2, `docs/designs/pixeltorrent.md` |
 
-Not wired into the UI (helpers only): `library.rs` path templating and `organize.rs` post-download organizing. The anime-automation plan's AniList/TVDB metadata lookup and per-series caps were not built.
+Not wired into the UI (helpers only): `library.rs` path templating and `organize.rs` post-download organizing. The anime-automation plan's TVDB metadata lookup and per-series caps were not built.
 
 ## Open
 
@@ -34,4 +35,4 @@ See `docs/WIP-TODO.md` for the live list. In short: VPN adapter binding, and tid
 
 - Indexer search: search stays scoped to your own feeds.
 - Upgrade-on-better-release.
-- Airing calendar and feed-health view: postponed; a larger schedule feature may follow once the app is solid.
+- Feed-health view: postponed.

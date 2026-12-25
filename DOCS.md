@@ -48,7 +48,7 @@ Settings, feeds, tags, and jobs are stored as JSON files; see [1.13 Appearance, 
 
 ## 1.2 The Workspace at a Glance
 
-The top bar has the PixelTorrent logo, four navigation tabs, and a speed pill on the right. Torrents and Following show count badges. The bottom status line displays confirmations, validation errors, startup notices, and import results.
+The top bar has the PixelTorrent logo, five navigation tabs, and a speed pill on the right. Torrents and Following show count badges. The bottom status line displays confirmations, validation errors, startup notices, and import results.
 
 ### Torrents
 
@@ -73,6 +73,15 @@ The Following view manages feeds and show automation.
 - **Show cards:** show the title, feed presence, followed state, tags, a Tags button, and Follow or Following. Following opens a preview where you choose all cached episodes, future episodes only, or a starting episode before confirming. Nothing is saved until Confirm.
 - **Loose items:** for entries that could not be sorted into a show, Download grabs the release and Choose show assigns it to a show you have seen before. The app remembers your pick for similar future items.
 - **All items:** a list of cached releases for the selected feed, each row showing the show name and tag bubbles. Press Follow series on a row to follow that show, or double-click a row or use the details panel to download it. Selecting a release shows its parsed title fields, every tag bubble, the source link, and a plain-words status of what the app will do with it (followed show, matching rule, or nothing). When the latest poll skipped, held, or failed a release, the banner also gives the deciding reason, such as an existing episode, codec mismatch, or preferred release still pending.
+
+### Calendar
+
+A week of episodes, Sunday to Saturday, in local time, with today highlighted, a "now" marker and a countdown for episodes less than three days away. It shows the shows on your list (added from AniList) and the shows you follow. The arrows move a week; Today comes back.
+
+- **AniList is off by default** and nothing is requested while it is off; only expected times of followed shows appear (faded, dashed, "est."), learned from past feed releases. Turning it on sends the names you search for and the shows on your list to AniList (anilist.co) for air times and posters, using the same proxy settings as feeds (a changed proxy applies after a restart). The button at the top turns it off again. Times are loaded from two weeks back to five weeks ahead and refreshed at most every 30 minutes while the tab is open; if a request fails, what was loaded before stays.
+- **+ Add from AniList** lists this season's shows and searches by name. Add to calendar puts a show on your list; it downloads nothing.
+- **Card labels:** a tick (downloaded), Downloading, "Out, held" (in a feed, not downloaded), "In your feeds" (out, not followed), Watching (on your list, not followed). The bookmark is filled for followed shows.
+- **Press an episode** to see which feeds carry it. Follow from this feed and Switch to this feed open the usual Follow preview; a switched show downloads from that feed only (the preview says when other feeds are dropped) and keeps its starting episode. Before an episode is out you can tick "Follow automatically when a feed has it" (that episode and later ones are downloaded; old releases of the same name in a feed are ignored) or Follow now (any feed). Remove from my list also unfollows; downloaded files stay.
 
 ### Search
 

@@ -334,30 +334,45 @@ pub fn episode_key(season: Option<u32>, ep: u32) -> String {
     }
 }
 
-fn normalize(s: &str) -> String {
-    s.to_lowercase()
+/// Lowercase with apostrophes and colons dropped and spaces collapsed, so
+/// "Journey\u{2019}s End" matches a release named "Journey's End" or
+/// "Journeys End".
+pub fn fold_title(s: &str) -> String {
+    let kept: String = s
+        .chars()
+        .filter(|c| {
+            !matches!(
+                c,
+                '\'' | '`' | '\u{2018}' | '\u{2019}' | '\u{2bc}' | ':' | '\u{ff1a}'
+            )
+        })
+        .collect();
+    kept.to_lowercase()
+        .split_whitespace()
+        .collect::<Vec<_>>()
+        .join(" ")
 }
 
 /// Case-insensitive title/alias substring match on the release title.
 /// Empty aliases never match (avoids false positives on short aliases).
 pub fn title_matches_series(series: &Series, title: &str) -> bool {
     if series.exact {
-        let stem = crate::following::stem(title);
-        let parsed = crate::release::parse(title).title.map(|t| normalize(&t));
+        let stem = fold_title(&crate::following::stem(title));
+        let parsed = crate::release::parse(title).title.map(|t| fold_title(&t));
         return std::iter::once(&series.title)
             .chain(series.aliases.iter())
-            .map(|a| normalize(a.trim()))
+            .map(|a| fold_title(a.trim()))
             .filter(|a| !a.is_empty())
             .any(|a| parsed.as_deref() == Some(a.as_str()) || a == stem);
     }
-    let lower = normalize(title);
+    let lower = fold_title(title);
     let t = series.title.trim();
-    if !t.is_empty() && lower.contains(&normalize(t)) {
+    if !t.is_empty() && lower.contains(&fold_title(t)) {
         return true;
     }
     series.aliases.iter().any(|a| {
         let a = a.trim();
-        !a.is_empty() && lower.contains(&normalize(a))
+        !a.is_empty() && lower.contains(&fold_title(a))
     })
 }
 

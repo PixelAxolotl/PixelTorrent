@@ -483,6 +483,11 @@ pub fn local_unix(ts: u64) -> u64 {
     shift_to_local(ts).unwrap_or(ts)
 }
 
+/// Seconds east of UTC for the local zone at `ts` (0 when unknown).
+pub fn local_offset_secs(ts: u64) -> i64 {
+    local_unix(ts) as i64 - ts as i64
+}
+
 #[cfg(windows)]
 fn shift_to_local(ts: u64) -> Option<u64> {
     use windows_sys::Win32::Foundation::{FILETIME, SYSTEMTIME};

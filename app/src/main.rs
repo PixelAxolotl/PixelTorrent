@@ -7,6 +7,7 @@ slint::include_modules!();
 use pixeltorrent::applock;
 use pixeltorrent::backup;
 mod automation_ui;
+mod calendar_ui;
 #[cfg(test)]
 mod window_tests;
 
@@ -80,6 +81,8 @@ struct Shared {
     main_window: Mutex<Option<slint::Weak<Main>>>,
     add: Mutex<AddQueue>,
     add_window: Mutex<Option<slint::Weak<AddWindow>>>,
+    /// Calendar tab view state; leaf lock.
+    calendar: calendar_ui::State,
     /// Speed group chosen at add time, by torrent id; applied on the next tick.
     pending_groups: Mutex<automation::GroupQueue>,
     view: Mutex<ViewState>,
@@ -666,6 +669,38 @@ fn refresh_shows(window: &Main, store: &Store) {
     ))));
 }
 
+/// Open the Follow dialog with its first preview. No store lock is held by
+/// the caller.
+fn open_follow_dialog(
+    w: &Main,
+    shared: &Arc<Shared>,
+    feed_id: SharedString,
+    show: SharedString,
+    release: SharedString,
+    (start, from): (FollowStart, String),
+) {
+    w.set_follow_feed_id(feed_id);
+    w.set_follow_title(show);
+    w.set_follow_release(release);
+    w.set_follow_start(start.as_str().into());
+    w.set_follow_from_episode(from.into());
+    {
+        let store = lock_store(shared);
+        refresh_follow_preview(w, shared, &store);
+    }
+    w.set_follow_open(true);
+}
+
+/// Bring the Following tab and the RSS Downloader up to date after the
+/// calendar changed a followed show.
+fn refresh_follow_lists(w: &Main, shared: &Arc<Shared>) {
+    let store = lock_store(shared);
+    if let Err(e) = update_feed_panel(w, &store) {
+        report_error(w, "feeds unreadable", e);
+    }
+    let _ = refresh_dl_rules(w, &store);
+}
+
 /// Parse the Follow dialog's start choice + episode box.
 fn follow_options(start: &str, from: &str) -> Result<following::FollowOptions, String> {
     let start = FollowStart::from_label(start).unwrap_or(FollowStart::AllCached);
@@ -709,7 +744,7 @@ fn follow_rows(preview: &following::FollowPreview, show: &str) -> Vec<FollowRow>
 }
 
 /// Recompute the Follow preview for the options currently in the dialog.
-fn refresh_follow_preview(w: &Main, store: &Store) {
+fn refresh_follow_preview(w: &Main, shared: &Arc<Shared>, store: &Store) {
     let feed_id = w.get_follow_feed_id().to_string();
     let show = w.get_follow_title().to_string();
     let release = w.get_follow_release().to_string();
@@ -725,7 +760,18 @@ fn refresh_follow_preview(w: &Main, store: &Store) {
             return;
         }
     };
-    match commands::preview_follow(store, &feed_id, &show, &release, &opts, rss::now_unix()) {
+    let extra = calendar_ui::follow_context(shared)
+        .map(|p| p.extra)
+        .unwrap_or_default();
+    match commands::preview_follow_with(
+        store,
+        &feed_id,
+        &show,
+        &release,
+        &opts,
+        rss::now_unix(),
+        &extra,
+    ) {
         Ok(preview) => {
             let rows = follow_rows(&preview, &show);
             w.set_follow_preview_summary(preview.summary().into());
@@ -4836,6 +4882,7 @@ fn lock_window(window: &Main, shared: &Arc<Shared>) {
     ] {
         clear(window, "".into());
     }
+    calendar_ui::clear(window, shared);
     window.set_locked(true);
     lock_tray();
 }
@@ -4854,6 +4901,7 @@ fn unlock_window(window: &Main, shared: &Arc<Shared>) {
     // Written while locked, so nobody saw it.
     lock_held(shared).hold(window.get_status());
     window.set_status("".into());
+    calendar_ui::refresh(shared);
     refresh_main(shared);
     open_next_add(shared);
     show_held(window, shared);
@@ -5130,6 +5178,10 @@ fn capture_screens(shared: &Arc<Shared>) {
     let mut failure = None;
     for screen in &plan {
         w.set_active_tab(screen.active_tab);
+        if screen.active_tab == 4 {
+            // Its usual redraw is asynchronous.
+            calendar_ui::build_now(&w, shared);
+        }
         if let Some(d) = screen.detail_tab {
             w.set_detail_tab(d);
         }
@@ -5822,6 +5874,11 @@ fn main() {
         }
         Err(e) => fatal(format!("cannot start http client: {e}")),
     };
+    // AniList is asked under the same rules as feeds.
+    let calendar_vpn = (settings.vpn_only && settings.vpn_pause_feeds).then(|| calendar_ui::Vpn {
+        binding: http_binding.clone(),
+        gate: vpn_gate.clone(),
+    });
     rss::set_app_network(proxy_plan.http_proxy_url(), http_binding, vpn_gate.clone());
     let mut startup_network_problems: Vec<String> = Vec::new();
     // Enabled is the only switch; old URL-only settings stay off.
@@ -5906,6 +5963,7 @@ fn main() {
     };
     let mut session_config = SessionConfig::from_settings(&settings);
     session_config.blocklist_path = blocklist_path;
+    let calendar_proxy = proxy_plan.clone();
     session_config.proxy = proxy_plan;
     session_config.geoip = geoip;
     session_config.fastresume_dir = Some(data_dir().join("fastresume"));
@@ -6036,6 +6094,7 @@ fn main() {
         add: Mutex::new(waiting_adds),
         add_window: Mutex::new(None),
         pending_groups: Mutex::default(),
+        calendar: calendar_ui::State::default(),
         view: Mutex::new(ViewState {
             prefs: settings.ui.clone(),
             filter: String::new(),
@@ -6073,6 +6132,7 @@ fn main() {
         restart_minimized: AtomicBool::new(false),
     });
 
+    calendar_ui::set_network(&shared, calendar_proxy, calendar_vpn);
     {
         let auto = automation_ui::current(&shared);
         shared.backend.set_sequential(auto.sequential);
@@ -8594,16 +8654,8 @@ fn main() {
         let shared = shared.clone();
         window.on_follow_show(move |feed_id, show, release| {
             let Some(w) = weak.upgrade() else { return };
-            w.set_follow_feed_id(feed_id);
-            w.set_follow_title(show);
-            w.set_follow_release(release);
-            w.set_follow_start("all".into());
-            w.set_follow_from_episode("".into());
-            {
-                let store = lock_store(&shared);
-                refresh_follow_preview(&w, &store);
-            }
-            w.set_follow_open(true);
+            calendar_ui::clear_follow_context(&shared);
+            open_follow_dialog(&w, &shared, feed_id, show, release, Default::default());
         });
     }
 
@@ -8615,7 +8667,7 @@ fn main() {
             w.set_follow_start(start);
             w.set_follow_from_episode(from);
             let store = lock_store(&shared);
-            refresh_follow_preview(&w, &store);
+            refresh_follow_preview(&w, &shared, &store);
         });
     }
 
@@ -8634,16 +8686,32 @@ fn main() {
                     return;
                 }
             };
+            let calendar = calendar_ui::follow_context(&shared);
             let store = lock_store(&shared);
-            match commands::confirm_follow(
+            match commands::confirm_follow_with(
                 &store,
                 &feed_id,
                 &show,
                 &release,
                 &opts,
                 rss::now_unix(),
+                &calendar
+                    .as_ref()
+                    .map(|p| p.extra.clone())
+                    .unwrap_or_default(),
             ) {
-                Ok((_, preview)) => {
+                Ok((series_id, preview)) => {
+                    if let Some(plan) = calendar.filter(|p| p.anilist_id != 0) {
+                        if let Err(e) = pixeltorrent::calendar::link_followed(
+                            &store,
+                            plan.anilist_id,
+                            &series_id,
+                        ) {
+                            report_cmd_error(&w, "calendar", &e);
+                        }
+                    }
+                    calendar_ui::clear_follow_context(&shared);
+                    w.global::<Cal>().invoke_refresh();
                     w.set_follow_open(false);
                     w.set_follow_preview_error("".into());
                     w.set_status(format!("Following {show}. {}", preview.summary()).into());
@@ -8666,8 +8734,10 @@ fn main() {
 
     {
         let weak = window.as_weak();
+        let shared = shared.clone();
         window.on_follow_cancel(move || {
             let Some(w) = weak.upgrade() else { return };
+            calendar_ui::clear_follow_context(&shared);
             w.set_follow_open(false);
             w.set_follow_preview_summary("".into());
             w.set_follow_preview_error("".into());
@@ -9172,6 +9242,8 @@ fn main() {
                     // fails closed: without rules no match is trustworthy,
                     // and the legacy feed fields must not decide alone.
                     let followed = lock_store(&shared).load_series().unwrap_or_default();
+                    // Shows the calendar followed on their own this poll.
+                    let mut auto_followed: Vec<String> = Vec::new();
                     let results = if rules_ok {
                         rss::fetch_all_following(
                             &*shared.http,
@@ -9206,6 +9278,11 @@ fn main() {
                             .iter()
                             .map(|l| (l.feed_id.clone(), l.key.clone()))
                             .collect();
+                        // Before the shows are loaded, so this same poll
+                        // takes what was just queued.
+                        let (notices, errors) = pixeltorrent::calendar::auto_follow(&store, now);
+                        auto_followed.extend(notices);
+                        problems.extend(errors);
                         let mut series_list = store.load_series().unwrap_or_default();
                         let before_early = series_list.clone();
                         let mut failed_early_ids: Vec<String> = Vec::new();
@@ -9284,6 +9361,10 @@ fn main() {
                             live_keys,
                         )
                     };
+                    for text in auto_followed {
+                        tray_notify(&shared, "Following from your calendar", &text, false);
+                        post_status(&shared, text);
+                    }
                     let failed_feeds: HashSet<&str> =
                         fetch_errors.iter().map(|(id, _)| id.as_str()).collect();
                     if rules_ok {
@@ -10340,6 +10421,7 @@ fn main() {
                             refresh(&w, &shared, &engine, &store);
                             drop(store);
                             drop(engine);
+                            w.global::<Cal>().invoke_refresh();
                             // The poll may have changed the selected show's
                             // missing count (downloads, failures).
                             let selected = w.get_dl_selected_id().to_string();
@@ -10523,6 +10605,7 @@ fn main() {
     let _minimize_watch = watch_minimized(&window, &shared);
 
     automation_ui::wire(&window, &shared);
+    let _calendar_clock = calendar_ui::wire(&window, &shared);
 
     // Tray icon: completion notices and "keep running in the tray".
     #[cfg(windows)]

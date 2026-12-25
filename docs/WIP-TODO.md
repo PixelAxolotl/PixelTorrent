@@ -11,7 +11,7 @@ Open items that are wanted but not built yet. Shipped work and past plans are su
 - **Creating v2 / hybrid torrents**: Create torrent makes v1 only.
 - **Fast extension (BEP 6) and LEDBAT for uTP**: optional. An earlier version was lost with rqbit commit `c949afb`; the plan is still on local branch `feat/protocol-support`.
 - **Codec preference prompt on Follow**: undecided.
-- **Airing schedule / calendar**: later, after the app is solid (anime skips weeks, so it needs its own design).
+- **Calendar follow-ups**: Sub/Dub labels (AniList has no such data); matching releases that number a later season when the show is not followed yet (only season 1 or no season is matched).
 
 ## Known small issues
 
@@ -31,7 +31,7 @@ Open items that are wanted but not built yet. Shipped work and past plans are su
 ## Not tested yet
 
 - VPN kill switch: cutting off a live transfer with real peers, packet capture, RSS checks during a drop. DNS lookups are not bound to the adapter.
-
+- The Calendar tab inside the running app against the real AniList service (the client's search, season list, air times and poster download were checked on their own), through a proxy, and on Windows and macOS.
 - Downloads from real internet peers, and importing a real qBittorrent library.
 - The window on Linux and macOS (CI only builds the app and runs the tests there).
 - Locking when the window is minimized on macOS and Linux with X11, and whether the old content shows for a moment there when it is restored.

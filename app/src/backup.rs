@@ -97,6 +97,10 @@ pub struct Backup {
     /// the current presets instead of replacing them with an empty list.
     #[serde(default)]
     pub quality_presets: Option<Vec<crate::quality_presets::QualityPreset>>,
+    /// `None` in backups made before the airing calendar: keep the current
+    /// calendar shows instead of clearing them.
+    #[serde(default)]
+    pub calendar_watch: Option<crate::store::CalendarWatch>,
 }
 
 /// What a restore changed, for the confirmation message.
@@ -186,6 +190,7 @@ pub fn create(store: &Store, now: u64) -> Result<Backup, BackupError> {
         series,
         episode_history,
         quality_presets: Some(store.load_quality_presets()?),
+        calendar_watch: Some(store.load_calendar_watch()?),
     })
 }
 
@@ -337,6 +342,9 @@ pub fn restore(store: &Store, backup: &Backup) -> Result<RestoreSummary, BackupE
             store.save_rules(&backup.rules)?;
             store.save_picks(&backup.picks)?;
             store.save_tags(&backup.tags)?;
+            if let Some(watch) = &backup.calendar_watch {
+                store.save_calendar_watch(watch)?;
+            }
             presets_outcome = Some(p_out);
             Ok(())
         },

@@ -1,9 +1,12 @@
 pub mod add_flow;
+pub mod anilist;
 pub mod applock;
 pub mod automation;
 pub mod autorun;
 pub mod backup;
 pub mod blocklist;
+pub mod calendar;
+pub mod calendar_model;
 #[cfg(windows)]
 pub mod clipboard;
 pub mod commands;
@@ -33,6 +36,7 @@ pub mod release;
 pub mod relocation;
 pub mod rss;
 pub mod rules;
+pub mod schedule;
 pub mod screenshot;
 pub mod series;
 pub mod series_poll;

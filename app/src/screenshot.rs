@@ -87,6 +87,7 @@ pub fn plan(src: &str) -> Vec<Screen> {
         (1, "feeds"),
         (2, "search"),
         (3, "settings"),
+        (4, "calendar"),
     ];
     let mut screens: Vec<Screen> = Vec::new();
     let mut push = |name: String, s: Screen| {

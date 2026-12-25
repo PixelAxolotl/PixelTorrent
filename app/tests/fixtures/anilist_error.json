@@ -1,0 +1,6 @@
+{
+  "errors": [
+    { "message": "Validation error of type UnknownType", "status": 400 }
+  ],
+  "data": null
+}

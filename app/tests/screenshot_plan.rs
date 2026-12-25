@@ -5,10 +5,11 @@ const UI: &str = include_str!("../ui/main.slint");
 #[test]
 fn every_tab_section_and_view_in_the_ui_is_captured() {
     let screens = screenshot::plan(UI);
-    // Four main tabs, five torrent detail tabs, five feed views plus the
+    // Five main tabs, five torrent detail tabs, five feed views plus the
     // RSS Downloader, and every settings section.
     assert!(screens.iter().filter(|s| s.active_tab == 0).count() >= 6);
     assert!(screens.iter().any(|s| s.active_tab == 2));
+    assert!(screens.iter().any(|s| s.active_tab == 4));
     assert!(screens.iter().any(|s| s.downloader));
     for view in [0, 1, 2, 3, 4] {
         assert!(
