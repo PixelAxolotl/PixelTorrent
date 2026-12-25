@@ -582,3 +582,35 @@ fn confirming_a_single_file_torrent_adds_it_at_once() {
     assert_eq!(f.engine.lock().unwrap().jobs().len(), 1);
     assert!(f.files.lock().unwrap().is_none());
 }
+
+#[test]
+fn several_links_are_added_together_and_a_bad_one_does_not_stop_the_rest() {
+    let f = fixture("batch");
+    let link = |n: u8| {
+        format!(
+            "magnet:?xt=urn:btih:{}&dn=Item{n}",
+            format!("{n:02x}").repeat(20)
+        )
+    };
+    let dest = AddDestination {
+        dir: f.base.join("downloads").to_string_lossy().into_owned(),
+        paused: true,
+        layout: ContentLayout::default(),
+    };
+    pixeltorrent::add_flow::prepare_folder(&dest).unwrap();
+    let links = [link(1), "not a link".to_owned(), link(1), link(2)];
+    let done = pixeltorrent::add_flow::add_batch(&f.engine, &links, &dest);
+    assert_eq!(done.added.len(), 2);
+    assert_eq!(done.failed.len(), 2);
+    assert!(done
+        .summary()
+        .starts_with("Added 2 torrents; 2 were not added"));
+    let jobs = f.engine.lock().unwrap().jobs();
+    assert_eq!(jobs.len(), 2);
+    assert!(jobs.iter().all(|j| j.state == JobState::Paused));
+    let no_dir = AddDestination {
+        dir: "  ".into(),
+        ..dest
+    };
+    assert!(pixeltorrent::add_flow::prepare_folder(&no_dir).is_err());
+}

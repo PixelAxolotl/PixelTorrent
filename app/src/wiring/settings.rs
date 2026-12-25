@@ -211,6 +211,36 @@ fn wire_app_lock(window: &Main, shared: &Arc<Shared>) {
     }
 }
 
+/// Make a saved change of the speed mode live and show it. False when it
+/// failed.
+fn show_speed_mode(w: &Main, shared: &Arc<Shared>, saved: Result<Settings, CmdError>) -> bool {
+    match saved {
+        Ok(settings) => {
+            apply_speed_limits(shared, &settings);
+            push_caps_to_ui(w, &settings);
+            refresh_main(shared);
+            true
+        }
+        Err(e) => {
+            report_cmd_error(w, "speed mode not changed", &e);
+            false
+        }
+    }
+}
+
+/// Use the Reduced limits, as they read in the speed menu, until `end`.
+fn reduce_until(w: &Main, shared: &Arc<Shared>, end: Result<u64, CmdError>) -> bool {
+    let saved = end.and_then(|end| {
+        let (down, up) = (w.get_preset_alt_down(), w.get_preset_alt_up());
+        commands::reduce_for_a_while(&lock_store(shared), end, &down, &up)
+    });
+    if let Ok(settings) = &saved {
+        w.set_alt_down_cap(settings.alt_down_cap_kbps.to_string().into());
+        w.set_alt_up_cap(settings.alt_up_cap_kbps.to_string().into());
+    }
+    show_speed_mode(w, shared, saved)
+}
+
 /// Normal and reduced speed.
 fn wire_speed(window: &Main, shared: &Arc<Shared>) {
     {
@@ -218,22 +248,8 @@ fn wire_speed(window: &Main, shared: &Arc<Shared>) {
         let shared = shared.clone();
         window.on_toggle_speed_mode(move || {
             let Some(w) = weak.upgrade() else { return };
-            // Store first, guard released before the engine lock is taken.
-            let settings = {
-                let store = lock_store(&shared);
-                commands::toggle_speed_mode(store)
-            };
-            match settings {
-                Ok(settings) => {
-                    let (down, up) = commands::effective_caps(&settings);
-                    let engine = lock_engine(&shared);
-                    engine.backend().apply_caps(down, up);
-                    push_caps_to_ui(&w, &settings);
-                    let store = lock_store(&shared);
-                    refresh(&w, &shared, &engine, &store);
-                }
-                Err(e) => report_cmd_error(&w, "command failed", &e),
-            }
+            let saved = commands::toggle_speed_mode(lock_store(&shared));
+            show_speed_mode(&w, &shared, saved);
         });
     }
 
@@ -242,35 +258,32 @@ fn wire_speed(window: &Main, shared: &Arc<Shared>) {
         let shared = shared.clone();
         window.on_set_speed_mode(move |reduced| {
             let Some(w) = weak.upgrade() else { return };
-            let mut settings = {
-                let store = lock_store(&shared);
-                match store.load_settings() {
-                    Ok(s) => s,
-                    Err(e) => {
-                        report_error(&w, "cannot load settings", e);
-                        return;
-                    }
-                }
+            let saved = commands::set_speed_mode(&lock_store(&shared), reduced);
+            show_speed_mode(&w, &shared, saved);
+        });
+    }
+
+    {
+        let weak = window.as_weak();
+        let shared = shared.clone();
+        window.on_reduce_for(move |minutes| {
+            let Some(w) = weak.upgrade() else {
+                return false;
             };
-            if settings.speed_reduced == reduced {
-                return;
-            }
-            settings.speed_reduced = reduced;
-            let saved = {
-                let store = lock_store(&shared);
-                commands::save_settings(&store, &settings)
+            let end = rss::now_unix() + minutes.max(1) as u64 * 60;
+            reduce_until(&w, &shared, Ok(end))
+        });
+    }
+
+    {
+        let weak = window.as_weak();
+        let shared = shared.clone();
+        window.on_reduce_until(move |time| {
+            let Some(w) = weak.upgrade() else {
+                return false;
             };
-            match saved {
-                Ok(()) => {
-                    let (down, up) = commands::effective_caps(&settings);
-                    let engine = lock_engine(&shared);
-                    engine.backend().apply_caps(down, up);
-                    push_caps_to_ui(&w, &settings);
-                    let store = lock_store(&shared);
-                    refresh(&w, &shared, &engine, &store);
-                }
-                Err(e) => report_cmd_error(&w, "command failed", &e),
-            }
+            let end = commands::next_time_of_day(&time, rss::now_unix());
+            reduce_until(&w, &shared, end)
         });
     }
 
@@ -311,9 +324,8 @@ fn wire_speed(window: &Main, shared: &Arc<Shared>) {
             };
             match saved {
                 Ok(settings) => {
-                    let (down, up) = commands::effective_caps(&settings);
+                    apply_speed_limits(&shared, &settings);
                     let engine = lock_engine(&shared);
-                    engine.backend().apply_caps(down, up);
                     w.set_down_cap(settings.down_cap_kbps.to_string().into());
                     w.set_up_cap(settings.up_cap_kbps.to_string().into());
                     w.set_alt_down_cap(settings.alt_down_cap_kbps.to_string().into());
@@ -345,6 +357,7 @@ fn wire_quiet(window: &Main, shared: &Arc<Shared>) {
             let input = commands::QuietInput {
                 notify_complete: w.get_q_notify_complete(),
                 notify_errors: w.get_q_notify_errors(),
+                offer_copied_magnets: w.get_q_copied_magnets(),
                 minimize_to_tray: w.get_q_to_tray(),
                 start_with_windows: w.get_q_autostart(),
                 disk_guard: w.get_q_disk_guard(),
@@ -364,6 +377,9 @@ fn wire_quiet(window: &Main, shared: &Arc<Shared>) {
                     shared
                         .to_tray
                         .store(saved.quiet.minimize_to_tray, Ordering::Relaxed);
+                    shared
+                        .copied_magnets
+                        .store(saved.quiet.offer_copied_magnets, Ordering::Relaxed);
                     #[cfg(windows)]
                     sync_notice_identity(&data_dir(), &saved);
                     let mut message = "Saved.".to_owned();
@@ -532,6 +548,10 @@ fn wire_quiet(window: &Main, shared: &Arc<Shared>) {
                     shared
                         .to_tray
                         .store(backup_data.settings.quiet.minimize_to_tray, Ordering::Relaxed);
+                    shared.copied_magnets.store(
+                        backup_data.settings.quiet.offer_copied_magnets,
+                        Ordering::Relaxed,
+                    );
                     #[cfg(windows)]
                     sync_notice_identity(&data_dir(), &backup_data.settings);
                     refresh(&w, &shared, &engine, &store);

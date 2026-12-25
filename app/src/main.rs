@@ -117,6 +117,8 @@ struct Shared {
     tray: Mutex<Option<tray::Tray>>,
     /// Mirror of the "keep running in the tray" setting for window events.
     to_tray: AtomicBool,
+    /// Mirror of the "offer copied magnet links" setting for its watcher.
+    copied_magnets: AtomicBool,
     /// Window focus state and when it last changed, for tray-click toggling.
     focused: AtomicBool,
     focus_changed_ms: AtomicU64,
@@ -400,7 +402,8 @@ fn job_row(job: &Job, tags: &Tags, selected: bool) -> JobRow {
     }
 }
 
-fn summary_text(jobs: &[Job], reduced: bool) -> String {
+/// `mode` is `reduced_label`.
+fn summary_text(jobs: &[Job], mode: &str) -> String {
     let down: u64 = jobs
         .iter()
         .filter(|j| j.state == JobState::Active)
@@ -418,11 +421,43 @@ fn summary_text(jobs: &[Job], reduced: bool) -> String {
         fmt_speed(up),
         active
     );
-    if reduced {
-        format!("Reduced · {base}")
-    } else {
+    if mode.is_empty() {
         base
+    } else {
+        format!("{mode} · {base}")
     }
+}
+
+/// "21:30" while Reduced mode is on for a while, else empty.
+fn reduced_until_text(settings: &Settings) -> String {
+    settings
+        .temporary_until(rss::now_unix())
+        .map(|end| {
+            let minute = automation::local_unix(end) % 86_400 / 60;
+            automation::fmt_hhmm(minute as u16)
+        })
+        .unwrap_or_default()
+}
+
+/// "Reduced", "Reduced until 21:30", or empty in Normal mode.
+fn reduced_label(settings: &Settings) -> String {
+    let until = reduced_until_text(settings);
+    if !until.is_empty() {
+        format!("Reduced until {until}")
+    } else if settings.speed_reduced {
+        "Reduced".to_owned()
+    } else {
+        String::new()
+    }
+}
+
+/// Make the limits that count right now live: Reduced mode, else the schedule,
+/// else the Normal limits.
+fn apply_speed_limits(shared: &Arc<Shared>, settings: &Settings) {
+    let (weekday, minute) = automation::local_time_now();
+    let auto = automation_ui::current(shared);
+    let (down, up) = automation::effective_caps_at(settings, &auto, weekday, minute);
+    shared.backend.apply_caps(down, up);
 }
 
 /// Show `rows`. Rows stay in place when they can, so a refresh between press
@@ -490,7 +525,7 @@ fn apply_view(
     jobs: &[Job],
     view: &ViewState,
     tags: &Tags,
-    reduced: bool,
+    mode: &str,
 ) -> Selection {
     let counts: StatusCounts = commands::status_counts(jobs);
     let status = StatusFilter::from_key(&view.prefs.status_filter);
@@ -502,7 +537,7 @@ fn apply_view(
     show_jobs(window, job_rows(&filtered, tags, &selection.ids));
     window.set_selected_count(selection.ids.len() as i32);
     set_tag_filter_rows(window, jobs, tags, &view.tag);
-    window.set_summary_text(summary_text(jobs, reduced).into());
+    window.set_summary_text(summary_text(jobs, mode).into());
 
     window.set_count_all(counts.all as i32);
     window.set_count_downloading(counts.downloading as i32);
@@ -873,12 +908,12 @@ fn recompute_jobs(window: &Main, shared: &Arc<Shared>) {
     let jobs = lock_engine(shared).jobs();
     // Lock order stays engine-then-store: the engine guard is released above
     // before the store is touched.
-    let reduced = lock_store(shared)
+    let mode = lock_store(shared)
         .load_settings()
-        .map(|s| s.speed_reduced)
-        .unwrap_or(false);
+        .map(|s| reduced_label(&s))
+        .unwrap_or_default();
     let tags = lock_tags(shared).clone();
-    let selection = apply_view(window, shared, &jobs, &view, &tags, reduced);
+    let selection = apply_view(window, shared, &jobs, &view, &tags, &mode);
     sync_details(window, shared, &selection);
 }
 
@@ -4306,11 +4341,11 @@ fn refresh(window: &Main, shared: &Arc<Shared>, engine: &Engine<PeerSession>, st
     let jobs = engine.jobs();
     let view = view_snapshot(shared);
     let tags = lock_tags(shared).clone();
-    let reduced = store
+    let mode = store
         .load_settings()
-        .map(|s| s.speed_reduced)
-        .unwrap_or(false);
-    let selection = apply_view(window, shared, &jobs, &view, &tags, reduced);
+        .map(|s| reduced_label(&s))
+        .unwrap_or_default();
+    let selection = apply_view(window, shared, &jobs, &view, &tags, &mode);
     sync_details_with(window, shared, engine, &selection);
     let mut problems = Vec::new();
     if let Err(e) = update_feed_panel(window, store) {
@@ -4323,11 +4358,10 @@ fn refresh(window: &Main, shared: &Arc<Shared>, engine: &Engine<PeerSession>, st
 }
 
 fn caps_text(settings: &Settings) -> String {
-    let mode = if settings.speed_reduced {
-        "Reduced"
-    } else {
-        "Normal"
-    };
+    let mut mode = reduced_label(settings);
+    if mode.is_empty() {
+        mode = "Normal".to_owned();
+    }
     format!(
         "{mode} · per-torrent {} · total {} · max active {}",
         settings.per_torrent_cap, settings.total_cap, settings.max_active
@@ -4336,6 +4370,7 @@ fn caps_text(settings: &Settings) -> String {
 
 fn push_caps_to_ui(window: &Main, settings: &Settings) {
     window.set_speed_reduced(settings.speed_reduced);
+    window.set_reduced_until(reduced_until_text(settings).into());
     window.set_caps_text(caps_text(settings).into());
 }
 
@@ -4388,6 +4423,7 @@ fn push_settings_to_ui(window: &Main, settings: &Settings) {
     let q = &settings.quiet;
     window.set_q_notify_complete(q.notify_complete);
     window.set_q_notify_errors(q.notify_errors);
+    window.set_q_copied_magnets(q.offer_copied_magnets);
     window.set_q_to_tray(q.minimize_to_tray);
     window.set_q_autostart(q.start_with_windows);
     window.set_q_disk_guard(q.disk_guard);
@@ -4527,7 +4563,11 @@ fn apply_magnet(
     layout: ContentLayout,
     paused: bool,
 ) -> Result<String, String> {
-    let id = remember_magnet(engine, link)?;
+    // Not under a new id when another job has this torrent already.
+    if let Some(there) = commands::job_of_magnet(engine, link) {
+        return Ok(there);
+    }
+    remember_magnet(engine, link)?;
     commands::add_magnet_with(
         engine,
         link,
@@ -4538,7 +4578,6 @@ fn apply_magnet(
             ..Default::default()
         },
     )
-    .map(|_| id)
     .map_err(|e| e.message)
 }
 
@@ -4933,6 +4972,8 @@ fn lock_window(window: &Main, shared: &Arc<Shared>) {
         clear(window, "".into());
     }
     calendar_ui::clear(window, shared);
+    window.set_copied_title("".into());
+    window.set_copied_links("".into());
     window.set_locked(true);
     lock_tray();
 }
@@ -6037,6 +6078,7 @@ fn main() {
         #[cfg(windows)]
         tray: Mutex::new(None),
         to_tray: AtomicBool::new(settings.quiet.minimize_to_tray),
+        copied_magnets: AtomicBool::new(settings.quiet.offer_copied_magnets),
         focused: AtomicBool::new(false),
         focus_changed_ms: AtomicU64::new(0),
         automation: Mutex::new(initial_automation),
@@ -6125,6 +6167,7 @@ fn main() {
     wiring::feeds::wire(&window, &shared);
     wiring::downloader::wire(&window, &shared);
     wiring::settings::wire(&window, &shared);
+    wiring::magnets::wire(&window, &shared);
 
     worker::spawn(&window, &shared, request_rx);
     accept_dropped_torrents(&window, &shared);

@@ -7,19 +7,19 @@ Open items that are wanted but not built yet. Shipped work and past plans are su
 - **Tidy library follow-ups** (PT-03 itself is built, see the design): try again when the library folder was not there, show the library file in the Episodes window, files with two episodes, a choice between link and copy, and copying to another drive on a thread of its own.
 - **Creating v2 / hybrid torrents**: Create torrent makes v1 only.
 - **LEDBAT for uTP**: optional. `librqbit-utp` 0.7 (a crates.io crate, not part of the fork) only has CUBIC, and its controllers cannot be replaced from outside. It needs a fork of that crate, or support upstream. An earlier version was lost with rqbit commit `c949afb`; the plan is on branch `feat/protocol-support`.
-- **Calendar follow-ups**: Sub/Dub labels (AniList has no such data); matching releases that number a later season when the show is not followed yet (only season 1 or no season is matched).
+- **Calendar follow-ups**: Sub/Dub labels (AniList has no such data). A later season is read from its AniList name ("2nd Season", "Season 3", "II"); one without such a marker, split into parts, or released with numbers counting on from season 1 is not matched before the show is followed.
 
 ## Known small issues
 
-- A hybrid already added from its `.torrent` or `btih` link is not recognised as a duplicate when added again from a `btmh`-only magnet.
+- A hybrid added twice by magnet links of its two hashes before either has fetched its metadata is listed twice.
 
-## Seen in testing, not confirmed as bugs
+## Seen in testing, to check again
 
-Real downloads on Windows with the Fast extension (2026-12-25), with no earlier run to compare against:
+Real downloads on Windows (2026-12-25) showed a v2 torrent stuck at 98.4% for about 90 seconds, a lot of discarded data (up to 49.7 MB of 254.7 MB) and no upload at all. Two faults in the engine that can cause these were then found with scripted local peers and fixed (see `docs/PLANS.md`). None of it has been measured again on a real swarm:
 
-- A v2 test torrent stayed at 98.4% for about 90 seconds at 0 to 30 kB/s before it finished.
-- Discarded data: 49.7 MB on the 254.7 MB v2 torrent, 23.1 MB on the hybrid, 15.0 MB on a Debian image.
-- Nothing was uploaded on real swarms (uploading works against local libtorrent peers).
+- Upload: a short test on a well-seeded torrent may also simply find nobody to upload to, and with a VPN that does not forward ports (Mullvad) other peers cannot connect to us.
+- Discarded data: pieces taken over from a slow peer still throw away the blocks that were on their way, so some is expected.
+- A stall near the end: rqbit has no endgame mode (asking several peers for the last blocks), so a slow peer can still hold up the last pieces for a while.
 
 ## Not tested yet
 

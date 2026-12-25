@@ -456,12 +456,16 @@ fn background_form_is_validated_and_keeps_timestamps() {
         stall_minutes: "10".into(),
         blocklist_update_days: "3".into(),
         minimize_to_tray: true,
+        offer_copied_magnets: true,
         ..Default::default()
     };
     let saved = commands::apply_quiet(&store, &good).unwrap();
     assert_eq!(saved.quiet.disk_min_mb, 512);
     assert_eq!(saved.quiet.stall_secs(), 600);
     assert!(saved.quiet.minimize_to_tray && !saved.quiet.notify_complete);
+    assert!(saved.quiet.offer_copied_magnets);
+    // Reading the clipboard is off until it is turned on.
+    assert!(!pixeltorrent::quiet::QuietPrefs::default().offer_copied_magnets);
     assert_eq!(saved.quiet.blocklist_updated_at, 77);
     for (mb, days) in [("x", "3"), ("512", "0"), ("512", "400"), ("512", "x")] {
         let bad = QuietInput {

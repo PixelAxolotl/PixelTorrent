@@ -1,5 +1,6 @@
 //! The torrent list: adding, controlling, selecting, tagging and sorting.
 
+use super::magnets;
 use crate::*;
 
 pub fn wire(window: &Main, shared: &Arc<Shared>) {
@@ -21,6 +22,11 @@ fn wire_adding(window: &Main, shared: &Arc<Shared>) {
             let link = link.to_string();
             if link.trim().is_empty() {
                 w.set_status("magnet link is empty".into());
+                return;
+            }
+            if pixeltorrent::magnets::split_links(&link).len() > 1 {
+                w.set_magnet_link("".into());
+                magnets::open_review(&w, &shared, &link);
                 return;
             }
             // A bad link stays in the box, to be corrected.

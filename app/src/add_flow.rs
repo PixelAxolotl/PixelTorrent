@@ -303,6 +303,69 @@ pub fn apply_resolved(
     }
 }
 
+/// What adding several links did.
+#[derive(Debug, Default, PartialEq, Eq)]
+pub struct BatchAdded {
+    pub added: Vec<String>,
+    /// Link and reason.
+    pub failed: Vec<(String, String)>,
+}
+
+impl BatchAdded {
+    pub fn summary(&self) -> String {
+        let added = match self.added.len() {
+            1 => "Added 1 torrent".to_owned(),
+            n => format!("Added {n} torrents"),
+        };
+        match self.failed.as_slice() {
+            [] => added,
+            [(link, why)] => format!(
+                "{added}; {} was not added: {why}",
+                commands::add_summary(link, false)
+            ),
+            [(_, why), ..] => {
+                format!("{added}; {} were not added: {why}", self.failed.len())
+            }
+        }
+    }
+}
+
+/// Check the download folder and create it.
+pub fn prepare_folder(dest: &AddDestination) -> Result<(), CmdError> {
+    if dest.dir.trim().is_empty() {
+        return Err(refused("download folder must be non-empty"));
+    }
+    std::fs::create_dir_all(&dest.dir).map_err(|e| refused(format!("cannot create folder: {e}")))
+}
+
+/// Add reviewed magnet links with every file. One that cannot be added does
+/// not stop the others. The engine is free between two links.
+pub fn add_batch(
+    engine: &Mutex<Engine<PeerSession>>,
+    links: &[String],
+    dest: &AddDestination,
+) -> BatchAdded {
+    let mut done = BatchAdded::default();
+    for link in links {
+        let mut engine = lockcheck::lock(Lock::Engine, engine);
+        let added = commands::check_magnet_new(&engine, link).and_then(|id| {
+            let source = Source::Magnet { link: link.clone() };
+            engine.backend().remember_source(&id, source);
+            let opts = AddOptions {
+                paused: dest.paused,
+                layout: dest.layout,
+                ..Default::default()
+            };
+            commands::add_magnet_with(&mut engine, link, &dest.dir, opts)
+        });
+        match added {
+            Ok(id) => done.added.push(id),
+            Err(e) => done.failed.push((link.clone(), e.message)),
+        }
+    }
+    done
+}
+
 fn refused(message: impl Into<String>) -> CmdError {
     CmdError::new("add", message)
 }
@@ -442,11 +505,7 @@ pub fn commit_staged(
         layout: commands::default_layout(&store),
     });
     refuse_listed(&engine, id)?;
-    if dest.dir.trim().is_empty() {
-        return Err(refused("download folder must be non-empty"));
-    }
-    std::fs::create_dir_all(&dest.dir)
-        .map_err(|e| refused(format!("cannot create folder: {e}")))?;
+    prepare_folder(&dest)?;
     let mut opts =
         commands::staged_add_options(&state.files, &state.checked, &state.priority, dest.paused);
     opts.layout = dest.layout;

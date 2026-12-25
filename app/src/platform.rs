@@ -264,3 +264,44 @@ pub fn copy_text(text: &str) -> Result<(), arboard::Error> {
         None => slot.insert(arboard::Clipboard::new()?).set_text(text),
     })
 }
+
+/// Reads the clipboard, asked once a second.
+#[cfg(unix)]
+#[derive(Default)]
+pub struct ClipboardReader {
+    clipboard: Option<arboard::Clipboard>,
+    failed: bool,
+}
+
+#[cfg(unix)]
+impl ClipboardReader {
+    /// Nothing to forget: every look reads the text.
+    pub fn forget(&mut self) {}
+
+    /// The text on the clipboard, empty when it holds none. `None` when it
+    /// cannot be read; the first time in a row is logged.
+    pub fn changed(&mut self) -> Option<String> {
+        let read = match &mut self.clipboard {
+            Some(clipboard) => clipboard.get_text(),
+            None => arboard::Clipboard::new().and_then(|new| self.clipboard.insert(new).get_text()),
+        };
+        match read {
+            Ok(text) => {
+                self.failed = false;
+                Some(text)
+            }
+            Err(arboard::Error::ContentNotAvailable | arboard::Error::ConversionFailure) => {
+                Some(String::new())
+            }
+            Err(e) => {
+                if !std::mem::replace(&mut self.failed, true) {
+                    log::warn!("cannot read the clipboard: {e}");
+                }
+                None
+            }
+        }
+    }
+}
+
+#[cfg(windows)]
+pub use pixeltorrent::clipboard::Reader as ClipboardReader;

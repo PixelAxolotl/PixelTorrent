@@ -249,6 +249,10 @@ pub struct Settings {
     // True when the reduced preset is the live one.
     #[serde(default)]
     pub speed_reduced: bool,
+    /// Unix time when a temporary Reduced mode ends; 0 when there is none.
+    /// Read it through `temporary_until`.
+    #[serde(default)]
+    pub reduced_until: u64,
     // Incoming connections. A fixed port (0 = random) needs a restart.
     #[serde(default = "default_true")]
     pub enable_incoming: bool,
@@ -332,6 +336,25 @@ pub struct Settings {
     pub quiet: crate::quiet::QuietPrefs,
 }
 
+/// A temporary Reduced mode ends within a day; the extra hour is for a clock
+/// change. A later end means that the system clock was set back.
+const LONGEST_TEMPORARY_SECS: u64 = 25 * 3600;
+
+impl Settings {
+    /// When the temporary Reduced mode running at `now` ends.
+    pub fn temporary_until(&self, now: u64) -> Option<u64> {
+        let left = self.reduced_until.saturating_sub(now);
+        (1..=LONGEST_TEMPORARY_SECS)
+            .contains(&left)
+            .then_some(self.reduced_until)
+    }
+
+    /// The Reduced limits apply, switched on for good or for a while.
+    pub fn is_reduced(&self) -> bool {
+        self.speed_reduced || self.temporary_until(crate::rss::now_unix()).is_some()
+    }
+}
+
 fn default_tracker_list_url() -> String {
     crate::trackers::DEFAULT_TRACKER_LIST_URL.to_owned()
 }
@@ -354,6 +377,7 @@ impl Default for Settings {
             alt_down_cap_kbps: 0,
             alt_up_cap_kbps: 0,
             speed_reduced: false,
+            reduced_until: 0,
             enable_incoming: true,
             listen_port: 0,
             upnp: false,

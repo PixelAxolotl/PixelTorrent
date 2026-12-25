@@ -458,15 +458,15 @@ pub fn apply_group_choices(
 }
 
 /// Scheduled-speed state for one second: the caps to use given the manual
-/// speed mode, the schedule, and the base caps. A manual Reduced mode always
-/// wins; a live schedule window beats the normal caps.
+/// speed mode, the schedule, and the base caps. Reduced mode, also a temporary
+/// one, always wins; a live schedule window beats the normal caps.
 pub fn effective_caps_at(
     settings: &crate::store::Settings,
     auto: &Automation,
     weekday: u8,
     minute: u16,
 ) -> (u32, u32) {
-    if settings.speed_reduced {
+    if settings.is_reduced() {
         return (settings.alt_down_cap_kbps, settings.alt_up_cap_kbps);
     }
     if auto.schedule_enabled {
@@ -481,6 +481,21 @@ pub fn effective_caps_at(
 /// Stays UTC when the system cannot say.
 pub fn local_unix(ts: u64) -> u64 {
     shift_to_local(ts).unwrap_or(ts)
+}
+
+/// The next moment after `now` when local clocks show `minute` of the day.
+pub fn next_local_time(now: u64, minute: u16) -> u64 {
+    const DAY: i64 = 86_400;
+    let offset = local_offset_secs(now);
+    let local = now as i64 + offset;
+    let mut target = local - local.rem_euclid(DAY) + i64::from(minute) * 60;
+    if target <= local {
+        target += DAY;
+    }
+    let guess = (target - offset) as u64;
+    // The clocks may change in between.
+    let at_target = target - local_offset_secs(guess);
+    (at_target as u64).max(now + 1)
 }
 
 /// Seconds east of UTC for the local zone at `ts` (0 when unknown).

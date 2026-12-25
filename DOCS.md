@@ -55,6 +55,7 @@ The top bar has the PixelTorrent logo, five navigation tabs, and a speed pill on
 The Torrents view is the main library and queue.
 
 - **Add row:** paste a magnet link, or click `Open torrent.` to pick a `.torrent` file. Dropping a `.torrent` file on the window also opens the Add window.
+- **Add several:** `Add several…` (or pasting more than one link into the add box) opens a review. Paste one link per line; each is marked as ready, already in your list, repeated or not usable. Untick any you do not want, choose the folder and `Start paused`, then add them together. Every file of each torrent is downloaded; use Files afterwards to change that. At most 500 links at once.
 - **Toolbar:** filter by name, pause or resume the selected torrent, open Files, move the selected job up or down when sorted by Queue, Remove it from the list, Delete its data, or toggle Compact view.
 - **Library sidebar:** All, Downloading, Paused (unfinished and stopped by you), Seeding, Finished, and Needs attention, each with a count.
 - **Tags sidebar:** lists tags with counts. Click a tag to filter the table by it; click it again to clear the tag filter.
@@ -160,6 +161,7 @@ At startup PixelTorrent looks for each downloaded file. A torrent whose files we
 
 - Normal and Reduced modes each have a download cap and upload cap in KiB/s (1024 bytes per second); 0 means unlimited.
 - The speed pill in the top-right corner shows the current mode and live speeds. Left-click toggles between Normal and Reduced. Right-click opens the speed preset popup, where all four caps can be edited. `Speed settings.` jumps to the Speed section of Settings; `Save presets` persists the edits.
+- **Reduced for a while:** in the speed popup choose `15 min`, `1 hour`, or type a time such as `21:30` and click `Start`. The Reduced limits (as they read in the popup, and they are saved) apply until then, the pill shows the end time, and afterwards the schedule or the Normal limits apply, also if Reduced mode was on before. Clicking the pill or choosing Normal ends it early; choosing Reduced keeps it on. It survives a restart.
 - Speed changes apply to running torrents immediately.
 - Settings > Schedule can replace the Normal limits by day and time, and give named groups of torrents a shared speed budget; see [1.10](#110-settings).
 - Settings > Speed keeps separate Normal and Reduced caps. The status text confirms whether Reduced mode is on or off.
@@ -398,6 +400,7 @@ Light and Dark buttons. The change saves immediately without pressing Save setti
 - **Stalled downloads:** after how many minutes without data a download is marked stalled.
 - **Blocklist:** use the recommended list and refresh it every so many days.
 - **Opening links and files:** make PixelTorrent the default for magnet links and `.torrent` files.
+- **Copied links:** `Offer to add magnet links I copy` is off until you turn it on. While on, the app looks at the clipboard once a second (not while locked), and offers to review a newly copied magnet link once per run. Text that is not only magnet links is ignored, and nothing is added without confirming.
 - **Updates:** check GitHub once a day for a newer version. Nothing is installed for you.
 - **Backup:** save settings, feeds, rules, followed shows, release picks, tags, episode history and quality presets to one file, or restore from it. Torrents, the app lock and the library folder list are not included. The file holds your feed addresses, so keep it private.
 

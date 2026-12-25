@@ -27,6 +27,7 @@ pub mod library;
 pub mod library_folders;
 pub mod lockcheck;
 pub mod logging;
+pub mod magnets;
 pub mod missing;
 pub mod net;
 pub mod organize;

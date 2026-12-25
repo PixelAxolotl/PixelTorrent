@@ -51,12 +51,12 @@ Keep assignments in the task tracker or agent chat so parallel agents don't all 
 - [x] **PT-12 · Set location** — Support moving torrent data and pointing a torrent at files already moved. Verify the destination, avoid overwrites and keep the original location recoverable on failure.
 - [x] **PT-13 · Stalled torrent detection** — Flag active downloads with no progress over a defined interval. Show observable causes when available and clear the flag when progress resumes.
 - [ ] **PT-14 · Smart queue** — Optionally let another queued torrent use a stalled download's slot. Respect manual pauses, force starts and queue limits when the stalled torrent recovers.
-- [ ] **PT-15 · Batch magnet import** — Accept multiple pasted links, flag invalid entries and duplicates, then let the user review and add the selected items together.
+- [x] **PT-15 · Batch magnet import** — Accept multiple pasted links, flag invalid entries and duplicates, then let the user review and add the selected items together.
 - [ ] **PT-16 · File selection presets** — Save exclusions for samples, extras or extensions. Preview the selected files once metadata arrives and allow per-torrent overrides.
 - [ ] **PT-17 · Torrent priority levels** — Offer Low, Normal, High and Urgent for whole torrents. Preserve manual order within a priority and keep file priorities independent.
 - [x] **PT-18 · Disk space forecast** — Estimate free space per drive after queued and active downloads finish. Count remaining selected bytes and identify torrents whose size is still unknown.
 - [ ] **PT-19 · Duplicate torrent handling** — When adding an existing torrent, preview new trackers and offer to merge them without creating a second job or changing private torrent behavior.
-- [ ] **PT-20 · Temporary speed limits** — Apply reduced speeds for 15 minutes, an hour or until a chosen time. Show the expiry and return to the applicable schedule or preset afterward.
+- [x] **PT-20 · Temporary speed limits** — Apply reduced speeds for 15 minutes, an hour or until a chosen time. Show the expiry and return to the applicable schedule or preset afterward.
 
 ## RSS and automation
 
@@ -78,7 +78,7 @@ Keep assignments in the task tracker or agent chat so parallel agents don't all 
 - [ ] **PT-33 · Taskbar progress** — Show aggregate download progress on the Windows taskbar and update it for paused, error and idle states.
 - [ ] **PT-34 · After-download actions** — Offer sleep, hibernate, shutdown or quit when the queue finishes. Define how seeding and errors affect completion and provide a cancellable countdown.
 - [ ] **PT-35 · Portable mode** — Keep settings and resume data beside the executable when explicitly enabled. Report unwritable locations and leave the existing AppData profile intact.
-- [ ] **PT-36 · Clipboard magnet detection** — When enabled, offer to review a newly copied magnet once. Ignore unrelated clipboard content and never add a link without confirmation.
+- [x] **PT-36 · Clipboard magnet detection** — When enabled, offer to review a newly copied magnet once. Ignore unrelated clipboard content and never add a link without confirmation.
 - [ ] **PT-37 · Notification center** — Keep recent completions, warnings and errors in one place with read and clear actions. Respect notification preferences.
 - [ ] **PT-38 · Metered connections** — Let users choose whether to pause or reduce transfers on metered networks. Restore the previous mode without resuming manually paused jobs.
 - [x] **PT-39 · Start with Windows** — Already available under Settings → Tray and startup. The [Windows registration code](../app/src/winreg.rs) supports starting minimized to the tray.

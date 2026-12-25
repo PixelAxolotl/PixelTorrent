@@ -65,6 +65,9 @@ struct Worker {
     last_stats_at: Instant,
     quiet: QuietState,
     schedule: ScheduleState,
+    /// Reduced mode was on for a while in the last round. True at the start, so
+    /// one that ended while the app was closed gets cleared.
+    temporary_limits: bool,
 }
 
 /// The torrent list and the selected torrent as the window shows them.
@@ -110,6 +113,7 @@ pub fn spawn(window: &Main, shared: &Arc<Shared>, requests: Receiver<WorkerReque
             last_stats_at: Instant::now(),
             quiet: QuietState::default(),
             schedule: ScheduleState::default(),
+            temporary_limits: true,
         };
         loop {
             std::thread::sleep(Duration::from_secs(1));
@@ -128,6 +132,7 @@ impl Worker {
         let poll_now = asked_to_poll || self.tick == 3;
         let files_ready = self.take_events(&mut problems);
         let stats = self.advance_engine();
+        self.end_temporary_limits(&mut problems);
         self.run_automation(&mut problems);
         if self.tick.is_multiple_of(30) {
             save_stats_if_dirty(&self.shared);
@@ -306,6 +311,31 @@ impl Worker {
             ((since + 500) / 1000).min(30),
             &save_path,
         )
+    }
+
+    /// When a temporary Reduced mode is over, go back to the schedule or the
+    /// Normal limits.
+    fn end_temporary_limits(&mut self, problems: &mut Vec<String>) {
+        let now = rss::now_unix();
+        let Ok(settings) = lock_store(&self.shared).load_settings() else {
+            return;
+        };
+        let on = settings.temporary_until(now).is_some();
+        let ended = std::mem::replace(&mut self.temporary_limits, on) && !on;
+        if !ended {
+            return;
+        }
+        apply_speed_limits(&self.shared, &settings);
+        let cleared = commands::end_temporary_limits(&lock_store(&self.shared), now);
+        if let Err(e) = cleared {
+            problems.push(format!("speed limits: {}", e.message));
+        }
+        let window = self.window.clone();
+        let _ = slint::invoke_from_event_loop(move || {
+            if let Some(w) = window.upgrade() {
+                push_caps_to_ui(&w, &settings);
+            }
+        });
     }
 
     /// Speed schedule, speed groups, post-completion actions and the watch
@@ -520,9 +550,10 @@ fn refresh_trackers(shared: &Arc<Shared>, problems: &mut Vec<String>) {
 fn snapshot(shared: &Arc<Shared>) -> Snapshot {
     let engine = lock_engine(shared);
     let all_jobs = engine.jobs();
-    let reduced = lock_store(shared)
+    let mode = lock_store(shared)
         .load_settings()
-        .is_ok_and(|s| s.speed_reduced);
+        .map(|s| reduced_label(&s))
+        .unwrap_or_default();
     let view = view_snapshot(shared);
     let filtered = commands::query_jobs(
         &all_jobs,
@@ -541,7 +572,7 @@ fn snapshot(shared: &Arc<Shared>) -> Snapshot {
             .iter()
             .map(|j| j.state == JobState::Paused)
             .collect(),
-        summary: summary_text(&all_jobs, reduced),
+        summary: summary_text(&all_jobs, &mode),
         counts: commands::status_counts(&all_jobs),
         tray_tip: commands::tray_tooltip(&all_jobs),
         all_paused: commands::all_jobs_paused(&all_jobs),

@@ -233,6 +233,32 @@ fn the_copied_magnet_names_v2_and_hybrid_torrents_properly() {
     }
 }
 
+#[test]
+fn a_hybrid_is_not_added_twice_under_its_other_hash() {
+    let dir = fresh_dir("twice");
+    let mut engine = engine(&dir);
+    let (id, v2) = hashes(HYBRID_MULTI);
+    engine.backend().remember_source(
+        &id,
+        Source::TorrentBytes {
+            bytes: HYBRID_MULTI.to_vec(),
+        },
+    );
+    let save = dir.join("save").to_string_lossy().into_owned();
+    engine
+        .add(id.clone(), "Show".to_owned(), save.clone())
+        .unwrap();
+
+    let by_v2 = format!("magnet:?xt=urn:btmh:1220{v2}");
+    assert_eq!(
+        check_magnet_new(&engine, &by_v2).unwrap_err().code,
+        "duplicate"
+    );
+    let added = add_magnet(&mut engine, &by_v2, &save, ContentLayout::Original).unwrap();
+    assert_eq!(added, id);
+    assert_eq!(engine.jobs().len(), 1);
+}
+
 /// An HTTP tracker that only ever names one local peer.
 fn tracker(peer_port: u16) -> String {
     let listener = TcpListener::bind("127.0.0.1:0").unwrap();

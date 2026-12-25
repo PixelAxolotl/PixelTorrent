@@ -4,5 +4,6 @@
 
 pub mod downloader;
 pub mod feeds;
+pub mod magnets;
 pub mod settings;
 pub mod torrents;

@@ -122,7 +122,7 @@ fn http_url_ok(s: &str) -> bool {
     matches!(url.scheme(), "http" | "https") && url.host_str().is_some_and(|host| !host.is_empty())
 }
 
-fn decode_magnet(link: &str) -> Result<(String, Option<String>), CmdError> {
+pub(crate) fn decode_magnet(link: &str) -> Result<(String, Option<String>), CmdError> {
     if !link.starts_with("magnet:?xt=") {
         return Err(bad_magnet("link must start with magnet:?xt="));
     }
@@ -363,14 +363,15 @@ pub struct SettingsInput {
 
 /// Live caps for the current speed mode: reduced preset when active.
 pub fn effective_caps(settings: &Settings) -> (u32, u32) {
-    if settings.speed_reduced {
+    if settings.is_reduced() {
         (settings.alt_down_cap_kbps, settings.alt_up_cap_kbps)
     } else {
         (settings.down_cap_kbps, settings.up_cap_kbps)
     }
 }
 
-/// Flip the Normal/Reduced speed mode and persist it. Takes the store guard
+/// Flip the Normal/Reduced speed mode and persist it; a temporary Reduced mode
+/// ends and goes back to Normal. Takes the store guard
 /// so load-flip-save is atomic; persists directly without full settings
 /// validation so a legacy out-of-range field cannot block the pill toggle.
 /// Callers apply the returned caps to the backend.
@@ -378,9 +379,73 @@ pub fn toggle_speed_mode(
     store: impl std::ops::Deref<Target = Store>,
 ) -> Result<Settings, CmdError> {
     let mut settings = store.load_settings().map_err(CmdError::from)?;
-    settings.speed_reduced = !settings.speed_reduced;
+    settings.speed_reduced = !settings.is_reduced();
+    settings.reduced_until = 0;
     store.save_settings(&settings).map_err(CmdError::from)?;
     Ok(settings)
+}
+
+/// Choose Normal or Reduced until it is changed again, which also ends a
+/// temporary Reduced mode.
+pub fn set_speed_mode(store: &Store, reduced: bool) -> Result<Settings, CmdError> {
+    let mut settings = store.load_settings().map_err(CmdError::from)?;
+    if (settings.speed_reduced, settings.reduced_until) != (reduced, 0) {
+        settings.speed_reduced = reduced;
+        settings.reduced_until = 0;
+        store.save_settings(&settings).map_err(CmdError::from)?;
+    }
+    Ok(settings)
+}
+
+/// The next time the clock shows `text`, given as "HH:MM".
+pub fn next_time_of_day(text: &str, now: u64) -> Result<u64, CmdError> {
+    let Some(minute) = crate::automation::parse_hhmm(text) else {
+        return Err(CmdError::new(
+            "bad_time",
+            "Enter the time as HH:MM, for example 21:30",
+        ));
+    };
+    Ok(crate::automation::next_local_time(now, minute))
+}
+
+/// Use the Reduced limits, saved as typed, until the Unix time `end`.
+/// Afterwards the schedule or the Normal limits apply, also when Reduced mode
+/// was switched on before.
+pub fn reduce_for_a_while(
+    store: &Store,
+    end: u64,
+    alt_down: &str,
+    alt_up: &str,
+) -> Result<Settings, CmdError> {
+    let parse = |field: &str, v: &str| -> Result<u32, CmdError> {
+        v.trim()
+            .parse()
+            .map_err(|_| bad_settings(field, "must be a number"))
+    };
+    let mut settings = store.load_settings().map_err(CmdError::from)?;
+    settings.alt_down_cap_kbps = parse("alt-down-cap", alt_down)?;
+    settings.alt_up_cap_kbps = parse("alt-up-cap", alt_up)?;
+    if (settings.alt_down_cap_kbps, settings.alt_up_cap_kbps) == (0, 0) {
+        return Err(CmdError::new(
+            "no_reduced_limit",
+            "Set a Reduced download or upload limit first: both are 0, which means no limit",
+        ));
+    }
+    settings.speed_reduced = false;
+    settings.reduced_until = end;
+    save_settings(store, &settings)?;
+    Ok(settings)
+}
+
+/// Forget a temporary Reduced mode that is over. The caller applies the limits
+/// that count now.
+pub fn end_temporary_limits(store: &Store, now: u64) -> Result<(), CmdError> {
+    let mut settings = store.load_settings().map_err(CmdError::from)?;
+    if settings.reduced_until == 0 || settings.temporary_until(now).is_some() {
+        return Ok(());
+    }
+    settings.reduced_until = 0;
+    store.save_settings(&settings).map_err(CmdError::from)
 }
 
 /// Parse the settings form over the stored settings, validate, persist, and
@@ -574,12 +639,43 @@ pub fn commit_torrent_bytes<B: crate::engine::Backend>(
     commit_torrent_bytes_with(engine, bytes, save_dir, opts)
 }
 
+/// The job that already has a magnet's torrent. A hybrid torrent has two
+/// hashes and a job is listed under one of them, so what is known of each job's
+/// torrent is asked too.
+pub fn job_of_magnet<B: crate::engine::Backend>(engine: &Engine<B>, link: &str) -> Option<String> {
+    let magnet = librqbit::Magnet::parse(link).ok()?;
+    let v2 = magnet.as_id32().map(|v2| v2.truncate_for_dht());
+    let ids: Vec<String> = magnet
+        .as_id20()
+        .into_iter()
+        .chain(v2)
+        .map(|id| id.as_string())
+        .collect();
+    let jobs = engine.jobs();
+    let listed = jobs.iter().find(|j| ids.contains(&j.id));
+    let found = listed.or_else(|| {
+        jobs.iter().find(|j| {
+            let torrent = engine.torrent_of(&j.id);
+            let meta = torrent
+                .as_deref()
+                .and_then(|bytes| librqbit::torrent_from_bytes(bytes).ok());
+            meta.is_some_and(|meta| {
+                ids.iter()
+                    .any(|id| crate::peersession::names_torrent(&meta, id))
+            })
+        })
+    });
+    found.map(|j| j.id.clone())
+}
+
 pub fn check_magnet_new<B: crate::engine::Backend>(
     engine: &Engine<B>,
     link: &str,
 ) -> Result<String, CmdError> {
     let (id, _) = decode_magnet(link)?;
-    check_duplicate(engine, &id)?;
+    if job_of_magnet(engine, link).is_some() {
+        return Err(CmdError::new("duplicate", "already in list"));
+    }
     Ok(id)
 }
 
@@ -590,6 +686,9 @@ pub fn add_magnet_with<B: crate::engine::Backend>(
     opts: AddOptions,
 ) -> Result<String, CmdError> {
     let (id, name) = decode_magnet(link)?;
+    if let Some(there) = job_of_magnet(engine, link) {
+        return Ok(there);
+    }
     let name = intake_name(name, &id).map_err(bad_magnet)?;
     match engine.add_with_options(id.clone(), name, save_dir.to_owned(), opts) {
         Ok(()) => Ok(id),
@@ -3688,6 +3787,7 @@ pub fn dropped_torrent(path: &std::path::Path) -> Option<String> {
 pub struct QuietInput {
     pub notify_complete: bool,
     pub notify_errors: bool,
+    pub offer_copied_magnets: bool,
     pub minimize_to_tray: bool,
     pub start_with_windows: bool,
     pub disk_guard: bool,
@@ -3730,6 +3830,7 @@ pub fn apply_quiet(store: &Store, input: &QuietInput) -> Result<Settings, CmdErr
     q.notify_complete = input.notify_complete;
     q.notify_choice_made = true;
     q.notify_errors = input.notify_errors;
+    q.offer_copied_magnets = input.offer_copied_magnets;
     q.minimize_to_tray = input.minimize_to_tray;
     q.start_with_windows = input.start_with_windows;
     q.disk_guard = input.disk_guard;

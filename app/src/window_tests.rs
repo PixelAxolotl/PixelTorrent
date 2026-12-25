@@ -282,3 +282,28 @@ fn searching_settings_scrolls_to_the_setting_and_esc_clears() {
     ui.key(SharedString::from(Key::Escape));
     assert_eq!(ui.main.get_settings_query(), "");
 }
+
+#[test]
+fn esc_closes_the_review_of_links_and_the_lock_only_hides_it() {
+    let ui = Ui::new();
+    let main = &ui.main;
+    let weak = main.as_weak();
+    main.on_batch_cancel(move || weak.unwrap().set_batch_open(false));
+    main.set_batch_open(true);
+    ui.settle();
+    ui.key(Key::Escape);
+    assert!(!main.get_batch_open());
+
+    main.set_batch_text("magnet:?xt=".into());
+    main.set_batch_open(true);
+    ui.settle();
+    main.set_locked(true);
+    ui.settle();
+    ui.key(Key::Escape);
+    assert!(main.get_batch_open(), "Esc went through the lock screen");
+    main.set_locked(false);
+    ui.settle();
+    assert_eq!(main.get_batch_text(), "magnet:?xt=");
+    ui.key(Key::Escape);
+    assert!(!main.get_batch_open());
+}

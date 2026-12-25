@@ -99,9 +99,12 @@ pub fn series_of<'a>(show: &WatchedShow, series: &'a [Series]) -> Option<&'a Ser
     if let Some(s) = series_by_id(series, show.series_id.as_deref()) {
         return Some(s);
     }
-    let names: Vec<String> = std::iter::once(&show.title)
-        .chain(&show.aliases)
+    let all = || std::iter::once(&show.title).chain(&show.aliases);
+    // A show followed under its plain name carries on into a later season.
+    let plain = all().filter_map(|n| schedule::sequel_of(n)).map(|(n, _)| n);
+    let names: Vec<String> = all()
         .map(|n| crate::series::fold_title(n))
+        .chain(plain)
         .filter(|n| !n.is_empty())
         .collect();
     series.iter().filter(|s| s.monitored).find(|s| {
@@ -1066,10 +1069,23 @@ mod tests {
 
     /// Run auto-follow for "Moon"/"Tsuki" and return the followed series.
     fn auto(tag: &str, entries: &[CachedEntry], airing: &[(u32, u64)]) -> Option<Series> {
+        auto_show(tag, "Moon", entries, airing)
+    }
+
+    fn auto_titled(tag: &str, title: &str, entries: &[CachedEntry]) -> Option<Series> {
+        auto_show(tag, title, entries, &[])
+    }
+
+    fn auto_show(
+        tag: &str,
+        title: &str,
+        entries: &[CachedEntry],
+        airing: &[(u32, u64)],
+    ) -> Option<Series> {
         let (store, dir) = temp_store(tag);
         store.add_feed(&feed()).unwrap();
         store.save_entry_cache("f1", entries).unwrap();
-        add_show(&store, &show(7, "Moon")).unwrap();
+        add_show(&store, &show(7, title)).unwrap();
         set_auto_follow(&store, 7, true).unwrap();
         let episodes = airing
             .iter()
@@ -1090,6 +1106,23 @@ mod tests {
         let found = store.load_series().unwrap().pop();
         let _ = std::fs::remove_dir_all(dir);
         found
+    }
+
+    #[test]
+    fn auto_follow_finds_a_later_season_that_releases_number() {
+        let s = auto_titled(
+            "sequel",
+            "Tsuki 2nd Season",
+            &[
+                named("[Grp] Tsuki S02E02 [1080p].mkv", NOW - 3600),
+                // Season 1, and a number that could be either.
+                named("[Grp] Tsuki S01E12 [1080p].mkv", NOW - 7200),
+                named("[Grp] Tsuki - 14 [1080p].mkv", NOW - 7200),
+            ],
+        )
+        .unwrap();
+        assert_eq!(s.title, "Tsuki");
+        assert_eq!(s.follow_from, Some((2, 2)));
     }
 
     #[test]

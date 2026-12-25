@@ -153,6 +153,42 @@ fn parsed_title(title: &str) -> Arc<ParsedTitle> {
     entry
 }
 
+/// The name without its season marker, and the season, of a title such as
+/// "Show 2nd Season", "Show Season 3" or "Show II". `None` when the title says
+/// nothing about a later season. A marker followed by more words is only read
+/// before a subtitle, so "Season 3 Part 2" (numbered on from part 1) is not.
+pub(crate) fn sequel_of(title: &str) -> Option<(String, u32)> {
+    let words: Vec<String> = title.split_whitespace().map(str::to_lowercase).collect();
+    let bare = |i: usize| words.get(i).map(|w| w.trim_end_matches(':'));
+    let ordinal = |w: &str| {
+        const WORDS: [&str; 5] = ["second", "third", "fourth", "fifth", "sixth"];
+        let spelled = WORDS.iter().position(|o| *o == w).map(|i| i as u32 + 2);
+        let number = ["nd", "rd", "th"]
+            .iter()
+            .find_map(|suffix| w.strip_suffix(suffix));
+        spelled.or_else(|| number?.parse().ok())
+    };
+    // Not at the start: something has to be left as the name.
+    (1..words.len()).find_map(|i| {
+        let word = bare(i)?;
+        let next = bare(i + 1);
+        let (season, len) = if word == "season" {
+            (next?.parse().ok()?, 2)
+        } else if next == Some("season") {
+            (ordinal(word)?, 2)
+        } else if let Some(n) = word.strip_prefix('s') {
+            (n.parse().ok()?, 1)
+        } else {
+            let roman = ["ii", "iii", "iv"].iter().position(|r| *r == word)?;
+            (roman as u32 + 2, 1)
+        };
+        let end = i + len;
+        let closes = end == words.len() || words[end - 1].ends_with(':');
+        let name = fold_title(&words[..i].join(" "));
+        (season >= 2 && closes && !name.is_empty()).then_some((name, season))
+    })
+}
+
 /// Matching context for one show: every name it goes by, and the numbering
 /// it currently airs under.
 struct ShowCtx<'a> {
@@ -163,6 +199,9 @@ struct ShowCtx<'a> {
     /// "Show 2nd Season".
     names: BTreeSet<String>,
     followed: bool,
+    /// For a later season: what a release may call the show when it gives the
+    /// season as a number (`Show S02E03` for "Show 2nd Season").
+    sequels: BTreeSet<(String, u32)>,
     /// Seasons a feed item may name: `None` is absolute numbering. Any
     /// other season is not matched (unsure).
     seasons: Vec<Option<u32>>,
@@ -182,24 +221,49 @@ impl<'a> ShowCtx<'a> {
             );
         }
         names.remove("");
+        let sequels: BTreeSet<(String, u32)> = std::iter::once(title)
+            .chain(aliases.iter().map(String::as_str))
+            .filter_map(sequel_of)
+            .collect();
         let seasons = match series.and_then(|s| s.last_episode) {
             Some((Some(s), _)) => vec![Some(s)],
             Some((None, _)) => vec![None],
-            None => vec![None, Some(1)],
+            // A later season's releases do not say season 1.
+            None => match sequels.first() {
+                Some((_, season)) => vec![None, Some(*season)],
+                None => vec![None, Some(1)],
+            },
         };
         Self {
             title: title.to_owned(),
             series,
             names,
             followed: series.is_some_and(|s| s.monitored),
+            sequels,
             seasons,
         }
+    }
+
+    /// Whether a release named `name` is of this later season.
+    fn later(&self, name: &str, season: Option<u32>) -> bool {
+        if let Some(season) = season {
+            return self.sequels.contains(&(name.to_owned(), season));
+        }
+        // The season in words stays in the name; the parser drops the word
+        // "Season" from "Show 2nd Season".
+        [name.to_owned(), format!("{name} season")]
+            .iter()
+            .filter_map(|n| sequel_of(n))
+            .any(|found| self.sequels.contains(&found))
     }
 
     /// Season and episode of a single-episode release of this show.
     fn single_episode(&self, title: &str) -> Option<(Option<u32>, u32)> {
         let parsed = parsed_title(title);
         let pair = parsed.single?;
+        if parsed.name.as_ref().is_some_and(|n| self.later(n, pair.0)) {
+            return Some(pair);
+        }
         let named = parsed.name.as_ref().is_some_and(|n| self.names.contains(n))
             || self.names.contains(&parsed.stem)
             // A series that matches by substring keeps doing so, but only
@@ -439,5 +503,52 @@ fn rhythm_entries(
             state,
             feeds,
         });
+    }
+}
+
+#[cfg(test)]
+mod sequel_tests {
+    use super::*;
+
+    #[test]
+    fn a_later_season_is_read_from_the_name() {
+        let found = |t| sequel_of(t).map(|(n, s)| format!("{n} {s}"));
+        for (title, want) in [
+            ("Show 2nd Season", "show 2"),
+            ("Show Third Season", "show 3"),
+            ("Show: Season 4", "show 4"),
+            ("Show Season 2: The Arc", "show 2"),
+            ("Show S3", "show 3"),
+            ("Mushoku Tensei II", "mushoku tensei 2"),
+            ("Overlord IV", "overlord 4"),
+        ] {
+            assert_eq!(found(title).as_deref(), Some(want), "{title}");
+        }
+        for title in [
+            "Show",
+            "Show Season 1",
+            "Season 2",
+            "Show Season 3 Part 2",
+            "Kaiju No. 8",
+            "Mob Psycho 100",
+            "Final Season",
+            "Show V",
+        ] {
+            assert_eq!(found(title), None, "{title}");
+        }
+    }
+
+    #[test]
+    fn a_later_season_takes_its_number_from_releases_under_the_plain_name() {
+        let ctx = ShowCtx::new("Show 2nd Season", &[], None);
+        let single = |t| ctx.single_episode(t);
+        assert_eq!(single("[G] Show S02E03 [1080p]"), Some((Some(2), 3)));
+        assert_eq!(single("[G] Show 2nd Season - 03 [1080p]"), Some((None, 3)));
+        assert_eq!(single("[G] Show Season 2 - 03 [1080p]"), Some((None, 3)));
+        assert_eq!(single("[G] Show Season 3 - 03 [1080p]"), None);
+        assert_eq!(single("[G] Show S01E03 [1080p]"), None);
+        assert_eq!(single("[G] Show S03E03 [1080p]"), None);
+        // Season 1, or numbered on from it: not sure.
+        assert_eq!(single("[G] Show - 03 [1080p]"), None);
     }
 }

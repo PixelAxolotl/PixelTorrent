@@ -69,5 +69,7 @@ fn controls_this_desktop_lacks_are_not_offered() {
     };
     assert!(keys("tray").contains(&"to-tray"));
     assert!(search("tray", bare).iter().all(|s| s.key != "to-tray"));
-    assert!(search("magnet", bare).is_empty());
+    assert!(search("magnet", bare)
+        .iter()
+        .all(|s| s.key != "default-handler"));
 }

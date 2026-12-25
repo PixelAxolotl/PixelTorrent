@@ -1,4 +1,4 @@
-import { ListView, ScrollView, ComboBox, Palette } from "std-widgets.slint";
+import { ListView, ScrollView, ComboBox, TextEdit, Palette } from "std-widgets.slint";
 import "fonts/ZenKakuGothicNew-Regular.ttf";
 import "fonts/ZenKakuGothicNew-Bold.ttf";
 import "fonts/DotGothic16-Regular.ttf";
@@ -342,6 +342,15 @@ global Theme {
 // out of the way of typing (Ctrl+O, Ctrl+P/S/M and Enter).
 global InputFocus {
     in-out property <bool> text-focused: false;
+}
+
+// One pasted magnet link in the review of several.
+export struct BatchRow {
+    name: string,
+    note: string,
+    link: string,
+    ready: bool,
+    picked: bool,
 }
 
 export struct SettingsHit {
@@ -2683,6 +2692,7 @@ export component Main inherits Window {
     // Background section: notices, tray, disk guard, risky files, updates.
     in-out property <bool> q-notify-complete: false;
     in-out property <bool> q-notify-errors: true;
+    in-out property <bool> q-copied-magnets: false;
     in property <bool> tray-available;
     in property <bool> minimize-reported: true;
     in property <bool> can-register;
@@ -2815,7 +2825,8 @@ export component Main inherits Window {
         root.open-pick-title != "" || root.unfollow-id != ""
         || root.picking-title != "" || root.show-tags-title != ""
         || root.dl-open || root.feed-form-open || root.remove-open
-        || root.follow-open || root.location-open || root.episode-history-open || root.qp-open;
+        || root.follow-open || root.location-open || root.episode-history-open || root.qp-open
+        || root.batch-open;
     property <length> copy-menu-x: 0px;
     property <length> copy-menu-y: 0px;
     in-out property <string> copy-name: "";
@@ -2832,6 +2843,25 @@ export component Main inherits Window {
     callback copy-field(string, string);
 
     callback add-magnet(string);
+    // Several magnet links at once.
+    in-out property <bool> batch-open: false;
+    in-out property <string> batch-text;
+    in-out property <[BatchRow]> batch-rows;
+    in-out property <string> batch-summary;
+    in-out property <string> batch-dir;
+    in-out property <bool> batch-paused;
+    in-out property <int> batch-picked;
+    callback batch-start();
+    callback batch-edited(string);
+    callback batch-toggle(int);
+    callback batch-browse();
+    callback batch-add();
+    callback batch-cancel();
+    // Magnet links copied in another program, waiting for an answer.
+    in-out property <string> copied-title;
+    in-out property <string> copied-links;
+    callback review-copied();
+    callback dismiss-copied();
     callback add-file();
     callback set-theme(bool);
     // qBittorrent import (Settings > Import)
@@ -3109,6 +3139,11 @@ export component Main inherits Window {
     callback save-limits(string, string, string, string);
     callback toggle-speed-mode();
     callback set-speed-mode(bool);
+    // When a temporary Reduced mode ends ("21:30"), else empty.
+    in-out property <string> reduced-until: "";
+    property <string> reduce-time: "";
+    callback reduce-for(int) -> bool;
+    callback reduce-until(string) -> bool;
     callback prepare-speed-menu();
     callback save-speed-preset() -> bool;
     callback mark-items-read();
@@ -3269,6 +3304,7 @@ export component Main inherits Window {
         key-pressed(event) => {
             if root.locked { return reject; }
             if event.text == Key.Escape {
+                if root.batch-open { root.batch-cancel(); return accept; }
                 if root.open-pick-title != "" { root.open-pick-title = ""; return accept; }
                 if root.unfollow-id != "" { root.unfollow-id = ""; return accept; }
                 if root.picking-title != "" { root.picking-title = ""; return accept; }
@@ -3466,7 +3502,7 @@ export component Main inherits Window {
                         border-radius: 14px;
                         background: Theme.surface;
                         border-width: 1px;
-                        border-color: root.speed-reduced ? Theme.accent : Theme.border;
+                        border-color: root.speed-reduced || root.reduced-until != "" ? Theme.accent : Theme.border;
                         y: (parent.height - self.height) / 2;
                         HorizontalLayout {
                             padding-left: 12px;
@@ -3496,6 +3532,38 @@ export component Main inherits Window {
                     height: 1px;
                     width: parent.width;
                     background: Theme.border;
+                }
+            }
+
+            if root.copied-title != "": Rectangle {
+                height: 40px;
+                background: Theme.surface-selected;
+                HorizontalLayout {
+                    padding-left: 16px;
+                    padding-right: 16px;
+                    spacing: 8px;
+                    Text {
+                        text: root.copied-title;
+                        font-size: 12px;
+                        color: Theme.text;
+                        horizontal-stretch: 1;
+                        vertical-alignment: center;
+                        overflow: elide;
+                    }
+                    PtButton {
+                        y: (parent.height - self.height) / 2;
+                        text: "Review…";
+                        variant: "primary";
+                        compact: true;
+                        enabled: !root.batch-open;
+                        clicked => { root.review-copied(); }
+                    }
+                    PtButton {
+                        y: (parent.height - self.height) / 2;
+                        text: "Dismiss";
+                        compact: true;
+                        clicked => { root.dismiss-copied(); }
+                    }
                 }
             }
 
@@ -3582,6 +3650,15 @@ export component Main inherits Window {
                                     clicked => {
                                         torrents.add-menu-open = false;
                                         root.add-magnet(root.magnet-link);
+                                    }
+                                }
+                                PtButton {
+                                    text: "Add several…";
+                                    compact: true;
+                                    clicked => {
+                                        torrents.add-menu-open = false;
+                                        add-input.blur-input();
+                                        root.batch-start();
                                     }
                                 }
                                 PtButton {
@@ -6760,7 +6837,7 @@ export component Main inherits Window {
                                             color: Theme.text;
                                         }
                                         Text {
-                                            text: "Click the speed button at the top right to switch quickly.";
+                                            text: "Click the speed button at the top right to switch quickly, or right-click it to use Reduced mode for a while.";
                                             font-size: 11px;
                                             color: Theme.text-dim;
                                             wrap: word-wrap;
@@ -6800,7 +6877,7 @@ export component Main inherits Window {
                                             }
                                         }
                                         Text {
-                                            text: root.speed-reduced ? "Reduced mode is on now." : "Reduced mode is off now.";
+                                            text: root.reduced-until != "" ? "Reduced mode is on until " + root.reduced-until + "." : root.speed-reduced ? "Reduced mode is on now." : "Reduced mode is off now.";
                                             font-size: 11px;
                                             color: Theme.text-dim;
                                         }
@@ -6924,6 +7001,23 @@ export component Main inherits Window {
                                             text: "Warn me about program files (.exe, .msi, .bat, .scr, .lnk and similar): leave them unticked in the file list and flag them when the download finishes";
                                             checked <=> root.q-warn-suspicious;
                                             FindMark { key: "warn-programs"; }
+                                        }
+                                        Text {
+                                            text: "Copied links";
+                                            font-size: 12px;
+                                            font-weight: 700;
+                                            color: Theme.text;
+                                        }
+                                        PtCheck {
+                                            text: "Offer to add magnet links I copy";
+                                            checked <=> root.q-copied-magnets;
+                                            FindMark { key: "copied-magnets"; }
+                                        }
+                                        Text {
+                                            text: "While this is on, PixelTorrent looks at the clipboard once a second, except when it is locked. Nothing is added until you confirm it.";
+                                            font-size: 11px;
+                                            color: Theme.text-dim;
+                                            wrap: word-wrap;
                                         }
                                         Text {
                                             text: root.tray-available ? "Tray and startup" : "Startup";
@@ -8120,6 +8214,133 @@ export component Main inherits Window {
                 }
             }
         }
+
+        // Several magnet links: paste, review, add. Comes back after unlocking.
+        if root.batch-open && !root.locked: Rectangle {
+            background: #00000066;
+            TouchArea {}
+            Rectangle {
+                width: min(720px, parent.width - 40px);
+                height: min(620px, parent.height - 40px);
+                background: Theme.surface;
+                border-width: 1px;
+                border-color: Theme.border;
+                border-radius: Theme.radius-lg;
+                VerticalLayout {
+                    padding: 14px;
+                    spacing: 10px;
+                    Text { text: "Add several magnet links"; font-size: 13px; font-weight: 700; color: Theme.text; }
+                    Text {
+                        text: "Paste the links here, one per line. Every file of each torrent is downloaded.";
+                        font-size: 11px;
+                        color: Theme.text-muted;
+                        wrap: word-wrap;
+                    }
+                    batch-input := TextEdit {
+                        height: 130px;
+                        font-size: 12px;
+                        wrap: no-wrap;
+                        text <=> root.batch-text;
+                        edited(text) => { root.batch-edited(text); }
+                        init => { self.focus(); }
+                    }
+                    Text {
+                        text: root.batch-summary == "" ? "No links yet." : root.batch-summary;
+                        font-size: 11px;
+                        color: Theme.text-muted;
+                        wrap: word-wrap;
+                    }
+                    Rectangle {
+                        vertical-stretch: 1;
+                        background: Theme.input-bg;
+                        border-width: 1px;
+                        border-color: Theme.border-subtle;
+                        border-radius: Theme.radius;
+                        clip: true;
+                        ListView {
+                            for row[i] in root.batch-rows: Rectangle {
+                                height: 28px;
+                                background: row-area.has-hover && row.ready ? Theme.surface-hover : transparent;
+                                row-area := TouchArea {
+                                    enabled: row.ready;
+                                    mouse-cursor: pointer;
+                                    clicked => { root.batch-toggle(i); }
+                                }
+                                HorizontalLayout {
+                                    padding-left: 10px;
+                                    padding-right: 16px;
+                                    spacing: 8px;
+                                    Text {
+                                        text: i + 1;
+                                        width: 26px;
+                                        font-size: 11px;
+                                        color: Theme.text-dim;
+                                        horizontal-alignment: right;
+                                        vertical-alignment: center;
+                                    }
+                                    PtBox {
+                                        y: (parent.height - self.height) / 2;
+                                        checked: row.picked;
+                                        tick-enabled: row.ready;
+                                        box-label: row.name;
+                                        toggled(on) => { root.batch-toggle(i); }
+                                    }
+                                    Text {
+                                        text: row.name;
+                                        font-size: 12px;
+                                        color: row.ready ? Theme.text : Theme.text-dim;
+                                        horizontal-stretch: 1;
+                                        vertical-alignment: center;
+                                        overflow: elide;
+                                    }
+                                    if row.note != "": Text {
+                                        text: row.note;
+                                        max-width: 300px;
+                                        font-size: 11px;
+                                        color: Theme.warning;
+                                        vertical-alignment: center;
+                                        overflow: elide;
+                                    }
+                                }
+                            }
+                        }
+                    }
+                    HorizontalLayout {
+                        spacing: 8px;
+                        PtInput {
+                            text <=> root.batch-dir;
+                            placeholder-text: "Download folder…";
+                            input-label: "Download folder";
+                            horizontal-stretch: 1;
+                        }
+                        PtButton {
+                            text: "Browse…";
+                            compact: true;
+                            clicked => { root.batch-browse(); }
+                        }
+                    }
+                    HorizontalLayout {
+                        spacing: 8px;
+                        PtCheck {
+                            text: "Start paused";
+                            checked <=> root.batch-paused;
+                            horizontal-stretch: 1;
+                        }
+                        PtButton {
+                            text: "Cancel";
+                            clicked => { root.batch-cancel(); }
+                        }
+                        PtButton {
+                            text: root.batch-picked == 1 ? "Add 1 torrent" : "Add " + root.batch-picked + " torrents";
+                            variant: "primary";
+                            enabled: root.batch-picked > 0;
+                            reason: "Paste a magnet link first";
+                            clicked => { root.batch-add(); }
+                        }
+                    }
+                }
+            }
+        }
     }
 
     // App lock screen: when locked, only this is shown.
@@ -8751,7 +8972,7 @@ export component Main inherits Window {
         x: root.width - 340px;
         y: 60px;
         width: 320px;
-        height: 340px;
+        height: 420px;
         close-policy: PopupClosePolicy.close-on-click-outside;
 
         Rectangle {
@@ -8774,7 +8995,7 @@ export component Main inherits Window {
                 MenuEntry {
                     label: "Normal";
                     show-check: true;
-                    checked: !root.speed-reduced;
+                    checked: !root.speed-reduced && root.reduced-until == "";
                     clicked => {
                         root.set-speed-mode(false);
                         speed-menu.close();
@@ -8787,6 +9008,38 @@ export component Main inherits Window {
                     clicked => {
                         root.set-speed-mode(true);
                         speed-menu.close();
+                    }
+                }
+                Text {
+                    text: root.reduced-until == "" ? "Reduced for a while" : "Reduced until " + root.reduced-until + ". Choose Normal to end it now.";
+                    font-size: 12px;
+                    color: root.reduced-until == "" ? Theme.text-muted : Theme.accent-text;
+                    wrap: word-wrap;
+                }
+                HorizontalLayout {
+                    spacing: 6px;
+                    PtButton {
+                        text: "15 min";
+                        compact: true;
+                        clicked => { if root.reduce-for(15) { speed-menu.close(); } }
+                    }
+                    PtButton {
+                        text: "1 hour";
+                        compact: true;
+                        clicked => { if root.reduce-for(60) { speed-menu.close(); } }
+                    }
+                    PtInput {
+                        text <=> root.reduce-time;
+                        placeholder-text: "Until, e.g. 21:30";
+                        input-label: "Reduced until this time";
+                        horizontal-stretch: 1;
+                        accepted(time) => { if root.reduce-until(time) { speed-menu.close(); } }
+                    }
+                    PtButton {
+                        text: "Start";
+                        compact: true;
+                        enabled: root.reduce-time != "";
+                        clicked => { if root.reduce-until(root.reduce-time) { speed-menu.close(); } }
                     }
                 }
                 Rectangle {

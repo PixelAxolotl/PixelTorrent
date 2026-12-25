@@ -22,6 +22,8 @@ pub struct QuietPrefs {
     pub notify_choice_made: bool,
     /// Desktop notice when a download fails.
     pub notify_errors: bool,
+    /// Look at the clipboard and offer magnet links copied in other programs.
+    pub offer_copied_magnets: bool,
     /// Closing the window hides it to the tray instead; minimizing stays on the taskbar.
     pub minimize_to_tray: bool,
     /// Launch with Windows, hidden in the tray.
@@ -57,7 +59,11 @@ impl QuietPrefs {
 
     /// True while any desktop notice may be sent, low-disk and update ones too.
     pub fn notifications_enabled(&self) -> bool {
-        self.notify_complete || self.notify_errors || self.disk_guard || self.update_check
+        self.notify_complete
+            || self.notify_errors
+            || self.disk_guard
+            || self.update_check
+            || self.offer_copied_magnets
     }
 
     pub fn stall_secs(&self) -> u64 {
@@ -80,6 +86,7 @@ impl Default for QuietPrefs {
             notify_complete: false,
             notify_choice_made: false,
             notify_errors: true,
+            offer_copied_magnets: false,
             minimize_to_tray: false,
             start_with_windows: false,
             disk_guard: true,
