@@ -4353,3 +4353,29 @@ fn a_removed_pack_can_be_dismissed_and_brought_back() {
     set_episode_skipped(&store, "s1", "S01PACK", false, &[]).unwrap();
     assert_eq!(row(), (MissingStatus::Removed, true, 1));
 }
+
+/// An episode whose own earlier download was removed, while a batch that holds
+/// it is still running, is on its way and not "Removed before it finished".
+#[test]
+fn an_episode_of_a_running_batch_is_not_listed_as_removed() {
+    let s = series_with_failed_e3("gonejob", "Show S01E03 1080p");
+    let f = feed("https://example.com/rss");
+    let mut gone = record(&["S01E03"]);
+    gone.job_id = "gonejob".to_owned();
+    gone.removed_incomplete = true;
+    let mut batch = record(&["S01E01", "S01E02", "S01E03", "S01E04"]);
+    batch.job_id = "batch".to_owned();
+    let jobs = [JobSnap {
+        id: "batch".to_owned(),
+        state: JobSnapState::Active,
+        error: None,
+    }];
+    let result = compute_missing_with_jobs(
+        &s,
+        std::slice::from_ref(&f),
+        &caches(&f, &["Show S01E03 720p"]),
+        &[gone, batch],
+        &jobs,
+    );
+    assert!(episodes(&result).is_empty(), "{result:?}");
+}

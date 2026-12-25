@@ -751,3 +751,36 @@ fn a_tag_edit_made_while_locate_writes_the_tags_is_not_lost() {
     assert_eq!(tags.tags_for(&world.hash), ["keeper"]);
     assert_eq!(tags.tags_for("other"), ["mine"]);
 }
+
+/// The speed group goes with the tags: the app clears it when the torrent is
+/// removed, and Locate gives it back.
+#[test]
+fn a_removed_torrent_gets_its_speed_group_back_with_its_tags() {
+    use pixeltorrent::automation::{Automation, ThrottleGroup};
+    let world = World::new();
+    let (engine, backend, store) = world.app();
+    world.download(&engine);
+    let mut auto = Automation::default();
+    auto.groups.push(ThrottleGroup {
+        name: "Night".into(),
+        down_kbps: 500,
+        up_kbps: 100,
+    });
+    assert!(auto.assign_group(&world.hash, "Night"));
+    store.save_automation(&auto).unwrap();
+    {
+        let mut engine = engine.lock().unwrap();
+        let ids = std::slice::from_ref(&world.hash);
+        remove_jobs_with_history(&mut engine, &store, ids, false).unwrap();
+    }
+    // What the app does when it notices the removal.
+    auto.group_of.remove(&world.hash);
+    store.save_automation(&auto).unwrap();
+    world.move_files();
+    locate(&engine, &backend, &store, &world.hash, &world.new_folder()).unwrap();
+    let auto = store.load_automation().unwrap();
+    assert_eq!(
+        auto.group_of.get(&world.hash).map(String::as_str),
+        Some("Night")
+    );
+}

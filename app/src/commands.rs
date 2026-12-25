@@ -2521,8 +2521,21 @@ pub fn set_feed_url(store: &Store, id: &str, url: &str) -> Result<(), CmdError> 
     if feed.url == url {
         return Ok(());
     }
-    feed.url = url.to_owned();
-    store.save_feeds(&feeds).map_err(CmdError::from)
+    let old = std::mem::replace(&mut feed.url, url.to_owned());
+    store.save_feeds(&feeds).map_err(CmdError::from)?;
+    // Shows limited to this feed keep following it under its new address.
+    for mut series in store.load_series().map_err(CmdError::from)? {
+        let mut changed = false;
+        for u in series.feed_urls.iter_mut().filter(|u| **u == old) {
+            url.clone_into(u);
+            changed = true;
+        }
+        if changed {
+            series.feed_urls.dedup();
+            store.upsert_series(&series).map_err(CmdError::from)?;
+        }
+    }
+    Ok(())
 }
 
 /// Rename a feed subscription. The id stays fixed; change the URL with

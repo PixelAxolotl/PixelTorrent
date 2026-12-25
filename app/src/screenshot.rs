@@ -18,7 +18,13 @@ pub struct Screen {
     pub settings_section: Option<i32>,
     /// Open the RSS Downloader window on top.
     pub downloader: bool,
+    /// Show the Add window (with an example source) instead of the main one.
+    pub add_window: bool,
 }
+
+/// `settings-jump` value that scrolls the settings page to its Backup and
+/// Restore buttons, which sit far down in the Background section.
+pub const BACKUP_JUMP: i32 = 100;
 
 /// Properties that hold a tab, section or view index. A new one in the UI
 /// must be added to `plan`, and the test below fails until it is.
@@ -102,6 +108,7 @@ pub fn plan(src: &str) -> Vec<Screen> {
         feed_view: None,
         settings_section: None,
         downloader: false,
+        add_window: false,
     };
     for tab in values(src, "active-tab") {
         let name = tab_names
@@ -138,10 +145,16 @@ pub fn plan(src: &str) -> Vec<Screen> {
                         .unwrap_or_else(|| format!("section-{sec}"));
                     push(format!("{name}-{l}"), s);
                 }
+                let mut s = base(tab);
+                s.settings_section = Some(BACKUP_JUMP);
+                push(format!("{name}-backup-and-restore"), s);
             }
             _ => push(name, base(tab)),
         }
     }
+    let mut add = base(0);
+    add.add_window = true;
+    push("add-window".to_owned(), add);
     screens
 }
 

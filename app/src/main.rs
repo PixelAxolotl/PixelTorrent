@@ -5084,6 +5084,8 @@ fn reattach_job(shared: &Arc<Shared>, id: String, locate: bool) {
                 }
                 refresh(&w, &shared, &engine, &store);
             }
+            // Locate puts a removed torrent's speed group back in the file.
+            automation_ui::reload(&shared);
             if w.get_episode_history_open() {
                 let series_id = w.get_episode_history_series_id().to_string();
                 spawn_episode_dialog(w.as_weak(), shared.clone(), series_id, false);
@@ -5206,7 +5208,27 @@ fn capture_screens(shared: &Arc<Shared>) {
         } else {
             w.set_dl_open(false);
         }
-        match w.window().take_snapshot() {
+        let add = screen.add_window.then(|| {
+            // A window of its own, so nothing the user is adding is touched.
+            let add = AddWindow::new().expect("add window failed");
+            add.set_dark_theme(view_snapshot(shared).prefs.dark_theme);
+            add.set_source_summary("Example torrent".into());
+            let dir = lock_store(shared).load_settings().map(|s| s.save_path);
+            add.set_save_dir(dir.unwrap_or_default().into());
+            add.set_group_choices(ModelRc::new(VecModel::from(automation_ui::group_choices(
+                shared,
+            ))));
+            let _ = add.show();
+            add
+        });
+        let shot = match &add {
+            Some(add) => add.window().take_snapshot(),
+            None => w.window().take_snapshot(),
+        };
+        if let Some(add) = add {
+            let _ = add.hide();
+        }
+        match shot {
             Ok(buf) => {
                 let png =
                     pixeltorrent::screenshot::encode_png(buf.width(), buf.height(), buf.as_bytes());

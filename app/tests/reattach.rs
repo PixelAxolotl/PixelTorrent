@@ -12,7 +12,10 @@ use pixeltorrent::engine::{
 };
 use pixeltorrent::peersession::{PeerSession, SessionConfig, Source};
 use pixeltorrent::quiet::{NoticeTracker, QuietPrefs};
-use pixeltorrent::reattach::{check_folder, reattach, Action};
+use pixeltorrent::reattach::{
+    check_folder, reattach, set_lookup_limit_for_test, silence_drive_for_test, wake_drive_for_test,
+    Action,
+};
 use pixeltorrent::store::{ContentLayout, Store};
 
 #[path = "common/disk.rs"]
@@ -1986,4 +1989,112 @@ fn an_unfinished_file_in_another_folder_is_not_continued() {
             std::fs::read(&b).is_ok_and(|d| d == case.files[1].1)
         });
     }
+}
+
+/// The limit is one for the whole process.
+static LOOKUP_LIMIT: Mutex<()> = Mutex::new(());
+
+/// A drive that does not answer must not hold Locate for ever, and must not
+/// let it accept a folder it could not compare.
+#[test]
+fn a_drive_that_does_not_answer_refuses_locate_by_name_after_the_limit() {
+    use pixeltorrent::engine::Placement;
+    let files = three();
+    let (torrent, _) = disk::torrent_in_order(&files, None);
+    let base = std::env::temp_dir().join(format!("pt-silent-{}", std::process::id()));
+    let chosen = base.join("chosen").join("Show");
+    for (name, data) in &files {
+        write(&chosen.join(name), data);
+    }
+    let silent = base.join("offline");
+    let placement = Placement {
+        torrent,
+        output_dir: base.join("old").to_string_lossy().into_owned(),
+        folder: "Show".to_owned(),
+        layout: ContentLayout::Subfolder,
+        selected: None,
+        progress: Vec::new(),
+    };
+    let offline = other(&silent.join("Other"), false, None);
+    let offline = OtherFolder {
+        name: "Offline".to_owned(),
+        ..offline
+    };
+    let _limit = LOOKUP_LIMIT.lock().unwrap_or_else(|e| e.into_inner());
+    silence_drive_for_test(silent.clone());
+    set_lookup_limit_for_test(std::time::Duration::from_millis(300));
+    let started = std::time::Instant::now();
+    let result = check_folder(&placement, &[offline], Action::Locate(&chosen));
+    wake_drive_for_test(&silent);
+    set_lookup_limit_for_test(std::time::Duration::ZERO);
+    let Err(err) = result else {
+        panic!("an unreachable folder cannot be compared");
+    };
+    assert!(
+        started.elapsed() < std::time::Duration::from_secs(5),
+        "{err}"
+    );
+    assert!(err.contains("\"Offline\""), "{err}");
+    assert!(err.contains("does not answer"), "{err}");
+}
+
+/// A slow drive with many torrents takes longer than the limit in all, but it
+/// does answer. One that never does is still refused, by its own name.
+#[test]
+fn a_slow_drive_that_keeps_answering_does_not_refuse_locate() {
+    use pixeltorrent::engine::Placement;
+    use std::time::{Duration, Instant};
+    let files = three();
+    let (torrent, _) = disk::torrent_in_order(&files, None);
+    let base = std::env::temp_dir().join(format!("pt-slow-{}", std::process::id()));
+    let chosen = base.join("chosen").join("Show");
+    for (name, data) in &files {
+        write(&chosen.join(name), data);
+    }
+    let placement = Placement {
+        torrent,
+        output_dir: base.join("old").to_string_lossy().into_owned(),
+        folder: "Show".to_owned(),
+        layout: ContentLayout::Subfolder,
+        selected: None,
+        progress: Vec::new(),
+    };
+    let named = |name: &str| OtherFolder {
+        name: name.to_owned(),
+        ..other(&base.join(name).join("Other"), false, None)
+    };
+    // More than there are threads, so some wait for their turn.
+    let slow: Vec<_> = (0..12).map(|i| named(&format!("slow{i}"))).collect();
+    let mut one_dead = slow.clone();
+    one_dead.insert(3, named("dead"));
+
+    let _limit = LOOKUP_LIMIT.lock().unwrap_or_else(|e| e.into_inner());
+    let limit = Duration::from_millis(1_000);
+    let check = |others: &[OtherFolder]| {
+        for o in others {
+            silence_drive_for_test(o.dir.clone());
+        }
+        set_lookup_limit_for_test(limit);
+        let started = Instant::now();
+        let result = std::thread::scope(|scope| {
+            scope.spawn(|| {
+                for o in &slow {
+                    std::thread::sleep(Duration::from_millis(200));
+                    wake_drive_for_test(&o.dir);
+                }
+            });
+            check_folder(&placement, others, Action::Locate(&chosen)).map(|_| ())
+        });
+        set_lookup_limit_for_test(Duration::ZERO);
+        for o in others {
+            wake_drive_for_test(&o.dir);
+        }
+        assert!(started.elapsed() > limit * 2);
+        result
+    };
+    assert_eq!(check(&slow), Ok(()));
+    let err = check(&one_dead).unwrap_err();
+    assert!(err.contains("\"dead\""), "{err}");
+    assert!(err.contains("does not answer"), "{err}");
+    let _ = std::fs::remove_dir_all(&base);
 }

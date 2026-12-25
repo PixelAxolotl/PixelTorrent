@@ -5,8 +5,9 @@ use std::collections::HashSet;
 use std::fs::File;
 use std::io;
 use std::path::{Path, PathBuf};
-use std::sync::Mutex;
-use std::time::SystemTime;
+use std::sync::atomic::{AtomicBool, AtomicU64, AtomicUsize, Ordering};
+use std::sync::{mpsc, Arc, Mutex};
+use std::time::{Duration, Instant, SystemTime};
 
 use crate::commands::CmdError;
 use crate::engine::{folder_clash, Backend, Checked, Engine, OtherFolder, Placement, Removed};
@@ -381,7 +382,7 @@ pub fn wake_drive_for_test(dir: &Path) {
 
 pub(crate) fn wait_for_drive(path: &Path) {
     while silent_drives().iter().any(|dir| path.starts_with(dir)) {
-        std::thread::sleep(std::time::Duration::from_millis(10));
+        std::thread::sleep(Duration::from_millis(10));
     }
 }
 
@@ -403,40 +404,162 @@ fn resolve(path: &Path) -> io::Result<PathBuf> {
     }
 }
 
-/// The torrents with every path resolved.
-fn really_at(others: &[OtherFolder]) -> Result<Vec<OtherFolder>, String> {
-    let resolve_all = |o: &OtherFolder| -> io::Result<OtherFolder> {
-        let dir = resolve(&o.dir)?;
-        let place = |f: &String| Ok(resolve(&dir.join(f))?.to_string_lossy().into_owned());
-        let files = o.files.as_ref();
-        let files = files.map(|list| list.iter().map(place).collect::<io::Result<_>>());
-        Ok(OtherFolder {
-            dir: dir.clone(),
-            files: files.transpose()?,
-            ..o.clone()
-        })
-    };
-    others
-        .iter()
-        .map(|o| {
-            resolve_all(o).map_err(|e| format!("the files of \"{}\" cannot be found ({e})", o.name))
-        })
-        .collect()
+static LOOKUP_LIMIT_MS: AtomicU64 = AtomicU64::new(0);
+
+/// Test hook: how long no path may be answered before Locate gives up; 0 is the
+/// normal limit.
+#[doc(hidden)]
+pub fn set_lookup_limit_for_test(limit: Duration) {
+    let ms = u64::try_from(limit.as_millis()).unwrap_or(u64::MAX);
+    LOOKUP_LIMIT_MS.store(ms, Ordering::SeqCst);
 }
 
-/// `place` with every link followed, if that can be told. Blocks on the disk.
+fn lookup_limit() -> Duration {
+    match LOOKUP_LIMIT_MS.load(Ordering::SeqCst) {
+        0 => crate::engine::LOOKUP_LIMIT,
+        ms => Duration::from_millis(ms),
+    }
+}
+
+/// `other` with every path resolved; `answered` is called after each of them.
+fn resolve_all(other: &OtherFolder, answered: impl Fn()) -> io::Result<OtherFolder> {
+    let ask = |path: &Path| {
+        let real = resolve(path);
+        answered();
+        real
+    };
+    let dir = ask(&other.dir)?;
+    let place = |f: &String| Ok(ask(&dir.join(f))?.to_string_lossy().into_owned());
+    let files = other.files.as_ref();
+    let files = files.map(|list| list.iter().map(place).collect::<io::Result<_>>());
+    Ok(OtherFolder {
+        files: files.transpose()?,
+        dir,
+        ..other.clone()
+    })
+}
+
+/// How many threads ask the disk for one `really_at`. On a drive that does not
+/// answer they stay until it does.
+const LOOKUP_THREADS: usize = 8;
+
+/// What the threads of one `really_at` share.
+struct Lookups {
+    others: Vec<OtherFolder>,
+    next: AtomicUsize,
+    /// Paths answered so far, over all threads.
+    answered: AtomicUsize,
+    /// The torrents being looked up now, in the order they were begun.
+    asking: Mutex<Vec<usize>>,
+    given_up: AtomicBool,
+}
+
+impl Lookups {
+    fn asking(&self) -> std::sync::MutexGuard<'_, Vec<usize>> {
+        self.asking.lock().unwrap_or_else(|e| e.into_inner())
+    }
+
+    fn work(&self, send: &mpsc::Sender<(usize, io::Result<OtherFolder>)>) {
+        while !self.given_up.load(Ordering::Relaxed) {
+            let i = self.next.fetch_add(1, Ordering::Relaxed);
+            let Some(other) = self.others.get(i) else {
+                return;
+            };
+            self.asking().push(i);
+            let found = resolve_all(other, || {
+                self.answered.fetch_add(1, Ordering::Relaxed);
+            });
+            self.asking().retain(|at| *at != i);
+            if send.send((i, found)).is_err() {
+                return;
+            }
+        }
+    }
+}
+
+/// The torrents with every path resolved. However long it takes in all, it goes
+/// on while paths are answered. When none is within the limit, the rest cannot
+/// be skipped: one of those folders might be the one chosen, behind a link, so
+/// the answer is an error that names one.
+fn really_at(others: &[OtherFolder]) -> Result<Vec<OtherFolder>, String> {
+    let lookups = Arc::new(Lookups {
+        others: others.to_vec(),
+        next: AtomicUsize::new(0),
+        answered: AtomicUsize::new(0),
+        asking: Mutex::default(),
+        given_up: AtomicBool::new(false),
+    });
+    let (send, receive) = mpsc::channel();
+    for _ in 0..others.len().min(LOOKUP_THREADS) {
+        let (lookups, send) = (lookups.clone(), send.clone());
+        let thread = std::thread::Builder::new().spawn(move || lookups.work(&send));
+        if let Err(e) = thread {
+            log::warn!("reattach: cannot start a lookup: {e}");
+        }
+    }
+    drop(send);
+    let found = collect_lookups(&lookups, &receive);
+    lookups.given_up.store(true, Ordering::Relaxed);
+    found
+}
+
+fn collect_lookups(
+    lookups: &Lookups,
+    receive: &mpsc::Receiver<(usize, io::Result<OtherFolder>)>,
+) -> Result<Vec<OtherFolder>, String> {
+    let others = &lookups.others;
+    let mut found: Vec<Option<OtherFolder>> = vec![None; others.len()];
+    let limit = lookup_limit();
+    let mut answered = 0;
+    let mut since = Instant::now();
+    while let Some(missing) = found.iter().position(Option::is_none) {
+        match receive.recv_timeout(Duration::from_millis(50)) {
+            Ok((i, Ok(real))) => {
+                found[i] = Some(real);
+                continue;
+            }
+            Ok((i, Err(e))) => {
+                let name = &others[i].name;
+                return Err(format!("the files of \"{name}\" cannot be found ({e})"));
+            }
+            Err(mpsc::RecvTimeoutError::Timeout) => {}
+            Err(mpsc::RecvTimeoutError::Disconnected) => {
+                let name = &others[missing].name;
+                return Err(format!("the files of \"{name}\" could not be looked up"));
+            }
+        }
+        let now = lookups.answered.load(Ordering::Relaxed);
+        if now != answered {
+            answered = now;
+            since = Instant::now();
+        } else if since.elapsed() > limit {
+            let silent = lookups.asking().first().copied().unwrap_or(missing);
+            let other = &others[silent];
+            return Err(format!(
+                "the folder of \"{}\" ({}) does not answer, so it cannot be told whether it overlaps; try again when its drive is back",
+                other.name,
+                other.dir.display()
+            ));
+        }
+    }
+    Ok(found.into_iter().flatten().collect())
+}
+
+/// `place` with every link followed, if that can be told. Blocks on the disk for
+/// as long as it takes: a late answer is still worth having.
 pub(crate) fn really_one(place: &OtherFolder) -> Option<OtherFolder> {
-    let found = really_at(std::slice::from_ref(place));
-    let found = found.inspect_err(|e| log::warn!("reattach: {e}"));
-    found.ok()?.pop()
+    let found = resolve_all(place, || {});
+    let found =
+        found.inspect_err(|e| log::warn!("reattach: {} cannot be found: {e}", place.dir.display()));
+    found.ok()
 }
 
 /// Before a move: wait, with no lock held, until it is known whether a delete
 /// that still runs is in the way.
 pub(crate) fn settle_deletes<B: Backend>(engine: &Mutex<Engine<B>>, id: &str, new_dir: &str) {
-    let until = std::time::Instant::now() + crate::engine::LOOKUP_LIMIT * 2;
-    while !lock(engine).deletes_known(id, new_dir) && std::time::Instant::now() < until {
-        std::thread::sleep(std::time::Duration::from_millis(20));
+    let until = Instant::now() + crate::engine::LOOKUP_LIMIT * 2;
+    while !lock(engine).deletes_known(id, new_dir) && Instant::now() < until {
+        std::thread::sleep(Duration::from_millis(20));
     }
 }
 
@@ -499,9 +622,11 @@ pub fn check_folder(
         }
         Action::DownloadAgain => vec![old_root.clone()],
     };
+    // Once for all candidates, so that a silent drive is waited for only once.
+    let claims = really_at(others)?;
     let mut result = Err("there is no folder to check".to_owned());
     for candidate in tried {
-        result = check_candidate(place, others, action, &old_root, candidate);
+        result = check_candidate(place, others, &claims, action, &old_root, candidate);
         if result.is_ok() {
             break;
         }
@@ -512,6 +637,7 @@ pub fn check_folder(
 fn check_candidate(
     place: &Placement,
     others: &[OtherFolder],
+    claims: &[OtherFolder],
     action: Action,
     old_root: &Path,
     root: PathBuf,
@@ -522,11 +648,10 @@ fn check_candidate(
         .filter(|f| !f.padding)
         .map(|f| f.path.to_string_lossy().into_owned())
         .collect();
-    let claims = really_at(others)?;
     let root = resolve(&root).map_err(|e| format!("cannot open {}: {e}", root.display()))?;
     let (output_dir, folder, layout) = saved_as(&root, place)?;
     let flat = crate::engine::is_flat_layout(layout, &folder, Some(files.len()));
-    if let Some(name) = folder_clash(&root, flat, &names, &claims) {
+    if let Some(name) = folder_clash(&root, flat, &names, claims) {
         return Err(format!("that folder is also used by \"{name}\""));
     }
     let root_id = folder_id(&root).map_err(|e| format!("cannot open {}: {e}", root.display()))?;
@@ -553,7 +678,7 @@ fn check_candidate(
         progress: found.good,
         unchecked: found.unchecked,
         others: others.to_vec(),
-        claims,
+        claims: claims.to_vec(),
     })
 }
 
@@ -686,6 +811,17 @@ fn finish_locate<B: Backend>(
                     .map_err(|e| CmdError::new("bad_tag", e.to_string()))?;
             }
             store.save_tags(&tags)?;
+        }
+    }
+    if let Some(group) = engine
+        .removed(id)
+        .and_then(|removed| removed.group)
+        .filter(|name| !name.is_empty())
+    {
+        // A group that was deleted meanwhile is not an error.
+        let mut auto = store.load_automation()?;
+        if auto.assign_group(id, &group) {
+            store.save_automation(&auto)?;
         }
     }
     if let Some(snapshot) = engine.history_snapshot(id) {

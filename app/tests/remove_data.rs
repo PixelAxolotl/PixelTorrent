@@ -895,6 +895,74 @@ fn a_torrent_added_through_a_link_waits_for_the_delete_of_the_files_there() {
     disk::unlink_dir(&alias);
 }
 
+/// A drive that answers only after the time a lookup is waited for: what it says
+/// then still counts, for the place of the delete and for that of the torrent.
+#[test]
+fn a_late_answer_about_the_place_of_a_torrent_still_counts() {
+    let late = |same_place: bool| {
+        let mut world = World::new();
+        let real = world.base.join("real");
+        if same_place {
+            std::fs::rename(world.save(), &real).unwrap();
+            link_dir(&real, &world.save());
+        }
+        let first = world.add(&two(), None);
+        let ids = std::slice::from_ref(&first);
+        let pending = remove_jobs_begin(&mut world.engine, &world.store, ids, true).unwrap();
+        wait_until("the files are noted", || pending.noted_for_test() == 1);
+
+        let files = [("a.bin", two()[0].1.clone())];
+        let (dir, silent) = if same_place {
+            // Only the name that the delete goes by is silent.
+            (real, world.save())
+        } else {
+            let dir = world.base.join("second");
+            write(&dir.join("Show/a.bin"), &files[0].1);
+            (dir.clone(), dir)
+        };
+        silence_drive_for_test(silent.clone());
+        let (bytes, second) = torrent_in_order(&files, None);
+        let engine = &mut world.engine;
+        engine
+            .backend()
+            .remember_source(&second, Source::TorrentBytes { bytes });
+        let options = AddOptions {
+            layout: ContentLayout::Subfolder,
+            ..Default::default()
+        };
+        let to = dir.to_string_lossy().into_owned();
+        engine
+            .add_with_options(second, "Show".to_owned(), to, options)
+            .unwrap();
+        // This asks the drives.
+        engine.tick_elapsed(1);
+        std::thread::sleep(std::time::Duration::from_millis(10_500));
+        wake_drive_for_test(&silent);
+        std::thread::sleep(std::time::Duration::from_millis(1_000));
+        if same_place {
+            for _ in 0..20 {
+                engine.tick_elapsed(1);
+                std::thread::sleep(std::time::Duration::from_millis(10));
+            }
+            assert_eq!(engine.jobs()[0].state, JobState::Queued);
+        } else {
+            wait_until("it starts before the delete is done", || {
+                engine.tick_elapsed(1);
+                engine.jobs()[0].state == JobState::Done
+            });
+        }
+        assert!(engine.is_deleting());
+        assert_eq!(pending.finish().text(), None);
+        if same_place {
+            disk::unlink_dir(&world.save());
+        }
+    };
+    std::thread::scope(|scope| {
+        scope.spawn(|| late(true));
+        scope.spawn(|| late(false));
+    });
+}
+
 /// Deleting from a drive that is offline must not hold up the other drives.
 #[test]
 fn a_delete_on_a_drive_that_does_not_answer_stops_no_torrent_elsewhere() {

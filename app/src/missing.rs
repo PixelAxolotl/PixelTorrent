@@ -416,6 +416,22 @@ pub fn episode_coverage(
             let removed_marked = records.iter().any(|r| {
                 r.series_id == series.id && r.job_id == job_id && r.removed_incomplete && covers(r)
             });
+            // Another download of a batch that covers it may still be running.
+            let other = records.iter().filter(|r| {
+                r.series_id == series.id && r.job_id != job_id && !r.removed_incomplete && covers(r)
+            });
+            let live: Vec<&JobSnap> = other
+                .filter_map(|r| jobs.iter().find(|j| j.id == r.job_id))
+                .collect();
+            if removed_marked && !live.is_empty() {
+                return match live.iter().find(|j| j.error.is_none()) {
+                    Some(_) => EpisodeCoverage::InProgress,
+                    None => EpisodeCoverage::Failed {
+                        job_id: live[0].id.clone(),
+                        reason: live[0].error.clone().unwrap_or_default(),
+                    },
+                };
+            }
             if removed_marked {
                 EpisodeCoverage::Removed
             } else {

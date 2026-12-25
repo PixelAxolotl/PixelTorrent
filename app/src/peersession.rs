@@ -548,7 +548,10 @@ impl PeerSession {
         };
         let utp = config.enable_incoming && config.utp_enabled && !strict;
         let utp_port = Some(config.listen_port).filter(|port| utp && *port != 0);
-        let mut utp_problem = None;
+        // A port that another program holds from the start leaves uTP off too.
+        let mut utp_problem = utp_port
+            .filter(|port| !udp_free(&rt, *port, config.ipv4_only))
+            .map(|port| format!("uTP is off until the next start: UDP port {port} is in use"));
         // The uTP socket of the start before is closed a moment after it is
         // stopped, and librqbit goes on without uTP when the port is taken.
         let mut start_again = |dht: bool, dht_port: Option<u16>| {

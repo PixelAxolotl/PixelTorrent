@@ -116,6 +116,15 @@ pub fn current(shared: &Arc<Shared>) -> Automation {
     lock_auto(shared).clone()
 }
 
+/// Read the saved settings again, after another thread changed the file.
+pub fn reload(shared: &Arc<Shared>) {
+    let loaded = lock_store(shared).load_automation();
+    match loaded {
+        Ok(auto) => *lock_auto(shared) = auto,
+        Err(e) => log::warn!("automation: cannot read the settings again: {e}"),
+    }
+}
+
 /// Validate, persist and cache `next`. On success the live speed caps are
 /// re-derived so a schedule change takes effect straight away.
 fn commit(shared: &Arc<Shared>, next: Automation) -> Result<(), String> {

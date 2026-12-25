@@ -827,12 +827,16 @@ struct ResumeFile {
 struct Kept {
     resume: ResumeFile,
     tags: Vec<String>,
+    /// The speed group it was in, put back with the tags.
+    #[serde(default)]
+    group: Option<String>,
 }
 
 /// A removed download that Locate can bring back.
 pub struct Removed {
     resume: ResumeFile,
     pub tags: Vec<String>,
+    pub group: Option<String>,
 }
 
 impl Removed {
@@ -976,7 +980,12 @@ pub(crate) fn saved_files(store: &Store, id: &str) -> Option<Vec<std::path::Path
     };
     let root = std::path::PathBuf::from(content_dir(&dir, &resume.folder_resolved(id)));
     let tags = Vec::new();
-    let torrent = Removed { resume, tags }.torrent()?;
+    let torrent = Removed {
+        resume,
+        tags,
+        group: None,
+    }
+    .torrent()?;
     let (_, files) = crate::reattach::torrent_files(&torrent).ok()?;
     Some(files.iter().map(|f| root.join(&f.path)).collect())
 }
@@ -3909,7 +3918,18 @@ impl<B: Backend> Engine<B> {
             tags.sort();
             tags.dedup();
         }
-        let bytes = serde_json::to_vec(&Kept { resume, tags })?;
+        // The group is cleared once the removal is noticed, so it is read now.
+        let group = self
+            .store
+            .load_automation()
+            .ok()
+            .and_then(|auto| auto.group_of.get(id).cloned())
+            .or_else(|| self.removed(id).and_then(|older| older.group));
+        let bytes = serde_json::to_vec(&Kept {
+            resume,
+            tags,
+            group,
+        })?;
         self.store.save_kept(id, &bytes, by_hand)?;
         Ok(())
     }
@@ -3920,6 +3940,7 @@ impl<B: Backend> Engine<B> {
         Some(Removed {
             resume: kept.resume,
             tags: kept.tags,
+            group: kept.group,
         })
     }
 
@@ -3954,6 +3975,7 @@ impl<B: Backend> Engine<B> {
         Ok(Removed {
             resume: serde_json::from_value(resume)?,
             tags: Vec::new(),
+            group: None,
         })
     }
 

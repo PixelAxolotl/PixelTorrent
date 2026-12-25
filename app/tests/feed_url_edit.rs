@@ -38,3 +38,29 @@ fn url_edit_rejects_bad_duplicate_and_unknown() {
         "not_found"
     );
 }
+
+#[test]
+fn url_edit_moves_shows_limited_to_that_feed() {
+    let s = store("c");
+    let id = add_feed_subscription(&s, "https://a.example/rss", "Show").unwrap();
+    let mut limited = pixeltorrent::series::Series::new("s1", "Limited");
+    limited.feed_urls = vec![
+        "https://a.example/rss".into(),
+        "https://z.example/rss".into(),
+    ];
+    let mut other = pixeltorrent::series::Series::new("s2", "Other");
+    other.feed_urls = vec!["https://z.example/rss".into()];
+    s.upsert_series(&limited).unwrap();
+    s.upsert_series(&other).unwrap();
+    set_feed_url(&s, &id, "https://b.example/rss").unwrap();
+    let all = s.load_series().unwrap();
+    let get = |id: &str| all.iter().find(|x| x.id == id).unwrap().feed_urls.clone();
+    assert_eq!(
+        get(&limited.id),
+        vec![
+            "https://b.example/rss".to_string(),
+            "https://z.example/rss".to_string()
+        ]
+    );
+    assert_eq!(get(&other.id), vec!["https://z.example/rss".to_string()]);
+}

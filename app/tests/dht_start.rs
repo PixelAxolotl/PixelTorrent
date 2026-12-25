@@ -165,3 +165,23 @@ fn the_dht_file_of_older_versions_is_taken_over_once() {
     assert_eq!(std::fs::read_to_string(&own).unwrap(), "mine");
     assert_eq!(std::fs::read_to_string(&shared).unwrap(), "old");
 }
+
+/// A listen port that another program holds from the start leaves uTP off, and
+/// that is said, also when nothing else went wrong.
+#[test]
+fn a_utp_port_held_by_another_program_is_said() {
+    let dir = fresh_dir("utp-held");
+    let tcp = std::net::TcpListener::bind("[::]:0").unwrap();
+    let listen = tcp.local_addr().unwrap().port();
+    drop(tcp);
+    let (_other, listen) = hold_udp(&dir.join("utp"), Some(listen));
+    let config = SessionConfig {
+        enable_incoming: true,
+        utp_enabled: true,
+        listen_port: listen,
+        ..config(dir.join("dht.json"))
+    };
+    let session = PeerSession::new_with_config(dir.join("out"), config).unwrap();
+    let said = session.utp_problem().unwrap_or_default();
+    assert!(said.starts_with("uTP is off"), "{said}");
+}

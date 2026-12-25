@@ -32,6 +32,20 @@ fn every_tab_section_and_view_in_the_ui_is_captured() {
     assert_eq!(names.len(), before);
 }
 
+/// The Add window and the Backup and Restore buttons are screens of their own.
+#[test]
+fn the_add_window_and_the_backup_buttons_are_captured() {
+    let screens = screenshot::plan(UI);
+    assert!(screens.iter().any(|s| s.add_window));
+    let backup = screens
+        .iter()
+        .find(|s| s.settings_section == Some(screenshot::BACKUP_JUMP));
+    assert!(backup.is_some_and(|s| s.file.ends_with("backup-and-restore")));
+    // The page knows how to scroll there.
+    assert!(UI.contains("backup-head :="));
+    assert!(UI.contains("n == 100 ?"));
+}
+
 #[test]
 fn details_are_skipped_only_when_no_torrent_is_available() {
     let screens = screenshot::plan(UI);

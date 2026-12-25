@@ -483,7 +483,7 @@ fn a_rule_changed_during_the_downloads_is_judged_as_it_is_now() {
 }
 
 #[test]
-fn an_item_stays_unseen_when_its_feed_url_changes_during_the_check() {
+fn a_limited_show_keeps_its_item_when_the_feed_url_changes_during_the_check() {
     let dir = std::env::temp_dir().join(format!("pt-poll-url-{}", std::process::id()));
     let _ = std::fs::remove_dir_all(&dir);
     let store = Store::open(&dir).unwrap();
@@ -498,15 +498,17 @@ fn an_item_stays_unseen_when_its_feed_url_changes_during_the_check() {
 
     let now = reload_current(&store, &shows, &shows, &[], true).unwrap();
     let it = item(id, "Show S01E01 1080p", "k1");
-    assert!(plan_for_item(&now.working, &now.feeds, &it, 1000).is_none());
+    // The show moved with the feed, so the item is planned like one of a
+    // show that is not limited to any feed, instead of looking unowned.
+    let plan = plan_for_item(&now.working, &now.feeds, &it, 1000).expect("still followed");
+    assert_eq!(plan.series_id, "s1");
+    assert_eq!(plan.feed_url, "https://example.com/moved");
+    // Should the show go away during the check, the item is still left
+    // unseen, judged by the address it was fetched from.
     let live = [(id.clone(), it.key.clone())].into();
-    let action =
-        |feeds: &[Feed]| unowned_action_for(&shows, feeds, &it, &live, &Default::default(), false);
-    assert_eq!(action(&at_fetch), UnownedAction::DropUnstaged);
     assert_eq!(
-        action(&now.feeds),
-        UnownedAction::LegacyRules,
-        "with the new URL the item looks as if no show ever had it"
+        unowned_action_for(&shows, &at_fetch, &it, &live, &Default::default(), false),
+        UnownedAction::DropUnstaged
     );
 }
 
