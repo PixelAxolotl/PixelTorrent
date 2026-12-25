@@ -25,12 +25,17 @@ What was planned, what shipped, and what is still open. The detailed per-slice p
 | 2026-12-24 | VPN kill switch (PT-31): torrent traffic bound to the chosen adapter, downloads pause when it drops and resume when it returns | `docs/designs/pixeltorrent.md` (VPN) |
 | 2026-12-24 | Safety fixes: finished pieces saved on pause, quit and every ten seconds, Delete data keeps a file that replaced the torrent's at the same size, waiting links saved sealed and with what was chosen for them | `docs/designs/pixeltorrent.md` (Round 3) |
 | 2026-12-24 | Airing calendar (PT-08): Calendar tab, AniList schedule (off by default), my list, follow and auto-follow from the calendar | `DOCS.md` 1.2, `docs/designs/pixeltorrent.md` |
+| 2026-12-25 | Tidy library (PT-03): finished episodes of followed shows get a place in a library folder that no torrent may use, by hard link or copy; replaces the draft on `feat/round-2-library` | `docs/designs/pixeltorrent.md` (Tidy library) |
+| 2026-12-25 | Fast extension (BEP 6) in the rqbit fork: "have all" / "have none", rejects instead of disconnects, pieces a peer allows while it chokes us; works beside BitTorrent v2 | `docs/designs/pixeltorrent.md` |
+| 2026-12-25 | Preferred codec choice in the Follow dialog | `DOCS.md` 1.5 |
+| 2026-12-25 | Small fixes: Locate no longer held up by an offline drive, shows follow a feed whose address changed, speed group restored by Locate, running batches not listed as removed, message when uTP cannot start | `docs/WIP-TODO.md` for what is left |
+| 2026-12-25 | A minimized window stays on the taskbar | `DOCS.md` 1.1 |
 
-Not wired into the UI (helpers only): `library.rs` path templating and `organize.rs` post-download organizing. The anime-automation plan's TVDB metadata lookup and per-series caps were not built.
+The anime-automation plan's TVDB metadata lookup and per-series caps were not built.
 
 ## Open
 
-See `docs/WIP-TODO.md` for the live list. In short: VPN adapter binding, and tidy library (PT-03).
+See `docs/WIP-TODO.md` for the live list.
 
 ## Decided against
 

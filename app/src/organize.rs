@@ -1,365 +1,627 @@
-//! Post-download library organization: pick the primary video file and
-//! place a copy (or hardlink) of it under the library root.
+//! Tidy library: put the finished episodes of followed shows into the library
+//! folder as `Show/Season 01/Show - S01E02.mkv`.
 //!
-//! Source files are never moved or deleted: seeding must continue.
-//! Destinations are never overwritten: existing files get ` (2)` suffixes
-//! via [`crate::library::plan_destination`].
+//! The torrent's own files are only read, so it keeps seeding. An episode gets
+//! a second name (hard link) in the library, or a copy where that is not
+//! possible; `own_files` keeps torrents from writing to a linked one. Nothing in
+//! the library is ever replaced. A copy is made under a staging name and noted
+//! in a journal, so that a crash leaves nothing behind; the completion comes
+//! again at the next start and finishes the job.
 
-use std::ffi::OsStr;
-use std::fmt;
-use std::fs::{self, OpenOptions};
-use std::io;
+use crate::guarded_storage::{entry, file_id, links, FileId};
+use crate::history::{is_video_file, EpisodeRecord};
+use crate::library::{self, OrganizeMode, TemplateVars};
+use crate::library_folders::{self, LibraryFolders};
+use crate::reattach::{resolve, torrent_files};
+use crate::release::parse;
+use crate::relocation::{copy_into, create_dirs_tracked, publish, stamp_at, sync_dir};
+use crate::store::{EpisodeHistoryEntry, Store, StoreError};
+use serde::{Deserialize, Serialize};
+use std::collections::HashSet;
+use std::fs::{self, File};
+use std::io::{self, Read};
 use std::path::{Path, PathBuf};
-use std::sync::atomic::{AtomicU64, Ordering};
 
-use crate::library::{self, LibraryError, OrganizeMode, TemplateVars};
+/// Without a season nobody guesses one: the number may count through all.
+const ABSOLUTE_TEMPLATE: &str = "{series}/{series} - {absolute_episode:02}.{ext}";
 
-/// What to do with a finished download. `Off` disables post-processing.
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
-pub enum PostDownloadMode {
-    #[default]
-    Off,
-    Copy,
-    Hardlink,
+/// Season (when known) and number.
+type Episode = (Option<u32>, u32);
+
+/// A torrent that just finished.
+pub struct Finished<'a> {
+    pub id: &'a str,
+    pub name: &'a str,
+    /// Its content folder.
+    pub dir: &'a Path,
+    /// `None` when it left the list meanwhile.
+    pub torrent: Option<&'a [u8]>,
+    pub selected: Option<&'a HashSet<usize>>,
 }
 
-/// Which placement actually happened.
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
-pub enum ActualMode {
-    Copy,
-    Hardlink,
+/// A copy into the library that is not finished.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct Journal {
+    source: String,
+    len: u64,
+    staging: String,
+    dest: String,
+    /// The file this copy made at `dest` and still fills, on a drive that has
+    /// no hard links.
+    filling: Option<Filling>,
+    dirs: Vec<String>,
 }
 
-/// Candidate file inside a finished torrent, relative to the download dir.
-#[derive(Debug, Clone, PartialEq, Eq)]
-pub struct VideoCandidate {
-    pub relative_path: PathBuf,
-    pub size_bytes: u64,
+/// A type of its own, as JSON cannot tell `Some(None)` from `None`.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+struct Filling {
+    /// `None` on a drive that gives files no identity.
+    id: FileId,
 }
 
-impl VideoCandidate {
-    pub fn new(relative_path: impl Into<PathBuf>, size_bytes: u64) -> Self {
-        Self {
-            relative_path: relative_path.into(),
-            size_bytes,
+fn episode_of_key(key: &str) -> Option<Episode> {
+    match key.strip_prefix('S') {
+        Some(rest) => {
+            let (season, episode) = rest.split_once('E')?;
+            Some((Some(season.parse().ok()?), episode.parse().ok()?))
         }
+        None => Some((None, key.strip_prefix('E')?.parse().ok()?)),
     }
 }
 
-/// Result of placing one file into the library.
-#[derive(Debug, Clone, PartialEq, Eq)]
-pub struct OrganizeOutcome {
-    pub destination: PathBuf,
-    pub mode_used: ActualMode,
-    pub fell_back: bool,
+fn words(text: &str) -> Vec<String> {
+    let words = text.split(|c: char| !c.is_alphanumeric());
+    let words = words.filter(|w| !w.is_empty());
+    words.map(str::to_lowercase).collect()
 }
 
-/// Typed failures for post-download organization.
-#[derive(Debug)]
-pub enum OrganizeError {
-    SourceMissing(String),
-    NotAFile(String),
-    DestinationExists(String),
-    UnsafePath(String),
-    Library(LibraryError),
-    Io(io::Error),
+fn stem(path: &Path) -> String {
+    let stem = path.file_stem().unwrap_or_default();
+    stem.to_string_lossy().into_owned()
 }
 
-impl fmt::Display for OrganizeError {
-    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
-        match self {
-            Self::SourceMissing(s) => write!(f, "source missing: {s}"),
-            Self::NotAFile(s) => write!(f, "not a file: {s}"),
-            Self::DestinationExists(s) => write!(f, "destination exists: {s}"),
-            Self::UnsafePath(s) => write!(f, "unsafe path: {s}"),
-            Self::Library(e) => write!(f, "{e}"),
-            Self::Io(e) => write!(f, "io error: {e}"),
-        }
-    }
+/// A sample or an extra, by a word in its own name after the show's title or by
+/// the folder it is in.
+fn is_extra(path: &Path, show: &str) -> bool {
+    const EXTRA: &[&str] = &[
+        "sample",
+        "samples",
+        "trailer",
+        "trailers",
+        "extra",
+        "extras",
+        "featurette",
+        "featurettes",
+        "interview",
+        "interviews",
+        "ncop",
+        "nced",
+    ];
+    let extra = |words: &[String]| words.iter().any(|w| EXTRA.contains(&w.as_str()));
+    let (name, title) = (words(&stem(path)), words(show));
+    let name = name.strip_prefix(title.as_slice()).unwrap_or(&name);
+    let folders = path.parent().into_iter().flat_map(Path::components);
+    let mut folders = folders.map(|c| words(&c.as_os_str().to_string_lossy()));
+    // Not a longer folder name: that can be the title of the show.
+    extra(name) || folders.any(|f| f.len() == 1 && extra(&f))
 }
 
-impl std::error::Error for OrganizeError {
-    fn source(&self) -> Option<&(dyn std::error::Error + 'static)> {
-        match self {
-            Self::Library(e) => Some(e),
-            Self::Io(e) => Some(e),
-            _ => None,
-        }
-    }
-}
-
-impl From<LibraryError> for OrganizeError {
-    fn from(e: LibraryError) -> Self {
-        match e {
-            // plan_destination may report a collision when the name space is
-            // exhausted; surface it as DestinationExists.
-            LibraryError::Collision(s) => Self::DestinationExists(s),
-            LibraryError::UnsafePath(s) => Self::UnsafePath(s),
-            other => Self::Library(other),
-        }
-    }
-}
-
-impl From<io::Error> for OrganizeError {
-    fn from(e: io::Error) -> Self {
-        Self::Io(e)
-    }
-}
-
-const VIDEO_EXTS: &[&str] = &["mkv", "mp4", "avi", "webm", "ts", "m4v", "mov"];
-
-/// Client temp suffixes (`foo.mkv.part`, `foo.mkv.!qB`) are not real videos.
-pub fn is_ignored_temp_name(path: &Path) -> bool {
-    let name = path
-        .file_name()
-        .map(|s| s.to_string_lossy().to_lowercase())
-        .unwrap_or_default();
-    name.ends_with(".part") || name.ends_with("!qb")
-}
-
-fn file_ext_lower(path: &Path) -> Option<String> {
-    // A name like `a.mkv.part` reports extension `part` here, which is not a
-    // video extension, so temp files are excluded even without the explicit
-    // `is_ignored_temp_name` check. Keep both: the check documents intent and
-    // covers odd cases like bare `!qB` suffixes.
-    if is_ignored_temp_name(path) {
+/// Which recorded episode a file of a batch is; `None` when that is not sure.
+fn match_episode(record: &EpisodeRecord, path: &Path) -> Option<Episode> {
+    let parsed = parse(&stem(path));
+    let title = words(parsed.title.as_deref()?).concat();
+    let release = parse(&record.release_title).title.unwrap_or_default();
+    let known = [record.series_title.as_str(), release.as_str()];
+    if title.is_empty() || !known.iter().any(|k| words(k).concat() == title) {
         return None;
     }
-    path.extension()
-        .and_then(OsStr::to_str)
-        .map(|e| e.to_ascii_lowercase())
-}
-
-fn is_video(path: &Path) -> bool {
-    match file_ext_lower(path) {
-        Some(e) => VIDEO_EXTS.contains(&e.as_str()),
-        None => false,
-    }
-}
-
-/// Largest video file wins. Ties break by shortest path, then lexicographic.
-pub fn pick_primary_video(files: &[VideoCandidate]) -> Option<&VideoCandidate> {
-    files
-        .iter()
-        .filter(|c| is_video(&c.relative_path))
-        .max_by(|a, b| {
-            a.size_bytes.cmp(&b.size_bytes).then_with(|| {
-                // Larger `max_by` wins, so reverse the "smaller is better"
-                // tiebreakers: fewer components / shorter string / smaller
-                // lexicographic order must compare Greater.
-                b.relative_path
-                    .components()
-                    .count()
-                    .cmp(&a.relative_path.components().count())
-                    .then_with(|| {
-                        b.relative_path
-                            .as_os_str()
-                            .len()
-                            .cmp(&a.relative_path.as_os_str().len())
-                    })
-                    .then_with(|| b.relative_path.cmp(&a.relative_path))
-            })
-        })
-}
-
-/// True only for cross-device link failures: the one case where falling
-/// back from hardlink to copy is correct. Permission, link-limit and other
-/// errors must surface instead of silently copying.
-pub fn is_cross_device_error(e: &io::Error) -> bool {
-    if e.kind() == io::ErrorKind::CrossesDevices {
-        return true;
-    }
-    // Windows ERROR_NOT_SAME_DEVICE; the kind mapping is not reliable there.
-    #[cfg(windows)]
-    {
-        e.raw_os_error() == Some(17)
-    }
-    #[cfg(not(windows))]
-    {
-        false
-    }
-}
-
-/// Render `template` then place `source` at the planned destination.
-pub fn organize_file(
-    source: &Path,
-    library_root: &Path,
-    template: &str,
-    vars: &TemplateVars,
-    mode: PostDownloadMode,
-) -> Result<Option<OrganizeOutcome>, OrganizeError> {
-    if mode == PostDownloadMode::Off {
-        return Ok(None);
-    }
-    let relative = library::render_relative_path(template, vars)?;
-    let actual = match mode {
-        PostDownloadMode::Off => unreachable!("checked above"),
-        PostDownloadMode::Copy => ActualMode::Copy,
-        PostDownloadMode::Hardlink => ActualMode::Hardlink,
+    let episodes = match parsed.absolute_ep {
+        _ if !parsed.season_episodes.is_empty() => parsed.season_episodes,
+        Some(number) => vec![(None, number)],
+        None => {
+            let episodes = parsed.episodes.iter();
+            episodes.map(|e| (parsed.season, *e)).collect()
+        }
     };
-    organize_path(source, library_root, &relative, actual)
+    let [episode] = episodes[..] else {
+        return None;
+    };
+    let pack = episode.0.map(crate::series::pack_key);
+    let mut keys = record.episode_keys.iter();
+    keys.any(|k| Some(k) == pack.as_ref() || episode_of_key(k) == Some(episode))
+        .then_some(episode)
 }
 
-/// Lower-level placement when the caller already rendered `relative`.
-pub fn organize_path(
-    source: &Path,
-    library_root: &Path,
-    relative: &Path,
-    mode: ActualMode,
-) -> Result<Option<OrganizeOutcome>, OrganizeError> {
-    let meta = fs::symlink_metadata(source).map_err(|e| {
-        if e.kind() == io::ErrorKind::NotFound {
-            OrganizeError::SourceMissing(source.display().to_string())
-        } else {
-            OrganizeError::Io(e)
+/// Where in the library an episode goes.
+fn place_of(record: &EpisodeRecord, episode: Episode, file: &Path) -> Result<PathBuf, String> {
+    let show = match record.series_title.trim() {
+        "" => parse(&record.release_title).title,
+        title => Some(title.to_owned()),
+    };
+    let ext = file.extension().map(|e| e.to_string_lossy().into_owned());
+    let (season, number) = episode;
+    let vars = TemplateVars {
+        series: show,
+        season,
+        episode: Some(number),
+        absolute_episode: Some(number),
+        ext,
+        ..Default::default()
+    };
+    let template = match season {
+        Some(_) => library::DEFAULT_TEMPLATE,
+        None => ABSOLUTE_TEMPLATE,
+    };
+    library::render_relative_path(template, &vars).map_err(|e| e.to_string())
+}
+
+/// The library places of the `videos` of a torrent, and how many have none
+/// because it is not sure which episode they are.
+fn plan(
+    records: &[EpisodeRecord],
+    videos: Vec<PathBuf>,
+) -> Result<(Vec<(PathBuf, PathBuf)>, usize), String> {
+    let mut keys: Vec<&String> = records.iter().flat_map(|r| &r.episode_keys).collect();
+    keys.sort_unstable();
+    keys.dedup();
+    let show = records.first().map_or("", |r| r.series_title.as_str());
+    let only = videos.len() == 1;
+    let videos: Vec<PathBuf> = match only {
+        true => videos,
+        false => videos.into_iter().filter(|v| !is_extra(v, show)).collect(),
+    };
+    // One file for one episode needs no telling name.
+    if let ([video], [key], Some(record)) = (&videos[..], &keys[..], records.first()) {
+        if let Some(episode) = episode_of_key(key) {
+            let place = place_of(record, episode, video)?;
+            return Ok((vec![(video.clone(), place)], 0));
         }
-    })?;
-    if !meta.is_file() {
-        return Err(OrganizeError::NotAFile(source.display().to_string()));
     }
-    // Source == destination: nothing to do. Canonicalize when possible so
-    // case/`..`/symlink spellings of the same file still hit the no-op.
-    let planned = library::plan_destination(
-        source,
-        library_root,
-        relative,
-        OrganizeMode::Hardlink,
-        |p| p.exists(),
-    )?;
-    if same_file(&planned.destination, source) {
-        return Ok(None);
-    }
-    if let Some(parent) = planned.destination.parent() {
-        fs::create_dir_all(parent)?;
-    }
-    match mode {
-        ActualMode::Copy => {
-            copy_new(source, &planned.destination).map_err(|e| {
-                if e.kind() == io::ErrorKind::AlreadyExists {
-                    OrganizeError::DestinationExists(planned.destination.display().to_string())
-                } else {
-                    OrganizeError::Io(e)
-                }
-            })?;
-            Ok(Some(OrganizeOutcome {
-                destination: planned.destination,
-                mode_used: ActualMode::Copy,
-                fell_back: false,
-            }))
+    let (mut places, mut unclear) = (Vec::new(), 0);
+    for video in videos {
+        let found = records
+            .iter()
+            .find_map(|r| Some((r, match_episode(r, &video)?)));
+        match found {
+            Some((record, episode)) => {
+                let place = place_of(record, episode, &video)?;
+                places.push((video, place));
+            }
+            None => unclear += 1,
         }
-        ActualMode::Hardlink => {
-            match fs::hard_link(source, &planned.destination) {
-                Ok(()) => Ok(Some(OrganizeOutcome {
-                    destination: planned.destination,
-                    mode_used: ActualMode::Hardlink,
-                    fell_back: false,
-                })),
-                Err(e) if e.kind() == io::ErrorKind::AlreadyExists => Err(
-                    OrganizeError::DestinationExists(planned.destination.display().to_string()),
-                ),
-                // Only cross-device links fall back to a copy; permission,
-                // link-limit and other errors surface to the caller. The copy
-                // itself uses create-new temp+publish so a racy rival still
-                // reports DestinationExists, never overwrite.
-                Err(e) if is_cross_device_error(&e) => {
-                    copy_new(source, &planned.destination).map_err(|e| {
-                        if e.kind() == io::ErrorKind::AlreadyExists {
-                            OrganizeError::DestinationExists(
-                                planned.destination.display().to_string(),
-                            )
-                        } else {
-                            OrganizeError::Io(e)
-                        }
-                    })?;
-                    Ok(Some(OrganizeOutcome {
-                        destination: planned.destination,
-                        mode_used: ActualMode::Copy,
-                        fell_back: true,
-                    }))
-                }
-                Err(e) => Err(OrganizeError::Io(e)),
+    }
+    Ok((places, unclear))
+}
+
+/// Put the episodes of a finished torrent into the library, when it is on and
+/// the torrent is one of a followed show. Returns what to tell the user. Blocks
+/// on the disk: call it with no lock held.
+pub fn add_finished(store: &Store, done: &Finished) -> Vec<String> {
+    let result = add(store, done);
+    result.unwrap_or_else(|e| {
+        log::error!("library: {} was not added: {e}", done.id);
+        vec![format!("{} was not added to the library: {e}", done.name)]
+    })
+}
+
+fn add(store: &Store, done: &Finished) -> Result<Vec<String>, String> {
+    let folders = LibraryFolders::load(store)?;
+    let Some(folder) = folders.current.filter(|_| folders.enabled) else {
+        return Ok(Vec::new());
+    };
+    let records = match store.episode_history_load().entry {
+        EpisodeHistoryEntry::Loaded(history) => history.records,
+        EpisodeHistoryEntry::Missing => Vec::new(),
+        EpisodeHistoryEntry::Unreadable(e) => return Err(e.to_string()),
+    };
+    let mut records: Vec<EpisodeRecord> = records
+        .into_iter()
+        .filter(|r| r.job_id == done.id)
+        .collect();
+    if records.is_empty() {
+        return Ok(Vec::new());
+    }
+    // The newest attempt first.
+    records.sort_by_key(|r| std::cmp::Reverse(r.added_at));
+    let root = PathBuf::from(&folder.path);
+    if !root.is_dir() {
+        return Err(format!("the folder {} is not there", folder.path));
+    }
+    library_folders::refuse(store, &[done.dir.into()], &[])?;
+    recover(store)?;
+
+    let (_, files) = torrent_files(done.torrent.ok_or("it is no longer in the list")?)?;
+    let mut videos = Vec::new();
+    for (i, file) in files.iter().enumerate() {
+        let ticked = done.selected.is_none_or(|set| set.contains(&i));
+        if !ticked || file.padding || !is_video_file(&file.path) {
+            continue;
+        }
+        let there = entry(done.dir, &file.path)?;
+        if there.is_none_or(|meta| meta.len() != file.len) {
+            return Err(format!("{} is not there or not whole", file.path.display()));
+        }
+        videos.push(file.path.clone());
+    }
+    let (places, unclear) = plan(&records, videos)?;
+    if !places.is_empty() {
+        library_folders::mark_used(store, &folder)?;
+    }
+    let (mut added, mut notes) = (0, Vec::new());
+    for (video, place) in places {
+        match put(store, &done.dir.join(&video), &root, &place) {
+            Ok(true) => added += 1,
+            Ok(false) => {}
+            Err(e) => {
+                log::error!("library: {}: {e}", video.display());
+                notes.push(format!(
+                    "{} was not added to the library: {e}",
+                    video.display()
+                ));
             }
         }
     }
+    let count = |n: usize, what: &str| format!("{n} {what}{}", if n == 1 { "" } else { "s" });
+    if added > 0 {
+        let episodes = count(added, "episode");
+        notes.push(format!("added {episodes} of {} to the library", done.name));
+    }
+    if unclear > 0 {
+        let videos = count(unclear, "video file");
+        notes.push(format!(
+            "{videos} of {} not added to the library: not sure which episode",
+            done.name
+        ));
+    }
+    Ok(notes)
 }
 
-fn same_file(dest: &Path, source: &Path) -> bool {
-    if dest == source {
-        return true;
-    }
-    match (fs::canonicalize(dest), fs::canonicalize(source)) {
-        (Ok(a), Ok(b)) => a == b,
-        _ => false,
-    }
-}
-
-/// Copy without ever overwriting or exposing a partial file at the final
-/// name: bytes go to a create_new temp file in the destination directory
-/// (same volume, so the publish step cannot hit cross-device errors), then
-/// the temp file is hard-linked onto the final name. The link fails with
-/// AlreadyExists if a rival appeared after planning, which is the
-/// no-overwrite guarantee `fs::rename` cannot give on Windows (it replaces
-/// the target). The temp file is removed on every path.
-fn copy_new(source: &Path, dest: &Path) -> io::Result<()> {
-    static TMP_SEQ: AtomicU64 = AtomicU64::new(0);
-    let base = dest
-        .file_name()
-        .map(|s| s.to_string_lossy().into_owned())
-        .unwrap_or_else(|| "file".to_owned());
-    let tmp = dest.with_file_name(format!(
-        ".{base}.pixeltorrent-tmp-{}-{}",
-        std::process::id(),
-        TMP_SEQ.fetch_add(1, Ordering::SeqCst)
-    ));
-    let copy = (|| {
-        let reader = fs::File::open(source)?;
-        let mut writer = OpenOptions::new().write(true).create_new(true).open(&tmp)?;
-        let result = io::copy(&mut std::io::BufReader::new(reader), &mut writer)
-            .and_then(|_| writer.sync_all());
-        drop(writer);
-        result.map(|_| ())
-    })();
-    if let Err(e) = copy {
-        let _ = fs::remove_file(&tmp);
-        return Err(e);
-    }
-    if let Err(e) = fs::hard_link(&tmp, dest) {
-        let _ = fs::remove_file(&tmp);
-        // Windows may report an existing destination as PermissionDenied
-        // rather than AlreadyExists. Keep collision errors consistent.
-        if fs::symlink_metadata(dest).is_ok() {
-            return Err(io::Error::new(io::ErrorKind::AlreadyExists, e));
+/// Whether the same content is at both places already.
+fn same(source: &Path, there: &Path) -> bool {
+    let regular = fs::symlink_metadata(there).is_ok_and(|m| m.is_file());
+    let equal = || -> io::Result<bool> {
+        let (mut a, mut b) = (File::open(source)?, File::open(there)?);
+        let id = file_id(&a)?;
+        if id.is_some() && id == file_id(&b)? {
+            return Ok(true);
         }
-        return Err(e);
+        let mut left = a.metadata()?.len();
+        if left != b.metadata()?.len() {
+            return Ok(false);
+        }
+        let (mut x, mut y) = (vec![0; 1 << 20], vec![0; 1 << 20]);
+        while left > 0 {
+            let n = left.min(x.len() as u64) as usize;
+            a.read_exact(&mut x[..n])?;
+            b.read_exact(&mut y[..n])?;
+            if x[..n] != y[..n] {
+                return Ok(false);
+            }
+            left -= n as u64;
+        }
+        Ok(true)
+    };
+    regular && equal().unwrap_or(false)
+}
+
+/// `false`: it is there already. Another file of that name stays, and this one
+/// gets ` (2)` behind its name.
+fn put(store: &Store, source: &Path, root: &Path, place: &Path) -> Result<bool, String> {
+    // A folder in the library can be a link that leads out of it.
+    let real = |path: &Path| {
+        resolve(path).map_err(|e| format!("cannot tell where {} is: {e}", path.display()))
+    };
+    let parent = root.join(place);
+    let parent = parent.parent().unwrap_or(root);
+    if !real(parent)?.starts_with(real(root)?) {
+        return Err(format!("{} leads out of the library", parent.display()));
     }
-    let _ = fs::remove_file(&tmp);
-    Ok(())
+    let taken = |path: &Path| fs::symlink_metadata(path).is_ok();
+    // More than once only when something comes there between the look and the link.
+    for _ in 0..5 {
+        let other = |path: &Path| taken(path) && !same(source, path);
+        let planned = library::plan_destination(source, root, place, OrganizeMode::Hardlink, other)
+            .map_err(|e| e.to_string())?;
+        let dest = planned.destination;
+        if taken(&dest) {
+            return Ok(false);
+        }
+        match link_or_copy(store, source, &dest, link_counted) {
+            Ok(()) => return Ok(true),
+            // Something came there just now: look again.
+            Err(_) if taken(&dest) => {}
+            Err(e) => return Err(e),
+        }
+    }
+    Err(format!(
+        "the names for it in {} are taken",
+        parent.display()
+    ))
+}
+
+/// A link that the drive also counts. The count is what keeps a later torrent
+/// from writing to the library's file, so without it a copy has to do.
+fn link_counted(from: &Path, to: &Path) -> io::Result<()> {
+    fs::hard_link(from, to)?;
+    match File::open(to).and_then(|file| links(&file)) {
+        Ok(2..) => Ok(()),
+        _ => {
+            fs::remove_file(to)?;
+            Err(io::ErrorKind::Unsupported.into())
+        }
+    }
+}
+
+fn link_or_copy(
+    store: &Store,
+    source: &Path,
+    dest: &Path,
+    link: impl Fn(&Path, &Path) -> io::Result<()>,
+) -> Result<(), String> {
+    let parent = dest.parent().unwrap_or(dest);
+    let mut dirs = Vec::new();
+    let made = create_dirs_tracked(parent, &mut dirs)
+        .map_err(|e| format!("cannot create {}: {e}", parent.display()))
+        // Never replaces; another drive or a drive without links gets a copy.
+        .and_then(|()| match link(source, dest) {
+            Err(_) if fs::symlink_metadata(dest).is_err() => {
+                copy(store, source, dest, &dirs, &link)
+            }
+            linked => linked.map_err(|e| format!("cannot create {}: {e}", dest.display())),
+        });
+    match made {
+        Ok(()) => {
+            let above = dirs.iter().filter_map(|dir| Path::new(dir).parent());
+            let mut changed = above.chain([parent]);
+            let synced = changed.try_for_each(sync_dir);
+            synced.map_err(|e| format!("cannot save {}: {e}", dest.display()))
+        }
+        Err(e) => {
+            remove_empty(&dirs);
+            Err(e)
+        }
+    }
+}
+
+fn copy(
+    store: &Store,
+    source: &Path,
+    dest: &Path,
+    dirs: &[String],
+    link: &impl Fn(&Path, &Path) -> io::Result<()>,
+) -> Result<(), String> {
+    let text = |p: &Path| {
+        let text = p.to_str().map(str::to_owned);
+        text.ok_or_else(|| format!("the name of {} cannot be saved", p.display()))
+    };
+    let failed = |e: io::Error| format!("cannot copy {}: {e}", source.display());
+    let before = stamp_at(source).ok_or_else(|| failed(io::ErrorKind::NotFound.into()))?;
+    let time = std::time::UNIX_EPOCH.elapsed().unwrap_or_default();
+    let name = format!(
+        ".pixeltorrent-{}-{}.part",
+        std::process::id(),
+        time.as_nanos()
+    );
+    let staging = dest.with_file_name(name);
+    let mut journal = Journal {
+        source: text(source)?,
+        len: before.0,
+        staging: text(&staging)?,
+        dest: text(dest)?,
+        filling: None,
+        dirs: dirs.to_vec(),
+    };
+    let mut output = File::create_new(&staging).map_err(failed)?;
+    let save = |journal: &Journal| {
+        let saved = store.save_library_journal(Some(journal));
+        saved.map_err(|e| format!("cannot save the journal of the copy: {e}"))
+    };
+    let copied = save(&journal).and_then(|()| {
+        copy_into(source, &mut output).map_err(failed)?;
+        if stamp_at(source) != Some(before) || stamp_at(&staging).map(|s| s.0) != Some(before.0) {
+            return Err(format!("{} changed while it was copied", source.display()));
+        }
+        if let Some(mut file) = publish(&staging, dest, link).map_err(failed)? {
+            let id = file_id(&file).unwrap_or(None);
+            journal.filling = Some(Filling { id });
+            save(&journal)?;
+            copy_into(&staging, &mut file).map_err(failed)?;
+        }
+        Ok(())
+    });
+    drop(output);
+    if copied.is_ok() {
+        let _ = fs::remove_file(&staging);
+        journal.filling = None;
+        // Else the next start would take the finished file for a half one.
+        if let Err(e) = store.save_library_journal(None) {
+            log::error!("library: cannot clear the journal: {e}");
+        }
+    } else if let Some(left) = undo(store, &journal)? {
+        log::warn!("library: {left}");
+    }
+    copied
+}
+
+fn remove_empty(dirs: &[String]) {
+    // `remove_dir` takes only an empty folder.
+    for dir in dirs.iter().rev() {
+        let _ = fs::remove_dir(dir);
+    }
+}
+
+/// Take back what an unfinished copy made, and only that. The returned text
+/// names what had to stay.
+fn undo(store: &Store, journal: &Journal) -> Result<Option<String>, String> {
+    let dest = Path::new(&journal.dest);
+    let original = stamp_at(journal.source.as_ref()).is_some_and(|s| s.0 == journal.len);
+    let mut left = None;
+    if !original {
+        // What was copied so far can be the only copy now.
+        left = Some(format!(
+            "an unfinished copy was left in {}: {} is gone",
+            dest.parent().unwrap_or(dest).display(),
+            journal.source
+        ));
+    } else {
+        if let Some(Filling { id: made }) = journal.filling {
+            let now = File::open(dest).and_then(|f| file_id(&f));
+            if made.is_some() && stamp_at(dest).is_some() && now.is_ok_and(|now| now == made) {
+                let _ = fs::remove_file(dest);
+            }
+            if stamp_at(dest).is_some() {
+                left = Some(format!("{} may not be whole", dest.display()));
+            }
+        }
+        // Made under a name of its own.
+        let _ = fs::remove_file(&journal.staging);
+        remove_empty(&journal.dirs);
+    }
+    store
+        .save_library_journal(None)
+        .map_err(|e| format!("cannot clear the journal of a copy: {e}"))?;
+    Ok(left)
+}
+
+/// Clean up after a copy that a crash cut short.
+pub fn recover(store: &Store) -> Result<Option<String>, String> {
+    let failed = |e: StoreError| format!("the journal of an earlier copy: {e}");
+    match store.load_library_journal() {
+        Ok(None) => Ok(None),
+        Ok(Some(journal)) => undo(store, &journal),
+        // It says nothing any more, and must not stop every later copy.
+        Err(e @ StoreError::Corrupt { .. }) => {
+            store.save_library_journal(None).map_err(failed)?;
+            Ok(Some(format!(
+                "an unfinished copy may be left in the library ({e})"
+            )))
+        }
+        Err(e) => Err(failed(e)),
+    }
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
 
-    #[test]
-    fn copy_collision_returns_exists_when_planning_lost_race() {
-        // plan_destination uses the caller-supplied `exists`; a real
-        // filesystem race (file appears between planning and copy) must still
-        // surface AlreadyExists instead of overwriting. Simulate here via a
-        // pre-existing destination on disk.
-        let dir = std::env::temp_dir().join(format!(
-            "pixeltorrent-org-unit-{}-{}",
-            std::process::id(),
-            "race"
-        ));
+    fn world(name: &str) -> (PathBuf, Store, PathBuf, PathBuf) {
+        let dir = std::env::temp_dir().join(format!("pt-org-{name}-{}", std::process::id()));
         let _ = fs::remove_dir_all(&dir);
-        fs::create_dir_all(&dir).unwrap();
-        let src = dir.join("a.mkv");
-        let dest = dir.join("b.mkv");
-        fs::write(&src, b"x").unwrap();
-        fs::write(&dest, b"taken").unwrap();
-        let err = copy_new(&src, &dest).unwrap_err();
-        assert_eq!(err.kind(), io::ErrorKind::AlreadyExists);
-        assert_eq!(fs::read(&dest).unwrap(), b"taken");
+        fs::create_dir_all(dir.join("lib")).unwrap();
+        let store = Store::open(dir.join("store")).unwrap();
+        let source = dir.join("a.mkv");
+        fs::write(&source, b"episode").unwrap();
+        let dest = dir.join("lib/Show/Season 01/a.mkv");
+        (dir, store, source, dest)
+    }
+
+    fn names(dir: &Path) -> Vec<String> {
+        let entries = fs::read_dir(dir).unwrap().map(|e| e.unwrap().file_name());
+        entries.map(|n| n.to_string_lossy().into_owned()).collect()
+    }
+
+    #[test]
+    fn copies_where_links_do_not_work_and_leaves_no_staging() {
+        // Another drive: only the link inside the library works.
+        let (dir, store, source, dest) = world("drive");
+        let other_drive = |from: &Path, to: &Path| match from == source {
+            true => Err(io::ErrorKind::CrossesDevices.into()),
+            false => fs::hard_link(from, to),
+        };
+        link_or_copy(&store, &source, &dest, other_drive).unwrap();
+        assert_eq!(fs::read(&dest).unwrap(), b"episode");
+        assert_eq!(names(dest.parent().unwrap()), ["a.mkv"]);
+        // A drive without any links.
+        let dest = dest.with_file_name("b.mkv");
+        let none = |_: &Path, _: &Path| Err(io::ErrorKind::Unsupported.into());
+        link_or_copy(&store, &source, &dest, none).unwrap();
+        assert_eq!(fs::read(&dest).unwrap(), b"episode");
+        assert_eq!(names(dest.parent().unwrap()).len(), 2);
+        assert!(store.load_library_journal().unwrap().is_none());
+        assert_eq!(fs::read(&source).unwrap(), b"episode");
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn a_copy_on_a_drive_without_identities_is_remembered() {
+        let (dir, store, source, dest) = world("journal");
+        let text = |p: &Path| p.to_string_lossy().into_owned();
+        let journal = Journal {
+            source: text(&source),
+            len: 7,
+            staging: text(&dir.join("lib/staging")),
+            dest: text(&dest),
+            filling: Some(Filling { id: None }),
+            dirs: Vec::new(),
+        };
+        store.save_library_journal(Some(&journal)).unwrap();
+        assert_eq!(store.load_library_journal().unwrap(), Some(journal));
+        fs::create_dir_all(dest.parent().unwrap()).unwrap();
+        fs::write(&dest, b"ep").unwrap();
+        let said = recover(&store).unwrap().unwrap();
+        assert!(said.contains("may not be whole"), "{said}");
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn a_file_that_comes_during_the_copy_is_not_replaced() {
+        let (dir, store, source, dest) = world("race");
+        let rival = |from: &Path, to: &Path| match from == source {
+            true => Err(io::ErrorKind::CrossesDevices.into()),
+            false => {
+                fs::write(to, b"theirs")?;
+                fs::hard_link(from, to)
+            }
+        };
+        link_or_copy(&store, &source, &dest, rival).unwrap_err();
+        assert_eq!(fs::read(&dest).unwrap(), b"theirs");
+        assert_eq!(names(dest.parent().unwrap()), ["a.mkv"]);
+        assert!(store.load_library_journal().unwrap().is_none());
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn a_crash_is_cleaned_up_and_only_what_the_copy_made_goes() {
+        let (dir, store, source, dest) = world("crash");
+        let folder = dest.parent().unwrap();
+        fs::create_dir_all(folder).unwrap();
+        let staging = folder.join(".pixeltorrent-1.part");
+        let text = |p: &Path| p.to_string_lossy().into_owned();
+        let mut journal = Journal {
+            source: text(&source),
+            len: 7,
+            staging: text(&staging),
+            dest: text(&dest),
+            filling: None,
+            dirs: vec![text(&dir.join("lib/Show")), text(folder)],
+        };
+        let crash = |journal: &Journal| {
+            fs::write(&staging, b"epi").unwrap();
+            fs::write(&dest, b"ep").unwrap();
+            store.save_library_journal(Some(journal)).unwrap();
+        };
+        // Not one the copy made.
+        crash(&journal);
+        assert_eq!(recover(&store).unwrap(), None);
+        assert_eq!(names(folder), ["a.mkv"]);
+        // One it filled, but another file is there now.
+        journal.filling = Some(Filling { id: Some((1, 1)) });
+        crash(&journal);
+        assert!(recover(&store).unwrap().is_some());
+        assert_eq!(names(folder), ["a.mkv"]);
+        // The original is gone: the copy can be all that is left.
+        let id = file_id(&File::open(&dest).unwrap()).unwrap();
+        journal.filling = Some(Filling { id });
+        crash(&journal);
+        fs::rename(&source, dir.join("b.mkv")).unwrap();
+        assert!(recover(&store).unwrap().is_some());
+        assert_eq!(names(folder).len(), 2);
+        fs::rename(dir.join("b.mkv"), &source).unwrap();
+        // The half file itself, with the folders made for it.
+        crash(&journal);
+        assert_eq!(recover(&store).unwrap(), None);
+        assert!(names(&dir.join("lib")).is_empty());
+        assert!(store.load_library_journal().unwrap().is_none());
         let _ = fs::remove_dir_all(&dir);
     }
 }

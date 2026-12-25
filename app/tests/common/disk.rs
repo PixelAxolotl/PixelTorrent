@@ -141,8 +141,9 @@ pub fn link_dir(target: &Path, link: &Path) {
     {
         let status = std::process::Command::new("cmd")
             .args(["/C", "mklink", "/J"])
-            .arg(link)
-            .arg(target)
+            // cmd reads a forward slash as the start of a switch.
+            .arg(link.components().collect::<std::path::PathBuf>())
+            .arg(target.components().collect::<std::path::PathBuf>())
             .stdout(std::process::Stdio::null())
             .status()
             .unwrap();

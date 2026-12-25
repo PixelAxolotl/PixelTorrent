@@ -798,3 +798,61 @@ fn a_seeding_goal_waits_for_a_completion_that_was_put_off() {
         assert_eq!(state(), (!remove).then_some(JobState::Paused));
     }
 }
+
+#[test]
+fn a_finished_episode_goes_into_the_library_from_where_it_was_moved() {
+    let _alone = alone();
+    let dir = fresh_dir("library");
+    let (save, dest, library) = (dir.join("dl"), dir.join("done"), dir.join("library"));
+    std::fs::create_dir_all(&library).unwrap();
+    let torrent = Arc::new(Mutex::new(None));
+    let backend = Fake {
+        stats: finished_stats(),
+        files: vec!["video.mkv".into()],
+        torrent: torrent.clone(),
+        ..Default::default()
+    };
+    let engine = Mutex::new(engine_with(&dir, backend));
+    let store = Store::open(&dir).unwrap();
+    {
+        let mut e = engine.lock().unwrap();
+        e.add(
+            "aa".into(),
+            "Show".into(),
+            save.to_string_lossy().into_owned(),
+        )
+        .unwrap();
+        e.tick_elapsed(1);
+        let content = e.content_dir("aa");
+        std::fs::create_dir_all(&content).unwrap();
+        std::fs::write(content.join("video.mkv"), b"A").unwrap();
+        *torrent.lock().unwrap() = Some(make_torrent(&content));
+        let library = library.to_string_lossy();
+        pixeltorrent::library_folders::choose(&e, &store, true, &library).unwrap();
+    }
+    let record = pixeltorrent::history::EpisodeRecord {
+        series_title: "My Show".into(),
+        episode_keys: vec!["S01E02".into()],
+        job_id: "aa".into(),
+        ..Default::default()
+    };
+    store
+        .transact_episode_history(|h| h.record_download(record))
+        .unwrap();
+    let auto = Automation {
+        move_enabled: true,
+        move_dir: dest.to_string_lossy().into_owned(),
+        ..Default::default()
+    };
+    let notes = autorun::handle_completions(&engine, &store, &auto);
+    assert!(notes.iter().any(|n| n.starts_with("moved")), "{notes:?}");
+    assert!(
+        notes.iter().any(|n| n.starts_with("added 1 episode")),
+        "{notes:?}"
+    );
+    let episode = library.join("My Show/Season 01/My Show - S01E02.mkv");
+    assert_eq!(std::fs::read(episode).unwrap(), b"A");
+    let content = engine.lock().unwrap().content_dir("aa");
+    assert!(content.starts_with(&dest));
+    assert_eq!(std::fs::read(content.join("video.mkv")).unwrap(), b"A");
+}

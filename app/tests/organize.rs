@@ -1,344 +1,340 @@
-use pixeltorrent::library::TemplateVars;
-use pixeltorrent::organize::{
-    is_cross_device_error, is_ignored_temp_name, organize_file, organize_path, pick_primary_video,
-    ActualMode, OrganizeError, PostDownloadMode, VideoCandidate,
-};
+//! Finished episodes in the library: names, links, copies, and what is left alone.
+
+use pixeltorrent::engine::{Engine, EngineCaps};
+use pixeltorrent::history::{EpisodeHistory, EpisodeRecord};
+use pixeltorrent::library_folders::{choose, LibraryFolders};
+use pixeltorrent::organize::{add_finished, Finished};
+use pixeltorrent::peersession::{PeerSession, SessionConfig};
+use pixeltorrent::store::{Settings, Store};
+use std::collections::HashSet;
 use std::path::{Path, PathBuf};
+use std::sync::atomic::{AtomicU64, Ordering};
 
-fn vars(ext: &str) -> TemplateVars {
-    TemplateVars {
-        series: Some("Series".to_owned()),
-        season: Some(1),
-        episode: Some(7),
-        absolute_episode: None,
-        title: None,
-        resolution: None,
-        source: None,
-        group: None,
-        ext: Some(ext.to_owned()),
-    }
+#[path = "common/disk.rs"]
+mod disk;
+use disk::{link_dir, torrent_in_order};
+#[path = "common/temp.rs"]
+mod temp;
+
+static NEXT: AtomicU64 = AtomicU64::new(0);
+
+fn write(path: &Path, data: &[u8]) {
+    std::fs::create_dir_all(path.parent().unwrap()).unwrap();
+    std::fs::write(path, data).unwrap();
 }
 
-fn unique_dir(tag: &str) -> PathBuf {
-    let dir = std::env::temp_dir().join(format!(
-        "pixeltorrent-organize-{}-{}-{}",
-        std::process::id(),
-        tag,
-        std::time::SystemTime::now()
-            .duration_since(std::time::UNIX_EPOCH)
-            .unwrap()
-            .as_nanos()
-    ));
-    let _ = std::fs::remove_dir_all(&dir);
-    std::fs::create_dir_all(&dir).unwrap();
-    dir
-}
-
-fn write_file(path: &Path, bytes: &[u8]) {
-    if let Some(p) = path.parent() {
-        std::fs::create_dir_all(p).unwrap();
-    }
-    std::fs::write(path, bytes).unwrap();
-}
-
-#[test]
-fn off_returns_none() {
-    let dir = unique_dir("off");
-    let src = dir.join("a.mkv");
-    write_file(&src, b"data");
-    let out = organize_file(
-        &src,
-        &dir.join("lib"),
-        pixeltorrent::library::DEFAULT_TEMPLATE,
-        &vars("mkv"),
-        PostDownloadMode::Off,
-    )
-    .unwrap();
-    assert!(out.is_none());
-    let _ = std::fs::remove_dir_all(&dir);
-}
-
-#[test]
-fn copy_copies_bytes_and_leaves_source() {
-    let dir = unique_dir("copy");
-    let src = dir.join("src/a.mkv");
-    write_file(&src, b"bytes123");
-    let out = organize_path(
-        &src,
-        &dir.join("lib"),
-        Path::new("S/a.mkv"),
-        ActualMode::Copy,
-    )
-    .unwrap()
-    .unwrap();
-    assert_eq!(out.mode_used, ActualMode::Copy);
-    assert!(!out.fell_back);
-    assert_eq!(std::fs::read(&out.destination).unwrap(), b"bytes123");
-    assert_eq!(std::fs::read(&src).unwrap(), b"bytes123");
-    let _ = std::fs::remove_dir_all(&dir);
-}
-
-#[test]
-fn hardlink_links_and_leaves_source() {
-    let dir = unique_dir("hardlink");
-    let src = dir.join("src/a.mkv");
-    write_file(&src, b"linked");
-    let out = organize_path(
-        &src,
-        &dir.join("lib"),
-        Path::new("S/a.mkv"),
-        ActualMode::Hardlink,
-    )
-    .unwrap()
-    .unwrap();
-    // Same volume: hardlink. Cross-volume temp setups fall back to copy.
-    assert_eq!(std::fs::read(&out.destination).unwrap(), b"linked");
-    assert_eq!(std::fs::read(&src).unwrap(), b"linked");
-    assert!(!out.fell_back || out.mode_used == ActualMode::Copy);
-    let _ = std::fs::remove_dir_all(&dir);
-}
-
-#[test]
-fn collision_suffixes_and_leaves_original() {
-    let dir = unique_dir("collision");
-    let lib = dir.join("lib");
-    write_file(&lib.join("S/a.mkv"), b"original");
-    let src = dir.join("src/a.mkv");
-    write_file(&src, b"new");
-    let out = organize_path(&src, &lib, Path::new("S/a.mkv"), ActualMode::Copy)
-        .unwrap()
-        .unwrap();
-    assert_eq!(out.destination, lib.join("S/a (2).mkv"));
-    assert_eq!(std::fs::read(lib.join("S/a.mkv")).unwrap(), b"original");
-    assert_eq!(std::fs::read(&out.destination).unwrap(), b"new");
-    let _ = std::fs::remove_dir_all(&dir);
-}
-
-#[test]
-fn hardlink_collision_suffixes() {
-    let dir = unique_dir("hl-collision");
-    let lib = dir.join("lib");
-    write_file(&lib.join("S/a.mkv"), b"original");
-    let src = dir.join("src/a.mkv");
-    write_file(&src, b"new");
-    let out = organize_path(&src, &lib, Path::new("S/a.mkv"), ActualMode::Hardlink)
-        .unwrap()
-        .unwrap();
-    assert_eq!(out.destination, lib.join("S/a (2).mkv"));
-    assert_eq!(std::fs::read(lib.join("S/a.mkv")).unwrap(), b"original");
-    assert_eq!(std::fs::read(&out.destination).unwrap(), b"new");
-    let _ = std::fs::remove_dir_all(&dir);
-}
-
-#[test]
-fn source_missing_and_not_a_file() {
-    let dir = unique_dir("missing");
-    let err = organize_path(
-        &dir.join("nope.mkv"),
-        &dir.join("lib"),
-        Path::new("S/a.mkv"),
-        ActualMode::Copy,
-    )
-    .unwrap_err();
-    assert!(matches!(err, OrganizeError::SourceMissing(_)));
-    std::fs::create_dir_all(dir.join("adir")).unwrap();
-    let err = organize_path(
-        &dir.join("adir"),
-        &dir.join("lib"),
-        Path::new("S/a.mkv"),
-        ActualMode::Copy,
-    )
-    .unwrap_err();
-    assert!(matches!(err, OrganizeError::NotAFile(_)));
-    let _ = std::fs::remove_dir_all(&dir);
-}
-
-#[test]
-fn same_source_and_destination_is_noop() {
-    let dir = unique_dir("same");
-    let lib = dir.join("lib");
-    let same = lib.join("S/a.mkv");
-    write_file(&same, b"same");
-    let out = organize_path(&same, &lib, Path::new("S/a.mkv"), ActualMode::Copy).unwrap();
-    assert!(out.is_none());
-    assert_eq!(std::fs::read(&same).unwrap(), b"same");
-    let _ = std::fs::remove_dir_all(&dir);
-}
-
-#[test]
-fn pick_primary_video_largest_video_only() {
-    assert!(pick_primary_video(&[]).is_none());
-    let files = vec![
-        VideoCandidate::new("readme.nfo", 10_000),
-        VideoCandidate::new("clip.mkv.part", 50_000),
-        VideoCandidate::new("extra.mkv.!qB", 60_000),
-        VideoCandidate::new("small.MP4", 100),
-        VideoCandidate::new("big.mkv", 2000),
-        VideoCandidate::new("mid.avi", 500),
-    ];
-    let pick = pick_primary_video(&files).unwrap();
-    assert_eq!(pick.relative_path, PathBuf::from("big.mkv"));
-    assert!(is_ignored_temp_name(Path::new("clip.mkv.part")));
-    // Case-insensitive extension match.
-    let files = vec![VideoCandidate::new("a.MKV", 10)];
-    assert_eq!(
-        pick_primary_video(&files).unwrap().relative_path,
-        PathBuf::from("a.MKV")
-    );
-}
-
-#[test]
-fn pick_primary_video_tie_is_deterministic() {
-    let files = vec![
-        VideoCandidate::new("b-longer-name.mkv", 100),
-        VideoCandidate::new("a.mkv", 100),
-    ];
-    assert_eq!(
-        pick_primary_video(&files).unwrap().relative_path,
-        PathBuf::from("a.mkv")
-    );
-}
-
-#[test]
-fn organize_file_end_to_end_default_template() {
-    let dir = unique_dir("e2e");
-    let src = dir.join("dl/ep.mkv");
-    write_file(&src, b"episode");
-    let out = organize_file(
-        &src,
-        &dir.join("lib"),
-        pixeltorrent::library::DEFAULT_TEMPLATE,
-        &vars("mkv"),
-        PostDownloadMode::Copy,
-    )
-    .unwrap()
-    .unwrap();
-    assert_eq!(
-        out.destination,
-        dir.join("lib/Series/Season 01/Series - S01E07.mkv")
-    );
-    assert_eq!(std::fs::read(&out.destination).unwrap(), b"episode");
-    // Source untouched (seeding continues).
-    assert_eq!(std::fs::read(&src).unwrap(), b"episode");
-    let _ = std::fs::remove_dir_all(&dir);
-}
-
-#[test]
-fn template_error_propagates() {
-    let dir = unique_dir("bad-template");
-    let src = dir.join("a.mkv");
-    write_file(&src, b"x");
-    let err = organize_file(
-        &src,
-        &dir.join("lib"),
-        "{nope}.{ext}",
-        &vars("mkv"),
-        PostDownloadMode::Copy,
-    )
-    .unwrap_err();
-    assert!(matches!(err, OrganizeError::Library(_)));
-    let _ = std::fs::remove_dir_all(&dir);
-}
-
-fn temp_leftovers(dir: &Path) -> Vec<PathBuf> {
-    let mut out = Vec::new();
-    let mut stack = vec![dir.to_path_buf()];
-    while let Some(d) = stack.pop() {
-        let Ok(rd) = std::fs::read_dir(&d) else {
-            continue;
-        };
-        for e in rd.flatten() {
-            let p = e.path();
-            if p.is_dir() {
-                stack.push(p);
-            } else if p
-                .file_name()
-                .is_some_and(|n| n.to_string_lossy().contains("pixeltorrent-tmp"))
-            {
-                out.push(p);
+/// Every file below `root`, with `/`.
+fn tree(root: &Path) -> Vec<String> {
+    let mut found = Vec::new();
+    let mut open = vec![root.to_path_buf()];
+    while let Some(dir) = open.pop() {
+        for entry in std::fs::read_dir(dir).unwrap() {
+            let path = entry.unwrap().path();
+            if path.is_dir() {
+                open.push(path);
+            } else {
+                let name = path.strip_prefix(root).unwrap().to_string_lossy();
+                found.push(name.replace('\\', "/"));
             }
         }
     }
-    out
+    found.sort();
+    found
 }
 
-#[test]
-fn hardlink_same_volume_links_without_fallback() {
-    let dir = unique_dir("hl-samevol");
-    let src = dir.join("src/a.mkv");
-    write_file(&src, b"linked");
-    let out = organize_path(
-        &src,
-        &dir.join("lib"),
-        Path::new("S/a.mkv"),
-        ActualMode::Hardlink,
-    )
-    .unwrap()
-    .unwrap();
-    assert_eq!(out.mode_used, ActualMode::Hardlink);
-    assert!(!out.fell_back);
-    assert_eq!(std::fs::read(&out.destination).unwrap(), b"linked");
-    assert_eq!(std::fs::read(&src).unwrap(), b"linked");
-    assert!(temp_leftovers(&dir).is_empty());
-    let _ = std::fs::remove_dir_all(&dir);
+struct World {
+    base: PathBuf,
+    store: Store,
 }
 
-#[test]
-fn cross_device_predicate_only_matches_cross_device() {
-    use std::io::{Error, ErrorKind};
-    assert!(is_cross_device_error(&Error::new(
-        ErrorKind::CrossesDevices,
-        "exdev"
-    )));
-    #[cfg(windows)]
-    assert!(is_cross_device_error(&Error::from_raw_os_error(17)));
-    #[cfg(not(windows))]
-    {
-        assert!(!is_cross_device_error(&Error::from_raw_os_error(17)));
-        assert!(is_cross_device_error(&Error::from_raw_os_error(18)));
+impl World {
+    fn new() -> Self {
+        let base = std::env::temp_dir().join(format!(
+            "pt-organize-{}-{}",
+            std::process::id(),
+            NEXT.fetch_add(1, Ordering::SeqCst)
+        ));
+        temp::prepare(&base);
+        std::fs::create_dir_all(base.join("library")).unwrap();
+        let store = Store::open(base.join("store")).unwrap();
+        let settings = Settings {
+            save_path: base.join("save").to_string_lossy().into_owned(),
+            ..Default::default()
+        };
+        store.save_settings(&settings).unwrap();
+        let world = Self { base, store };
+        world.turn(true).unwrap();
+        world
     }
-    assert!(!is_cross_device_error(&Error::new(
-        ErrorKind::PermissionDenied,
-        "denied"
-    )));
-    assert!(!is_cross_device_error(&Error::new(
-        ErrorKind::NotFound,
-        "missing"
-    )));
-    assert!(!is_cross_device_error(&Error::other("other")));
+
+    fn turn(&self, on: bool) -> Result<LibraryFolders, String> {
+        let config = SessionConfig {
+            enable_incoming: false,
+            dht_enabled: false,
+            lsd_enabled: false,
+            disable_trackers: true,
+            ..SessionConfig::default()
+        };
+        let backend = PeerSession::new_with_config(self.base.join("default"), config).unwrap();
+        let caps = EngineCaps {
+            per_torrent: 50,
+            total: 200,
+            max_active: 5,
+        };
+        let engine = Engine::new(backend, self.store.clone(), caps);
+        let library = self.library();
+        // Tests that run beside this one hold the lock for moves, too.
+        loop {
+            match choose(&engine, &self.store, on, &library.to_string_lossy()) {
+                Err(e) if e.starts_with("files are being moved") => std::thread::yield_now(),
+                done => return done,
+            }
+        }
+    }
+
+    fn library(&self) -> PathBuf {
+        self.base.join("library")
+    }
+
+    fn show(&self) -> PathBuf {
+        self.base.join("save/Show")
+    }
+
+    fn record(&self, keys: &[&str]) {
+        let record = EpisodeRecord {
+            series_id: "s".into(),
+            series_title: "My Show".into(),
+            episode_keys: keys.iter().map(|k| (*k).to_owned()).collect(),
+            job_id: "aa".into(),
+            release_title: "[Group] My Show [1080p]".into(),
+            completed_at: Some(1),
+            ..Default::default()
+        };
+        let add = |h: &mut EpisodeHistory| h.record_download(record);
+        assert!(EpisodeHistory::transact_history(&self.store, add).unwrap());
+    }
+
+    /// Put the files on disk and finish a torrent of them.
+    fn finish(&self, files: &[(&str, &[u8])], only: Option<&[usize]>) -> Vec<String> {
+        for (name, data) in files {
+            write(&self.show().join(name), data);
+        }
+        self.finished(files, only)
+    }
+
+    fn finished(&self, files: &[(&str, &[u8])], only: Option<&[usize]>) -> Vec<String> {
+        let list: Vec<(&str, Vec<u8>)> = files.iter().map(|(n, d)| (*n, d.to_vec())).collect();
+        let (torrent, _) = torrent_in_order(&list, None);
+        self.finished_torrent(&torrent, only)
+    }
+
+    fn finished_torrent(&self, torrent: &[u8], only: Option<&[usize]>) -> Vec<String> {
+        let only: Option<HashSet<usize>> = only.map(|o| o.iter().copied().collect());
+        let done = Finished {
+            id: "aa",
+            name: "Show",
+            dir: &self.show(),
+            torrent: Some(torrent),
+            selected: only.as_ref(),
+        };
+        add_finished(&self.store, &done)
+    }
+}
+
+const EPISODE: &str = "My Show/Season 01/My Show - S01E02.mkv";
+
+#[test]
+fn an_episode_gets_its_place_and_the_torrent_keeps_its_file() {
+    let world = World::new();
+    world.record(&["S01E02"]);
+    // The only file for the only episode needs no telling name.
+    let files: &[(&str, &[u8])] = &[("video.mkv", b"episode"), ("info.txt", b"text")];
+    let notes = world.finish(files, None);
+    assert_eq!(notes, ["added 1 episode of Show to the library"]);
+    assert_eq!(tree(&world.library()), [EPISODE]);
+    assert_eq!(
+        std::fs::read(world.library().join(EPISODE)).unwrap(),
+        b"episode"
+    );
+    assert_eq!(tree(&world.show()), ["info.txt", "video.mkv"]);
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::MetadataExt;
+        let inode = |p: PathBuf| std::fs::metadata(p).unwrap().ino();
+        assert_eq!(
+            inode(world.library().join(EPISODE)),
+            inode(world.show().join("video.mkv")),
+            "no space used twice"
+        );
+    }
+    // A completion that comes again after a crash changes nothing.
+    assert!(world.finished(files, None).is_empty());
+    assert_eq!(tree(&world.library()), [EPISODE]);
+    // The torrent's file going away leaves the library alone.
+    std::fs::remove_dir_all(world.show()).unwrap();
+    assert_eq!(
+        std::fs::read(world.library().join(EPISODE)).unwrap(),
+        b"episode"
+    );
 }
 
 #[test]
-fn copy_leaves_no_temp_files() {
-    let dir = unique_dir("copy-clean");
-    let src = dir.join("src/a.mkv");
-    write_file(&src, b"bytes123");
-    let out = organize_path(
-        &src,
-        &dir.join("lib"),
-        Path::new("S/a.mkv"),
-        ActualMode::Copy,
-    )
-    .unwrap()
-    .unwrap();
-    assert_eq!(std::fs::read(&out.destination).unwrap(), b"bytes123");
-    assert!(temp_leftovers(&dir).is_empty());
-    let _ = std::fs::remove_dir_all(&dir);
+fn a_batch_is_sorted_by_name_and_what_is_not_sure_stays_out() {
+    let world = World::new();
+    world.record(&["S02PACK", "E07"]);
+    let notes = world.finish(
+        &[
+            ("My.Show.S02E01.1080p.mkv", b"one"),
+            ("My.Show.S02E02.1080p.mkv", b"two"),
+            ("[Group] My Show - 07 [1080p].mkv", b"seven"),
+            ("Extras/My.Show.S02E03.mkv", b"extra"),
+            ("My.Show.S02E01.sample.mkv", b"sample"),
+            ("Other.Show.S02E04.1080p.mkv", b"other show"),
+            ("My.Show.S03E01.1080p.mkv", b"other season"),
+            ("My.Show.S02E05.1080p.mkv", b"not ticked"),
+        ],
+        Some(&[0, 1, 2, 3, 4, 5, 6]),
+    );
+    assert_eq!(
+        tree(&world.library()),
+        [
+            "My Show/My Show - 07.mkv",
+            "My Show/Season 02/My Show - S02E01.mkv",
+            "My Show/Season 02/My Show - S02E02.mkv",
+        ]
+    );
+    assert_eq!(
+        notes,
+        [
+            "added 3 episodes of Show to the library",
+            "2 video files of Show not added to the library: not sure which episode",
+        ]
+    );
 }
 
 #[test]
-fn copy_collision_cleans_temp_and_keeps_original() {
-    let dir = unique_dir("copy-collide-clean");
-    let lib = dir.join("lib");
-    write_file(&lib.join("S/a.mkv"), b"original");
-    let src = dir.join("src/a.mkv");
-    write_file(&src, b"new");
-    let out = organize_path(&src, &lib, Path::new("S/a.mkv"), ActualMode::Copy)
-        .unwrap()
-        .unwrap();
-    assert_eq!(out.destination, lib.join("S/a (2).mkv"));
-    assert_eq!(std::fs::read(lib.join("S/a.mkv")).unwrap(), b"original");
-    assert_eq!(std::fs::read(&out.destination).unwrap(), b"new");
-    assert!(temp_leftovers(&dir).is_empty());
-    let _ = std::fs::remove_dir_all(&dir);
+fn a_file_in_the_library_is_never_replaced() {
+    let world = World::new();
+    world.record(&["S01E02"]);
+    write(&world.library().join(EPISODE), b"theirs!");
+    world.finish(&[("video.mkv", b"episode")], None);
+    assert_eq!(
+        std::fs::read(world.library().join(EPISODE)).unwrap(),
+        b"theirs!"
+    );
+    let second = "My Show/Season 01/My Show - S01E02 (2).mkv";
+    assert_eq!(
+        std::fs::read(world.library().join(second)).unwrap(),
+        b"episode"
+    );
+    world.finished(&[("video.mkv", b"episode")], None);
+    assert_eq!(tree(&world.library()).len(), 2, "not a third time");
+}
+
+#[test]
+fn nothing_happens_when_it_is_off_or_the_show_is_not_followed() {
+    let world = World::new();
+    let files: &[(&str, &[u8])] = &[("My.Show.S01E02.mkv", b"episode")];
+    assert!(world.finish(files, None).is_empty());
+    assert!(tree(&world.library()).is_empty());
+    world.record(&["S01E02"]);
+    world.turn(false).unwrap();
+    assert!(world.finish(files, None).is_empty());
+    assert!(tree(&world.library()).is_empty());
+}
+
+#[test]
+fn a_missing_library_or_an_unfinished_file_is_told() {
+    let world = World::new();
+    world.record(&["S01E02"]);
+    write(&world.show().join("video.mkv"), b"epis");
+    let notes = world.finished(&[("video.mkv", b"episode")], None);
+    assert!(notes[0].contains("not whole"), "{notes:?}");
+    std::fs::remove_dir(world.library()).unwrap();
+    let notes = world.finish(&[("video.mkv", b"episode")], None);
+    assert!(notes[0].contains("is not there"), "{notes:?}");
+    assert!(
+        !world.library().exists(),
+        "a drive that is away is not faked"
+    );
+}
+
+#[test]
+fn a_link_in_the_library_is_not_followed_out() {
+    let world = World::new();
+    world.record(&["S01E02"]);
+    let outside = world.base.join("outside");
+    std::fs::create_dir_all(&outside).unwrap();
+    link_dir(&outside, &world.library().join("My Show"));
+    let notes = world.finish(&[("video.mkv", b"episode")], None);
+    assert!(notes[0].contains("leads out"), "{notes:?}");
+    assert!(tree(&outside).is_empty());
+}
+
+/// Two episodes and a text file, each on whole pieces of 16 KiB. The hashes
+/// are not real: the library goes by names and lengths.
+fn v2_torrent(files: &[(&str, usize)], hybrid: bool) -> Vec<u8> {
+    let mut info = b"d9:file treed".to_vec();
+    for (i, (name, len)) in files.iter().enumerate() {
+        info.extend(format!("{}:{name}d0:d6:lengthi{len}e11:pieces root32:", name.len()).bytes());
+        info.extend([i as u8 + 1; 32]);
+        info.extend(b"ee");
+    }
+    info.push(b'e');
+    let mut pieces = 0;
+    if hybrid {
+        info.extend(b"5:filesl");
+        for (i, (name, len)) in files.iter().enumerate() {
+            info.extend(format!("d6:lengthi{len}e4:pathl{}:{name}ee", name.len()).bytes());
+            pieces += 1;
+            if i + 1 < files.len() {
+                let pad = 16384 - len;
+                info.extend(b"d4:attr1:p");
+                let at = pad.to_string();
+                info.extend(format!("6:lengthi{pad}e4:pathl4:.pad{}:{at}ee", at.len()).bytes());
+            }
+        }
+        info.push(b'e');
+    }
+    info.extend(b"12:meta versioni2e4:name4:Show12:piece lengthi16384e");
+    if hybrid {
+        info.extend(format!("6:pieces{}:", pieces * 20).bytes());
+        info.extend(vec![7; pieces * 20]);
+    }
+    info.push(b'e');
+    let mut torrent = b"d4:info".to_vec();
+    torrent.extend(info);
+    torrent.extend(b"12:piece layersdee");
+    torrent
+}
+
+#[test]
+fn v2_and_hybrid_torrents_are_added_too() {
+    let files: &[(&str, &[u8])] = &[
+        ("My.Show.S01E01.mkv", b"first"),
+        ("My.Show.S01E02.mkv", b"the second"),
+        ("notes.txt", b"text"),
+        ("z.My.Show.S01E03.mkv", b"not ticked"),
+    ];
+    let lens: Vec<(&str, usize)> = files.iter().map(|(n, d)| (*n, d.len())).collect();
+    for hybrid in [false, true] {
+        let world = World::new();
+        world.record(&["S01PACK"]);
+        for (name, data) in files {
+            write(&world.show().join(name), data);
+        }
+        let torrent = v2_torrent(&lens, hybrid);
+        // Padding files count in the numbers of a hybrid torrent.
+        let listed = pixeltorrent::peersession::list_files_from_bytes(&torrent).unwrap();
+        assert_eq!(listed.len(), if hybrid { 7 } else { 4 });
+        let ticked = listed.iter().filter(|f| !f.path.starts_with("z."));
+        let ticked: Vec<usize> = ticked.map(|f| f.index).collect();
+        let notes = world.finished_torrent(&torrent, Some(&ticked));
+        assert_eq!(notes, ["added 2 episodes of Show to the library"]);
+        let first = "My Show/Season 01/My Show - S01E01.mkv";
+        assert_eq!(tree(&world.library()), [first, EPISODE]);
+        let read = |place: &str| std::fs::read(world.library().join(place)).unwrap();
+        assert_eq!(read(first), b"first");
+        assert_eq!(read(EPISODE), b"the second");
+    }
 }

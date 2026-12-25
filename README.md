@@ -15,7 +15,7 @@ It also works as a straightforward everyday client. You get a queue with speed l
 
 > **Platforms:** Windows 10 and 11 (64-bit), plus experimental Linux and macOS source builds. PixelTorrent is an early development build, so features, settings, and saved data can change between updates.
 
-> **Network Safety Note:** PixelTorrent connects directly to BitTorrent peers, trackers, and (when enabled) the DHT, so your IP address is visible to the swarm. Optional proxy, blocklist, and country lookup settings are available, but the app does not include a VPN. Download only material you have the right to download.
+> **Network Safety Note:** PixelTorrent connects directly to BitTorrent peers, trackers, and (when enabled) the DHT, so your IP address is visible to the swarm. Optional proxy, blocklist, and country lookup settings are available, but the app does not include a VPN (it can limit torrent traffic to one you already run, in Settings > Advanced). Download only material you have the right to download.
 
 ---
 
@@ -25,6 +25,8 @@ It also works as a straightforward everyday client. You get a queue with speed l
 - **Line up a queue and control speed.** Pick how many downloads run at once, reorder waiting torrents, set per-torrent and total connection limits, and cap upload and download speeds. A speed pill in the top bar switches between Normal and Reduced presets.
 - **Seed on your own terms.** Stop seeding at a share ratio, after a number of minutes, or whichever comes first. A goal can pause the torrent, or remove it from the list while keeping its files.
 - **Follow shows from RSS feeds.** Add one or more feeds, let PixelTorrent sort items into shows, and press Follow. A preview lets you pick all cached episodes, future episodes only, or a starting episode before confirming. After that, new episodes download automatically, with an optional quality ceiling, per-show folders, and tags.
+- **See what airs when.** A weekly calendar shows your followed shows, with optional air times and posters from AniList (off until you turn it on).
+- **Keep track of episodes.** See what was downloaded, spot gaps, fetch or skip missing episodes, share quality presets between shows, and optionally have finished episodes appear in a tidy `Show/Season` library.
 - **Automate picks with RSS Downloader rules.** Build simple checkbox rules or advanced rules with show names, episode patterns, quality, source, codecs, release group, include/exclude text, regex, custom save path, and layout. A live preview shows which cached releases match.
 - **Search what your feeds already found.** Search is offline against your cached feed releases. Results group by show and episode, highlight a recommended release, and let you narrow by quality, video, audio, source, group, and tag.
 - **Inspect a torrent from the inside.** Select a torrent to see progress, speeds, connections, share ratio, piece map, file list, connected peers with optional country data, and tracker status. Force recheck verifies files and repairs missing or damaged pieces; Set location moves data or points a torrent at files already moved.
@@ -32,6 +34,8 @@ It also works as a straightforward everyday client. You get a queue with speed l
 - **Bring your torrents over from qBittorrent.** Preview an import from qBittorrent's backup data, keep your files in place, and skip what PixelTorrent already has.
 - **Tune connections, privacy, and looks.** Control listening, UPnP, NAT-PMP, IPv4-only, uTP, DHT, LSD, tracker behavior, SOCKS/HTTP proxy routing, blocklists, and optional GeoIP country lookup. Switch between light and dark themes and follow lifetime statistics.
 - **Lock the screen.** Optionally set a PIN or password in Settings > App lock to hide the window's contents. It is a privacy screen, not encryption; downloads and feeds keep running.
+- **Download only over your VPN.** Bind torrent traffic to your VPN adapter; downloads pause if it drops. DNS lookups are not bound.
+- **Use newer and automated features.** BitTorrent v2 and hybrid torrents, a watch folder, actions on completion, speed schedules and groups, torrent creation, backup and restore.
 
 ---
 
@@ -57,7 +61,7 @@ Linux stores data in `$XDG_DATA_HOME/pixeltorrent` (default `~/.local/share/pixe
 
 ## Quick Start
 
-1. **Launch PixelTorrent.** On Windows, run `PixelTorrent.exe` from the repository root or your build output. Settings and state live under `%APPDATA%\pixeltorrent`, and the default download folder is `%APPDATA%\pixeltorrent\downloads` unless you change it in Settings > Downloads. Closing the window saves your queue, settings, and statistics.
+1. **Launch PixelTorrent.** On Windows, run `PixelTorrent.exe` from the repository root or your build output. Settings and state live under `%APPDATA%\pixeltorrent`, and the default download folder is `%APPDATA%\pixeltorrent\downloads` unless you change it in Settings > Downloads. Closing the window saves your queue, settings, and statistics (or keeps the app in the tray, if you turn that on).
 
 2. **Add your first download.** On the Torrents tab, paste a magnet link into the box at the top and press Enter or click Add. To use a `.torrent` file, click `Open torrent.`, or drop the file from your file manager onto the window.
    - In the Add window, choose the download folder and content layout.
@@ -82,14 +86,15 @@ Linux stores data in `$XDG_DATA_HOME/pixeltorrent` (default `~/.local/share/pixe
 
 ## Tour of the Workspace
 
-The top bar switches between four views. The Torrents and Following tabs carry count badges, and the bottom status line shows errors, notices, and import results.
+The top bar switches between five views. The Torrents and Following tabs carry count badges, and the bottom status line shows errors, notices, and import results.
 
 | Area | What it is for |
 |---|---|
 | **Torrents** | The main download list. Paste or drop torrents at the top, filter by name, pause or resume, open Files, reorder the queue, Remove or Delete data, and switch between compact and expanded rows. The left sidebar filters by All, Downloading, Seeding, Finished, or Needs attention, plus tags. Sort by any column from the menu and show or hide columns. |
 | **Following** | Your RSS feeds and everything they contain. Tabs: All items (the raw cached releases, the default), Unread, Following (shows you follow), All shows (everything found in the feed), and Not recognised (items without a show or episode). Manage feeds, follow or unfollow shows, assign loose items with Choose show, and open RSS Downloader. |
+| **Calendar** | A week of episodes for your followed shows and calendar list. |
 | **Search** | Offline search over cached feed releases. Results are grouped by show and episode with a Recommended pick and an expandable list of other releases. Chips filter by Quality, Video, Audio, Source, Group, and Tags. |
-| **Settings** | Downloads, Import, Feeds, Speed, Seeding, Appearance, Statistics, and Advanced. Save applies your changes; Appearance and Statistics do not need a save. |
+| **Settings** | One long page: downloads, import, feeds, speed and seeding, appearance, background behaviour, app lock, statistics, automation, schedule, transfers, torrent creation and advanced network options. |
 
 The details pane sits below the torrent table and has five tabs:
 

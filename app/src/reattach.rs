@@ -32,7 +32,7 @@ pub fn real_path(path: &Path) -> io::Result<PathBuf> {
 }
 
 #[cfg(windows)]
-fn plain(path: PathBuf) -> PathBuf {
+pub(crate) fn plain(path: PathBuf) -> PathBuf {
     let Some(text) = path.to_str() else {
         return path;
     };
@@ -46,7 +46,7 @@ fn plain(path: PathBuf) -> PathBuf {
 }
 
 #[cfg(not(windows))]
-fn plain(path: PathBuf) -> PathBuf {
+pub(crate) fn plain(path: PathBuf) -> PathBuf {
     path
 }
 
@@ -388,7 +388,7 @@ pub(crate) fn wait_for_drive(path: &Path) {
 
 /// Where `path` leads, also when its last parts do not exist yet. An error when
 /// that cannot be told, for example behind a link whose target is gone.
-fn resolve(path: &Path) -> io::Result<PathBuf> {
+pub(crate) fn resolve(path: &Path) -> io::Result<PathBuf> {
     use io::ErrorKind::{InvalidFilename, NotFound};
     wait_for_drive(path);
     let known = real_path(path);
@@ -846,6 +846,7 @@ fn bring_back<'a, B: Backend>(
     chosen: &Path,
     pause_unfinished: bool,
 ) -> Result<(String, Tracked<'a, Engine<B>>), CmdError> {
+    lock(engine).refuse_library(chosen)?;
     let busy = lock(engine).begin_action(id)?;
     let (mut removed, torrent) = removed_torrent(engine, backend, store, id)?;
     let (placement, others) = {
@@ -947,6 +948,9 @@ fn attach<'a, B: Backend>(
     id: &str,
     action: Action,
 ) -> Result<(String, Tracked<'a, Engine<B>>), CmdError> {
+    if let Action::Locate(chosen) = action {
+        lock(engine).refuse_library(chosen)?;
+    }
     let ctx = lock(engine).reattach_begin(id)?;
     let checked = check_folder(&ctx.placement, &ctx.others, action)
         .map_err(|e| CmdError::new("refused", e))?;

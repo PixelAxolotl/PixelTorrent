@@ -4,26 +4,38 @@ Open items that are wanted but not built yet. Shipped work and past plans are su
 
 ## Bigger features
 
-- **Tidy library (PT-03)**: organize finished episodes into `Show/Season 01/`. A first version is on local branch `feat/round-2-library` (`6440164`), not merged: removing, moving or repairing could still lose library files in rare cases, because torrents and library files may share folders.
-  - Next step: design it so they never share. A library folder may not equal, contain or lie inside a download, move or torrent folder, and adding, moving and Locate refuse library folders, current and former. Data deletes check that short folder list and refuse if it cannot be read.
-  - Moves need an exclusive staging file, publishing without replacing, and a rollback that only removes files the move created.
-  - Settle first: what happens for people whose library would be inside their download folder.
+- **Tidy library follow-ups** (PT-03 itself is built, see the design): add episodes that finished earlier ("Organize now"), try again when the library folder was not there, show the library file in the Episodes window, files with two episodes, a choice between link and copy, and copying to another drive on a thread of its own.
 - **Creating v2 / hybrid torrents**: Create torrent makes v1 only.
-- **Fast extension (BEP 6) and LEDBAT for uTP**: optional. An earlier version was lost with rqbit commit `c949afb`; the plan is still on local branch `feat/protocol-support`.
+- **LEDBAT for uTP**: optional. `librqbit-utp` 0.7 (a crates.io crate, not part of the fork) only has CUBIC, and its controllers cannot be replaced from outside. It needs a fork of that crate, or support upstream. An earlier version was lost with rqbit commit `c949afb`; the plan is on branch `feat/protocol-support`.
 - **Calendar follow-ups**: Sub/Dub labels (AniList has no such data); matching releases that number a later season when the show is not followed yet (only season 1 or no season is matched).
 
 ## Known small issues
 
+- Calendar: the "now" time bubble covers part of the day line and the marker line.
+- Follow dialog: "No preference" under Preferred codec still prefers the codec of the release you followed from.
+- Windows: `--screenshots` fails on the Add window; the other screens are saved.
+
 - Hybrid torrents list their `.pad` padding files among the files.
 - A hybrid already added from its `.torrent` or `btih` link is not recognised as a duplicate when added again from a `btmh`-only magnet.
-- BitTorrent v2 has not been tried in the running app or against other clients' swarms.
+
+## Seen in testing, not confirmed as bugs
+
+Real downloads on Windows with the Fast extension (2026-12-25), with no earlier run to compare against:
+
+- A v2 test torrent stayed at 98.4% for about 90 seconds at 0 to 30 kB/s before it finished.
+- Discarded data: 49.7 MB on the 254.7 MB v2 torrent, 23.1 MB on the hybrid, 15.0 MB on a Debian image.
+- Nothing was uploaded on real swarms (uploading works against local libtorrent peers).
 
 ## Not tested yet
 
-- VPN kill switch: cutting off a live transfer with real peers, packet capture, RSS checks during a drop. DNS lookups are not bound to the adapter.
-- The Calendar tab inside the running app against the real AniList service (the client's search, season list, air times and poster download were checked on their own), through a proxy, and on Windows and macOS.
-- Downloads from real internet peers, and importing a real qBittorrent library.
-- The window on Linux and macOS (CI only builds the app and runs the tests there).
+- On Windows by hand: window look, tray, minimizing, lock on minimize, Start at login and the tidy library.
+
+- The Fast extension (BEP 6) with clients other than libtorrent 2.1 (local peers, and a few real downloads).
+- VPN kill switch: packet capture on Windows (a Mullvad disconnect paused and resumed downloads, checked by sampling), RSS checks during a drop. DNS lookups are not bound to the adapter.
+- The tidy library with a real second drive or one without hard links (only simulated).
+- The Calendar tab through a proxy, and on macOS; with real AniList data it was tried in the running app on Linux.
+- Importing a real qBittorrent library.
+- The window on a real Linux desktop (tried only on a virtual display) and on macOS.
 - Locking when the window is minimized on macOS and Linux with X11, and whether the old content shows for a moment there when it is restored.
 - "Start at login" and opening `.torrent` files and magnet links from Windows.
 - A real network drive that is slow or goes offline (only simulated), and Windows shutting down during a delete.
@@ -36,5 +48,5 @@ Open items that are wanted but not built yet. Shipped work and past plans are su
 
 ## Suggested order
 
-1. Try the round 3 build with real data.
-2. Design tidy library (PT-03).
+1. Fix the issues found in testing, in one round.
+2. Check by hand on Windows what is listed under Not tested yet.

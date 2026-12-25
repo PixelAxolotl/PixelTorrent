@@ -2713,6 +2713,9 @@ export component Main inherits Window {
     callback auto-save() -> bool;
     callback auto-browse-watch();
     callback auto-browse-move();
+    in-out property <bool> library-enabled;
+    in-out property <string> library-dir;
+    callback library-browse();
     in-out property <bool> sched-enabled;
     in property <[SchedRow]> sched-rows;
     in-out property <[bool]> sched-new-days: [true, true, true, true, true, false, false];
@@ -7015,6 +7018,19 @@ export component Main inherits Window {
                                             placeholder: "e.g. notify.cmd %N";
                                         }
                                         Hint { text: "%N is the name, %F the folder holding the files, %I the info hash and %Z the size in bytes. %N, %F and %I are quoted for you. The same values are also set as PT_NAME, PT_PATH, PT_INFOHASH and PT_SIZE."; }
+                                    }
+                                    SectionCard {
+                                        title: "Tidy library";
+                                        PtCheck {
+                                            text: "Add finished episodes of followed shows to a library folder";
+                                            checked <=> root.library-enabled;
+                                        }
+                                        PathRow {
+                                            label: "Library folder";
+                                            value <=> root.library-dir;
+                                            browse-clicked => { root.library-browse(); }
+                                        }
+                                        Hint { text: "Episodes appear as Show/Season 01/Show - S01E02.mkv. The torrent keeps its own files and goes on seeding. On the same drive both names share one file and use no extra space, so do not edit the file in the library; on another drive it is a copy. The folder must be apart from the folders torrents use: not the same, not in one and not around one."; }
                                     }
                                     HorizontalLayout {
                                         spacing: 12px;

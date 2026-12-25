@@ -40,7 +40,7 @@ Run `PixelTorrent.exe`. For Linux and macOS, see the [source build instructions 
 
 - **Data directory:** `%APPDATA%\pixeltorrent` (normally `C:\Users\<you>\AppData\Roaming\pixeltorrent`).
 - **Default download folder:** `%APPDATA%\pixeltorrent\downloads`, used when no save path has been chosen yet. Change it under Settings > Downloads or per torrent in the Add window.
-- **Closing the window** saves settings, torrent state, and statistics, and exits the app.
+- **Closing the window** saves settings, torrent state, and statistics, and exits the app, unless `Keep running in the tray when I close the window` is on (use Quit in the tray menu to exit). Minimizing keeps the window on the taskbar.
 - **Startup** loads settings, validates the save folder, prepares the proxy and optional blocklist/GeoIP data, restores torrent jobs, and resumes checking files. The bottom status line reports notices, such as recovering settings from a backup or a blocklist failure.
 - **Resume cache:** `%APPDATA%\pixeltorrent\fastresume` stores known piece data so restarts do not have to re-hash everything from scratch.
 
@@ -60,6 +60,7 @@ The Torrents view is the main library and queue.
 - **Tags sidebar:** lists tags with counts. Click a tag to filter the table by it; click it again to clear the tag filter.
 - **Table:** compact rows show a single summary line. Expanded rows show extra inline information. Sort from the header menu: Queue, Name, Status, Size, Progress, Down, Up, Peers, ETA, Ratio, or Added, ascending or descending. The same menu toggles columns: Status, Progress, Size, Down, Up, Peers, ETA, and Ratio. Name is always shown; Down and Up are shown by default, Size and Peers are hidden by default.
 - **Default order:** Queue sort, with manual Move up / Move down controls available only in that mode. The order is saved.
+- **Selecting several:** Ctrl+click toggles a row, Shift+click picks a range, Ctrl+A selects every shown torrent and Esc clears. Pause or Resume, recheck, tags, Remove and Delete data then act on the whole selection and report anything that failed. Single-torrent actions are disabled with a reason, and the details pane is hidden.
 - **Context menu:** right-click a torrent for Open (when a completed video or folder can be opened), Show in folder, Resume or Pause, Force recheck, Set location…, Choose files., Move up, Move down, the tag toggles plus `+ New tag.`, Remove from list, and Delete data.
 - **Empty states:** with no torrents, the table says there is nothing yet and points at the add box; with a filter applied, it suggests changing the filter, status, or search text.
 
@@ -89,7 +90,7 @@ Search is the cached-release browser. It searches titles and metadata from your 
 
 ### Settings
 
-Settings has sections for Downloads, Import, Feeds, Speed, Seeding, Appearance, Statistics, and Advanced. See [1.10 Settings](#110-settings).
+Settings is one long page with a sidebar that jumps to each section. See [1.10 Settings](#110-settings).
 
 ## 1.3 Adding Torrents
 
@@ -110,6 +111,10 @@ Only `.torrent` files can be dropped; other file types produce `Only .torrent fi
 - **Files:** the `FILES (H = high, N = normal, L = low priority)` list shows included checkboxes and priorities. Click a checkbox to include or exclude a file; click the priority to cycle High, Normal, Low. Use Select all or Select none for bulk changes.
 
 For a magnet link, PixelTorrent must receive metadata from peers before it can show the file list. While that is happening the window shows `Fetching file list from peers.` You can add the torrent anyway; open Files later once metadata has arrived to change selections. If metadata still cannot be fetched, the job can proceed as a full-torrent download.
+
+### BitTorrent v2 and Hybrid Torrents
+
+v1, v2-only and hybrid torrents can be added from a `.torrent` file or a magnet link (`btih`, `btmh` or both), downloaded and seeded. Copy magnet link gives `btmh` for a v2-only torrent and both hashes for a hybrid. A v2 magnet's piece layers come from peers along with its metadata; until they arrive, checking existing data reports that with a message instead of calling the data damaged. Create torrent makes v1 torrents only.
 
 ### Content Layouts
 
@@ -135,11 +140,15 @@ The layout is recorded per job. Delete data uses it to know which files and fold
 - **Set location…** (row menu) chooses a destination folder and one of two actions. **Move** copies selected files, verifies them, commits the move, then removes the copied originals. **Files are already here** accepts the destination only when the selected content fully verifies, leaving the old location untouched.
 - Overlapping destinations, same-folder requests, file collisions, and incomplete destinations are rejected. Moves journal their progress in `relocation-journal.json`; startup recovery rolls back partial destinations or finishes cleanup. Paused jobs stay paused, and Force recheck is refused while a move is in flight.
 
+### Missing Files
+
+At startup PixelTorrent looks for each downloaded file. A torrent whose files were moved or changed length while the app was closed shows "missing files" or "partly missing" and is not downloaded again on its own. It is looked at again periodically and carries on when the files return. The row menu offers **Locate files…** (point at the folder that holds them) and **Download again** or **Download missing files**. Neither overwrites a complete file it finds.
+
 ### Pausing, Removing, and Deleting
 
 - **Pause / Resume** acts on the selected torrent and is available from the toolbar and context menu.
 - **Remove from list** takes the job off the list and leaves downloaded files in place.
-- **Delete data** removes the job and its downloaded content. It asks for confirmation first: the toolbar button changes to **Confirm delete data**, and Cancel backs out. PixelTorrent only removes the content it can attribute to that job; it will not delete the shared save folder or follow an unsafe folder path.
+- **Delete data** removes the job and its downloaded content. It asks for confirmation first: the toolbar button changes to **Confirm delete data**, and Cancel backs out. PixelTorrent only removes files it put data in: unticked files, replacements it noticed, links, files another torrent uses and files in the tidy library are kept, and the note says where. It will not delete the shared save folder or follow an unsafe folder path. The delete runs in the background, so a drive that does not answer cannot freeze the window.
 - Files already in the target folder are adopted: PixelTorrent hash-checks them and reuses matching pieces instead of failing. A failed add removes empty partial files it created, and a job whose folder name collides with another job in the same save folder gets an infohash suffix.
 - Pause state of queued jobs is saved and restored across restarts.
 
@@ -148,6 +157,7 @@ The layout is recorded per job. Delete data uses it to know which files and fold
 - Normal and Reduced modes each have a download cap and upload cap in KiB/s (1024 bytes per second); 0 means unlimited.
 - The speed pill in the top-right corner shows the current mode and live speeds. Left-click toggles between Normal and Reduced. Right-click opens the speed preset popup, where all four caps can be edited. `Speed settings.` jumps to the Speed section of Settings; `Save presets` persists the edits.
 - Speed changes apply to running torrents immediately.
+- Settings > Schedule can replace the Normal limits by day and time, and give named groups of torrents a shared speed budget; see [1.10](#110-settings).
 - Settings > Speed keeps separate Normal and Reduced caps. The status text confirms whether Slow mode is on or off.
 
 ### Seeding Goals
@@ -188,11 +198,18 @@ PixelTorrent starts caching items right after you add a feed; nothing downloads 
 - Choose **All cached episodes**, **Future episodes only**, or **Starting from episode** (accepts `3`, `03`, `S01E03`, or `1x03`). The preview updates as you change the choice and shows the releases that would enter the queue and the skipped count. Confirm saves the follow and queue; Cancel leaves both untouched.
 - The starting point is remembered: later polls never add episodes before it, and a batch release crossing the cutoff is skipped. Episodes already downloaded are never fetched again.
 - A new follow starts with the format of the release you pressed it on (version such as OV or DUB, codecs, source, resolution), so it keeps fetching what you chose. A show that is already followed keeps its settings.
+- **Preferred codec** (No preference, HEVC, H.264, AV1) is a soft choice saved with the show: it wins between releases of equal quality, the other codec is skipped with a reason, and an episode that only exists in another codec still downloads. With No preference, the format of the release you followed from still applies.
 - The followed show also appears in the RSS Downloader as an editable entry; change its format there (see [1.6](#16-rss-downloader-rules)). Changes only affect future downloads. The resolution on a followed show is a ceiling, not an exact match.
 - If several releases for the same new episode appear together, PixelTorrent tries the best-quality one first, respecting the feed's quality ceiling, and holds the remaining releases as fallbacks.
 - Clicking Following next to a followed show asks whether to Keep in RSS Downloader (stop downloading new episodes but keep the entry so you can tweak it or follow again) or Remove from it too. It never removes existing torrents or cached entries.
 - Click Tags on a show card to manage show tags. New automatic downloads of that show receive those tags.
 - Each show can use its own folder inside the feed's configured folder.
+
+### Episodes, Missing Episodes and Quality Presets
+
+- **Episodes** (in the RSS Downloader, on a followed show) lists what was downloaded for the show, newest first, with release group, quality, date, last location and whether the files are still there. Records stay after a torrent is removed. Files that are gone can be found again with **Locate…**.
+- **Missing episodes** are listed at the top of the same window, each with the reason (for example not in your feeds, waiting for a better release, failed or skipped) and any matching cached releases. **Download** queues one release, and **Skip** stops automatic single-episode downloads of that episode until you undo it.
+- **Quality presets** are named sets of quality values. Save one from the show editor with **Save as preset…**, then use **Manage presets…** to assign it to several shows. Editing a preset updates every linked show; editing a show's quality directly unlinks it.
 
 ### Not Recognised Items and Show Picks
 
@@ -332,7 +349,7 @@ Shows each tracker's URL, Tier, Protocol, Status, Peers, Seeds, Leeches, Downloa
 
 ## 1.10 Settings
 
-The Settings sidebar lists sections in this order: Downloads, Import, Feeds, Speed, Seeding, Appearance, Statistics, Advanced. A Save settings button is present for the editable sections. Invalid input shows an error and leaves the stored settings unchanged.
+Settings is one long page; the sidebar jumps to Downloads, Import, Feeds, Speed, Seeding, Appearance, Background, App lock, Statistics, Automation, Schedule, Transfers, Create torrent, and Advanced. Save settings applies the form fields and shows an error, leaving the stored settings unchanged, if something is invalid.
 
 ### Downloads
 
@@ -365,9 +382,42 @@ See [1.4 Downloads, Queue, and Speed](#14-downloads-queue-and-speed) for how goa
 
 Light and Dark buttons. The change saves immediately without pressing Save settings.
 
+### Background
+
+- **Notifications:** tell me when a download finishes or fails, and warn about program files (`.exe`, `.msi`, `.bat` and similar), which are left unticked in the file list.
+- **Tray and startup:** keep running in the tray when the window is closed, and start at login.
+- **Disk space:** pause downloads when the drive has less free space than the limit you set.
+- **Blocklist:** use the recommended list and refresh it every so many days.
+- **Opening links and files:** make PixelTorrent the default for magnet links and `.torrent` files.
+- **Updates:** check GitHub once a day for a newer version. Nothing is installed for you.
+- **Backup:** save settings, feeds, rules, followed shows, release picks, tags, episode history and quality presets to one file, or restore from it. Torrents, the app lock and the library folder list are not included. The file holds your feed addresses, so keep it private.
+
+### App Lock
+
+Set a PIN or password to hide the window's contents. It locks at startup, when the window is minimized or hidden in the tray, and with **Lock now**. Downloads and feeds keep running, and links opened meanwhile wait until you unlock. It is a privacy screen, not encryption. Wayland does not tell apps about minimizing, so it does not lock then. If you forget the PIN, close the app and delete `lock.json` from the data folder.
+
 ### Statistics
 
 Read-only lifetime and session statistics; see [1.13 Appearance, Statistics, and Saved Files](#113-appearance-statistics-and-saved-files).
+
+### Automation
+
+- **Watch folder:** `.torrent` files dropped into it are added with the default folder and layout, then renamed `.added` or `.failed`.
+- **When a download finishes:** move it to another folder (it keeps seeding from there) and run a command. `%N` is the name, `%F` the folder, `%I` the info hash, `%Z` the size.
+- **Tidy library** (off by default): finished episodes of followed shows also appear in a library folder as `Show/Season 01/Show - S01E02.mkv`. The torrent keeps its own files and goes on seeding. On the same drive both names are one file, so editing it in the library changes what is seeded; on another drive it is a copy. The library folder must not be, contain or sit inside a folder torrents use. Episodes that finished before you turned it on are not added.
+
+### Schedule
+
+- **Speed schedule:** limits by day and time that replace the Normal limits. Reduced mode still wins, and the first matching window applies.
+- **Speed groups:** a named group's limit is split between its running torrents.
+
+### Transfers
+
+Download order (sequential or not), super-seeding, web seeds, connection encryption (Disabled, Allow, Prefer, Require) and peer profiles that set the peer limits, active-torrent limit and discovery together. The Fast extension (BEP 6) is always on and has no setting.
+
+### Create Torrent
+
+Make a `.torrent` (v1) from a file or folder, with trackers, comment, web seeds, piece size and a private flag. It is saved next to what you chose.
 
 ### Advanced
 
@@ -385,6 +435,9 @@ The note at the top reads: `You can ignore everything here. The defaults work fo
 | `Use the uTP protocol *` | Off | Restart required. |
 | `Proxy (socks5:// or http://) *` | Empty | Accepted schemes include socks5, socks5h, http, and https. Restart required. See 1.12. |
 | `Send all traffic through the proxy, and stop if it fails *` | On | Route-all mode; restart required. |
+| `Only download while my VPN is connected *` | Off | See [VPN](#only-download-while-the-vpn-is-connected) in 1.12. Restart required. |
+| `VPN connection *` | Auto-detect | The adapter to use. |
+| `Pause feed checks too *` | On | Feeds and list downloads also go only through the VPN. |
 
 **Finding peers**
 
@@ -501,7 +554,11 @@ Because strict proxy mode disables DHT, trackers, LSD, and incoming connections,
 
 ### What PixelTorrent Does Not Include
 
-There is no bundled VPN, no built-in TUN/TAP driver, and no per-torrent proxy selector. Proxy, blocklist, and GeoIP features are meant to work with infrastructure you supply. Listen and peer traffic still reach other peers directly unless your proxy configuration routes it.
+There is no bundled VPN, no built-in TUN/TAP driver, and no per-torrent proxy selector. The VPN option below, proxy, blocklist, and GeoIP features are meant to work with infrastructure you supply. Listen and peer traffic still reach other peers directly unless your VPN or proxy configuration routes it.
+
+### Only Download While the VPN Is Connected
+
+This binds torrent traffic (peers, DHT, trackers, web seeds and incoming connections) to your VPN's network adapter. If the VPN drops, downloads pause within a few seconds; when it returns they resume, and PixelTorrent may restart itself to reconnect (always on Windows). Torrents you paused yourself stay paused. Without a usable adapter the app starts offline and never falls back to the normal connection. On Windows this also turns off local peer discovery, and UPnP and NAT-PMP are off on every system. **Name lookups (DNS) still use the system resolver.**
 
 ## 1.13 Appearance, Statistics, and Saved Files
 
@@ -542,6 +599,17 @@ Everything lives under `%APPDATA%\pixeltorrent`.
 | `stats.json` | Lifetime and statistics state. |
 | `resumes\<infohash>.json` (with `.bak`) | Saved job details, layout, file choices, priorities, and resume metadata for each torrent. |
 | `fastresume\` | Cached have-piece data for faster startup verification. |
+| `automation.json` | Watch folder, finish actions, tidy library, schedule, groups and transfer options. |
+| `episode_history.json` | What was downloaded for followed shows. |
+| `quality_presets.json` | Named quality presets. |
+| `calendar_watch.json`, `calendar_cache.json`, `posters\` | Your calendar list and cached AniList data. |
+| `library_folders.json`, `library-journal.json` | Tidy library folders and copies in progress. |
+| `lock.json` | App lock salt and hash (never the PIN). |
+| `waiting-adds.json`, `waiting-adds.key` | Links and files waiting while locked, sealed with a local key. |
+| `vpn-paused.json`, `vpn-restarts.json` | Torrents paused for a VPN drop, and recent automatic restarts. |
+| `restore-journal.json` | Previous files while a backup restore is in progress. |
+| `dht.json` | Saved DHT state. |
+| `pixeltorrent.log` | Log file. |
 | `trackers.txt` | Cached downloaded tracker list. |
 | `blocklist.normalized.txt` | Normalized active blocklist from the last successful or fail-closed load. |
 | `downloads\` | Default download folder (only if you keep the default). |
@@ -720,8 +788,20 @@ PixelTorrent/
 │   │   ├── blocklist.rs       Blocklist parsing and normalization
 │   │   ├── geoip.rs           MaxMind .mmdb country lookup
 │   │   ├── qbimport.rs        qBittorrent BT_backup planning and import
-│   │   ├── library.rs         Library path templating helpers (tested, not wired to UI)
-│   │   └── organize.rs        Completed-video organize helpers (tested, not wired to UI)
+│   │   ├── library.rs         Library path templates and safe names
+│   │   ├── library_folders.rs Library folder list, kept apart from torrent folders
+│   │   ├── organize.rs        Tidy library: finished episodes into the library folder
+│   │   ├── automation.rs      Automation, schedule and transfer settings (with autorun.rs, automation_ui.rs)
+│   │   ├── create.rs          Create torrent
+│   │   ├── calendar*.rs       Calendar tab (with anilist.rs and schedule.rs)
+│   │   ├── applock.rs         App lock (waiting links: add_flow.rs, sealed.rs)
+│   │   ├── vpn.rs             VPN binding, drop and return
+│   │   ├── history.rs         Episode history (missing episodes: missing.rs)
+│   │   ├── quality_presets.rs Reusable quality presets
+│   │   ├── verification.rs    Force recheck (with relocation.rs, reattach.rs, presence.rs)
+│   │   ├── own_files.rs       Safe writes and deletes of torrent files
+│   │   ├── backup.rs          Backup and restore
+│   │   └── quiet.rs, tray.rs  Notifications, disk guard and tray
 │   ├── ui/
 │   │   ├── main.slint         All Slint windows and components
 │   │   └── fonts/             Bundled OFL fonts and license texts
@@ -768,6 +848,8 @@ PixelTorrent is one Rust crate (`pixeltorrent`) with a library plus a thin binar
 | Details, peers, chunks, trackers | `peersession.rs`, `geoip.rs`, `engine.rs`, `main.rs` |
 | Network privacy | `net.rs`, `blocklist.rs`, `geoip.rs`, `trackers.rs`, `peersession.rs` |
 | qBittorrent import | `qbimport.rs`, `commands.rs`, `engine.rs` |
+| Calendar | `calendar.rs`, `calendar_model.rs`, `calendar_ui.rs`, `anilist.rs`, `schedule.rs` |
+| Automation and tidy library | `automation.rs`, `autorun.rs`, `organize.rs`, `library_folders.rs` |
 
 ### Module Notes
 
@@ -779,7 +861,7 @@ PixelTorrent is one Rust crate (`pixeltorrent`) with a library plus a thin binar
 - `blocklist.rs` parses `.p2p`, `.dat`, plain IP/CIDR, and gzip inputs, merges ranges, and writes the normalized file. Failure paths produce the explicit fail-closed deny-all list.
 - `geoip.rs` reads MaxMind country databases without a network lookup. Missing or invalid databases turn GeoIP off without blocking downloads.
 - `qbimport.rs` reads qBittorrent backup `.torrent` plus optional `.fastresume` files, plans the import as a dry run, and reuses existing data directories and layouts. It never modifies qBittorrent files.
-- `library.rs` and `organize.rs` contain tested library-folder templating and completed-video organize helpers. They are not connected to the UI or engine in the current version, so do not describe automatic library organization as a user feature until wiring exists.
+- `organize.rs` puts finished episodes of followed shows into the library folder, with names from `library.rs`. `library_folders.rs` keeps that folder apart from every folder torrents use.
 
 ## Invariants and Coding Rules
 
@@ -795,7 +877,7 @@ These rules come from `AGENTS.md` and reflect how the code is structured:
 - **Do not rely on `catch_unwind`.** Release profiles use `panic = abort`; failures should surface through `Result` and typed errors, not caught panics.
 - **Keep `release` lean.** The fast release profile is intentional; reserve LTO and single codegen unit for `dist`.
 - **Documentation follows changes.** Product behavior changes update `docs/designs/pixeltorrent.md`; open work goes in `docs/WIP-TODO.md` and finished work is summarised in `docs/PLANS.md`.
-- **Git etiquette.** Push to `origin` only when asked. If the `third-party/rqbit` gitlink changes, push the fork commit to a named branch on `https://github.com/PixelAxolotl/rqbit` first. Use plain imperative commit summaries with no AI attribution trailers.
+- **Git etiquette.** Push to `origin` only when asked. If the `third-party/rqbit` gitlink changes, push the fork commit to a named branch on `https://github.com/PixelAxolotl/rqbit` first. Use Conventional Commits (`feat(scope): summary`) with no AI attribution trailers.
 
 ### Persistence and Error Handling Flow
 
@@ -812,7 +894,6 @@ These rules come from `AGENTS.md` and reflect how the code is structured:
 - **New RSS rule filter or parsed badge:** update `release.rs` and/or `rules.rs`, extend the Simple/Advanced mapping in `rules.rs`, add cases to `rss_rules`/`rss_matches`/`parser_fuzz`, and reflect the field in the RSS Downloader preview and Slint form.
 - **New network option:** validate it in `net.rs` or the relevant module, apply it in `peersession.rs` session options, mark in the UI whether it needs a restart, and add tests around option building or validation. Never add network calls while holding engine or store locks.
 - **UI changes:** edit `app/ui/main.slint` and wire new properties/callbacks in `app/src/main.rs`. The build compiles and embeds resources through `build.rs`; do not hand-edit `app/gen/`.
-- **Completed-video library work:** `library.rs` and `organize.rs` hold existing helpers and tests but are not wired into the UI. Any real feature needs the engine hook, persistence, commands, UI, and tests before it belongs in this documentation as a shipping feature.
 - **Run checks before committing:** `cargo test`, `cargo fmt --check`, and `cargo clippy --all-targets` from `app/`.
 
 ---

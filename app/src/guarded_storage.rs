@@ -4,6 +4,8 @@
 //! opened read-only, a proven unfinished one read-write without truncating,
 //! and only paths that were empty are created. Nothing is resized or deleted.
 
+use crate::file_marks::LiveMarks;
+use crate::own_files::OwnFile;
 use std::collections::{BTreeSet, HashMap};
 use std::fs::{File, Metadata, OpenOptions};
 use std::io;
@@ -25,17 +27,35 @@ pub fn file_id(file: &File) -> io::Result<FileId> {
     Ok((meta.ino() != 0).then(|| (meta.dev(), meta.ino())))
 }
 
+/// How many names (hard links) the file has.
+#[cfg(unix)]
+pub fn links(file: &File) -> io::Result<u64> {
+    use std::os::unix::fs::MetadataExt;
+    Ok(file.metadata()?.nlink())
+}
+
 #[cfg(windows)]
-pub fn file_id(file: &File) -> io::Result<FileId> {
+pub fn links(file: &File) -> io::Result<u64> {
+    Ok(handle_info(file)?.nNumberOfLinks.into())
+}
+
+#[cfg(windows)]
+fn handle_info(
+    file: &File,
+) -> io::Result<windows_sys::Win32::Storage::FileSystem::BY_HANDLE_FILE_INFORMATION> {
     use std::os::windows::io::AsRawHandle;
-    use windows_sys::Win32::Storage::FileSystem::{
-        GetFileInformationByHandle, BY_HANDLE_FILE_INFORMATION,
-    };
+    use windows_sys::Win32::Storage::FileSystem::GetFileInformationByHandle;
     // SAFETY: a plain C struct, filled in by the call on a handle that is open.
-    let mut info: BY_HANDLE_FILE_INFORMATION = unsafe { std::mem::zeroed() };
+    let mut info = unsafe { std::mem::zeroed() };
     if unsafe { GetFileInformationByHandle(file.as_raw_handle() as _, &mut info) } == 0 {
         return Err(io::Error::last_os_error());
     }
+    Ok(info)
+}
+
+#[cfg(windows)]
+pub fn file_id(file: &File) -> io::Result<FileId> {
+    let info = handle_info(file)?;
     let index = (u64::from(info.nFileIndexHigh) << 32) | u64::from(info.nFileIndexLow);
     Ok((index != 0).then(|| (u64::from(info.dwVolumeSerialNumber), index)))
 }
@@ -249,12 +269,12 @@ pub(crate) fn read_at(file: &File, mut offset: u64, mut buf: &mut [u8]) -> io::R
 }
 
 #[cfg(unix)]
-fn write_at(file: &File, offset: u64, buf: &[u8]) -> io::Result<()> {
+pub(crate) fn write_at(file: &File, offset: u64, buf: &[u8]) -> io::Result<()> {
     std::os::unix::fs::FileExt::write_all_at(file, buf, offset)
 }
 
 #[cfg(windows)]
-fn write_at(file: &File, mut offset: u64, mut buf: &[u8]) -> io::Result<()> {
+pub(crate) fn write_at(file: &File, mut offset: u64, mut buf: &[u8]) -> io::Result<()> {
     use std::os::windows::fs::FileExt;
     while !buf.is_empty() {
         let n = file.seek_write(buf, offset)?;
@@ -269,7 +289,7 @@ fn write_at(file: &File, mut offset: u64, mut buf: &[u8]) -> io::Result<()> {
 
 struct Slot {
     /// Empty for padding, and for an unwanted file nothing was written to.
-    file: OnceLock<File>,
+    file: OnceLock<OwnFile>,
     writable: bool,
     /// Held while an unwanted file is created.
     unwanted: Option<(PathBuf, Mutex<()>)>,
@@ -289,6 +309,7 @@ pub struct GuardedStorageFactory {
     /// that could hit something that is not ours.
     created: Arc<Mutex<Vec<PathBuf>>>,
     differing: Differing,
+    marks: Option<Arc<LiveMarks>>,
 }
 
 /// Kept files that were given other bytes than they have, and in which piece.
@@ -304,7 +325,18 @@ impl GuardedStorageFactory {
             opened: Arc::default(),
             created: Arc::default(),
             differing: Arc::default(),
+            marks: None,
         }
+    }
+
+    pub(crate) fn with_marks(self, marks: Arc<LiveMarks>) -> Self {
+        let marks = Some(marks);
+        Self { marks, ..self }
+    }
+
+    fn own(&self, file: File, relative: &Path, index: usize) -> OwnFile {
+        let marks = self.marks.clone().map(|marks| (marks, index));
+        OwnFile::new(file, self.root.join(relative), marks)
     }
 
     pub(crate) fn differing(&self) -> Differing {
@@ -401,6 +433,7 @@ impl GuardedStorageFactory {
 
     fn open_one(
         &self,
+        index: usize,
         relative: &Path,
         expect: Expect,
         created: &mut Vec<PathBuf>,
@@ -437,7 +470,7 @@ impl GuardedStorageFactory {
             }
         }
         Ok(Slot {
-            file: file.into(),
+            file: self.own(file, relative, index).into(),
             writable,
             unwanted: None,
         })
@@ -447,8 +480,8 @@ impl GuardedStorageFactory {
         self.compare(files)?;
         let mut created = self.created.lock().unwrap_or_else(|e| e.into_inner());
         let mut slots = Vec::with_capacity(files.len());
-        for ((relative, _), expect) in files.iter().zip(self.plan.iter()) {
-            match self.open_one(relative, *expect, &mut created) {
+        for (index, ((relative, _), expect)) in files.iter().zip(self.plan.iter()).enumerate() {
+            match self.open_one(index, relative, *expect, &mut created) {
                 Ok(slot) => slots.push(slot),
                 Err(why) => return Err(Refused(format!("{}: {why}", relative.display()))),
             }
@@ -498,7 +531,7 @@ impl GuardedStorage {
     fn with_file<T>(
         &self,
         file_id: usize,
-        run: impl FnOnce(&File, bool) -> io::Result<T>,
+        run: impl FnOnce(&OwnFile, bool) -> io::Result<T>,
     ) -> anyhow::Result<T> {
         let slots = self.slots.read().unwrap_or_else(|e| e.into_inner());
         let slot = slots
@@ -523,7 +556,7 @@ impl GuardedStorage {
         if slot.file.get().is_none() {
             let file = self.factory.create(relative, &mut Vec::new());
             let file = file.map_err(|why| anyhow::anyhow!("{}: {why}", relative.display()))?;
-            let _ = slot.file.set(file);
+            let _ = slot.file.set(self.factory.own(file, relative, file_id));
         }
         Ok(())
     }
@@ -556,7 +589,7 @@ impl TorrentStorage for GuardedStorage {
     }
 
     fn pread_exact(&self, file_id: usize, offset: u64, buf: &mut [u8]) -> anyhow::Result<()> {
-        self.with_file(file_id, |file, _| read_at(file, offset, buf))
+        self.with_file(file_id, |file, _| file.read_at(offset, buf))
     }
 
     fn pwrite_all(&self, file_id: usize, offset: u64, buf: &[u8]) -> anyhow::Result<()> {
@@ -564,10 +597,10 @@ impl TorrentStorage for GuardedStorage {
         // Kept files swallow the write; the piece hash reads what is on disk.
         self.with_file(file_id, |file, writable| {
             if writable {
-                return write_at(file, offset, buf);
+                return file.write_at(offset, buf);
             }
             let mut there = vec![0; buf.len()];
-            if read_at(file, offset, &mut there).is_err() || there != buf {
+            if file.read_at(offset, &mut there).is_err() || there != buf {
                 let piece = (self.starts[file_id] + offset) / self.piece_len;
                 let mut differing = self.factory.differing.lock();
                 differing

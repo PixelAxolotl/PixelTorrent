@@ -287,6 +287,10 @@ fn download_from_btmh(tag: &str, torrent: &[u8]) {
     let (seed_dir, leech_dir) = (dir.join("seed"), dir.join("leech"));
     write_files(&seed_dir, &MULTI_FILES);
     std::fs::create_dir_all(&leech_dir).unwrap();
+    // Longer than in the torrent, other content, and also in the library.
+    let (episode, library) = (content("episode", 1_200_000), dir.join("episode.mkv"));
+    std::fs::write(&library, &episode).unwrap();
+    std::fs::hard_link(&library, leech_dir.join("z_big.bin")).unwrap();
     let (v1, v2) = hashes(torrent);
     // The job's id comes from the link alone, also for a hybrid torrent.
     let id = v2[..40].to_owned();
@@ -327,10 +331,15 @@ fn download_from_btmh(tag: &str, torrent: &[u8]) {
 
     // A hybrid's data does not wait for the piece layers.
     let resolved = || leecher.resolved_torrent_bytes(&id).unwrap();
-    wait_for("piece layers", || resolved().len() > before.len());
+    // The layers arrive file by file, so the first growth is not all of them.
+    wait_for("piece layers", || {
+        let now = resolved();
+        now.len() > before.len() && verify_torrent(&now, &leech_dir, None).is_ok()
+    });
     let after = resolved();
     let report = verify_torrent(&after, &leech_dir, None).unwrap();
     assert!(report.complete, "{}", report.summary());
+    assert!(std::fs::read(&library).unwrap() == episode);
     // What a restart needs is found under the job's id.
     assert_ne!(leecher.resume_data(&leeching), b"null");
 }

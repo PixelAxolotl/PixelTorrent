@@ -5183,6 +5183,7 @@ fn capture_screens(shared: &Arc<Shared>) {
     let (plan, skipped_details) = pixeltorrent::screenshot::plan_for(&plan, has_torrent);
     let mut saved = 0;
     let mut failure = None;
+    let mut add_screen = None;
     for screen in &plan {
         w.set_active_tab(screen.active_tab);
         if screen.active_tab == 4 {
@@ -5208,37 +5209,18 @@ fn capture_screens(shared: &Arc<Shared>) {
         } else {
             w.set_dl_open(false);
         }
-        let add = screen.add_window.then(|| {
-            // A window of its own, so nothing the user is adding is touched.
-            let add = AddWindow::new().expect("add window failed");
-            add.set_dark_theme(view_snapshot(shared).prefs.dark_theme);
-            add.set_source_summary("Example torrent".into());
-            let dir = lock_store(shared).load_settings().map(|s| s.save_path);
-            add.set_save_dir(dir.unwrap_or_default().into());
-            add.set_group_choices(ModelRc::new(VecModel::from(automation_ui::group_choices(
-                shared,
-            ))));
-            let _ = add.show();
-            add
-        });
-        let shot = match &add {
-            Some(add) => add.window().take_snapshot(),
-            None => w.window().take_snapshot(),
-        };
-        if let Some(add) = add {
-            let _ = add.hide();
+        if screen.add_window {
+            // Its own window, taken after the loop: see `capture_add_window`.
+            add_screen = Some(screen.file.clone());
+            continue;
         }
-        match shot {
-            Ok(buf) => {
-                let png =
-                    pixeltorrent::screenshot::encode_png(buf.width(), buf.height(), buf.as_bytes());
-                match std::fs::write(dir.join(format!("{}.png", screen.file)), png) {
-                    Ok(()) => saved += 1,
-                    Err(e) => failure = Some(format!("write failed: {e}")),
-                }
-            }
-            Err(e) => failure = Some(format!("snapshot failed: {e}")),
-        }
+        save_shot(
+            w.window().take_snapshot(),
+            &dir,
+            &screen.file,
+            &mut saved,
+            &mut failure,
+        );
     }
     w.set_active_tab(tab);
     w.set_detail_tab(detail);
@@ -5250,6 +5232,77 @@ fn capture_screens(shared: &Arc<Shared>) {
         clear_details(&w);
         *lock_selected(shared) = Selection::default();
     }
+    match add_screen {
+        Some(file) => capture_add_window(shared, &w, dir, file, saved, failure, skipped_details),
+        None => finish_screens(&w, &dir, saved, failure, skipped_details),
+    }
+}
+
+fn save_shot(
+    shot: Result<slint::SharedPixelBuffer<slint::Rgba8Pixel>, slint::PlatformError>,
+    dir: &std::path::Path,
+    file: &str,
+    saved: &mut usize,
+    failure: &mut Option<String>,
+) {
+    match shot {
+        Ok(buf) => {
+            let png =
+                pixeltorrent::screenshot::encode_png(buf.width(), buf.height(), buf.as_bytes());
+            match std::fs::write(dir.join(format!("{file}.png")), png) {
+                Ok(()) => *saved += 1,
+                Err(e) => *failure = Some(format!("write failed: {e}")),
+            }
+        }
+        Err(e) => *failure = Some(format!("snapshot failed: {e}")),
+    }
+}
+
+/// The Add window is a window of its own, so nothing the user is adding is
+/// touched. The GPU renderers can only be read back once the event loop has
+/// created and drawn a new window, so the picture is taken a moment later.
+fn capture_add_window(
+    shared: &Arc<Shared>,
+    w: &Main,
+    dir: std::path::PathBuf,
+    file: String,
+    mut saved: usize,
+    mut failure: Option<String>,
+    skipped_details: usize,
+) {
+    let add = AddWindow::new().expect("add window failed");
+    add.set_dark_theme(view_snapshot(shared).prefs.dark_theme);
+    add.set_source_summary("Example torrent".into());
+    let save_path = lock_store(shared).load_settings().map(|s| s.save_path);
+    add.set_save_dir(save_path.unwrap_or_default().into());
+    add.set_group_choices(ModelRc::new(VecModel::from(automation_ui::group_choices(
+        shared,
+    ))));
+    let _ = add.show();
+    let main = w.as_weak();
+    slint::Timer::single_shot(std::time::Duration::from_millis(500), move || {
+        save_shot(
+            add.window().take_snapshot(),
+            &dir,
+            &file,
+            &mut saved,
+            &mut failure,
+        );
+        let _ = add.hide();
+        if let Some(w) = main.upgrade() {
+            finish_screens(&w, &dir, saved, failure, skipped_details);
+        }
+    });
+}
+
+/// Name the folder in `latest.txt`, written last so it means "all saved".
+fn finish_screens(
+    w: &Main,
+    dir: &std::path::Path,
+    saved: usize,
+    failure: Option<String>,
+    skipped_details: usize,
+) {
     let _ = std::fs::write(
         data_dir().join("screenshots").join("latest.txt"),
         dir.display().to_string(),
@@ -6066,6 +6119,13 @@ fn main() {
             Some(format!("relocation recovery failed: {}", e.message))
         }
     };
+    let library_notice = match pixeltorrent::organize::recover(&store) {
+        Ok(note) => note,
+        Err(e) => Some(e),
+    };
+    if let Some(note) = &library_notice {
+        log::warn!("library recovery: {note}");
+    }
     // What the VPN paused in an earlier run; does nothing while it is away.
     let vpn_resumed = engine.resume_after_vpn();
     if vpn_resumed > 0 {
@@ -6207,6 +6267,9 @@ fn main() {
     }
     if let Some(notice) = relocation_notice {
         startup_problems.push(notice);
+    }
+    if let Some(notice) = library_notice {
+        startup_problems.push(format!("library: {notice}"));
     }
     {
         let notes = lock_store(&shared).removal_notes();

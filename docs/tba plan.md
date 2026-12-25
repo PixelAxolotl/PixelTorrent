@@ -2,7 +2,7 @@
 
 Use the **PT numbers** to assign work. They follow the original brainstorm and stay fixed when priorities change. Unchecked items are proposals. PT-39 is already available.
 
-The three features I’d prioritize for people who follow shows are **PT-02** (choose where to start), **PT-01** (find missing episodes) and **PT-03** (organize completed downloads).
+The three features first prioritized for people who follow shows, **PT-02** (choose where to start), **PT-01** (find missing episodes) and **PT-03** (organize completed downloads), have shipped.
 
 ## Suggested order
 
@@ -30,13 +30,13 @@ Keep assignments in the task tracker or agent chat so parallel agents don't all 
 - **PT-05, PT-06 and PT-26** should share the same explanations. PT-05 explains one release, PT-06 records past decisions and PT-26 tests unsaved rules.
 - **PT-04, PT-01 and PT-10** need to distinguish a recorded download from a file known to exist on disk. Agree on how season numbers, absolute episode numbers and packs are represented.
 - **PT-11 and PT-12** share file verification. **PT-13 and PT-14** share stall detection. Assign each pair together or agree on the shared behavior first.
-- **PT-31 and PT-32** already appear in the open work list. Resolve the questions there before implementation. The airing calendar and feed health view were previously deferred.
+- **PT-31, PT-32 and PT-08** have shipped. The feed health view was previously deferred.
 
 ## Following and episode management
 
-- [ ] **PT-01 · Missing episode detection** (Medium) — Flag gaps between known episodes of a followed show. Offer matching releases from cached feeds and distinguish unavailable episodes from ones the user skipped.
+- [x] **PT-01 · Missing episode detection** (Medium) — Flag gaps between known episodes of a followed show. Offer matching releases from cached feeds and distinguish unavailable episodes from ones the user skipped.
 - [x] **PT-02 · Follow customization** (Medium) — Offer all cached episodes, future episodes only or a starting episode. Remember the choice across restarts and avoid adding earlier episodes on later polls.
-- [ ] **PT-03 · Automatic library organization** (Medium) — Preview a show and season path such as `Show/Season 01/Show - S01E03.mkv`. Organize completed episodes without overwriting files or interrupting seeding. Review the existing [library](../app/src/library.rs) and [organize](../app/src/organize.rs) helpers first.
+- [x] **PT-03 · Automatic library organization** (Medium) — Preview a show and season path such as `Show/Season 01/Show - S01E03.mkv`. Organize completed episodes without overwriting files or interrupting seeding. Review the existing [library](../app/src/library.rs) and [organize](../app/src/organize.rs) helpers first.
 - [x] **PT-04 · Episode download history** (Medium) — Keep release group, quality, date and last known location after a torrent leaves the queue. Show whether the file can still be found.
 - [x] **PT-05 · Why wasn't this downloaded?** (Small) — Expand Item Details with the deciding reason, such as a codec mismatch, an existing episode, a preferred release still pending or another release winning. Reuse the [series matcher](../app/src/series.rs).
 - [ ] **PT-06 · Download decision history** (Medium) — Show a chronological record of automatic adds, skips, holds and failures with the responsible show or rule. Preserve the original reason when preferences change.
@@ -74,7 +74,7 @@ Keep assignments in the task tracker or agent chat so parallel agents don't all 
 ## Windows integration and convenience
 
 - [x] **PT-31 · VPN adapter binding** — Let users select an adapter and define what stops on disconnection and when transfers resume. Confirm traffic coverage and test adapter loss, startup without the adapter and reconnection.
-- [ ] **PT-32 · App lock** — Offer an optional PIN or password before revealing downloads. Decide when to relock and what the tray and notifications may reveal while locked.
+- [x] **PT-32 · App lock** — Offer an optional PIN or password before revealing downloads. Decide when to relock and what the tray and notifications may reveal while locked.
 - [ ] **PT-33 · Taskbar progress** — Show aggregate download progress on the Windows taskbar and update it for paused, error and idle states.
 - [ ] **PT-34 · After-download actions** — Offer sleep, hibernate, shutdown or quit when the queue finishes. Define how seeding and errors affect completion and provide a cancellable countdown.
 - [ ] **PT-35 · Portable mode** — Keep settings and resume data beside the executable when explicitly enabled. Report unwritable locations and leave the existing AppData profile intact.

@@ -4,12 +4,12 @@ Repo guide for agents working on PixelTorrent. Remote `origin` is https://github
 
 ## What this is
 
-Desktop torrent/magnet downloader in Rust + Slint. Watches RSS feeds, matches items by name filter, downloads with many parallel peer connections via `librqbit`. Windows, Linux and macOS (see README for experimental Unix builds and data paths).
+Desktop torrent/magnet downloader in Rust + Slint. Watches RSS feeds, follows shows and matches rules, downloads with many parallel peer connections via `librqbit`. Windows, Linux and macOS (see README for experimental Unix builds and data paths).
 
 ## Layout
 
 - `app/` — the entire Rust crate (`pixeltorrent`)
-  - `src/lib.rs` — module list: `commands`, `engine`, `peersession`, `rss`, `store`, `trackers`
+  - `src/lib.rs` — module list; DOCS.md Part 3 maps features to modules
   - `src/engine.rs` — job state, caps, queue, resume, saving
   - `src/peersession.rs` — librqbit backend, file listing, sources
   - `src/store.rs` — on-disk settings/feeds (JSON under `%APPDATA%\pixeltorrent`)

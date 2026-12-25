@@ -3020,6 +3020,11 @@ pub fn save_settings(store: &Store, settings: &Settings) -> Result<(), CmdError>
     if settings.save_path.trim().is_empty() {
         return Err(bad_settings("save_path", "must be non-empty"));
     }
+    let saved = store.load_settings();
+    if saved.map_or(true, |s| s.save_path != settings.save_path) {
+        crate::library_folders::refuse(store, &[settings.save_path.trim().into()], &[])
+            .map_err(|e| bad_settings("save_path", &e))?;
+    }
     if !(60..=86400).contains(&settings.poll_secs) {
         return Err(bad_settings("poll_secs", "must be 60-86400"));
     }

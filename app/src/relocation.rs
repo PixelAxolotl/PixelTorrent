@@ -76,7 +76,7 @@ fn stamp(meta: &fs::Metadata) -> Stamp {
     (meta.len(), time.map(|t| t.as_nanos() as u64))
 }
 
-fn stamp_at(path: &Path) -> Option<Stamp> {
+pub(crate) fn stamp_at(path: &Path) -> Option<Stamp> {
     let meta = fs::symlink_metadata(path).ok()?;
     meta.is_file().then(|| stamp(&meta))
 }
@@ -380,7 +380,7 @@ pub fn destinations_overlap_sources(
     false
 }
 
-fn create_dirs_tracked(dir: &Path, created: &mut Vec<String>) -> io::Result<()> {
+pub(crate) fn create_dirs_tracked(dir: &Path, created: &mut Vec<String>) -> io::Result<()> {
     if dir.is_dir() {
         return Ok(());
     }
@@ -596,7 +596,7 @@ fn cleanup_originals(journal: &RelocationJournal) -> Option<String> {
 }
 
 /// Copy `from` into the new file `to`.
-fn copy_into(from: &Path, to: &mut fs::File) -> io::Result<()> {
+pub(crate) fn copy_into(from: &Path, to: &mut fs::File) -> io::Result<()> {
     let mut input = fs::File::open(from)?;
     let mut buf = vec![0u8; 1024 * 1024];
     loop {
@@ -611,7 +611,7 @@ fn copy_into(from: &Path, to: &mut fs::File) -> io::Result<()> {
 /// Give a finished staging file its name. This never replaces anything, also
 /// not what appeared there just now. `Some` is the file to fill where the drive
 /// has no hard links (FAT, some shares).
-fn publish(
+pub(crate) fn publish(
     part: &Path,
     dest: &Path,
     link: impl Fn(&Path, &Path) -> io::Result<()>,

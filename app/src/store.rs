@@ -2574,6 +2574,67 @@ impl Store {
         Self::remove_with_backup(&self.relocation_journal_path())
     }
 
+    fn library_journal_path(&self) -> PathBuf {
+        self.dir.join("library-journal.json")
+    }
+
+    pub(crate) fn load_library_journal(
+        &self,
+    ) -> Result<Option<crate::organize::Journal>, StoreError> {
+        let path = self.library_journal_path();
+        let bytes = Self::read_optional(&path)?;
+        let journal = bytes.map(|bytes| serde_json::from_slice(&bytes));
+        journal
+            .transpose()
+            .map_err(|_| StoreError::Corrupt { path })
+    }
+
+    /// `None` when no copy is under way.
+    pub(crate) fn save_library_journal(
+        &self,
+        journal: Option<&crate::organize::Journal>,
+    ) -> Result<(), StoreError> {
+        let path = self.library_journal_path();
+        let Some(journal) = journal else {
+            return match fs::remove_file(&path) {
+                Err(e) if e.kind() != io::ErrorKind::NotFound => Err(e.into()),
+                _ => Ok(()),
+            };
+        };
+        Self::write_synced(&path, &serde_json::to_vec_pretty(journal)?)
+    }
+
+    fn library_folders_path(&self) -> PathBuf {
+        self.dir.join("library_folders.json")
+    }
+
+    /// Damaged is an error, not a reason to take an older copy: see
+    /// `LibraryFolders::load`.
+    pub(crate) fn load_library_folders(
+        &self,
+    ) -> Result<crate::library_folders::LibraryFolders, StoreError> {
+        let path = self.library_folders_path();
+        let Some(bytes) = Self::read_optional(&path)? else {
+            return Ok(Default::default());
+        };
+        serde_json::from_slice(&bytes).map_err(|_| StoreError::Corrupt { path })
+    }
+
+    pub(crate) fn save_library_folders(
+        &self,
+        folders: &crate::library_folders::LibraryFolders,
+    ) -> Result<(), StoreError> {
+        Self::write_synced(
+            &self.library_folders_path(),
+            &serde_json::to_vec_pretty(folders)?,
+        )
+    }
+
+    pub(crate) fn put_library_folders_aside(&self) -> io::Result<()> {
+        let path = self.library_folders_path();
+        fs::rename(&path, path.with_extension("json.damaged"))
+    }
+
     pub fn load_tags(&self) -> Result<crate::tags::Tags, StoreError> {
         Ok(Self::load_json_backup(&self.tags_path(), crate::tags::Tags::default())?.0)
     }

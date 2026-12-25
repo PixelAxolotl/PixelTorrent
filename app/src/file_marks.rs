@@ -191,6 +191,18 @@ impl LiveMarks {
         }
     }
 
+    /// The app itself put another file at `path`, which was `before`. A file
+    /// in doubt stays in doubt, as this one has the same content.
+    pub fn replaced(&self, file: usize, before: Option<Stamp>, path: &Path) {
+        let mut files = self.lock();
+        let Some(mark) = files.as_mut().and_then(|files| files.get_mut(&file)) else {
+            return;
+        };
+        let ours = mark.zip(before).is_some_and(|(m, was)| m.fits(&was));
+        let now = Stamp::of(path).ok().filter(|_| ours);
+        *mark = now.and_then(|now| Mark::new(&now, nanos(SystemTime::now())));
+    }
+
     fn wrote(&self, file: usize, path: &Path) {
         let now = nanos(SystemTime::now());
         let mut files = self.lock();

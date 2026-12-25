@@ -1,5 +1,6 @@
 use crate::file_marks::FileMarks;
 use crate::guarded_storage::{Expect, FileId, Stamp};
+use crate::library_folders::{self, LibraryFolders};
 use crate::peersession::ListedFile;
 use crate::presence::{Check, Checker};
 use crate::store::{Settings, Store, StoreError};
@@ -395,7 +396,7 @@ fn target_key(output_dir: &str, folder: &str) -> String {
     target_key_raw(joined)
 }
 
-fn target_key_raw(raw: &str) -> String {
+pub(crate) fn target_key_raw(raw: &str) -> String {
     let path = std::path::Path::new(raw);
     let absolute = if path.is_absolute() {
         path.to_path_buf()
@@ -466,7 +467,7 @@ fn destination_for(
     Destination { dir, flat, files }
 }
 
-fn paths_overlap(a: &str, b: &str) -> bool {
+pub(crate) fn paths_overlap(a: &str, b: &str) -> bool {
     let a = std::path::Path::new(a);
     let b = std::path::Path::new(b);
     a.starts_with(b) || b.starts_with(a)
@@ -1362,6 +1363,7 @@ struct DataDelete {
     /// From here on the app writes to none of the files.
     removed: SystemTime,
     seen: Option<Arc<std::sync::OnceLock<SeenFiles>>>,
+    library: LibraryFolders,
     _held: Arc<()>,
 }
 
@@ -2089,6 +2091,13 @@ impl<B: Backend> Engine<B> {
         if self.delete_in_the_way(id, self.content_dir(id)) != Some(false) {
             return Err(EngineError::NotReady(id.to_owned()));
         }
+        // A folder or file of that name may be there already, as a link.
+        if !self.jobs[id].restored {
+            let dir = self.content_dir(id);
+            let files = self.listed_files_for(id, &self.jobs[id]);
+            let files = files.iter().flatten().map(|f| dir.join(&f.path)).collect();
+            self.refuse_library_files(dir, files)?;
+        }
         if let Some(dir) = resume.as_ref().and_then(|r| r.output_dir.clone()) {
             if !dir.is_empty() {
                 self.backend.set_output_dir(id, dir);
@@ -2436,6 +2445,7 @@ impl<B: Backend> Engine<B> {
         if self.jobs.contains_key(&infohash) {
             return Err(EngineError::Duplicate(infohash));
         }
+        self.refuse_library(self.effective_output_dir(&output_dir))?;
         if !output_dir.is_empty() {
             self.backend.set_output_dir(&infohash, output_dir.clone());
         }
@@ -2522,6 +2532,7 @@ impl<B: Backend> Engine<B> {
         if self.jobs.contains_key(&infohash) {
             return Err(EngineError::Duplicate(infohash));
         }
+        self.refuse_library(self.effective_output_dir(&output_dir))?;
         if !output_dir.is_empty() {
             self.backend.set_output_dir(&infohash, output_dir.clone());
         }
@@ -3303,6 +3314,10 @@ impl<B: Backend> Engine<B> {
                 "refusing to delete unsafe folder: {folder}"
             )));
         }
+        let library = match &data_base {
+            Some(base) => self.library_apart_from(content_dir(base, &folder).as_ref())?,
+            None => LibraryFolders::default(),
+        };
         self.count_fetched(id);
         // Before anything goes: what Locate needs to bring this one back.
         let by_hand = !self.in_episode_history(id);
@@ -3313,6 +3328,9 @@ impl<B: Backend> Engine<B> {
         };
         // Read the file list while the handle is there.
         let mut data = data_base.map(|base| self.plan_delete(id, base, folder, flat));
+        if let Some(data) = &mut data {
+            data.library = library;
+        }
         if let Some(handle) = self.jobs.get(id).and_then(|job| job.handle.clone()) {
             // Hard fail: the torrent may still be live in the backend, and
             // dropping our record would orphan it beyond our control.
@@ -3540,6 +3558,7 @@ impl<B: Backend> Engine<B> {
             check: self.file_check(id),
             removed: SystemTime::now(),
             seen: None,
+            library: LibraryFolders::default(),
             _held: Arc::default(),
         }
     }
@@ -3662,6 +3681,7 @@ impl DataDelete {
         let padding = crate::relocation::padding_indexes(&self.torrent);
         let mut claims: HashSet<std::path::PathBuf> = HashSet::new();
         let mut unknown: Vec<std::path::PathBuf> = Vec::new();
+        let in_library = self.library.has_file();
         for (theirs, files) in &self.others {
             let Some(files) = files else {
                 unknown.extend(std::fs::canonicalize(theirs).ok());
@@ -3684,6 +3704,10 @@ impl DataDelete {
                 let Ok(canon) = std::fs::canonicalize(root.join(name)) else {
                     return true;
                 };
+                if in_library(&canon) {
+                    held_back = Some("that are in a library folder");
+                    return false;
+                }
                 if unknown.iter().any(|theirs| canon.starts_with(theirs)) {
                     held_back = Some("that a torrent without a file list could own");
                     return false;
@@ -4679,6 +4703,8 @@ impl<B: Backend> Engine<B> {
         if old_base == new_base {
             return Err(EngineError::Backend("already in that folder".to_owned()));
         }
+        self.refuse_library(new_dir)?;
+        self.refuse_library(&new_base)?;
         if self.delete_in_the_way(id, new_base.clone()) != Some(false) {
             return Err(EngineError::Refused(
                 "files of a removed torrent are still being deleted there; try again when that is finished"
@@ -4981,6 +5007,45 @@ impl<B: Backend> Engine<B> {
             .collect()
     }
 
+    /// The folders of every job, and those they are saved in.
+    pub(crate) fn torrent_dirs(&self) -> Vec<std::path::PathBuf> {
+        let content = self.other_folders("").into_iter().map(|o| o.dir);
+        let saved = self.jobs.values().map(|j| &j.output_dir);
+        let saved = saved.map(|dir| self.effective_output_dir(dir).into());
+        content.chain(saved).collect()
+    }
+
+    /// No torrent uses a folder that overlaps a library folder.
+    pub(crate) fn refuse_library(
+        &self,
+        dir: impl AsRef<std::path::Path>,
+    ) -> Result<(), EngineError> {
+        self.refuse_library_files(dir.as_ref().into(), Vec::new())
+    }
+
+    fn refuse_library_files(
+        &self,
+        dir: std::path::PathBuf,
+        files: Vec<std::path::PathBuf>,
+    ) -> Result<(), EngineError> {
+        library_folders::refuse(&self.store, &[dir], &files).map_err(EngineError::Refused)
+    }
+
+    /// The library folders, for a delete of the files in `dir`. Goes by the
+    /// names only: the delete itself looks where the files really are.
+    fn library_apart_from(&self, dir: &std::path::Path) -> Result<LibraryFolders, EngineError> {
+        let folders = LibraryFolders::load(&self.store)
+            .map_err(|e| EngineError::Refused(format!("nothing was deleted: {e}")))?;
+        match folders.named_like(dir) {
+            Some(library) => Err(EngineError::Refused(format!(
+                "nothing was deleted: the library folder {} is not apart from {}; remove the torrent without deleting its data, or choose another library folder",
+                library.path,
+                dir.display()
+            ))),
+            None => Ok(folders),
+        }
+    }
+
     /// Claim the one Locate / Download again slot for `id`.
     pub fn begin_action(&self, id: &str) -> Result<BusyGuard, EngineError> {
         let mut busy = self.busy.lock().unwrap_or_else(|e| e.into_inner());
@@ -5067,6 +5132,7 @@ impl<B: Backend> Engine<B> {
                 "that folder is also used by \"{name}\""
             )));
         }
+        self.refuse_library(&checked.root)?;
         let priorities = self.pending_priorities.get(id).cloned();
         self.backend.configure_add(
             id,

@@ -3,7 +3,7 @@ use crate::file_marks::{FileMarks, LiveMarks, MarkedStorageFactory};
 use crate::geoip::GeoIp;
 use crate::guarded_storage::{Differing, Expect, FileId, GuardedStorageFactory, Refused};
 use crate::net::{NatPmpHandle, ProxyPlan};
-use librqbit::storage::filesystem::FilesystemStorageFactory;
+use crate::own_files::OwnFilesFactory;
 use librqbit::storage::StorageFactoryExt;
 use std::collections::{HashMap, HashSet};
 use std::path::{Path, PathBuf};
@@ -826,13 +826,19 @@ impl PeerSession {
             Some((root, factory)) => (
                 Some(root.to_string_lossy().into_owned()),
                 root.to_path_buf(),
-                factory.boxed(),
+                factory.with_marks(marks.clone()).boxed(),
             ),
-            None => (
-                output_folder,
-                root,
-                FilesystemStorageFactory::default().boxed(),
-            ),
+            None => {
+                let own = OwnFilesFactory {
+                    root: root.clone(),
+                    only: only_files.clone(),
+                    marks: marks.clone(),
+                };
+                // Named also when it is the default folder: librqbit must mean
+                // the place the files were prepared in.
+                let folder = root.to_string_lossy().into_owned();
+                (Some(folder), root, own.boxed())
+            }
         };
         let storage_factory = MarkedStorageFactory { inner, root, marks };
         let web_seeds = crate::create::read_url_list(&torrent_bytes);

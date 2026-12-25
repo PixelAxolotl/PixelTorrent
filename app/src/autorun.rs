@@ -4,7 +4,9 @@
 //! happen with no lock held (see the lock-order note in `main.rs`).
 
 use crate::automation::{self, Automation, ScriptVars};
-use crate::engine::{Backend, Engine, RememberSource};
+use crate::engine::{Backend, CompletedJob, Engine, RememberSource};
+use crate::library_folders::LibraryFolders;
+use crate::organize::{self, Finished};
 use crate::store::Store;
 use std::path::Path;
 use std::sync::{Mutex, MutexGuard};
@@ -267,6 +269,9 @@ pub fn handle_completions<B: Backend>(
         ) {
             notes.push(format!("history for {} failed: {e}", job.name));
         }
+        if !job.history_only {
+            notes.extend(add_to_library(engine, store, &job, Path::new(&dir)));
+        }
         // Before the command starts: it must never run twice.
         let handled = lock(engine).completion_handled(&job);
         if let Err(e) = &handled {
@@ -294,4 +299,31 @@ pub fn handle_completions<B: Backend>(
         }
     }
     notes
+}
+
+/// Before the completion counts as dealt with, so after a crash it is done again.
+fn add_to_library<B: Backend>(
+    engine: &Mutex<Engine<B>>,
+    store: &Store,
+    job: &CompletedJob,
+    dir: &Path,
+) -> Vec<String> {
+    let folders = LibraryFolders::load(store);
+    if folders.is_ok_and(|f| !f.enabled) {
+        return Vec::new();
+    }
+    let place = {
+        let engine = lock(engine);
+        let same = engine.generation(&job.id) == Some(job.generation);
+        engine.location_context(&job.id).ok().filter(|_| same)
+    };
+    let (torrent, selected) = place.map_or((None, None), |p| (p.bytes, p.selected));
+    let done = Finished {
+        id: &job.id,
+        name: &job.name,
+        dir,
+        torrent: torrent.as_deref(),
+        selected: selected.as_ref(),
+    };
+    organize::add_finished(store, &done)
 }

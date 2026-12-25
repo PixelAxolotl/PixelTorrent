@@ -7,6 +7,7 @@ use pixeltorrent::automation::{self, Automation, GroupQueue, ScheduleRule, Throt
 use pixeltorrent::commands;
 use pixeltorrent::create::{self, CreateInput};
 use pixeltorrent::engine::{Backend, Engine, EngineCaps, Job};
+use pixeltorrent::library_folders::{self, LibraryFolders};
 use pixeltorrent::lockcheck::{self, Lock, Tracked};
 use pixeltorrent::store::Store;
 use slint::{ComponentHandle, Model, ModelRc, SharedString, VecModel};
@@ -129,6 +130,11 @@ pub fn reload(shared: &Arc<Shared>) {
 /// re-derived so a schedule change takes effect straight away.
 fn commit(shared: &Arc<Shared>, next: Automation) -> Result<(), String> {
     next.validate().map_err(|e| e.to_string())?;
+    let move_dir = next.move_dir.trim();
+    if !move_dir.is_empty() && move_dir != current(shared).move_dir.trim() {
+        let store = lock_store(shared).clone();
+        library_folders::refuse(&store, &[move_dir.into()], &[])?;
+    }
     persist(shared, next)
 }
 
@@ -255,6 +261,14 @@ pub fn refresh(w: &Main, shared: &Arc<Shared>, store: &Store, jobs: &[Job]) {
     w.set_auto_move_dir(auto.move_dir.clone().into());
     w.set_auto_script_enabled(auto.script_enabled);
     w.set_auto_script_cmd(auto.script_cmd.clone().into());
+    match LibraryFolders::load(store) {
+        Ok(library) => {
+            let dir = library.current.map_or(String::new(), |f| f.path);
+            w.set_library_enabled(library.enabled);
+            w.set_library_dir(dir.into());
+        }
+        Err(e) => w.set_auto_status(e.into()),
+    }
     w.set_xfer_sequential(auto.sequential);
     w.set_xfer_superseed(auto.super_seed);
     w.set_xfer_webseeds(auto.web_seeds);
@@ -288,6 +302,15 @@ pub fn wire(window: &Main, shared: &Arc<Shared>) {
     }
     {
         let weak = window.as_weak();
+        window.on_library_browse(move || {
+            let Some(w) = weak.upgrade() else { return };
+            if let Some(dir) = rfd::FileDialog::new().pick_folder() {
+                w.set_library_dir(dir.to_string_lossy().into_owned().into());
+            }
+        });
+    }
+    {
+        let weak = window.as_weak();
         window.on_auto_browse_move(move || {
             let Some(w) = weak.upgrade() else { return };
             if let Some(dir) = rfd::FileDialog::new().pick_folder() {
@@ -309,7 +332,13 @@ pub fn wire(window: &Main, shared: &Arc<Shared>) {
             next.move_dir = w.get_auto_move_dir().trim().to_owned();
             next.script_enabled = w.get_auto_script_enabled();
             next.script_cmd = w.get_auto_script_cmd().trim().to_owned();
-            match commit(&shared, next) {
+            let saved = commit(&shared, next).and_then(|()| {
+                let engine = lock_engine(&shared);
+                let store = lock_store(&shared);
+                let (on, dir) = (w.get_library_enabled(), w.get_library_dir());
+                library_folders::choose(&engine, &store, on, &dir).map(|_| ())
+            });
+            match saved {
                 Ok(()) => {
                     w.set_auto_status("Saved.".into());
                     true
