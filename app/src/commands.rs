@@ -2942,6 +2942,7 @@ pub struct RuleInput {
     pub layout: String,
     pub enabled: bool,
     pub feed_ids: Vec<String>,
+    pub require_approval: bool,
 }
 
 fn apply_rule_input(
@@ -3020,6 +3021,7 @@ fn apply_rule_input(
     next.ignore_days = ignore_days;
     next.layout = crate::rules::RuleLayout::from_key(&input.layout);
     next.feed_ids = feed_ids;
+    next.require_approval = input.require_approval;
     if next.is_empty_filter() {
         return Err(bad_rule(
             "add a show, episode, or at least one filter field",
@@ -3452,6 +3454,7 @@ fn apply_series_input(series: &mut Series, input: &SeriesInput) -> Result<(), Cm
         max_resolution: series.profile.max_resolution.clone(),
         preferred_codec: series.profile.preferred_codec.clone(),
         preferred_channels: series.profile.preferred_channels.clone(),
+        ranked_groups: series.profile.ranked_groups,
     };
     // A direct quality edit unlinks the preset; other edits keep it.
     if series.profile != before {
@@ -4060,6 +4063,8 @@ pub fn set_job_limits<B: crate::engine::Backend>(
         down_kbps: speed("download limit", down)?,
         up_kbps: speed("upload limit", up)?,
         ratio,
+        // Not in this popup: keep what the show set.
+        seed_minutes: engine.torrent_limits(id).seed_minutes,
     };
     engine
         .set_torrent_limits(id, limits)

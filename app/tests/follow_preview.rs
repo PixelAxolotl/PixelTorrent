@@ -34,6 +34,7 @@ fn seed(store: &Store, feed_id: &str, entries: &[CachedEntry]) {
 
 fn opts(start: FollowStart, from: Option<(Option<u32>, u32)>) -> FollowOptions {
     FollowOptions {
+        per_day: None,
         seasons: None,
         start,
         from,

@@ -48,6 +48,9 @@ pub struct DownloadRule {
     pub layout: RuleLayout,
     #[serde(default)]
     pub feed_ids: Vec<String>,
+    /// Hold matches in the approval inbox instead of downloading them.
+    #[serde(default)]
+    pub require_approval: bool,
 }
 
 /// Content layout override for one rule. `Default` follows the global
@@ -131,6 +134,7 @@ impl DownloadRule {
             last_matched_at: None,
             layout: RuleLayout::Default,
             feed_ids: Vec::new(),
+            require_approval: false,
         }
     }
 
@@ -326,30 +330,42 @@ pub fn all_words_hit(title: &str, query: &str) -> bool {
 /// Match a release title against one rule. Mirrors `rss::title_matches`
 /// field order: show, episode spec, smart fields, must, must-not.
 pub fn title_matches_rule(rule: &DownloadRule, title: &str) -> bool {
+    rule_failures(rule, title).is_empty()
+}
+
+/// Every condition of `rule` that `title` fails, in plain words. Empty means it
+/// matches. Feeds, on/off and cooldown are the caller's to check.
+pub fn rule_failures(rule: &DownloadRule, title: &str) -> Vec<String> {
+    let mut failed = Vec::new();
     let smart = has_smart_rule_fields(rule);
     let new_fields_empty = rule.episodes.trim().is_empty()
         && rule.must.trim().is_empty()
         && rule.must_not.trim().is_empty()
         && rule.resolution.trim().is_empty()
         && !smart;
-    if new_fields_empty {
-        let needle = rule.show.trim();
-        if needle.is_empty() {
-            return false;
-        }
-        return pattern_hits(needle, title, rule.use_regex);
+    if new_fields_empty && rule.show.trim().is_empty() {
+        failed.push("the rule has no conditions yet".to_owned());
+        return failed;
     }
     if !rule.show.trim().is_empty() && !pattern_hits(&rule.show, title, rule.use_regex) {
-        return false;
+        failed.push(format!(
+            "show name \"{}\" not in the title",
+            rule.show.trim()
+        ));
     }
-    let spec = match crate::rss::parse_episode_spec(&rule.episodes) {
-        Ok(spec) => spec,
-        Err(_) => return false,
-    };
-    if !crate::rss::spec_matches(&spec, &crate::rss::extract_episodes(title)) {
-        return false;
+    if new_fields_empty {
+        return failed;
+    }
+    match crate::rss::parse_episode_spec(&rule.episodes) {
+        Ok(spec) => {
+            if !crate::rss::spec_matches(&spec, &crate::rss::extract_episodes(title)) {
+                failed.push(format!("episode is not {}", rule.episodes.trim()));
+            }
+        }
+        Err(e) => failed.push(e),
     }
     let parsed = crate::release::parse(title);
+    let found = |got: Option<&str>| got.unwrap_or("unknown").to_owned();
     if !rule.resolution.trim().is_empty() {
         let want = or_list(&rule.resolution);
         let got = parsed.resolution.as_deref().unwrap_or("").to_lowercase();
@@ -361,52 +377,63 @@ pub fn title_matches_rule(rule: &DownloadRule, title: &str) -> bool {
             exact => exact == got,
         });
         if !hit {
-            return false;
+            failed.push(format!(
+                "resolution is {}, not {}",
+                found(parsed.resolution.as_deref()),
+                rule.resolution.trim()
+            ));
         }
     }
     if smart {
         // Each tick-box category is a comma-separated OR list (empty = any);
         // min_quality stays a quality floor.
         if let Some(min) = crate::release::Quality::from_label(&rule.min_quality) {
-            match parsed.quality {
-                Some(q) if q.rank() >= min.rank() => {}
-                _ => return false,
+            if !parsed.quality.is_some_and(|q| q.rank() >= min.rank()) {
+                failed.push(format!("quality is below {}", rule.min_quality.trim()));
             }
         }
-        for (field, got) in [
-            (&rule.source, parsed.source.as_deref()),
-            (&rule.video_codec, parsed.video_codec.as_deref()),
-            (&rule.audio_codec, parsed.audio_codec.as_deref()),
-            (&rule.version, parsed.version.as_deref()),
-            (&rule.group, parsed.group.as_deref()),
+        for (name, field, got) in [
+            ("source", &rule.source, parsed.source.as_deref()),
+            (
+                "video codec",
+                &rule.video_codec,
+                parsed.video_codec.as_deref(),
+            ),
+            (
+                "audio codec",
+                &rule.audio_codec,
+                parsed.audio_codec.as_deref(),
+            ),
+            ("version", &rule.version, parsed.version.as_deref()),
+            ("release group", &rule.group, parsed.group.as_deref()),
         ] {
             let want = or_list(field);
             if !want.is_empty()
                 && !got.is_some_and(|g| want.iter().any(|w| g.eq_ignore_ascii_case(w)))
             {
-                return false;
+                failed.push(format!("{name} is {}, not {}", found(got), field.trim()));
             }
         }
     }
-    for w in or_list(&rule.must) {
+    let lower = title.to_lowercase();
+    let hits = |w: &str| {
         if rule.use_regex {
-            if !mini_match(&w, title) {
-                return false;
-            }
-        } else if !title.to_lowercase().contains(&w) {
-            return false;
+            mini_match(w, title)
+        } else {
+            lower.contains(w)
+        }
+    };
+    for w in or_list(&rule.must) {
+        if !hits(&w) {
+            failed.push(format!("\"{w}\" is missing"));
         }
     }
     for w in or_list(&rule.must_not) {
-        if rule.use_regex {
-            if mini_match(&w, title) {
-                return false;
-            }
-        } else if title.to_lowercase().contains(&w) {
-            return false;
+        if hits(&w) {
+            failed.push(format!("contains \"{w}\""));
         }
     }
-    true
+    failed
 }
 
 /// True when any enabled rule applying to `feed_id` matches `title`.

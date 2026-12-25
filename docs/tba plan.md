@@ -1,6 +1,6 @@
 # PixelTorrent feature backlog
 
-Use the **PT numbers** to assign work. They follow the original brainstorm and stay fixed when priorities change. Unchecked items are proposals. PT-39 is already available.
+Use the **PT numbers** to assign work. They follow the original brainstorm and stay fixed when priorities change. Unchecked items are proposals. All 48 items below have shipped (see [history](PLANS.md)); what is left over is in [open work](WIP-TODO.md).
 
 The three features first prioritized for people who follow shows, **PT-02** (choose where to start), **PT-01** (find missing episodes) and **PT-03** (organize completed downloads), have shipped.
 
@@ -30,7 +30,7 @@ Keep assignments in the task tracker or agent chat so parallel agents don't all 
 - **PT-05, PT-06 and PT-26** should share the same explanations. PT-05 explains one release, PT-06 records past decisions and PT-26 tests unsaved rules.
 - **PT-04, PT-01 and PT-10** need to distinguish a recorded download from a file known to exist on disk. Agree on how season numbers, absolute episode numbers and packs are represented.
 - **PT-11 and PT-12** share file verification. **PT-13 and PT-14** share stall detection. Assign each pair together or agree on the shared behavior first.
-- **PT-31, PT-32 and PT-08** have shipped. The feed health view was previously deferred.
+- **PT-31, PT-32 and PT-08** have shipped.
 
 ## Following and episode management
 
@@ -39,11 +39,11 @@ Keep assignments in the task tracker or agent chat so parallel agents don't all 
 - [x] **PT-03 · Automatic library organization** (Medium) — Preview a show and season path such as `Show/Season 01/Show - S01E03.mkv`. Organize completed episodes without overwriting files or interrupting seeding. Review the existing [library](../app/src/library.rs) and [organize](../app/src/organize.rs) helpers first.
 - [x] **PT-04 · Episode download history** (Medium) — Keep release group, quality, date and last known location after a torrent leaves the queue. Show whether the file can still be found.
 - [x] **PT-05 · Why wasn't this downloaded?** (Small) — Expand Item Details with the deciding reason, such as a codec mismatch, an existing episode, a preferred release still pending or another release winning. Reuse the [series matcher](../app/src/series.rs).
-- [ ] **PT-06 · Download decision history** (Medium) — Show a chronological record of automatic adds, skips, holds and failures with the responsible show or rule. Preserve the original reason when preferences change.
+- [x] **PT-06 · Download decision history** (Medium) — Show a chronological record of automatic adds, skips, holds and failures with the responsible show or rule. Preserve the original reason when preferences change.
 - [x] **PT-07 · Reusable quality profiles** (Medium) — Save named presets such as Anime 1080p or HEVC Preferred, assign them to several shows and preview which shows an edit will affect.
 - [x] **PT-08 · Upcoming episodes calendar** (Large) — Show expected release dates for followed shows. Distinguish estimates from confirmed dates and handle skipped weeks, delays and unknown dates. Choose the schedule source before building.
-- [ ] **PT-09 · Per-show download settings** (Medium) — Let future downloads inherit a show's speed group, seeding goals and queue priority. Show which settings fall back to global defaults.
-- [ ] **PT-10 · Library awareness** (Large) — Scan user-selected folders for existing episodes. Preview matches, ask about ambiguous files and suppress duplicate downloads for confirmed matches without changing the originals.
+- [x] **PT-09 · Per-show download settings** (Medium) — Let future downloads inherit a show's speed group, seeding goals and queue priority. Show which settings fall back to global defaults.
+- [x] **PT-10 · Library awareness** (Large) — Scan user-selected folders for existing episodes. Preview matches, ask about ambiguous files and suppress duplicate downloads for confirmed matches without changing the originals.
 
 ## Torrent management
 
@@ -61,14 +61,14 @@ Keep assignments in the task tracker or agent chat so parallel agents don't all 
 ## RSS and automation
 
 - [x] **PT-21 · Follow preview** — Show the episodes and release count that would enter the queue before the user confirms Follow. Update the preview as options change. Cancel leaves the show and queue untouched.
-- [ ] **PT-22 · Release group preferences** — Let users rank preferred groups, set a wait window and see when a fallback release becomes eligible.
+- [x] **PT-22 · Release group preferences** — Let users rank preferred groups, set a wait window and see when a fallback release becomes eligible.
 - [x] **PT-23 · Show aliases editor** — Manage alternative titles and abbreviations for a followed show. Preview matching cached releases and warn when another show uses the same alias.
 - [x] **PT-24 · Season-specific following** — Restrict a follow to selected seasons. Show how releases without a season number will be handled.
 - [x] **PT-25 · Feed health dashboard** — Show last successful refresh, recent failures, new item counts and inactive feeds. Distinguish a successful refresh with no new releases from a failed refresh.
-- [ ] **PT-26 · RSS rule testing** — Extend Matching Articles Preview to show rejected releases and the conditions they failed. Testing unsaved edits must leave downloads and read state unchanged.
+- [x] **PT-26 · RSS rule testing** — Extend Matching Articles Preview to show rejected releases and the conditions they failed. Testing unsaved edits must leave downloads and read state unchanged.
 - [x] **PT-27 · Automatic tagging rules** — Apply tags based on feed, resolution, release group, codec or size. Preserve manual tags and avoid duplicates.
-- [ ] **PT-28 · Download approval inbox** — Hold matches from selected rules for review. Allow approval or dismissal and remember the decision across refreshes.
-- [ ] **PT-29 · Catch-up mode** — Limit how many older episodes enter the queue each day while allowing new releases through. Show how many are left and let the user stop the catch-up.
+- [x] **PT-28 · Download approval inbox** — Hold matches from selected rules for review. Allow approval or dismissal and remember the decision across refreshes.
+- [x] **PT-29 · Catch-up mode** — Limit how many older episodes enter the queue each day while allowing new releases through. Show how many are left and let the user stop the catch-up.
 - [x] **PT-30 · OPML import and export** — Exchange RSS subscriptions with other readers. Preview duplicate or invalid feeds and warn before exporting addresses that may contain private tokens.
 
 ## Windows integration and convenience
@@ -92,7 +92,7 @@ Keep assignments in the task tracker or agent chat so parallel agents don't all 
 - [x] **PT-44 · Torrent activity timeline** — Show when a torrent was added, checked, paused, resumed, completed and seeded. Keep this distinct from RSS decisions in PT-06.
 - [x] **PT-45 · System theme** — Add a System appearance option that responds to Windows theme changes while preserving explicit Light and Dark choices.
 - [x] **PT-46 · Accent colors** — Offer accessible accent choices in both themes, keep pink as the default and provide a reset action.
-- [ ] **PT-47 · Settings search** — Filter the scrolling Settings page by setting or section name. Jump to a result without losing unsaved edits.
+- [x] **PT-47 · Settings search** — Filter the scrolling Settings page by setting or section name. Jump to a result without losing unsaved edits.
 - [x] **PT-48 · Column presets** — Save and switch between named torrent table layouts, including visible columns, order and widths. Retain the existing reset behavior.
 
 ## Outside the current scope

@@ -1,8 +1,12 @@
-//! Names and seasons of a followed show, tag rules, and feed list import and
-//! export.
+//! Names and seasons of a followed show, tag rules, feed list import and
+//! export, and episodes already on disk.
 
 use crate::*;
+use pixeltorrent::catch_up;
+use pixeltorrent::engine::Priority;
+use pixeltorrent::on_disk::{self, Row};
 use pixeltorrent::opml::{self, ImportRow, ImportStatus};
+use pixeltorrent::show_download::{self, DownloadForm};
 use pixeltorrent::show_settings;
 use pixeltorrent::tags::TagRule;
 
@@ -20,8 +24,202 @@ struct State {
 pub fn wire(window: &Main, shared: &Arc<Shared>) {
     let state = Rc::new(RefCell::new(State::default()));
     wire_show(window, shared);
+    wire_downloads(window, shared);
     wire_rules(window, shared, &state);
     wire_opml(window, shared, &state);
+    wire_disk(window, shared);
+}
+
+/// The review list on screen, and the number of the scan that may fill it.
+#[derive(Default)]
+struct Disk {
+    scan: u64,
+    rows: Vec<Row>,
+}
+
+fn disk_lock(disk: &Arc<Mutex<Disk>>) -> std::sync::MutexGuard<'_, Disk> {
+    disk.lock().unwrap_or_else(|e| e.into_inner())
+}
+
+fn show_disk_rows(w: &Main, rows: &[Row]) {
+    let rows = rows
+        .iter()
+        .map(|r| {
+            let note = if r.gone {
+                "Not found now"
+            } else if r.found.sure {
+                ""
+            } else {
+                "Check"
+            };
+            DiskRow {
+                name: format!("{} · {}", r.found.series_title, r.found.keys.join(", ")).into(),
+                path: r.found.path.as_str().into(),
+                note: note.into(),
+                ticked: r.ticked,
+            }
+        })
+        .collect();
+    w.global::<Tools>().set_disk_rows(model(rows));
+}
+
+/// Read the saved folders and look through them off the UI thread.
+fn scan_disk(w: &Main, shared: &Arc<Shared>, disk: &Arc<Mutex<Disk>>) {
+    let tools = w.global::<Tools>();
+    let loaded = {
+        let store = lock_store(shared);
+        on_disk::load(&store)
+            .map_err(|e| e.message)
+            .and_then(|saved| Ok((saved, store.load_series().map_err(|e| e.to_string())?)))
+    };
+    let ticket = {
+        let mut disk = disk_lock(disk);
+        disk.scan += 1;
+        disk.rows.clear();
+        disk.scan
+    };
+    show_disk_rows(w, &[]);
+    tools.set_disk_scanning(false);
+    let (saved, shows) = match loaded {
+        Ok(loaded) => loaded,
+        Err(e) => return tools.set_error(e.into()),
+    };
+    tools.set_error("".into());
+    tools.set_disk_folders(model(saved.folders.iter().map(Into::into).collect()));
+    if saved.folders.is_empty() {
+        return tools.set_disk_summary("Add a folder that holds episodes you already have.".into());
+    }
+    if shows.is_empty() {
+        return tools.set_disk_summary("Follow a show first: files are matched to it.".into());
+    }
+    tools.set_disk_scanning(true);
+    tools.set_disk_summary("Scanning…".into());
+    let weak = w.as_weak();
+    let disk = disk.clone();
+    std::thread::spawn(move || {
+        let report = on_disk::scan(&saved.folders, &shows);
+        let mut rows = on_disk::rows(&saved, &shows, &report);
+        // What needs a look first.
+        rows.sort_by_key(|r| r.found.sure);
+        let _ = slint::invoke_from_event_loop(move || {
+            let Some(w) = weak.upgrade() else { return };
+            let mut disk = disk_lock(&disk);
+            if disk.scan != ticket {
+                return;
+            }
+            let tools = w.global::<Tools>();
+            tools.set_disk_scanning(false);
+            tools.set_disk_summary(on_disk::summary(&rows, report.unmatched).into());
+            tools.set_error(report.problems.join("\n").into());
+            show_disk_rows(&w, &rows);
+            disk.rows = rows;
+        });
+    });
+}
+
+fn wire_disk(window: &Main, shared: &Arc<Shared>) {
+    let tools = window.global::<Tools>();
+    let disk = Arc::new(Mutex::new(Disk::default()));
+    {
+        let weak = window.as_weak();
+        let shared = shared.clone();
+        let disk = disk.clone();
+        tools.on_open_disk(move || {
+            let Some(w) = weak.upgrade() else { return };
+            w.global::<Tools>().set_panel(7);
+            scan_disk(&w, &shared, &disk);
+        });
+    }
+    {
+        let weak = window.as_weak();
+        let shared = shared.clone();
+        let disk = disk.clone();
+        tools.on_disk_scan(move || {
+            let Some(w) = weak.upgrade() else { return };
+            scan_disk(&w, &shared, &disk);
+        });
+    }
+    {
+        let weak = window.as_weak();
+        let shared = shared.clone();
+        let disk = disk.clone();
+        tools.on_disk_add(move || {
+            let Some(w) = weak.upgrade() else { return };
+            let Some(dir) = rfd::FileDialog::new().pick_folder() else {
+                return;
+            };
+            let added = on_disk::add_folder(&lock_store(&shared), &dir.to_string_lossy());
+            match added {
+                Ok(()) => scan_disk(&w, &shared, &disk),
+                Err(e) => w.global::<Tools>().set_error(e.message.into()),
+            }
+        });
+    }
+    {
+        let weak = window.as_weak();
+        let shared = shared.clone();
+        let disk = disk.clone();
+        tools.on_disk_remove(move |index| {
+            let Some(w) = weak.upgrade() else { return };
+            let tools = w.global::<Tools>();
+            let index = usize::try_from(index).unwrap_or(usize::MAX);
+            let Some(dir) = tools.get_disk_folders().row_data(index) else {
+                return;
+            };
+            let removed = on_disk::remove_folder(&lock_store(&shared), &dir);
+            match removed {
+                Ok(()) => scan_disk(&w, &shared, &disk),
+                Err(e) => tools.set_error(e.message.into()),
+            }
+        });
+    }
+    {
+        let weak = window.as_weak();
+        let disk = disk.clone();
+        tools.on_disk_tick(move |index, on| {
+            let Some(w) = weak.upgrade() else { return };
+            let mut disk = disk_lock(&disk);
+            on_disk::tick(
+                &mut disk.rows,
+                usize::try_from(index).unwrap_or(usize::MAX),
+                on,
+            );
+            // Set in place, so that the list keeps its scroll position.
+            let shown = w.global::<Tools>().get_disk_rows();
+            for (i, row) in disk.rows.iter().enumerate() {
+                if let Some(mut line) = shown.row_data(i) {
+                    if line.ticked != row.ticked {
+                        line.ticked = row.ticked;
+                        shown.set_row_data(i, line);
+                    }
+                }
+            }
+        });
+    }
+    {
+        let weak = window.as_weak();
+        let shared = shared.clone();
+        tools.on_disk_save(move || {
+            let Some(w) = weak.upgrade() else { return };
+            let answers: Vec<_> = disk_lock(&disk)
+                .rows
+                .iter()
+                .map(|r| (r.found.clone(), r.ticked))
+                .collect();
+            let engine = lock_engine(&shared);
+            let store = lock_store(&shared);
+            match on_disk::confirm(&store, &answers) {
+                Ok(()) => {
+                    w.global::<Tools>().set_panel(0);
+                    refresh(&w, &shared, &engine, &store);
+                    let held = answers.iter().filter(|a| a.1).count();
+                    let files = if held == 1 { "file" } else { "files" };
+                    w.set_status(format!("Saved {held} {files} already on disk").into());
+                }
+                Err(e) => w.global::<Tools>().set_error(e.message.into()),
+            }
+        });
+    }
 }
 
 fn model<T: Clone + 'static>(rows: Vec<T>) -> ModelRc<T> {
@@ -160,6 +358,135 @@ fn wire_show(window: &Main, shared: &Arc<Shared>) {
                 report_error(&w, "feeds unreadable", e);
             }
             let _ = refresh_dl_rules(&w, &store);
+        });
+    }
+}
+
+/// Fill the download panel of one followed show.
+fn show_downloads(w: &Main, shared: &Arc<Shared>, id: &str) -> Result<(), String> {
+    let groups = automation_ui::group_choices(shared);
+    let store = lock_store(shared);
+    let form = show_download::form(&store, id).map_err(|e| e.message)?;
+    let series = store
+        .load_series()
+        .map_err(|e| e.to_string())?
+        .into_iter()
+        .find(|s| s.id == id)
+        .ok_or_else(|| "series not found".to_owned())?;
+    let settings = store.load_settings().map_err(|e| e.to_string())?;
+    let tools = w.global::<Tools>();
+    tools.set_series_id(id.into());
+    tools.set_title(series.title.as_str().into());
+    tools.set_error("".into());
+    // A group deleted since is shown as none.
+    let group = groups
+        .iter()
+        .position(|g| g.as_str() == form.speed_group)
+        .unwrap_or(0);
+    tools.set_speed_groups(model(groups));
+    tools.set_show_group(i32::try_from(group).unwrap_or(0));
+    tools.set_show_priority(
+        form.priority
+            .and_then(|p| Priority::ALL.iter().position(|a| *a == p))
+            .and_then(|i| i32::try_from(i + 1).ok())
+            .unwrap_or(0),
+    );
+    tools.set_ratio_default(if settings.share_ratio > 0.0 {
+        format!("Global: {}", settings.share_ratio).into()
+    } else {
+        "Global: no ratio goal".into()
+    });
+    tools.set_minutes_default(if settings.seed_time_mins > 0 {
+        format!("Global: {}", settings.seed_time_mins).into()
+    } else {
+        "Global: no time goal".into()
+    });
+    tools.set_show_ratio(form.ratio.into());
+    tools.set_show_minutes(form.seed_minutes.into());
+    tools.set_show_release_groups(form.groups.into());
+    tools.set_show_ranked(form.ranked);
+    tools.set_show_wait(form.wait_hours.into());
+    tools.set_show_per_day(form.per_day.into());
+    let held: Vec<String> = show_download::holds(&series)
+        .into_iter()
+        .take(4)
+        .map(|(key, title, until)| {
+            format!(
+                "{key} waits until {}, then takes {title}",
+                show_download::when(until)
+            )
+        })
+        .collect();
+    tools.set_waiting(held.join("\n").into());
+    tools.set_older_left(i32::try_from(catch_up::waiting(&series)).unwrap_or(i32::MAX));
+    Ok(())
+}
+
+fn wire_downloads(window: &Main, shared: &Arc<Shared>) {
+    let tools = window.global::<Tools>();
+    {
+        let weak = window.as_weak();
+        let shared = shared.clone();
+        tools.on_open_downloads(move |id| {
+            let Some(w) = weak.upgrade() else { return };
+            match show_downloads(&w, &shared, &id) {
+                Ok(()) => w.global::<Tools>().set_panel(6),
+                Err(e) => w.set_status(e.into()),
+            }
+        });
+    }
+    {
+        let weak = window.as_weak();
+        let shared = shared.clone();
+        tools.on_save_downloads(move || {
+            let Some(w) = weak.upgrade() else { return };
+            let tools = w.global::<Tools>();
+            let index = usize::try_from(tools.get_show_group()).unwrap_or(0);
+            let speed_group = if index == 0 {
+                String::new()
+            } else {
+                tools
+                    .get_speed_groups()
+                    .row_data(index)
+                    .map(Into::into)
+                    .unwrap_or_default()
+            };
+            let form = DownloadForm {
+                speed_group,
+                ratio: tools.get_show_ratio().into(),
+                seed_minutes: tools.get_show_minutes().into(),
+                priority: usize::try_from(tools.get_show_priority() - 1)
+                    .ok()
+                    .and_then(|i| Priority::ALL.get(i).copied()),
+                groups: tools.get_show_release_groups().into(),
+                ranked: tools.get_show_ranked(),
+                wait_hours: tools.get_show_wait().into(),
+                per_day: tools.get_show_per_day().into(),
+            };
+            let store = lock_store(&shared);
+            if let Err(e) = show_download::save(&store, &tools.get_series_id(), &form) {
+                return tools.set_error(e.message.into());
+            }
+            tools.set_panel(0);
+            w.set_status(format!("Saved {}", tools.get_title()).into());
+            let _ = refresh_dl_rules(&w, &store);
+        });
+    }
+    {
+        let weak = window.as_weak();
+        let shared = shared.clone();
+        tools.on_stop_catch_up(move || {
+            let Some(w) = weak.upgrade() else { return };
+            let tools = w.global::<Tools>();
+            let stopped =
+                show_download::stop_catch_up(&lock_store(&shared), &tools.get_series_id());
+            match stopped {
+                Ok(()) => {
+                    tools.set_older_left(0);
+                    tools.set_show_per_day("".into());
+                }
+                Err(e) => tools.set_error(e.message.into()),
+            }
         });
     }
 }

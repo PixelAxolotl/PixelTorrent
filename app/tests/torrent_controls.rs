@@ -242,6 +242,7 @@ fn own_speed_limits_override_the_group_caps_live() {
                 down_kbps: 100,
                 up_kbps: 0,
                 ratio: 0.0,
+                ..Default::default()
             },
         )
         .unwrap();
@@ -275,6 +276,7 @@ fn ratio_only_change_does_not_restart_the_job() {
                 down_kbps: 0,
                 up_kbps: 0,
                 ratio: 2.0,
+                ..Default::default()
             },
         )
         .unwrap();
@@ -295,6 +297,7 @@ fn limits_persist_across_restart() {
                     down_kbps: 0,
                     up_kbps: 0,
                     ratio: 1.5,
+                    ..Default::default()
                 },
             )
             .unwrap();
@@ -395,6 +398,7 @@ fn per_torrent_ratio_overrides_the_global_goal() {
                 down_kbps: 0,
                 up_kbps: 0,
                 ratio: 1.0,
+                ..Default::default()
             },
         )
         .unwrap();

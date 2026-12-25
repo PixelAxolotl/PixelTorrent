@@ -17,6 +17,7 @@ fn record(feed: &str, key: &str, title: &str, explanation: &str) -> DecisionReco
         explanation: explanation.to_owned(),
         series_id: Some("quiet-harbor".to_owned()),
         series_title: Some("Quiet Harbor".to_owned()),
+        rule_name: None,
         winner_title: Some("Winner S01E01 1080p".to_owned()),
         decided_at: 42,
     }

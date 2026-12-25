@@ -828,12 +828,18 @@ fn open_follow_dialog(
             following::dialog_codec(&store, &show_name, &release_name, series_id.as_deref());
         w.set_follow_codec(codec.into());
         let id = series_id.unwrap_or_else(|| store::series_id_for(show_name.trim()));
-        let seasons = store
+        let saved = store
             .load_series()
             .ok()
-            .and_then(|all| all.into_iter().find(|s| s.id == id))
-            .map(|s| s.seasons)
-            .unwrap_or_default();
+            .and_then(|all| all.into_iter().find(|s| s.id == id));
+        let per_day = saved.as_ref().and_then(|s| s.catch_up.as_ref());
+        w.set_follow_per_day(
+            per_day
+                .map(|c| c.per_day.to_string())
+                .unwrap_or_default()
+                .into(),
+        );
+        let seasons = saved.map(|s| s.seasons).unwrap_or_default();
         w.set_follow_seasons(season_text(&seasons).into());
         w.set_follow_unnumbered(seasons.unnumbered);
         refresh_follow_preview(w, shared, &store);
@@ -857,6 +863,7 @@ fn follow_options(
     from: &str,
     codec: &str,
     seasons: (&str, bool),
+    per_day: &str,
 ) -> Result<following::FollowOptions, String> {
     let seasons = season_filter(seasons.0, seasons.1)?;
     // Empty is "No preference"; a saved codec the dialog has no button for
@@ -882,7 +889,19 @@ fn follow_options(
         from,
         codec,
         seasons: Some(seasons),
+        per_day: per_day_typed(per_day)?,
     })
+}
+
+/// The daily limit typed in the Follow dialog; empty is no limit.
+fn per_day_typed(text: &str) -> Result<Option<u32>, String> {
+    match text.trim() {
+        "" => Ok(Some(0)),
+        n => n
+            .parse()
+            .map(Some)
+            .map_err(|_| "older episodes a day must be a whole number".to_owned()),
+    }
 }
 
 /// The seasons typed in a dialog; empty is every season.
@@ -939,7 +958,13 @@ fn refresh_follow_preview(w: &Main, shared: &Arc<Shared>, store: &Store) {
     let codec = w.get_follow_codec().to_string();
     let empty = || ModelRc::new(Rc::new(VecModel::from(Vec::<FollowRow>::new())));
     let seasons = w.get_follow_seasons().to_string();
-    let opts = match follow_options(&start, &from, &codec, (&seasons, w.get_follow_unnumbered())) {
+    let opts = match follow_options(
+        &start,
+        &from,
+        &codec,
+        (&seasons, w.get_follow_unnumbered()),
+        &w.get_follow_per_day(),
+    ) {
         Ok(o) => o,
         Err(e) => {
             w.set_follow_preview_summary("".into());
@@ -2898,6 +2923,7 @@ fn show_feed_health(window: &Main, store: &Store, feeds: &[Feed]) -> Result<(), 
 }
 
 fn update_feed_panel(window: &Main, store: &Store) -> Result<(), String> {
+    wiring::review::refresh(window, store);
     let feeds = store.load_feeds().map_err(|e| e.to_string())?;
     let rules = store.load_rules().map_err(|e| e.to_string())?;
     let caches = store.load_all_entry_caches().map_err(|e| e.to_string())?;
@@ -3025,15 +3051,18 @@ fn update_feed_panel(window: &Main, store: &Store) -> Result<(), String> {
     window.set_feed_current_subtitle(view_subtitle.into());
     let status_of = |feed: &Feed, entry: &CachedEntry| {
         let hit = rules::matching_rule_name(&rules, feed, &entry.title);
-        following::item_status_with_record(
+        let record = decisions.get(&feed.id, &entry.key);
+        let status = following::item_status_with_record(
             &series,
             &feed.url,
             &picks,
             &entry.title,
             hit.as_deref(),
             now,
-            decisions.get(&feed.id, &entry.key),
-        )
+            record,
+        );
+        let asking = pixeltorrent::approvals::rule_asking(&rules, Some(&feed.id), &entry.title);
+        pixeltorrent::approvals::adjust_status(status, asking, record)
     };
     let rows: Vec<FeedItemRow> = scoped
         .iter()
@@ -3239,6 +3268,7 @@ fn working_rule_from_editor(window: &Main, feed_ids: Vec<String>) -> DownloadRul
         .parse()
         .unwrap_or(0);
     rule.layout = rules::RuleLayout::from_key(window.get_dl_layout().as_str());
+    rule.require_approval = window.get_dl_require_approval();
     rule.feed_ids = feed_ids;
     rule
 }
@@ -3252,59 +3282,122 @@ fn checked_dl_feed_ids(window: &Main) -> Vec<String> {
         .collect()
 }
 
+/// Matches by feed, then what was turned down and why. `judge` gives `None`
+/// for a release that is not this show's at all.
+fn dl_preview_rows(
+    scoped: &[(String, &Feed, &CachedEntry)],
+    judge: impl Fn(&Feed, &str) -> Option<(bool, String)>,
+) -> Vec<DlPreviewRow> {
+    let row = |header: bool, text: &str, detail: String, rejected: bool| DlPreviewRow {
+        header,
+        text: text.into(),
+        detail: detail.into(),
+        rejected,
+    };
+    let mut matched = Vec::new();
+    let mut rejected = Vec::new();
+    let mut heading = None;
+    let (mut hits, mut misses) = (0usize, 0usize);
+    for (feed_name, feed, entry) in scoped {
+        match judge(feed, &entry.title) {
+            Some((true, note)) => {
+                hits += 1;
+                if hits > 40 {
+                    continue;
+                }
+                if heading != Some(&feed.id) {
+                    matched.push(row(true, feed_name, String::new(), false));
+                    heading = Some(&feed.id);
+                }
+                matched.push(row(false, &entry.title, note, false));
+            }
+            Some((false, why)) => {
+                misses += 1;
+                if misses <= 60 {
+                    rejected.push(row(false, &entry.title, why, true));
+                }
+            }
+            None => {}
+        }
+    }
+    if misses > 0 {
+        let heading = format!("NOT MATCHING ({misses})");
+        matched.push(row(true, &heading, String::new(), false));
+        matched.append(&mut rejected);
+    }
+    matched
+}
+
 /// Rebuild the preview list and show-name suggestions from the editor.
 fn refresh_dl_preview(window: &Main, store: &Store) -> Result<(), String> {
     let feeds = store.load_feeds().map_err(|e| e.to_string())?;
     let caches = store.load_all_entry_caches().map_err(|e| e.to_string())?;
     let checked = checked_dl_feed_ids(window);
     let in_scope = |id: &str| checked.is_empty() || checked.iter().any(|c| c == id);
-    let mut working = working_rule_from_editor(window, checked.clone());
-    // A followed show takes resolution as a ceiling, not an exact value.
-    let ceiling = window
-        .get_dl_series()
-        .then(|| std::mem::take(&mut working.resolution));
-    let under_ceiling = |title: &str| {
-        ceiling.as_deref().is_none_or(|max| {
-            pixeltorrent::series::within_max_resolution(
-                &clearing_any(max),
-                &pixeltorrent::release::parse(title),
-            )
-        })
-    };
-    let mut rows: Vec<DlPreviewRow> = Vec::new();
-    for feed in feeds.iter().filter(|f| in_scope(&f.id)) {
-        let list = caches.iter().find(|(id, _)| id == &feed.id);
-        let mut hits: Vec<&CachedEntry> = list
-            .map(|(_, entries)| {
-                entries
-                    .iter()
-                    .filter(|e| {
-                        rules::title_matches_rule(&working, &e.title) && under_ceiling(&e.title)
-                    })
-                    .collect()
+    let working = working_rule_from_editor(window, checked.clone());
+    // A followed show is judged by its quality settings, a rule by its fields.
+    let show = if window.get_dl_series() {
+        let profile = qp_profile_from_dl_editor(window, store)?;
+        let id = window.get_dl_selected_id().to_string();
+        let id = id.strip_prefix(DL_SERIES_PREFIX).unwrap_or_default();
+        store
+            .load_series()
+            .map_err(|e| e.to_string())?
+            .into_iter()
+            .find(|s| s.id == id)
+            .map(|mut s| {
+                s.profile = profile;
+                s
             })
-            .unwrap_or_default();
-        hits.sort_by(|a, b| b.time.cmp(&a.time).then_with(|| a.title.cmp(&b.title)));
-        if hits.is_empty() {
-            continue;
-        }
-        rows.push(DlPreviewRow {
-            header: true,
-            text: feed_display_title(feed).into(),
-        });
-        for hit in hits {
-            if rows.len() >= 40 {
-                break;
+    } else {
+        None
+    };
+    let followed = store.load_series().map_err(|e| e.to_string())?;
+    let scoped: Vec<(String, &Feed, &CachedEntry)> = feeds
+        .iter()
+        .filter(|f| in_scope(&f.id))
+        .flat_map(|feed| {
+            let mut list: Vec<&CachedEntry> = caches
+                .iter()
+                .find(|(id, _)| id == &feed.id)
+                .map(|(_, entries)| entries.iter().collect())
+                .unwrap_or_default();
+            list.sort_by(|a, b| b.time.cmp(&a.time).then_with(|| a.title.cmp(&b.title)));
+            let name = feed_display_title(feed);
+            list.into_iter().map(move |e| (name.clone(), feed, e))
+        })
+        .collect();
+    let rows = match &show {
+        Some(show) => dl_preview_rows(&scoped, |_, title| {
+            pixeltorrent::series::title_matches_series(show, title).then(|| {
+                match pixeltorrent::series::profile_allows(
+                    &show.profile,
+                    &pixeltorrent::release::parse(title),
+                ) {
+                    Some(reason) => (
+                        false,
+                        decisions::explain_reason(&reason, title, None, Some(&show.title)),
+                    ),
+                    None => (true, String::new()),
+                }
+            })
+        }),
+        None => dl_preview_rows(&scoped, |feed, title| {
+            let failed = rules::rule_failures(&working, title);
+            if !failed.is_empty() {
+                return Some((false, format!("Not matched: {}.", failed.join("; "))));
             }
-            rows.push(DlPreviewRow {
-                header: false,
-                text: hit.title.clone().into(),
-            });
-        }
-        if rows.len() >= 40 {
-            break;
-        }
-    }
+            let note =
+                match pixeltorrent::series_poll::owning_series(&followed, Some(&feed.url), title) {
+                    Some(i) => format!(
+                        "You follow {}: its settings decide whether this downloads.",
+                        followed[i].title
+                    ),
+                    None => String::new(),
+                };
+            Some((true, note))
+        }),
+    };
     window.set_dl_preview(ModelRc::new(Rc::new(VecModel::from(rows))));
     // Show-name suggestions from parsed titles in scope.
     let titles: Vec<&str> = caches
@@ -3753,6 +3846,7 @@ fn load_dl_editor(window: &Main, store: &Store, id: &str) -> Result<(), String> 
     window.set_dl_use_regex(rule.use_regex);
     window.set_dl_ignore_days(rule.ignore_days.to_string().into());
     window.set_dl_layout(rule.layout.as_key().into());
+    window.set_dl_require_approval(rule.require_approval);
     window.set_dl_error("".into());
     let feed_rows: Vec<DlFeedRow> = feeds
         .iter()
@@ -3828,6 +3922,7 @@ fn load_series_editor(window: &Main, store: &Store, series_id: &str) -> Result<(
     window.set_dl_use_regex(false);
     window.set_dl_ignore_days("0".into());
     window.set_dl_layout("default".into());
+    window.set_dl_require_approval(false);
     window.set_dl_error("".into());
     window.set_dl_note(DL_SERIES_NOTE.into());
     let feed_rows: Vec<DlFeedRow> = feeds
@@ -3977,6 +4072,7 @@ fn qp_set_fields(window: &Main, p: &pixeltorrent::series::QualityProfile) {
     } else {
         p.wait_hours.to_string().into()
     });
+    window.set_qp_ranked(p.ranked_groups);
     window.set_qp_batch(qp_batch_label(p.batch).into());
 }
 
@@ -4007,6 +4103,7 @@ fn qp_profile_from_window(window: &Main) -> Result<pixeltorrent::series::Quality
         preferred_groups: qp_split(window.get_qp_preferred_groups().as_str()),
         avoided_groups: qp_split(window.get_qp_avoided_groups().as_str()),
         wait_hours,
+        ranked_groups: window.get_qp_ranked(),
         batch,
         max_resolution: clearing_any(window.get_qp_resolution().as_str()),
     })
@@ -4458,6 +4555,7 @@ fn save_dl_editor(window: &Main, store: &Store) -> Result<String, commands::CmdE
         use_regex: window.get_dl_use_regex(),
         ignore_days: window.get_dl_ignore_days().to_string(),
         layout: window.get_dl_layout().to_string(),
+        require_approval: window.get_dl_require_approval(),
         enabled: store
             .load_rules()
             .map(|rs| {
@@ -6421,9 +6519,10 @@ fn main() {
     wiring::settings::wire(&window, &shared);
     wiring::system::wire(&window, &shared);
     wiring::magnets::wire(&window, &shared);
+    wiring::tools::wire(&window, &shared);
+    wiring::review::wire(&window, &shared);
     extras_ui::wire(&window, &shared);
     extras_ui::show(&window, &shared);
-    wiring::tools::wire(&window, &shared);
     wiring::palette_tools::wire(&window, &shared);
 
     worker::spawn(&window, &shared, request_rx);

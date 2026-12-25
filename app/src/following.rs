@@ -457,7 +457,17 @@ pub fn item_status_with_record(
             decision.action,
             crate::series::JobAction::Add | crate::series::JobAction::Upgrade
         );
-        let text = if will {
+        let held = crate::show_download::holds(owner)
+            .into_iter()
+            .find(|(_, held, until)| held == title && *until > now);
+        let text = if let Some((_, _, until)) = held {
+            format!(
+                "Waiting for a preferred release. This one downloads on {} unless a better one appears.",
+                crate::show_download::when(until)
+            )
+        } else if will && crate::catch_up::holds_back(owner, &decision.episodes, now) {
+            "Waiting: catching up on older episodes, this one starts on a later day.".to_owned()
+        } else if will {
             format!("Will download automatically. You follow {}.", owner.title)
         } else {
             let winner = decision
@@ -580,6 +590,8 @@ pub struct FollowOptions {
     pub codec: Option<String>,
     /// Seasons chosen in the dialog. `None` keeps what the show has.
     pub seasons: Option<crate::series::SeasonFilter>,
+    /// Older episodes a day. `None` keeps what the show has, 0 removes it.
+    pub per_day: Option<u32>,
 }
 
 /// The codec the Follow dialog opens with: the followed show's own, else the
@@ -608,6 +620,7 @@ impl Default for FollowOptions {
             from: None,
             codec: None,
             seasons: None,
+            per_day: None,
         }
     }
 }
@@ -1119,6 +1132,19 @@ pub fn confirm_follow_with(
         None
     };
     series.backfill = false;
+    // Releases still queued that the feed cache has since dropped stay queued:
+    // with a daily limit they can wait for weeks.
+    let cached: std::collections::HashSet<&str> = caches
+        .iter()
+        .flat_map(|(_, list)| list)
+        .map(|e| e.link.as_str())
+        .collect();
+    let mut kept = std::mem::take(&mut series.follow_queue);
+    kept.retain(|p| {
+        !cached.contains(p.link.as_str())
+            && crate::series::evaluate_candidate(&series, &p.title, now).action
+                != crate::series::JobAction::Ignore
+    });
     series.follow_queue = preview
         .rows
         .iter()
@@ -1131,6 +1157,18 @@ pub fn confirm_follow_with(
             time: r.time,
         })
         .collect();
+    series.follow_queue.extend(kept);
+    match opts.per_day {
+        Some(0) => series.catch_up = None,
+        // Everything out now is older, so it starts a few a day, oldest first.
+        Some(per_day) => {
+            let titles = series.follow_queue.iter().map(|p| p.title.as_str());
+            let mut catch_up = crate::catch_up::starting(&series, per_day, titles);
+            catch_up.taken = series.catch_up.take().map_or_else(Vec::new, |c| c.taken);
+            series.catch_up = Some(catch_up);
+        }
+        None => {}
+    }
     let id = series.id.clone();
     store.upsert_series(&series)?;
     Ok((id, preview))

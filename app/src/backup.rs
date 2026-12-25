@@ -349,6 +349,12 @@ pub fn restore(store: &Store, backup: &Backup) -> Result<RestoreSummary, BackupE
             Ok(())
         },
     );
+    if outcome.is_ok() {
+        // Episodes on disk are about this computer's files, not the backup's.
+        if let Err(e) = crate::on_disk::reapply(store) {
+            log::warn!("restore: episodes on disk not updated: {}", e.message);
+        }
+    }
     match outcome {
         Ok(outcome) => Ok(RestoreSummary {
             feeds: backup.feeds.len(),

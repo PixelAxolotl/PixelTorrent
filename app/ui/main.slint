@@ -203,6 +203,9 @@ struct PresetShowRow {
 struct DlPreviewRow {
     header: bool,
     text: string,
+    // Why it does not match, or a note about a match.
+    detail: string,
+    rejected: bool,
 }
 
 struct FeedDetailRow {
@@ -2774,6 +2777,21 @@ struct TagRuleRow {
     text: string,
 }
 
+struct HistoryRow {
+    title: string,
+    meta: string,
+    explanation: string,
+    // "download" | "waiting" | "skipped" | "failed"
+    kind: string,
+}
+
+struct ApprovalRow {
+    id: int,
+    title: string,
+    meta: string,
+    error: string,
+}
+
 struct OpmlRow {
     name: string,
     url: string,
@@ -2781,8 +2799,17 @@ struct OpmlRow {
     add: bool,
 }
 
+export struct DiskRow {
+    name: string,
+    path: string,
+    note: string,
+    ticked: bool,
+}
+
 export global Tools {
-    // 0 closed, 1 names and seasons, 2 tag rules, 3 feed import.
+    // 0 closed, 1 names and seasons, 2 tag rules, 3 feed import,
+    // 4 download history, 5 approvals, 6 a show's download settings,
+    // 7 episodes on disk.
     in-out property <int> panel;
     in property <string> error;
     // Names and seasons.
@@ -2820,6 +2847,46 @@ export global Tools {
     callback import-opml();
     callback confirm-import();
     callback export-opml();
+    // Download history.
+    in property <[HistoryRow]> history;
+    // 0 all, 1 downloaded, 2 skipped, 3 waiting, 4 failed.
+    in-out property <int> history-filter;
+    callback open-history();
+    callback filter-history();
+    // Approvals.
+    in property <[ApprovalRow]> approvals;
+    in property <int> pending;
+    callback open-approvals();
+    callback answer(int, bool);
+    // Download settings of one show (series-id and title above).
+    in property <[string]> speed-groups;
+    in-out property <int> show-group;
+    in-out property <string> show-ratio;
+    in-out property <string> show-minutes;
+    in property <string> ratio-default;
+    in property <string> minutes-default;
+    // 0 default, then Low, Normal, High, Urgent.
+    in-out property <int> show-priority;
+    in-out property <string> show-release-groups;
+    in-out property <bool> show-ranked;
+    in-out property <string> show-wait;
+    in-out property <string> show-per-day;
+    in property <string> waiting;
+    in property <int> older-left;
+    callback open-downloads(string);
+    callback save-downloads();
+    callback stop-catch-up();
+    // Episodes on disk.
+    in property <[string]> disk-folders;
+    in-out property <[DiskRow]> disk-rows;
+    in property <string> disk-summary;
+    in property <bool> disk-scanning;
+    callback open-disk();
+    callback disk-add();
+    callback disk-remove(int);
+    callback disk-scan();
+    callback disk-tick(int, bool);
+    callback disk-save();
 }
 
 component ToolLabel inherits Text {
@@ -3016,6 +3083,205 @@ component ImportPanel inherits VerticalLayout {
     }
 }
 
+component HistoryPanel inherits VerticalLayout {
+    spacing: 8px;
+    ToolTitle { text: "Download history"; }
+    HorizontalLayout {
+        spacing: 4px;
+        alignment: start;
+        for label[index] in ["All", "Downloaded", "Skipped", "Waiting", "Failed"]: PtButton {
+            text: label;
+            compact: true;
+            selected: Tools.history-filter == index;
+            clicked => { Tools.history-filter = index; Tools.filter-history(); }
+        }
+    }
+    ToolList {
+        if Tools.history.length == 0: Text { text: "Nothing here yet. Entries appear as your feeds are checked."; font-size: 11px; color: Theme.text-dim; horizontal-alignment: center; vertical-alignment: center; }
+        if Tools.history.length > 0: ListView {
+            for row in Tools.history: Rectangle {
+                height: 56px;
+                VerticalLayout {
+                    padding-left: 8px;
+                    padding-right: 8px;
+                    spacing: 1px;
+                    alignment: center;
+                    Text { text: row.title; font-size: 11px; color: Theme.text; overflow: elide; }
+                    Text { text: row.explanation; font-size: 10px; color: row.kind == "download" ? Theme.success : row.kind == "failed" ? Theme.danger : row.kind == "waiting" ? Theme.warning : Theme.text-muted; overflow: elide; }
+                    Text { text: row.meta; font-size: 10px; color: Theme.text-dim; overflow: elide; }
+                }
+                Rectangle { y: parent.height - 1px; height: 1px; background: Theme.border-subtle; }
+            }
+        }
+    }
+    HorizontalLayout {
+        alignment: end;
+        PtButton { text: "Close"; compact: true; clicked => { Tools.panel = 0; } }
+    }
+}
+
+component ApprovalsPanel inherits VerticalLayout {
+    spacing: 8px;
+    ToolTitle { text: "Waiting for your approval"; }
+    Text {
+        text: "Matches of rules set to ask first wait here. A dismissed release is not offered again.";
+        font-size: 11px;
+        color: Theme.text-muted;
+        wrap: word-wrap;
+    }
+    ToolList {
+        if Tools.approvals.length == 0: Text { text: "Nothing is waiting."; font-size: 11px; color: Theme.text-dim; horizontal-alignment: center; vertical-alignment: center; }
+        if Tools.approvals.length > 0: ListView {
+            for row in Tools.approvals: Rectangle {
+                height: row.error == "" ? 52px : 68px;
+                HorizontalLayout {
+                    padding-left: 8px;
+                    padding-right: 8px;
+                    spacing: 8px;
+                    VerticalLayout {
+                        alignment: center;
+                        horizontal-stretch: 1;
+                        spacing: 1px;
+                        Text { text: row.title; font-size: 11px; color: Theme.text; overflow: elide; }
+                        Text { text: row.meta; font-size: 10px; color: Theme.text-dim; overflow: elide; }
+                        if row.error != "": Text { text: row.error; font-size: 10px; color: Theme.danger; overflow: elide; }
+                    }
+                    PtButton { text: "Download"; variant: "primary"; compact: true; y: (parent.height - self.height) / 2; clicked => { Tools.answer(row.id, true); } }
+                    PtButton { text: "Dismiss"; compact: true; y: (parent.height - self.height) / 2; clicked => { Tools.answer(row.id, false); } }
+                }
+                Rectangle { y: parent.height - 1px; height: 1px; background: Theme.border-subtle; }
+            }
+        }
+    }
+    if Tools.error != "": Text { text: Tools.error; font-size: 11px; color: Theme.danger; wrap: word-wrap; }
+    HorizontalLayout {
+        alignment: end;
+        PtButton { text: "Close"; compact: true; clicked => { Tools.panel = 0; } }
+    }
+}
+
+component DownloadsPanel inherits VerticalLayout {
+    spacing: 8px;
+    ToolTitle { text: "Downloads: " + Tools.title; }
+    Text {
+        text: "Applies to downloads added from now on. Empty fields use your global settings.";
+        font-size: 11px;
+        color: Theme.text-muted;
+        wrap: word-wrap;
+    }
+    HorizontalLayout {
+        spacing: 8px;
+        ToolLabel { text: "Speed group"; width: 130px; }
+        ComboBox { model: Tools.speed-groups; current-index <=> Tools.show-group; horizontal-stretch: 1; }
+    }
+    HorizontalLayout {
+        spacing: 8px;
+        ToolLabel { text: "Queue priority"; width: 130px; }
+        ComboBox { model: ["Default (Normal)", "Low", "Normal", "High", "Urgent"]; current-index <=> Tools.show-priority; horizontal-stretch: 1; }
+    }
+    HorizontalLayout {
+        spacing: 8px;
+        ToolLabel { text: "Seed to ratio"; width: 130px; }
+        PtInput { text <=> Tools.show-ratio; input-label: "Seed to ratio"; placeholder-text: Tools.ratio-default; horizontal-stretch: 1; }
+    }
+    HorizontalLayout {
+        spacing: 8px;
+        ToolLabel { text: "Seed for minutes"; width: 130px; }
+        PtInput { text <=> Tools.show-minutes; input-label: "Seed for minutes"; placeholder-text: Tools.minutes-default; horizontal-stretch: 1; }
+    }
+    ToolLabel { text: "Release groups"; font-weight: 600; color: Theme.text; }
+    PtInput { text <=> Tools.show-release-groups; input-label: "Preferred release groups"; placeholder-text: "Preferred groups, best first, separated by commas"; }
+    PtCheck { text: "The order matters: hold out for the first group"; checked <=> Tools.show-ranked; }
+    HorizontalLayout {
+        spacing: 8px;
+        ToolLabel { text: "Wait up to (hours)"; width: 130px; }
+        PtInput { text <=> Tools.show-wait; input-label: "Wait hours"; placeholder-text: "Do not wait"; horizontal-stretch: 1; }
+    }
+    if Tools.waiting != "": Text { text: Tools.waiting; font-size: 11px; color: Theme.text-muted; wrap: word-wrap; }
+    ToolLabel { text: "Catch-up"; font-weight: 600; color: Theme.text; }
+    HorizontalLayout {
+        spacing: 8px;
+        ToolLabel { text: "Older episodes per day"; width: 130px; }
+        PtInput { text <=> Tools.show-per-day; input-label: "Older episodes per day"; placeholder-text: "No limit"; horizontal-stretch: 1; }
+    }
+    if Tools.older-left > 0: HorizontalLayout {
+        spacing: 8px;
+        ToolLabel { text: Tools.older-left == 1 ? "1 older episode still waiting" : Tools.older-left + " older episodes still waiting"; horizontal-stretch: 1; }
+        PtButton { text: "Stop catching up"; compact: true; clicked => { Tools.stop-catch-up(); } }
+    }
+    if Tools.error != "": Text { text: Tools.error; font-size: 11px; color: Theme.danger; wrap: word-wrap; }
+    Rectangle { vertical-stretch: 1; }
+    HorizontalLayout {
+        alignment: end;
+        spacing: 8px;
+        PtButton { text: "Cancel"; compact: true; clicked => { Tools.panel = 0; } }
+        PtButton { text: "Save"; variant: "primary"; compact: true; clicked => { Tools.save-downloads(); } }
+    }
+}
+
+component DiskPanel inherits VerticalLayout {
+    spacing: 8px;
+    ToolTitle { text: "Episodes already on disk"; }
+    Text {
+        text: "These folders are only read: no file is moved, renamed or changed. Ticked episodes are not downloaded again, also if the file is deleted later. Scan again after following a new show. Removing a folder forgets what was ticked in it.";
+        font-size: 11px;
+        color: Theme.text-muted;
+        wrap: word-wrap;
+    }
+    if Tools.disk-folders.length > 0: ScrollView {
+        height: min(84px, Tools.disk-folders.length * 28px);
+        VerticalLayout {
+            alignment: start;
+            for folder[index] in Tools.disk-folders: HorizontalLayout {
+                height: 28px;
+                spacing: 8px;
+                Text { text: folder; font-size: 11px; color: Theme.text; vertical-alignment: center; overflow: elide; horizontal-stretch: 1; }
+                PtButton { text: "Remove"; variant: "ghost"; compact: true; y: (parent.height - self.height) / 2; clicked => { Tools.disk-remove(index); } }
+            }
+        }
+    }
+    HorizontalLayout {
+        alignment: start;
+        spacing: 8px;
+        PtButton { text: "Add folder"; compact: true; clicked => { Tools.disk-add(); } }
+        PtButton { text: "Scan again"; compact: true; enabled: Tools.disk-folders.length > 0 && !Tools.disk-scanning; clicked => { Tools.disk-scan(); } }
+    }
+    Text { text: Tools.disk-summary; font-size: 12px; font-weight: 600; color: Theme.text; wrap: word-wrap; }
+    if Tools.error != "": Text { text: Tools.error; font-size: 11px; color: Theme.danger; wrap: word-wrap; }
+    ToolList {
+        if Tools.disk-rows.length > 0: ListView {
+            for row[index] in Tools.disk-rows: Rectangle {
+                height: 42px;
+                HorizontalLayout {
+                    padding-left: 8px;
+                    padding-right: 8px;
+                    spacing: 8px;
+                    PtBox {
+                        y: (parent.height - self.height) / 2;
+                        checked: row.ticked;
+                        box-label: row.name;
+                        keyboard: true;
+                        toggled(on) => { Tools.disk-tick(index, on); }
+                    }
+                    VerticalLayout {
+                        alignment: center;
+                        horizontal-stretch: 1;
+                        Text { text: row.name; font-size: 11px; color: Theme.text; overflow: elide; }
+                        Text { text: row.path; font-size: 10px; color: Theme.text-dim; overflow: elide; }
+                    }
+                    Text { text: row.note; font-size: 10px; font-weight: 600; color: Theme.warning; vertical-alignment: center; }
+                }
+            }
+        }
+    }
+    HorizontalLayout {
+        alignment: end;
+        spacing: 8px;
+        PtButton { text: "Cancel"; compact: true; clicked => { Tools.panel = 0; } }
+        PtButton { text: "Save"; variant: "primary"; compact: true; enabled: !Tools.disk-scanning && Tools.disk-rows.length > 0; clicked => { Tools.disk-save(); } }
+    }
+}
+
 component ToolPanels inherits Rectangle {
     background: #b8000000;
     TouchArea { clicked => { Tools.panel = 0; } }
@@ -3030,6 +3296,10 @@ component ToolPanels inherits Rectangle {
         if Tools.panel == 1: ShowPanel { x: 16px; y: 16px; width: parent.width - 32px; height: parent.height - 32px; }
         if Tools.panel == 2: RulesPanel { x: 16px; y: 16px; width: parent.width - 32px; height: parent.height - 32px; }
         if Tools.panel == 3: ImportPanel { x: 16px; y: 16px; width: parent.width - 32px; height: parent.height - 32px; }
+        if Tools.panel == 4: HistoryPanel { x: 16px; y: 16px; width: parent.width - 32px; height: parent.height - 32px; }
+        if Tools.panel == 5: ApprovalsPanel { x: 16px; y: 16px; width: parent.width - 32px; height: parent.height - 32px; }
+        if Tools.panel == 6: DownloadsPanel { x: 16px; y: 16px; width: parent.width - 32px; height: parent.height - 32px; }
+        if Tools.panel == 7: DiskPanel { x: 16px; y: 16px; width: parent.width - 32px; height: parent.height - 32px; }
     }
 }
 
@@ -3113,6 +3383,7 @@ export component Main inherits Window {
     in-out property <bool> dl-use-regex;
     in-out property <string> dl-ignore-days: "0";
     in-out property <string> dl-layout: "default";
+    in-out property <bool> dl-require-approval: false;
     in-out property <bool> dl-simple: true;
     in-out property <[FacetRow]> dl-facets;
     in-out property <[FacetLine]> dl-facet-lines;
@@ -3584,6 +3855,8 @@ export component Main inherits Window {
     // Seasons to follow ("" = all) and whether unnumbered releases count.
     in-out property <string> follow-seasons: "";
     in-out property <bool> follow-unnumbered: false;
+    // Older episodes a day; empty is all at once.
+    in-out property <string> follow-per-day: "";
     in-out property <string> follow-preview-summary: "";
     in-out property <string> follow-preview-error: "";
     in-out property <[FollowRow]> follow-preview-rows: [];
@@ -3630,6 +3903,7 @@ export component Main inherits Window {
     in-out property <string> qp-preferred-groups: "";
     in-out property <string> qp-avoided-groups: "";
     in-out property <string> qp-wait-hours: "";
+    in-out property <bool> qp-ranked: false;
     in-out property <string> qp-batch: "Prefer";
     in-out property <string> qp-confirm-text: "";
     in-out property <bool> qp-confirm-delete: false;
@@ -5335,6 +5609,25 @@ export component Main inherits Window {
                                     clicked => { root.mark-items-read(); }
                                 }
                                 PtButton {
+                                    text: "History";
+                                    compact: true;
+                                    y: (parent.height - self.height) / 2;
+                                    clicked => { Tools.open-history(); }
+                                }
+                                PtButton {
+                                    text: Tools.pending > 0 ? "Approvals (\{Tools.pending})" : "Approvals";
+                                    variant: Tools.pending > 0 ? "primary" : "";
+                                    compact: true;
+                                    y: (parent.height - self.height) / 2;
+                                    clicked => { Tools.open-approvals(); }
+                                }
+                                PtButton {
+                                    text: "Episodes on disk…";
+                                    compact: true;
+                                    y: (parent.height - self.height) / 2;
+                                    clicked => { Tools.open-disk(); }
+                                }
+                                PtButton {
                                     text: "RSS Downloader…";
                                     compact: true;
                                     y: (parent.height - self.height) / 2;
@@ -5347,6 +5640,8 @@ export component Main inherits Window {
                                     vertical-alignment: center;
                                     horizontal-stretch: 1;
                                     overflow: elide;
+                                    // Shown whole or not at all: the toolbar buttons leave it little room.
+                                    opacity: self.width >= self.preferred-width ? 1 : 0;
                                 }
                                 PtInput {
                                     width: 270px;
@@ -5556,6 +5851,13 @@ export component Main inherits Window {
                                                     compact: true;
                                                     y: (parent.height - self.height) / 2;
                                                     clicked => { Tools.open-show(card.series-id); }
+                                                }
+                                                if card.series-id != "": PtButton {
+                                                    text: "Downloads";
+                                                    variant: "ghost";
+                                                    compact: true;
+                                                    y: (parent.height - self.height) / 2;
+                                                    clicked => { Tools.open-downloads(card.series-id); }
                                                 }
                                                 PtButton {
                                                     text: "Tags";
@@ -6768,7 +7070,7 @@ export component Main inherits Window {
                                                                 PtCheck {
                                                                     text: root.dl-use-regex ? "enabled" : "disabled";
                                                                     checked: root.dl-use-regex;
-                                                                    toggled(v) => { root.dl-use-regex = v; }
+                                                                    toggled(v) => { root.dl-use-regex = v; root.dl-field-changed(); }
                                                                 }
                                                             }
                                                             VerticalLayout {
@@ -6781,6 +7083,12 @@ export component Main inherits Window {
                                                                     horizontal-stretch: 1;
                                                                 }
                                                             }
+                                                        }
+
+                                                        if !root.dl-series: PtCheck {
+                                                            text: "Ask me before downloading (matches wait under Approvals)";
+                                                            checked: root.dl-require-approval;
+                                                            toggled(v) => { root.dl-require-approval = v; root.dl-field-changed(); }
                                                         }
 
                                                         Rectangle { height: 1px; background: Theme.border-subtle; }
@@ -6891,9 +7199,9 @@ export component Main inherits Window {
                                             ListView {
                                                 vertical-stretch: 1;
                                                 for row in root.dl-preview: Rectangle {
-                                                    height: row.header ? 30px : 44px;
+                                                    height: row.header ? 30px : row.detail == "" ? 44px : 62px;
                                                     background: row.header ? Theme.surface : transparent;
-                                                    Text {
+                                                    if row.detail == "": Text {
                                                         x: 12px;
                                                         width: parent.width - 24px;
                                                         height: parent.height;
@@ -6904,6 +7212,14 @@ export component Main inherits Window {
                                                         vertical-alignment: center;
                                                         overflow: elide;
                                                         wrap: row.header ? no-wrap : word-wrap;
+                                                    }
+                                                    if row.detail != "": VerticalLayout {
+                                                        x: 12px;
+                                                        width: parent.width - 24px;
+                                                        alignment: center;
+                                                        spacing: 2px;
+                                                        Text { text: row.text; font-size: 11px; color: row.rejected ? Theme.text-muted : Theme.text; overflow: elide; }
+                                                        Text { text: row.detail; font-size: 10px; color: row.rejected ? Theme.warning : Theme.text-dim; wrap: word-wrap; max-height: 28px; overflow: elide; }
                                                     }
                                                     Rectangle {
                                                         y: parent.height - 1px;
@@ -10582,6 +10898,17 @@ export component Main inherits Window {
                         toggled => { root.follow-preview-changed(root.follow-start, root.follow-from-episode); }
                     }
                 }
+                HorizontalLayout {
+                    spacing: 8px;
+                    Text { text: "Older episodes per day"; font-size: 11px; color: Theme.text-muted; vertical-alignment: center; }
+                    PtInput {
+                        width: 130px;
+                        text <=> root.follow-per-day;
+                        input-label: "Older episodes per day";
+                        placeholder-text: "All at once";
+                    }
+                    Text { text: "New episodes are never delayed."; font-size: 10px; color: Theme.text-dim; vertical-alignment: center; horizontal-stretch: 1; overflow: elide; }
+                }
                 if root.follow-preview-error != "": Text {
                     text: root.follow-preview-error;
                     font-size: 11px;
@@ -11184,6 +11511,10 @@ export component Main inherits Window {
                                     enabled: root.qp-confirm-text == "";
                                     placeholder-text: "e.g. SubsPlease, Erai-raws";
                                     horizontal-stretch: 1;
+                                }
+                                PtCheck {
+                                    text: "The order matters: hold out for the first group";
+                                    checked <=> root.qp-ranked;
                                 }
                                 Text { text: "Avoided groups (comma-separated, optional)"; font-size: 11px; color: Theme.text-muted; }
                                 PtInput {

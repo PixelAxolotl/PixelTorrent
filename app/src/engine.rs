@@ -281,11 +281,14 @@ pub struct TorrentLimits {
     /// Seed-to-ratio goal for this torrent.
     #[serde(default)]
     pub ratio: f32,
+    /// Seeding time goal in minutes for this torrent.
+    #[serde(default)]
+    pub seed_minutes: u32,
 }
 
 impl TorrentLimits {
     pub fn is_default(&self) -> bool {
-        self.down_kbps == 0 && self.up_kbps == 0 && self.ratio <= 0.0
+        self.down_kbps == 0 && self.up_kbps == 0 && self.ratio <= 0.0 && self.seed_minutes == 0
     }
 }
 
@@ -4877,6 +4880,10 @@ impl<B: Backend> Engine<B> {
                         && stats.size_bytes > 0
                         && job.uploaded_total as f32 >= goal * stats.size_bytes as f32;
                     // Seed-time goal counts measured seeding ticks, the same counter the "Seeded For" display reads.
+                    let time_limit = match self.limits.get(&id) {
+                        Some(l) if l.seed_minutes > 0 => u64::from(l.seed_minutes) * 60,
+                        _ => time_limit,
+                    };
                     let time_met = time_limit > 0
                         && job.state == JobState::Done
                         && job.seeded_secs >= time_limit;

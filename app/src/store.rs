@@ -1927,6 +1927,48 @@ impl Store {
         Self::write_atomic(&self.decisions_path(), &bytes)
     }
 
+    fn decision_log_path(&self) -> PathBuf {
+        self.dir.join("decision_log.json")
+    }
+
+    /// Chronological record of what the poll did.
+    pub fn load_decision_log(&self) -> Result<crate::decision_log::DecisionLog, StoreError> {
+        Ok(Self::load_json_backup(
+            &self.decision_log_path(),
+            crate::decision_log::DecisionLog::default(),
+        )?
+        .0)
+    }
+
+    pub fn save_decision_log(
+        &self,
+        log: &crate::decision_log::DecisionLog,
+    ) -> Result<(), StoreError> {
+        let bytes = serde_json::to_vec(log)?;
+        Self::write_atomic(&self.decision_log_path(), &bytes)
+    }
+
+    fn approvals_path(&self) -> PathBuf {
+        self.dir.join("approvals.json")
+    }
+
+    /// Releases waiting for the user, and past answers.
+    pub fn load_approvals(&self) -> Result<crate::approvals::Approvals, StoreError> {
+        Ok(Self::load_json_backup(
+            &self.approvals_path(),
+            crate::approvals::Approvals::default(),
+        )?
+        .0)
+    }
+
+    pub fn save_approvals(
+        &self,
+        approvals: &crate::approvals::Approvals,
+    ) -> Result<(), StoreError> {
+        let bytes = serde_json::to_vec_pretty(approvals)?;
+        Self::write_atomic(&self.approvals_path(), &bytes)
+    }
+
     fn quality_presets_path(&self) -> PathBuf {
         self.dir.join("quality_presets.json")
     }
@@ -2691,6 +2733,18 @@ impl Store {
             };
         };
         Self::write_synced(&path, &serde_json::to_vec_pretty(journal)?)
+    }
+
+    fn on_disk_path(&self) -> PathBuf {
+        self.dir.join("episodes_on_disk.json")
+    }
+
+    pub(crate) fn load_on_disk(&self) -> Result<crate::on_disk::OnDisk, StoreError> {
+        Ok(Self::load_json_backup(&self.on_disk_path(), crate::on_disk::OnDisk::default())?.0)
+    }
+
+    pub(crate) fn save_on_disk(&self, saved: &crate::on_disk::OnDisk) -> Result<(), StoreError> {
+        Self::write_atomic(&self.on_disk_path(), &serde_json::to_vec_pretty(saved)?)
     }
 
     fn library_folders_path(&self) -> PathBuf {

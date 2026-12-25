@@ -1,5 +1,5 @@
 use serde::{Deserialize, Serialize};
-use std::collections::BTreeMap;
+use std::collections::{BTreeMap, BTreeSet};
 
 /// What to do with season/batch packs.
 #[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Serialize, Deserialize)]
@@ -194,6 +194,10 @@ pub struct QualityProfile {
     pub avoided_groups: Vec<String>,
     #[serde(default)]
     pub wait_hours: u64,
+    /// `preferred_groups` is a ranking, first is best. Off (old files), every
+    /// listed group counts the same.
+    #[serde(default)]
+    pub ranked_groups: bool,
     #[serde(default)]
     pub batch: BatchPolicy,
     /// Highest resolution accepted, e.g. "1080p". Empty means no ceiling.
@@ -292,6 +296,15 @@ pub struct Series {
     /// Seasons this follow is limited to.
     #[serde(default)]
     pub seasons: SeasonFilter,
+    /// Speed group, seeding goals and priority for this show's new downloads.
+    #[serde(default)]
+    pub download: crate::show_download::ShowDownload,
+    /// Set while older episodes are being paced.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub catch_up: Option<crate::catch_up::CatchUp>,
+    /// Episodes in files the user confirmed as already on disk.
+    #[serde(default)]
+    pub on_disk: BTreeSet<String>,
 }
 
 impl Series {
@@ -316,7 +329,25 @@ impl Series {
             skipped_episodes: Vec::new(),
             explicit_requests: Vec::new(),
             seasons: SeasonFilter::default(),
+            download: Default::default(),
+            catch_up: None,
+            on_disk: BTreeSet::new(),
         }
+    }
+
+    /// Whether a confirmed file holds this episode. A number without a season
+    /// and the same number in season 1 are the same episode.
+    pub fn on_disk_has(&self, season: Option<u32>, ep: u32) -> bool {
+        let has = |season| self.on_disk.contains(&episode_key(season, ep));
+        has(season) || (season == Some(1) && has(None)) || (season.is_none() && has(Some(1)))
+    }
+
+    /// Whether the app itself downloaded this episode, so that its upgrade
+    /// rules apply whatever else is on disk.
+    pub(crate) fn has_download(&self, key: &str) -> bool {
+        self.episodes
+            .get(key)
+            .is_some_and(|st| !st.job_id.is_empty() && st.job_id != crate::following::ALREADY_OUT)
     }
 }
 
@@ -499,6 +530,21 @@ fn group_in(list: &[String], group: Option<&str>) -> bool {
     list.iter().any(|p| p.eq_ignore_ascii_case(g))
 }
 
+/// Place in the ranking, 0 is best. An unlisted group comes after every listed
+/// one. Without ranking all listed groups share place 0.
+pub fn group_place(p: &QualityProfile, group: Option<&str>) -> usize {
+    let found = group.and_then(|g| {
+        p.preferred_groups
+            .iter()
+            .position(|w| w.eq_ignore_ascii_case(g))
+    });
+    match found {
+        Some(i) if p.ranked_groups => i,
+        Some(_) => 0,
+        None => p.preferred_groups.len().max(1),
+    }
+}
+
 /// Ordering bonus for later ranking: quality wins, then resolution, then a
 /// preferred-group edge (+1). Used with `BatchPolicy::Prefer`.
 pub fn candidate_score(parsed: &crate::release::ParsedRelease, profile: &QualityProfile) -> u32 {
@@ -511,10 +557,16 @@ pub fn candidate_score(parsed: &crate::release::ParsedRelease, profile: &Quality
 /// True when a wait window is on and the release is not what the show prefers
 /// (a preferred group or the preferred video codec), so a better one may
 /// still come.
-fn wants_wait(p: &QualityProfile, parsed: &crate::release::ParsedRelease) -> bool {
-    p.wait_hours > 0
-        && ((!p.preferred_groups.is_empty()
-            && !group_in(&p.preferred_groups, parsed.group.as_deref()))
+fn wants_wait(series: &Series, parsed: &crate::release::ParsedRelease) -> bool {
+    let p = &series.profile;
+    // An episode already out when catch-up started has had its wait.
+    let older = series
+        .catch_up
+        .as_ref()
+        .is_some_and(|c| c.is_older(&parsed.season_episodes));
+    !older
+        && p.wait_hours > 0
+        && ((!p.preferred_groups.is_empty() && group_place(p, parsed.group.as_deref()) > 0)
             || !same_opt(parsed.video_codec.as_deref(), &p.preferred_codec))
 }
 
@@ -536,7 +588,7 @@ fn same_opt(got: Option<&str>, want: &str) -> bool {
     want.is_empty() || got.is_some_and(|g| g.eq_ignore_ascii_case(want))
 }
 
-fn profile_allows(
+pub fn profile_allows(
     profile: &QualityProfile,
     parsed: &crate::release::ParsedRelease,
 ) -> Option<String> {
@@ -719,7 +771,17 @@ fn evaluate_candidate_inner(
     // A season pack on record covers the rest of its season; drop those
     // covered keys individually before deciding what the release adds.
     let mut kept: Vec<(String, (Option<u32>, u32))> = Vec::new();
+    let mut found_on_disk = false;
     for (k, e) in keys.iter().cloned().zip(episodes.iter().copied()) {
+        // An absolute number may have been given a season above.
+        let absolute = parsed.season_episodes.contains(&(None, e.1));
+        if explicit != Some(e)
+            && !series.has_download(&k)
+            && (series.on_disk_has(e.0, e.1) || (absolute && series.on_disk_has(None, e.1)))
+        {
+            found_on_disk = true;
+            continue;
+        }
         let pack_failed_for_explicit = (replaceable && explicit == Some(e))
             || (pack_removed && explicit.is_some_and(|(season, _)| season == e.0));
         if !series.episodes.contains_key(&k)
@@ -734,7 +796,12 @@ fn evaluate_candidate_inner(
         kept.retain(|(k, e)| *e == chosen || !covered(k));
     }
     if kept.is_empty() {
-        return mk(JobAction::Ignore, "covered-by-pack", keys, episodes);
+        let reason = if found_on_disk {
+            "on-disk"
+        } else {
+            "covered-by-pack"
+        };
+        return mk(JobAction::Ignore, reason, keys, episodes);
     }
     let (mut keys, mut episodes): (Vec<String>, Vec<(Option<u32>, u32)>) = kept.into_iter().unzip();
 
@@ -764,8 +831,7 @@ fn evaluate_candidate_inner(
             let (ukeys, ueps): (Vec<String>, Vec<(Option<u32>, u32)>) = unseen.into_iter().unzip();
             // First pass: hold non-preferred groups when a preferred group
             // could still arrive inside the wait window.
-            let p = &series.profile;
-            if wants_wait(p, &parsed) {
+            if wants_wait(series, &parsed) {
                 if explicit.is_some_and(|e| ueps.contains(&e)) {
                     return mk(JobAction::Add, "explicit-download", ukeys, ueps);
                 }
@@ -783,8 +849,7 @@ fn evaluate_candidate_inner(
     } else {
         // First pass: hold non-preferred groups when a preferred group could
         // still arrive inside the wait window.
-        let p = &series.profile;
-        if wants_wait(p, &parsed) {
+        if wants_wait(series, &parsed) {
             if explicit.is_some_and(|e| episodes.contains(&e)) {
                 return mk(JobAction::Add, "explicit-download", keys, episodes);
             }
@@ -822,7 +887,15 @@ fn evaluate_candidate_inner(
         cand_q > st.quality_rank
             || (cand_q == st.quality_rank && cand_r > resolution_rank(&st.resolution))
     };
-    let preferred = group_in(&series.profile.preferred_groups, parsed.group.as_deref());
+    let place = group_place(&series.profile, parsed.group.as_deref());
+    let stored_place = |stored: &str| group_place(&series.profile, Some(stored));
+    let outranks = |stored: &str| place < stored_place(stored);
+    // With a ranking, the codec never lifts a worse group over a better one.
+    let better_pick = |st: &EpisodeState| {
+        outranks(&st.group)
+            || (codec_beats(&series.profile, &parsed, st)
+                && (!series.profile.ranked_groups || place <= stored_place(&st.group)))
+    };
     // Holds were never downloaded: replacing them is an Add and never
     // consumes the single upgrade. While the wait runs, only a preferred or
     // better release replaces the hold; after the deadline any re-evaluated
@@ -836,10 +909,27 @@ fn evaluate_candidate_inner(
         let expired = seen
             .iter()
             .all(|st| st.pending_upgrade_until.is_none_or(|u| now >= u));
-        let preferred_beats = seen.iter().any(|st| {
-            (preferred && !group_in(&series.profile.preferred_groups, Some(&st.group)))
-                || codec_beats(&series.profile, &parsed, st)
-        });
+        // With a ranking, the release already held downloads at the deadline
+        // unless the newcomer is at least as good a group.
+        if series.profile.ranked_groups
+            && expired
+            && seen
+                .iter()
+                .all(|st| place > group_place(&series.profile, Some(&st.group)) && !improves_vs(st))
+        {
+            return mk(JobAction::Ignore, "duplicate", keys, episodes);
+        }
+        let preferred_beats = seen.iter().any(|st| better_pick(st));
+        // A better group that is still not the wanted one takes over the
+        // hold and keeps waiting until the same deadline.
+        if series.profile.ranked_groups
+            && !expired
+            && preferred_beats
+            && wants_wait(series, &parsed)
+            && !seen.iter().all(|st| improves_vs(st))
+        {
+            return mk(JobAction::Hold, "wait-preferred", keys, episodes);
+        }
         if expired || preferred_beats || seen.iter().all(|st| improves_vs(st)) {
             let reason = if expired {
                 "hold-expired"
@@ -861,9 +951,7 @@ fn evaluate_candidate_inner(
         any_improves |= improves;
         let in_window = series.profile.wait_hours > 0 && now < st.added_at.saturating_add(window);
         any_in_window |= in_window;
-        let preferred_beats = (preferred
-            && !group_in(&series.profile.preferred_groups, Some(&st.group)))
-            || codec_beats(&series.profile, &parsed, st);
+        let preferred_beats = better_pick(st);
         if !(improves || (in_window && preferred_beats)) {
             all_upgrade = false;
         }
@@ -890,11 +978,14 @@ fn pack_recorded(series: &Series, season: Option<u32>) -> bool {
 /// not just listed in the feed when the show was followed).
 fn season_downloaded(series: &Series, season: u32) -> bool {
     let prefix = format!("S{season:02}E");
-    series.episodes.iter().any(|(k, st)| {
-        k.starts_with(&prefix)
-            && !st.job_id.is_empty()
-            && st.job_id != crate::following::ALREADY_OUT
-    })
+    series
+        .episodes
+        .keys()
+        .any(|k| k.starts_with(&prefix) && series.has_download(k))
+        || series
+            .on_disk
+            .iter()
+            .any(|k| k.starts_with(&prefix) || (season == 1 && k.starts_with('E')))
 }
 
 /// A release naming whole seasons without episodes. `BatchPolicy` already
@@ -989,7 +1080,16 @@ pub fn record_episode(
             }
         }
         JobAction::Hold => {
-            let until = now.saturating_add(series.profile.wait_hours.saturating_mul(3600));
+            let fresh = now.saturating_add(series.profile.wait_hours.saturating_mul(3600));
+            // Replacing a held release does not restart the wait.
+            let until = decision
+                .keys
+                .iter()
+                .filter_map(|k| series.episodes.get(k))
+                .filter(|st| st.job_id.is_empty())
+                .filter_map(|st| st.pending_upgrade_until)
+                .min()
+                .unwrap_or(fresh);
             for ((season, ep), key) in decision.episodes.iter().zip(decision.keys.iter()) {
                 series.episodes.insert(
                     key.clone(),

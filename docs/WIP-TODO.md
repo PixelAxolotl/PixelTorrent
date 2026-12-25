@@ -23,9 +23,21 @@ Real downloads on Windows (2026-12-25) showed a v2 torrent stuck at 98.4% for ab
 
 ## Not tested yet
 
+- The backlog features (PT numbers in `docs/tba plan.md`) built on 2026-12-25 have not been tried by hand on Windows. Most were tried on Linux under a virtual display or by tests only. In particular:
+  - Stall flag and disk space forecast (the Windows drive and file-size calls).
+  - Priorities, tracker question, Activity tab, and the smart queue with really stalled torrents.
+  - Speed graph, command palette, saved filters, column layouts, settings search.
+  - Several magnet links, copied-link offers (Windows has its own clipboard code) and temporary speed limits.
+  - File skipping and the Notices tab.
+  - Show names and seasons, tag rules, OPML import and export.
+  - Download history, rule testing and approvals, also with a real feed.
+  - Per-show download settings, ranked groups, catch-up and episodes already on disk.
+- Hybrid and v2 torrent creation in the running app and with other clients (the v2 info hash was checked against libtorrent 2).
+- Tidy library follow-ups (retry, multi-episode files, copy setting) in the running app.
+- Calendar later-season matching against real feeds.
+- Taskbar progress, keep awake, Sleep, Hibernate, Shut down and the System theme on Windows (they compile in CI; only Quit, its countdown and Cancel were tried, on Linux).
 - Metered networks on a real metered connection (Windows or NetworkManager); tested with a stand-in `busctl`.
 - Portable mode on Windows and from a USB drive.
-- Taskbar progress, keep awake, Sleep, Hibernate, Shut down and the System theme on Windows (they compile in CI; only Quit, its countdown and Cancel were tried, on Linux).
 - On Windows by hand: window look, tray, minimizing, lock on minimize, Start at login and the tidy library.
 - The fixes made after testing (calendar views and bookmarks, the Add window in `--screenshots`, Follow, tidy library, layout and wording) on Windows.
 - Clicking the bookmark of a followed show in the running app.
@@ -38,12 +50,11 @@ Real downloads on Windows (2026-12-25) showed a v2 torrent stuck at 98.4% for ab
 - Locking when the window is minimized on macOS and Linux with X11, and whether the old content shows for a moment there when it is restored.
 - "Start at login" and opening `.torrent` files and magnet links from Windows.
 - A real network drive that is slow or goes offline (only simulated), and Windows shutting down during a delete.
-- Upgrading a profile written by the version before round 3 in the running app (only covered by tests).
 
 ## Housekeeping for Pixel
 
 - Do not go back to a version before round 3 after using it: the old version drops skips and removal marks when it saves the history file.
-- Try the new build with real data, then delete the backup in `%LOCALAPPDATA%\PixelTorrent-backup-2026-12-24`.
+- Try the new build with real data, then delete the three backups in `%LOCALAPPDATA%`: `PixelTorrent-backup-2026-12-24`, `PixelTorrent-backup-before-round-3` and `PixelTorrent-backup-before-minimize-lock`.
 
 ## Suggested order
 

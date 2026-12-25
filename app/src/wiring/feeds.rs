@@ -374,13 +374,15 @@ fn wire_follow(window: &Main, shared: &Arc<Shared>) {
             let codec = w.get_follow_codec().to_string();
             let seasons = w.get_follow_seasons().to_string();
             let seasons = (seasons.as_str(), w.get_follow_unnumbered());
-            let opts = match follow_options(start.as_ref(), from.as_ref(), &codec, seasons) {
-                Ok(o) => o,
-                Err(e) => {
-                    w.set_follow_preview_error(e.into());
-                    return;
-                }
-            };
+            let per_day = w.get_follow_per_day();
+            let opts =
+                match follow_options(start.as_ref(), from.as_ref(), &codec, seasons, &per_day) {
+                    Ok(o) => o,
+                    Err(e) => {
+                        w.set_follow_preview_error(e.into());
+                        return;
+                    }
+                };
             let calendar = calendar_ui::follow_context(&shared);
             let store = lock_store(&shared);
             match commands::confirm_follow_with(

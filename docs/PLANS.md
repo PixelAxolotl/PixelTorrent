@@ -33,6 +33,11 @@ What was planned, what shipped, and what is still open. The detailed per-slice p
 | 2026-12-25 | Smart queue (PT-14), torrent priorities (PT-17), trackers from a second copy (PT-19), Activity tab (PT-44) | `docs/designs/pixeltorrent.md` |
 | 2026-12-25 | Speed graph (PT-41), command palette (PT-42), saved filters (PT-43), column layouts (PT-48) | `docs/designs/pixeltorrent.md` |
 | 2026-12-25 | A minimized window stays on the taskbar | `DOCS.md` 1.1 |
+| 2026-12-25 | Settings search (PT-47), short release names in the torrent list, faster window close | `docs/designs/pixeltorrent.md` |
+| 2026-12-25 | Hybrid and v2 torrent creation; tidy library follow-ups (retry, multi-episode files, copy instead of link); hybrid duplicates under either hash; calendar matches later seasons of shows not followed yet | `DOCS.md` 1.10, `docs/designs/pixeltorrent.md` |
+| 2026-12-25 | Show aliases, season limits, tag rules, OPML import and export (PT-23, 24, 27, 30) | `DOCS.md` 1.5 |
+| 2026-12-25 | Download history, RSS rule testing, approval inbox (PT-06, 26, 28) | `DOCS.md`, `docs/designs/pixeltorrent.md` |
+| 2026-12-25 | Per-show download settings, ranked release groups, catch-up (PT-09, 22, 29); episodes already on disk (PT-10) | `DOCS.md` 1.5, `docs/designs/pixeltorrent.md` |
 | 2026-12-25 | Calendar bookmarks with Bookmarked and All views; Follow "No preference" means none; the tidy library adds already finished episodes; layout and wording fixes | `DOCS.md` 1.2 and 1.5 |
 | 2026-12-25 | System theme and accent colors, keep awake while downloading, after-download actions, Windows taskbar progress (PT-45, 46, 40, 34, 33) | `DOCS.md` 1.10 and 1.13 |
 | 2026-12-25 | Engine: quiet peers are no longer dropped after 10 seconds (leechers with nothing to ask for yet, seeds that have not unchoked us), and a piece taken over from another peer keeps the blocks that had arrived; resuming just as the file check ends no longer breaks the download | rqbit fork, `tests/e2e_idle_peers.rs`, `tests/e2e_start_race.rs` |

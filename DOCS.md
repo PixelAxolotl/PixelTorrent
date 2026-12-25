@@ -63,6 +63,10 @@ The Torrents view is the main library and queue.
 - **Default order:** Queue sort, with manual Move up / Move down controls available only in that mode. The order is saved.
 - **Selecting several:** Ctrl+click toggles a row, Shift+click picks a range, Ctrl+A selects every shown torrent and Esc clears. Pause or Resume, recheck, tags, Remove and Delete data then act on the whole selection and report anything that failed. Single-torrent actions are disabled with a reason, and the details pane is hidden.
 - **Context menu:** right-click a torrent for Open (when a completed video or folder can be opened), Show in folder, Resume or Pause, Force recheck, Set location…, Choose files., Move up, Move down, the tag toggles plus `+ New tag.`, Remove from list, and Delete data.
+- **Speed graph:** the button beside the transfer summary shows total download and upload speed over the last minute, hour or day. History starts empty at each launch.
+- **Command palette:** Ctrl+K searches actions, saved filters, column layouts and settings. An action that cannot run stays listed with the reason.
+- **Saved filters:** save a mix of status, tags, part of the name, size range and "added in the last N days" to the sidebar. Right-click one to change it.
+- **Column layouts:** save and switch between sets of columns, their order and widths from the table header menu.
 - **Empty states:** with no torrents, the table says there is nothing yet and points at the add box; with a filter applied, it suggests changing the filter, status, or search text.
 
 ### Following
@@ -133,7 +137,10 @@ The layout is recorded per job. Delete data uses it to know which files and fold
 
 - **Downloads at the same time** (default 5): additional torrents wait in line.
 - **Connections per torrent** (default 50) and **Connections in total** (default 200) cap peer connections.
-- Waiting jobs run in queue order. Sort by Queue to use Move up and Move down in the toolbar or context menu.
+- Waiting jobs run in priority order, then queue order. Sort by Queue to use Move up and Move down in the toolbar or context menu.
+- **Priority** (row menu: Low, Normal, High, Urgent) decides which waiting torrent gets the next free slot. It does not interrupt running downloads and is separate from file priorities.
+- **Smart queue** (off by default; Settings, Background: `Let a waiting torrent use the slot of a stalled one`): a stalled download keeps running but lends its slot to the next one. Paused and force-started torrents are left alone.
+- **Adding a torrent you already have:** no second job is made. If the new copy has other trackers, PixelTorrent asks whether to add them, and never changes a private torrent.
 
 ### Stalled Downloads
 
@@ -239,6 +246,14 @@ The sidebar Edit button reopens the feed dialog with its current link, name, qua
 
 **Names** on a followed show's card adds other titles it is released under and limits it to some seasons; the list below shows what each release in your feeds would do. **Import** and **Export** on the Following tab exchange feeds with other readers as OPML. **Tag rules** in the Torrents sidebar tags torrents by feed, resolution, release group, codec or size.
 
+**Downloads** on a followed show's card sets the speed group, seeding goals and queue priority of its new downloads, ranks its preferred release groups with a wait, and limits how many older episodes start each day. The Follow dialog has the daily limit too. **Stop catching up** drops the older episodes still waiting.
+
+**History** on the Following tab lists what feed checks downloaded, skipped, held or failed on, newest first, with the reason given at the time. To be asked before a rule downloads, tick **Ask me before downloading** in the rule editor: its matches wait under **Approvals** until you choose **Download** or **Dismiss**.
+
+### Episodes already on disk
+
+**Episodes on disk…** on the Following tab looks through folders you choose for episodes of the shows you follow. The folders are only read: nothing is moved, renamed or changed. Files whose name says show and episode start ticked; unclear ones (no season number for a show with several seasons, a longer title, a number only) are marked **Check** and start unticked. Nothing counts until you press **Save**. A ticked episode is not downloaded again and is not listed as missing, also when the file is deleted later; untick it to get it again. Scan again after following a new show. Plain RSS rules that are not a followed show are not affected, and the list is not part of a backup.
+
 ## 1.6 RSS Downloader Rules
 
 RSS Downloader adds automatic release picks on top of Feed Following. Open it with the RSS Downloader. button on Following. A rule can watch one, several, or all feeds and decide which newly cached releases match.
@@ -294,6 +309,8 @@ Both modes also have:
 
 The right panel previews cached releases that match the rule you are editing. It scans cached entries from the ticks under Apply rule to feeds (all feeds when none are ticked), sorts newest first, and shows up to 40 matching titles grouped under their feed's display name. If the feed has not been polled yet, press Update all and reopen the preview.
 
+The preview also lists releases in the rule's feeds that do not match, under **Not matching**, with every condition each one failed. For a followed show it lists that show's releases its quality settings turn down. It uses the values in the editor, saved or not, and downloads nothing.
+
 ## 1.7 Search
 
 Search is offline over cached feed releases.
@@ -325,7 +342,7 @@ Tags are short labels for grouping torrents across the library and Search.
 
 ## 1.9 Torrent Details
 
-Selecting a torrent fills the details pane below the table. Its tabs are Overview, Chunks, Files (count), Peers (count), and Trackers (count).
+Selecting a torrent fills the details pane below the table. Its tabs are Overview, Chunks, Files (count), Peers (count), Trackers (count), and Activity.
 
 ### Overview
 
@@ -361,9 +378,13 @@ Connected peers are listed in a table: Country, IP address, Port, Connection typ
 
 Shows each tracker's URL, Tier, Protocol, Status, Peers, Seeds, Leeches, Downloaded, Message, and Next Announce. With no trackers, or before announce data arrives, the tab shows the matching empty-state text.
 
+### Activity
+
+Lists when the torrent was added, checked, queued, paused, resumed, completed and seeded, up to 100 entries.
+
 ## 1.10 Settings
 
-Settings is one long page; the sidebar jumps to Downloads, Import, Feeds, Speed, Seeding, Appearance, Background, App lock, Statistics, Automation, Schedule, Transfers, Create torrent, and Advanced. Save settings applies the form fields and shows an error, leaving the stored settings unchanged, if something is invalid.
+Settings is one long page with a search box above the sidebar (Ctrl+F) that jumps to a setting; the sidebar jumps to Downloads, Import, Feeds, Speed, Seeding, Appearance, Background, App lock, Statistics, Automation, Schedule, Transfers, Create torrent, and Advanced. Save settings applies the form fields and shows an error, leaving the stored settings unchanged, if something is invalid.
 
 ### Downloads
 
@@ -435,7 +456,7 @@ Read-only lifetime and session statistics; see [1.13 Appearance, Statistics, and
 
 - **Watch folder:** `.torrent` files dropped into it are added with the default folder and layout, then renamed `.added` or `.failed`.
 - **When a download finishes:** move it to another folder (it keeps seeding from there) and run a command. `%N` is the name, `%F` the folder, `%I` the info hash, `%Z` the size.
-- **Tidy library** (off by default): finished episodes of followed shows also appear in a library folder as `Show/Season 01/Show - S01E02.mkv`. The torrent keeps its own files and goes on seeding. On the same drive both names are one file, so editing it in the library changes what is seeded; on another drive it is a copy. The library folder must not be, contain or sit inside a folder torrents use. Turning it on, or choosing another folder, also adds the finished episodes of torrents still in your list.
+- **Tidy library** (off by default): finished episodes of followed shows also appear in a library folder as `Show/Season 01/Show - S01E02.mkv`. The torrent keeps its own files and goes on seeding. On the same drive both names are one file, so editing it in the library changes what is seeded; on another drive it is a copy. The library folder must not be, contain or sit inside a folder torrents use. Turning it on, or choosing another folder, also adds the finished episodes of torrents still in your list. A file holding neighbouring episodes is named like `Show - S01E01-E02.mkv`. `Copy episodes instead of linking them` (off by default) always makes copies. If the library folder is missing when a download finishes, the episodes are added when it is back, unless the torrent has left the list.
 
 ### Schedule
 
@@ -635,11 +656,15 @@ Everything lives under `%APPDATA%\pixeltorrent`.
 | `episode_history.json` | What was downloaded for followed shows. |
 | `quality_presets.json` | Named quality presets. |
 | `calendar_watch.json`, `calendar_cache.json`, `posters\` | Your calendar list and cached AniList data. |
+| `episodes_on_disk.json` | Folders of episodes already on disk and which files were confirmed. |
 | `library_folders.json`, `library-journal.json` | Tidy library folders and copies in progress. |
 | `lock.json` | App lock salt and hash (never the PIN). |
 | `waiting-adds.json`, `waiting-adds.key` | Links and files waiting while locked, sealed with a local key. |
 | `vpn-paused.json`, `vpn-restarts.json` | Torrents paused for a VPN drop, and recent automatic restarts. |
 | `restore-journal.json` | Previous files while a backup restore is in progress. |
+| `feed_health.json` | Last refresh and recent failures of each feed. |
+| `decision_log.json`, `approvals.json` | Download history, and releases waiting for approval. |
+| `notifications.json` | The Notices tab. |
 | `dht.json` | Saved DHT state. |
 | `pixeltorrent.log` | Log file. |
 | `trackers.txt` | Cached downloaded tracker list. |
@@ -826,6 +851,7 @@ PixelTorrent/
 │   │   ├── library.rs         Library path templates and safe names
 │   │   ├── library_folders.rs Library folder list, kept apart from torrent folders
 │   │   ├── organize.rs        Tidy library: finished episodes into the library folder
+│   │   ├── on_disk.rs         Episodes already on disk: scan, match, confirm
 │   │   ├── automation.rs      Automation, schedule and transfer settings (with autorun.rs, automation_ui.rs)
 │   │   ├── create.rs          Create torrent (v2 and hybrid: create_v2.rs)
 │   │   ├── calendar*.rs       Calendar tab (with anilist.rs and schedule.rs)

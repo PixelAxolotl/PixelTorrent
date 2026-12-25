@@ -374,6 +374,11 @@ pub fn episode_coverage(
     if completed_any {
         return EpisodeCoverage::Downloaded;
     }
+    if !series.has_download(episode_key)
+        && parse_episode_key(episode_key).is_some_and(|(s, e)| series.on_disk_has(s, e))
+    {
+        return EpisodeCoverage::Downloaded;
+    }
     // Governing job: the episode's own entry, else its season pack's,
     // else the newest history record covering it.
     let entry = series.episodes.get(episode_key);
@@ -548,6 +553,21 @@ fn collect_known(
             }
             known.seen_packs.extend(parsed.pack_seasons.iter().copied());
         }
+    }
+    // Files on disk, numbered the way the rest of the show is.
+    let seasoned = known.all.iter().any(|(s, _)| s.is_some());
+    let absolute = known.all.iter().any(|(s, _)| s.is_none());
+    for key in &series.on_disk {
+        let Some((season, ep)) = parse_episode_key(key) else {
+            continue;
+        };
+        let season = match season {
+            None if seasoned => Some(1),
+            Some(1) if absolute && !seasoned => None,
+            other => other,
+        };
+        known.all.insert((season, ep));
+        known.downloaded.insert((season, ep));
     }
     known
 }

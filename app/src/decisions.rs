@@ -3,7 +3,7 @@
 //! The poll worker records what actually happened to each item — added,
 //! upgraded, held, skipped or failed — with a plain-language explanation.
 //! Item Details reads the stored record so the original reason survives later
-//! preference edits. No chronological history here.
+//! preference edits. The chronological record is in `decision_log`.
 
 use serde::{Deserialize, Serialize};
 use std::collections::BTreeMap;
@@ -25,6 +25,9 @@ pub struct DecisionRecord {
     pub series_id: Option<String>,
     #[serde(default)]
     pub series_title: Option<String>,
+    /// The download rule that decided, when no followed show did.
+    #[serde(default)]
+    pub rule_name: Option<String>,
     /// Winning release title when another release won for the same episode.
     #[serde(default)]
     pub winner_title: Option<String>,
@@ -85,6 +88,9 @@ pub fn explain_reason(
         "wait-preferred" => {
             "Waiting: a preferred release may still arrive during the wait window.".to_owned()
         }
+        "catch-up" => format!(
+            "Waiting: catching up on older episodes of {show}; this one starts when its turn comes."
+        ),
         "wait-expired" => {
             "Skipped: the wait window ended and this is not better than what you have.".to_owned()
         }
@@ -95,6 +101,7 @@ pub fn explain_reason(
         "covered-by-pack" => {
             "Skipped: a season pack you already have covers this episode.".to_owned()
         }
+        "on-disk" => "Skipped: you already have this episode on disk.".to_owned(),
         "season-covered" => "Skipped: this season is already covered.".to_owned(),
         "already-upgraded" => "Skipped: this episode was already upgraded once.".to_owned(),
         "codec-preference-lost" => {
@@ -151,6 +158,11 @@ pub fn explain_reason(
             "Could not fetch the torrent for this release; it will be retried.".to_owned()
         }
         "rule" => "Will download: matches a download rule.".to_owned(),
+        "needs-approval" => {
+            "Waiting: the matching rule asks you to approve it first.".to_owned()
+        }
+        "approved" => "Downloading: you approved it.".to_owned(),
+        "dismissed" => "Skipped: you dismissed it.".to_owned(),
         "rule-cooldown" => {
             "Skipped for now: the matching download rule is cooling down.".to_owned()
         }

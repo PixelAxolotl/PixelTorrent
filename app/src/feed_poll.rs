@@ -5,13 +5,16 @@
 //! `pixeltorrent::series_poll`.
 
 use super::*;
+use pixeltorrent::approvals::{self, Approval, ApprovalState, Approvals};
+use pixeltorrent::decision_log::LogEntry;
 use pixeltorrent::decisions::Decisions;
 use pixeltorrent::history::{EpisodeRecord, HistoryNote};
 use pixeltorrent::missing::{self, EpisodeCoverage, JobSnap, SavedJobAction};
 use pixeltorrent::rules::Unmatched;
-use pixeltorrent::series::{CandidateMatch, ExplicitRequest, ExplicitState, Series};
+use pixeltorrent::series::{CandidateMatch, EpisodeState, ExplicitRequest, ExplicitState, Series};
 use pixeltorrent::series_poll::{AddedJob, HoldPlan, SeriesPlan, UnownedAction};
 use pixeltorrent::store::EpisodeHistoryEntry;
+use pixeltorrent::{catch_up, show_download};
 
 /// Feed id and item key.
 type ItemKey = (String, String);
@@ -40,6 +43,8 @@ struct Report<'a> {
     decisions: Vec<DecisionRecord>,
     /// Items to look at again in a later poll.
     unstaged: Vec<ItemKey>,
+    /// Releases newly put in the approval inbox.
+    held_for_approval: usize,
 }
 
 /// How a decision record names its outcome, action and reason.
@@ -117,9 +122,17 @@ impl Report<'_> {
             explanation,
             series_id: show.map(|s| s.id.to_owned()),
             series_title: show.map(|s| s.title.to_owned()),
+            rule_name: None,
             winner_title: winner.map(str::to_owned),
             decided_at: self.now,
         });
+    }
+
+    /// Name the rule behind the latest decision.
+    fn by_rule(&mut self, rule: &DownloadRule) {
+        if let Some(record) = self.decisions.last_mut() {
+            record.rule_name = Some(rule.name.clone());
+        }
     }
 
     /// Let a later poll take this item.
@@ -169,6 +182,8 @@ impl Intake {
 struct Fetched<'a> {
     /// Best release of an episode first, so it is the one taken.
     ready: Vec<(&'a NewLink, Option<Vec<u8>>)>,
+    /// Not fetched: catch-up has not reached them yet.
+    paced: Vec<&'a NewLink>,
     /// Not fetched because the VPN is away: no failed attempt.
     gated: Vec<&'a NewLink>,
     /// By link, for expired holds.
@@ -177,6 +192,11 @@ struct Fetched<'a> {
     explicit: HashMap<String, Vec<u8>>,
     /// Links that failed, and whether for good.
     explicit_failed: HashMap<String, bool>,
+    /// By link, for releases the user approved.
+    approved: HashMap<String, Vec<u8>>,
+    approved_failed: HashMap<String, String>,
+    /// Some release was approved and is not downloaded yet.
+    any_approved: bool,
 }
 
 /// Poll every feed. Returns the answer for a manual refresh, unless the rules
@@ -188,6 +208,7 @@ pub fn poll(shared: &Arc<Shared>, problems: &mut Vec<String>) -> Option<String> 
         problems,
         decisions: Vec::new(),
         unstaged: Vec::new(),
+        held_for_approval: 0,
     };
     let sources = load_sources(shared, report.problems);
     // A corrupt rules file fails closed: without rules no match is trustworthy,
@@ -205,7 +226,7 @@ pub fn poll(shared: &Arc<Shared>, problems: &mut Vec<String>) -> Option<String> 
     };
 
     let Gathered {
-        mut intake,
+        intake,
         fetch_errors,
         auto_followed,
     } = gather(shared, &sources.feeds, results, now, report.problems);
@@ -222,9 +243,11 @@ pub fn poll(shared: &Arc<Shared>, problems: &mut Vec<String>) -> Option<String> 
     }
 
     let expired_holds = series_poll::expired_hold_plans(&intake.series, now);
-    let fetched = fetch_torrents(shared, &intake, &expired_holds, &mut report);
+    let fetched = fetch_torrents(shared, &sources.feeds, &intake, &expired_holds, &mut report);
     let has_work = !fetched.ready.is_empty()
+        || !fetched.paced.is_empty()
         || !expired_holds.is_empty()
+        || fetched.any_approved
         || series_poll::requests_pending_phase(&intake.series)
         || intake.snapshot.iter().any(|s| s.backfill);
     if has_work || !series_poll::final_save_ids(&intake.unsaved_ids, &[], has_work).is_empty() {
@@ -232,12 +255,16 @@ pub fn poll(shared: &Arc<Shared>, problems: &mut Vec<String>) -> Option<String> 
     }
 
     if !report.decisions.is_empty() {
-        for record in std::mem::take(&mut report.decisions) {
-            intake.decision_log.put(record);
-        }
-        if let Err(e) = lock_store(shared).save_decisions(&intake.decision_log) {
-            report.problems.push(format!("decisions: save: {e}"));
-        }
+        let records = std::mem::take(&mut report.decisions);
+        save_records(&lock_store(shared), records, report.problems);
+    }
+    if report.held_for_approval > 0 {
+        let text = match report.held_for_approval {
+            1 => "1 release is waiting for your approval".to_owned(),
+            n => format!("{n} releases are waiting for your approval"),
+        };
+        tray_notify(shared, "Approval needed", &text, false);
+        post_status(shared, text);
     }
     if !report.unstaged.is_empty() {
         let store = lock_store(shared);
@@ -248,6 +275,33 @@ pub fn poll(shared: &Arc<Shared>, problems: &mut Vec<String>) -> Option<String> 
         }
     }
     answer
+}
+
+/// Keep the latest decision per feed item and add to the history. Both are
+/// read again here, so an answer given in the window during the poll stays.
+fn save_records(store: &Store, records: Vec<DecisionRecord>, problems: &mut Vec<String>) {
+    match store.load_decision_log() {
+        Ok(mut log) => {
+            let mut added = false;
+            for record in &records {
+                added |= log.record(LogEntry::from(record));
+            }
+            if added {
+                if let Err(e) = store.save_decision_log(&log) {
+                    problems.push(format!("decision history: save: {e}"));
+                }
+            }
+        }
+        Err(e) => problems.push(format!("decision history: {e}")),
+    }
+    let mut latest = store.load_decisions().unwrap_or_default();
+    latest.retain_cached(&store.load_all_entry_caches().unwrap_or_default());
+    for record in records.into_iter().filter(|r| !r.feed_id.is_empty()) {
+        latest.put(record);
+    }
+    if let Err(e) = store.save_decisions(&latest) {
+        problems.push(format!("decisions: save: {e}"));
+    }
 }
 
 fn load_sources(shared: &Arc<Shared>, problems: &mut Vec<String>) -> Sources {
@@ -349,37 +403,30 @@ fn gather(
 /// decided again under the lock.
 fn fetch_torrents<'a>(
     shared: &Arc<Shared>,
+    feeds: &[Feed],
     intake: &'a Intake,
     expired_holds: &[HoldPlan],
     report: &mut Report,
 ) -> Fetched<'a> {
     let mut fetched = Fetched {
         ready: Vec::new(),
+        paced: Vec::new(),
         gated: Vec::new(),
         holds: HashMap::new(),
         explicit: HashMap::new(),
         explicit_failed: HashMap::new(),
+        approved: HashMap::new(),
+        approved_failed: HashMap::new(),
+        any_approved: false,
     };
-    for item in &intake.pending {
-        if is_magnet(&item.link) {
-            fetched.ready.push((item, None));
-            continue;
-        }
-        match shared.torrent_http.fetch_torrent_unless_gated(&item.link) {
-            None => {
-                fetched.gated.push(item);
-                report.unstage(item);
-            }
-            Some(Ok(bytes)) => fetched.ready.push((item, Some(bytes))),
-            Some(Err(e)) => {
-                report
-                    .problems
-                    .push(format!("feed {}: {}", item.feed_id, e.message));
-                report.unstage(item);
-                let verdict = verdict("failed", "error", "torrent-fetch-failed");
-                report.decided(item, verdict, None, None);
-            }
-        }
+    fetch_approved(shared, &mut fetched);
+    let (due, turns) = catch_up::split(&intake.series, feeds, &intake.pending, report.now);
+    for item in due {
+        fetch_item(shared, item, &mut fetched, report);
+    }
+    for show in turns {
+        let later = show.run(|item| fetch_item(shared, item, &mut fetched, report));
+        fetched.paced.extend(later);
     }
     for hold in expired_holds.iter().filter(|h| !is_magnet(&h.link)) {
         match shared.torrent_http.fetch_torrent_unless_gated(&hold.link) {
@@ -405,10 +452,69 @@ fn fetch_torrents<'a>(
             }
         }
     }
+    // Best first; with ranked groups, the better group of two equal releases.
+    fetched.ready.sort_by_cached_key(|(item, _)| {
+        let feed_url = series_poll::feed_url_of(feeds, &item.feed_id);
+        match series_poll::owning_series(&intake.series, feed_url, &item.title) {
+            Some(i) => catch_up::preference(&intake.series[i], &item.title),
+            None => (std::cmp::Reverse(following::release_rank(&item.title)), 0),
+        }
+    });
     fetched
-        .ready
-        .sort_by_key(|(item, _)| std::cmp::Reverse(following::release_rank(&item.title)));
-    fetched
+}
+
+/// The .torrent files of releases the user approved. An unreadable inbox is
+/// reported by the locked phase.
+fn fetch_approved(shared: &Arc<Shared>, fetched: &mut Fetched) {
+    let inbox = lock_store(shared).load_approvals().unwrap_or_default();
+    for item in inbox.approved() {
+        fetched.any_approved = true;
+        if is_magnet(&item.link) {
+            continue;
+        }
+        match shared.torrent_http.fetch_torrent_unless_gated(&item.link) {
+            None => {}
+            Some(Ok(bytes)) => {
+                fetched.approved.insert(item.link.clone(), bytes);
+            }
+            Some(Err(e)) => {
+                fetched.approved_failed.insert(item.link.clone(), e.message);
+            }
+        }
+    }
+}
+
+/// Fetch one release's .torrent file. False when there is nothing to add.
+fn fetch_item<'a>(
+    shared: &Arc<Shared>,
+    item: &'a NewLink,
+    fetched: &mut Fetched<'a>,
+    report: &mut Report,
+) -> bool {
+    if is_magnet(&item.link) {
+        fetched.ready.push((item, None));
+        return true;
+    }
+    match shared.torrent_http.fetch_torrent_unless_gated(&item.link) {
+        None => {
+            fetched.gated.push(item);
+            report.unstage(item);
+            false
+        }
+        Some(Ok(bytes)) => {
+            fetched.ready.push((item, Some(bytes)));
+            true
+        }
+        Some(Err(e)) => {
+            report
+                .problems
+                .push(format!("feed {}: {}", item.feed_id, e.message));
+            report.unstage(item);
+            let verdict = verdict("failed", "error", "torrent-fetch-failed");
+            report.decided(item, verdict, None, None);
+            false
+        }
+    }
 }
 
 fn is_magnet(link: &str) -> bool {
@@ -477,6 +583,24 @@ fn download_wanted(
     fetched
         .ready
         .retain(|(item, _)| current.has_feed(&item.feed_id));
+    // Stopping a catch-up (or choosing again) during the fetch takes releases
+    // out of the queue: those that are only here because they were queued go.
+    let dropped = |item: &NewLink| {
+        !intake.live_keys.contains(&item_key(item))
+            && !intake.backfill.contains(&exact_item(item))
+            && queued_in(&intake.snapshot, item)
+            && !queued_in(&current.working, item)
+    };
+    fetched.ready.retain(|(item, _)| !dropped(item));
+    fetched.paced.retain(|item| !dropped(item));
+    let had_jobs = jobs_snapshot(&engine).into_iter().map(|j| j.id).collect();
+    let (inbox, inbox_ok) = match store.load_approvals() {
+        Ok(inbox) => (inbox, true),
+        Err(e) => {
+            report.problems.push(format!("approval inbox: {e}"));
+            (Approvals::default(), false)
+        }
+    };
     let mut downloads = Downloads {
         shared,
         engine: &mut engine,
@@ -495,11 +619,33 @@ fn download_wanted(
         waiting: HashSet::new(),
         records: Vec::new(),
         notes: Vec::new(),
+        had_jobs,
+        inbox_before: inbox.clone(),
+        inbox,
+        inbox_ok,
+        moved_holds: Vec::new(),
+        newly_held: Vec::new(),
     };
     downloads.finish_backfill(&fetched.gated);
     // Requests first, with their stored links, so a better automatic release in
     // this same poll cannot take a chosen episode's place.
     downloads.take_requests(&fetched);
+    downloads.take_approved(&fetched);
+    for item in &fetched.paced {
+        if let Some(plan) = series_poll::plan_for_item(
+            &downloads.shows,
+            &downloads.feeds,
+            item,
+            downloads.report.now,
+        ) {
+            // The limit may have been switched off during the fetch.
+            if downloads.shows[plan.series_index].catch_up.is_some() {
+                downloads.pace(item, &plan);
+            } else {
+                downloads.report.unstage(item);
+            }
+        }
+    }
     for (item, bytes) in &fetched.ready {
         downloads.take_item(item, bytes.as_deref());
     }
@@ -529,6 +675,17 @@ struct Downloads<'a, 'p> {
     waiting: HashSet<EpisodeId>,
     records: Vec<EpisodeRecord>,
     notes: Vec<HistoryNote>,
+    /// Jobs there before this poll: show settings are for new ones only.
+    had_jobs: HashSet<String>,
+    inbox: Approvals,
+    inbox_before: Approvals,
+    /// False when the inbox is unreadable: it is then left alone, and releases
+    /// that need an answer wait.
+    inbox_ok: bool,
+    /// Expired holds moved to the inbox, to put back if it cannot be saved.
+    moved_holds: Vec<(usize, String, EpisodeState)>,
+    /// Feed items newly put in the inbox.
+    newly_held: Vec<ItemKey>,
 }
 
 impl Downloads<'_, '_> {
@@ -591,6 +748,7 @@ impl Downloads<'_, '_> {
                     .map(|key| (show_id.clone(), key.clone())),
             );
             self.add_history(index, &added.decision, &added.job_id, &added.title);
+            self.apply_show_settings(index, &added.job_id);
             let show = Show::of(&self.shows[index]);
             self.report.decided(
                 &requested_item(&added.feed_id, &added.title, &added.link),
@@ -700,9 +858,70 @@ impl Downloads<'_, '_> {
                     winner,
                 );
             }
-            JobAction::Add | JobAction::Upgrade => {
-                self.download_episode(item, bytes, rule.as_ref(), &plan);
+            JobAction::Add
+                if catch_up::holds_back(&self.shows[index], &plan.decision.episodes, now) =>
+            {
+                self.pace(item, &plan);
             }
+            JobAction::Add | JobAction::Upgrade => {
+                let asked = self.newly_held.len();
+                let known = self.in_inbox(&plan);
+                if !self.inbox_takes(item, Some(&plan)) {
+                    self.download_episode(item, bytes, rule.as_ref(), &plan);
+                } else if self.newly_held.len() > asked && !known {
+                    // Each release put in the inbox uses a turn too, or the
+                    // whole back catalogue would be asked about at once.
+                    self.count_catch_up(index, &plan.decision);
+                }
+            }
+        }
+    }
+
+    /// An older episode whose turn has not come stays queued for a later day.
+    fn pace(&mut self, item: &NewLink, plan: &SeriesPlan) {
+        self.queue_for_later(plan.series_index, item);
+        self.report.decided(
+            item,
+            verdict("waiting", "hold", "catch-up"),
+            Some(Show::planned(plan)),
+            None,
+        );
+    }
+
+    /// Another release of these episodes already waits for an answer.
+    fn in_inbox(&self, plan: &SeriesPlan) -> bool {
+        self.inbox.items.iter().any(|a| {
+            a.state == ApprovalState::Pending
+                && a.series_id.as_deref() == Some(plan.series_id.as_str())
+                && pixeltorrent::release::parse(&a.title).season_episodes
+                    == plan.decision.parsed.season_episodes
+        })
+    }
+
+    /// An automatic download of an older episode uses one of today's turns.
+    fn count_catch_up(&mut self, index: usize, decision: &CandidateMatch) {
+        if decision.action != JobAction::Add {
+            return;
+        }
+        if let Some(catch_up) = self.shows[index].catch_up.as_mut() {
+            catch_up.record(&decision.episodes, self.report.now);
+            self.dirty.insert(index);
+        }
+    }
+
+    /// Give a new job the show's speed group, seeding goals and priority.
+    fn apply_show_settings(&mut self, index: usize, job_id: &str) {
+        if self.had_jobs.contains(job_id) {
+            return;
+        }
+        let show = &self.shows[index];
+        if let Err(e) = show_download::apply(self.engine, job_id, &show.download) {
+            self.report
+                .problems
+                .push(format!("series {}: {e}", show.title));
+        }
+        if !show.download.speed_group.is_empty() {
+            crate::automation_ui::queue_group(self.shared, job_id, &show.download.speed_group);
         }
     }
 
@@ -749,6 +968,8 @@ impl Downloads<'_, '_> {
                 );
                 self.add_history(index, &plan.decision, &job_id, &item.title);
                 self.dirty.insert(index);
+                self.count_catch_up(index, &plan.decision);
+                self.apply_show_settings(index, &job_id);
                 self.handled.insert(item_key(item));
                 self.report.decided(
                     item,
@@ -811,6 +1032,9 @@ impl Downloads<'_, '_> {
             }
             return;
         };
+        if self.inbox_takes(item, None) {
+            return;
+        }
         // The rule's folder and layout win over the global ones.
         let dir = commands::rule_save_dir(&self.settings, Some(&rule));
         let layout = rule.layout.resolve(self.settings.ui.layout());
@@ -820,6 +1044,7 @@ impl Downloads<'_, '_> {
                 self.handled.insert(item_key(item));
                 self.report
                     .decided(item, verdict("rule", "add", "rule"), None, None);
+                self.report.by_rule(&rule);
                 self.start_rule_cooldown(&rule);
             }
             Err(e) => {
@@ -829,6 +1054,238 @@ impl Downloads<'_, '_> {
                 self.add_failed(item, &e, None);
             }
         }
+    }
+
+    /// True when this release, which would be downloaded now, is left to the
+    /// approval inbox: a rule asks first, or the user already answered.
+    fn inbox_takes(&mut self, item: &NewLink, plan: Option<&SeriesPlan>) -> bool {
+        let asking = approvals::rule_asking(&self.rules, Some(&item.feed_id), &item.title).cloned();
+        if !self.inbox_ok {
+            if asking.is_some() {
+                self.report.unstage(item);
+            }
+            return asking.is_some();
+        }
+        let known = self.inbox.find(&item.feed_id, &item.key, &item.link);
+        match known.map(|a| a.state) {
+            Some(ApprovalState::Dismissed) => {
+                self.handled.insert(item_key(item));
+                let show = plan.map(Show::planned);
+                self.report
+                    .decided(item, verdict("skipped", "ignore", "dismissed"), show, None);
+                return true;
+            }
+            Some(ApprovalState::Pending | ApprovalState::Approved) => {
+                self.handled.insert(item_key(item));
+                return true;
+            }
+            Some(ApprovalState::Added) if asking.is_some() => {
+                self.handled.insert(item_key(item));
+                return true;
+            }
+            _ => {}
+        }
+        let Some(rule) = asking else {
+            return false;
+        };
+        let show = plan.map(Show::planned);
+        self.inbox.hold(waiting_approval(
+            &item.feed_id,
+            &item.key,
+            &item.title,
+            &item.link,
+            &rule,
+            show,
+            self.report.now,
+        ));
+        self.newly_held.push(item_key(item));
+        self.report.held_for_approval += 1;
+        self.handled.insert(item_key(item));
+        self.report.decided(
+            item,
+            verdict("waiting", "hold", "needs-approval"),
+            show,
+            None,
+        );
+        self.report.by_rule(&rule);
+        if rules::rule_due(&rule, self.report.now) {
+            self.start_rule_cooldown(&rule);
+        }
+        true
+    }
+
+    /// Download what the user approved in the inbox.
+    fn take_approved(&mut self, fetched: &Fetched) {
+        if !self.inbox_ok {
+            return;
+        }
+        let waiting: Vec<Approval> = self.inbox.approved().cloned().collect();
+        for wanted in waiting {
+            let bytes = fetched.approved.get(&wanted.link).map(Vec::as_slice);
+            let index = wanted
+                .series_id
+                .as_ref()
+                .and_then(|id| self.shows.iter().position(|s| &s.id == id));
+            let item = requested_item(&wanted.feed_id, &wanted.title, &wanted.link);
+            let item = NewLink {
+                key: wanted.key.clone(),
+                ..item
+            };
+            if bytes.is_none() && !is_magnet(&wanted.link) {
+                // Not fetched yet (VPN away, or approved during the fetch).
+                if let Some(e) = fetched.approved_failed.get(&wanted.link) {
+                    self.approval_failed(&wanted, &item, e);
+                }
+                continue;
+            }
+            let rule = self.rules.iter().find(|r| r.id == wanted.rule_id).cloned();
+            let folder = index
+                .map(|i| self.shows[i].folder.as_str())
+                .filter(|f| !f.trim().is_empty())
+                .or(rule.as_ref().map(|r| r.rule_dir.as_str()));
+            let dir = commands::resolve_save_dir(&self.settings, folder);
+            let default = self.settings.ui.layout();
+            let layout = rule.as_ref().map_or(default, |r| r.layout.resolve(default));
+            match add_release(
+                self.engine,
+                &self.settings,
+                &wanted.link,
+                bytes,
+                &dir,
+                layout,
+            ) {
+                Ok(job_id) => self.approval_added(&wanted, &item, index, &job_id),
+                Err(e) => self.approval_failed(&wanted, &item, &e),
+            }
+        }
+    }
+
+    fn approval_added(
+        &mut self,
+        wanted: &Approval,
+        item: &NewLink,
+        index: Option<usize>,
+        job_id: &str,
+    ) {
+        if let Some(entry) = self.inbox.get_mut(wanted.id) {
+            entry.state = ApprovalState::Added;
+        }
+        if let Some(index) = index {
+            let now = self.report.now;
+            let mut decision =
+                pixeltorrent::series::evaluate_candidate(&self.shows[index], &wanted.title, now);
+            // The user said yes: no more waiting for a preferred group.
+            if decision.action == JobAction::Hold {
+                decision.action = JobAction::Add;
+            }
+            if decision.action != JobAction::Ignore {
+                record_episode(
+                    &mut self.shows[index],
+                    &decision,
+                    job_id,
+                    &wanted.title,
+                    &wanted.link,
+                    now,
+                );
+                self.add_history(index, &decision, job_id, &wanted.title);
+                self.dirty.insert(index);
+            }
+            let title = self.shows[index].title.clone();
+            self.copy_show_tags(&title, job_id);
+            self.apply_show_settings(index, job_id);
+        }
+        self.note_source(job_id, &wanted.feed_id, &wanted.title);
+        let show = index.map(|i| Show::of(&self.shows[i]));
+        let by_rule = show.is_none();
+        self.report
+            .decided(item, verdict("download", "add", "approved"), show, None);
+        if let Some(rule) = self
+            .rules
+            .iter()
+            .find(|r| by_rule && r.id == wanted.rule_id)
+        {
+            self.report.by_rule(rule);
+        }
+    }
+
+    /// Back to the inbox, with the reason, so it can be tried again.
+    fn approval_failed(&mut self, wanted: &Approval, item: &NewLink, error: &str) {
+        let text = format!("Could not add this release: {error}");
+        self.report
+            .problems
+            .push(format!("approved {}: {error}", wanted.title));
+        self.report.failed(item, "add-failed", text, None);
+        if let Some(entry) = self.inbox.get_mut(wanted.id) {
+            entry.state = ApprovalState::Pending;
+            entry.error = error.to_owned();
+        }
+    }
+
+    /// Move an expired hold to the inbox when a rule asks first.
+    fn inbox_takes_hold(&mut self, hold: &HoldPlan) -> bool {
+        let seen = self
+            .intake
+            .decision_log
+            .items
+            .values()
+            .find(|r| r.title == hold.title);
+        let feed_id = seen.map(|r| r.feed_id.clone());
+        let key = seen.map_or_else(|| hold.link.clone(), |r| r.key.clone());
+        let asking = approvals::rule_asking(&self.rules, feed_id.as_deref(), &hold.title).cloned();
+        let feed_id = feed_id.unwrap_or_default();
+        if !self.inbox_ok {
+            return asking.is_some();
+        }
+        let known = self.inbox.find(&feed_id, &key, &hold.link).map(|a| a.state);
+        let index = hold.series_index;
+        match (known, asking) {
+            (None, None) => return false,
+            (Some(ApprovalState::Added), None) => return false,
+            (Some(_), _) => {}
+            (None, Some(rule)) => {
+                let show = Show {
+                    id: &hold.series_id,
+                    title: &hold.series_title,
+                };
+                self.inbox.hold(waiting_approval(
+                    &feed_id,
+                    &key,
+                    &hold.title,
+                    &hold.link,
+                    &rule,
+                    Some(show),
+                    self.report.now,
+                ));
+                self.report.held_for_approval += 1;
+                let item = NewLink {
+                    key,
+                    ..requested_item(&feed_id, &hold.title, &hold.link)
+                };
+                self.report.decided(
+                    &item,
+                    verdict("waiting", "hold", "needs-approval"),
+                    Some(show),
+                    None,
+                );
+                self.report.by_rule(&rule);
+            }
+        }
+        // The inbox owns this release now.
+        let held: Vec<String> = self.shows[index]
+            .episodes
+            .iter()
+            .filter(|(_, st)| {
+                st.job_id.is_empty() && st.held_link.as_deref() == Some(hold.link.as_str())
+            })
+            .map(|(k, _)| k.clone())
+            .collect();
+        for k in held {
+            if let Some(st) = self.shows[index].episodes.remove(&k) {
+                self.moved_holds.push((index, k, st));
+                self.dirty.insert(index);
+            }
+        }
+        true
     }
 
     fn not_followed(&mut self, item: &NewLink) {
@@ -867,6 +1324,16 @@ impl Downloads<'_, '_> {
             {
                 continue;
             }
+            if catch_up::holds_back(&self.shows[index], &hold.decision.episodes, now) {
+                continue;
+            }
+            let asked = self.report.held_for_approval;
+            if self.inbox_takes_hold(&hold) {
+                if self.report.held_for_approval > asked {
+                    self.count_catch_up(index, &hold.decision);
+                }
+                continue;
+            }
             let bytes = files.get(&hold.link).map(Vec::as_slice);
             if bytes.is_none() && !is_magnet(&hold.link) {
                 // The fetch failed, or the hold is new this poll: try next time.
@@ -886,16 +1353,77 @@ impl Downloads<'_, '_> {
                     );
                     self.add_history(index, &hold.decision, &job_id, &hold.title);
                     self.dirty.insert(index);
+                    self.count_catch_up(index, &hold.decision);
+                    self.apply_show_settings(index, &job_id);
+                    let item = self.held_item(&hold);
+                    let show = Show {
+                        id: &hold.series_id,
+                        title: &hold.series_title,
+                    };
+                    self.report.decided(
+                        &item,
+                        verdict("download", "add", "hold-expired"),
+                        Some(show),
+                        None,
+                    );
                 }
-                Err(e) => self
-                    .report
-                    .problems
-                    .push(format!("series {}: {e}", hold.series_title)),
+                Err(e) => {
+                    self.report
+                        .problems
+                        .push(format!("series {}: {e}", hold.series_title));
+                    let item = self.held_item(&hold);
+                    let show = Show {
+                        id: &hold.series_id,
+                        title: &hold.series_title,
+                    };
+                    let text = format!("Could not add this release: {e}");
+                    self.report.failed(&item, "add-failed", text, Some(show));
+                }
             }
         }
     }
 
+    /// The feed item of a held release, as far as it is still known.
+    fn held_item(&self, hold: &HoldPlan) -> NewLink {
+        let seen = self
+            .intake
+            .decision_log
+            .items
+            .values()
+            .find(|r| r.title == hold.title);
+        NewLink {
+            key: seen.map_or_else(|| hold.link.clone(), |r| r.key.clone()),
+            ..requested_item(
+                seen.map_or("", |r| r.feed_id.as_str()),
+                &hold.title,
+                &hold.link,
+            )
+        }
+    }
+
+    /// Save the inbox. If that fails, nothing that was put there may be lost.
+    fn save_inbox(&mut self) {
+        if !self.inbox_ok || self.inbox == self.inbox_before {
+            return;
+        }
+        let Err(e) = self.store.save_approvals(&self.inbox) else {
+            return;
+        };
+        self.report
+            .problems
+            .push(format!("approval inbox: save: {e}"));
+        self.report.held_for_approval = 0;
+        for key in std::mem::take(&mut self.newly_held) {
+            self.handled.remove(&key);
+            self.report.unstaged.push(key);
+        }
+        for (index, k, st) in std::mem::take(&mut self.moved_holds) {
+            self.shows[index].episodes.insert(k, st);
+        }
+    }
+
     fn save(mut self, ready: &[(&NewLink, Option<Vec<u8>>)]) {
+        self.save_inbox();
         // Approved Follow selections are used up once handled, exact entries
         // only; failures (and replacements made during the fetch) stay queued.
         let done: HashSet<ExactItem> = ready
@@ -979,6 +1507,15 @@ impl Downloads<'_, '_> {
 }
 
 /// A requested episode as a feed item, for its decision record.
+fn queued_in(shows: &[Series], item: &NewLink) -> bool {
+    shows.iter().flat_map(|s| &s.follow_queue).any(|p| {
+        p.feed_id == item.feed_id
+            && p.key == item.key
+            && p.link == item.link
+            && p.title == item.title
+    })
+}
+
 fn requested_item(feed_id: &str, title: &str, link: &str) -> NewLink {
     NewLink {
         feed_id: feed_id.to_owned(),
@@ -1037,4 +1574,28 @@ fn add_requested(
         job_id,
         immediate_error,
     })
+}
+
+/// An inbox entry for a release `rule` asks about.
+fn waiting_approval(
+    feed_id: &str,
+    key: &str,
+    title: &str,
+    link: &str,
+    rule: &DownloadRule,
+    show: Option<Show>,
+    now: u64,
+) -> Approval {
+    Approval {
+        feed_id: feed_id.to_owned(),
+        key: key.to_owned(),
+        title: title.to_owned(),
+        link: link.to_owned(),
+        rule_id: rule.id.clone(),
+        rule_name: rule.name.clone(),
+        series_id: show.map(|s| s.id.to_owned()),
+        series_title: show.map(|s| s.title.to_owned()),
+        held_at: now,
+        ..Approval::default()
+    }
 }

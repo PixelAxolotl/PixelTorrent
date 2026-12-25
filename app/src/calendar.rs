@@ -739,6 +739,7 @@ pub fn auto_follow(store: &Store, now: u64) -> (Vec<String>, Vec<String>) {
             // as the newest season in the feed, which may be another one.
             from: Some((Some(season.unwrap_or(0)), episode)),
             codec: None,
+            per_day: None,
         };
         let followed = commands::confirm_follow_with(
             store,
