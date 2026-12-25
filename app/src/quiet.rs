@@ -30,6 +30,8 @@ pub struct QuietPrefs {
     pub disk_guard: bool,
     /// Free space (MiB) below which downloads are held.
     pub disk_min_mb: u64,
+    /// Minutes without data after which a download is shown as stalled (0 = never).
+    pub stall_minutes: u32,
     /// Un-tick risky file types in the picker and warn when they finish.
     pub warn_suspicious: bool,
     /// Ask GitHub once a day whether a newer release exists.
@@ -57,6 +59,19 @@ impl QuietPrefs {
     pub fn notifications_enabled(&self) -> bool {
         self.notify_complete || self.notify_errors || self.disk_guard || self.update_check
     }
+
+    pub fn stall_secs(&self) -> u64 {
+        u64::from(self.stall_minutes) * 60
+    }
+
+    /// Free space (bytes) below which downloads are held, 0 when they never are.
+    pub fn disk_reserve(&self) -> u64 {
+        if self.disk_guard {
+            self.disk_min_mb.saturating_mul(1024 * 1024)
+        } else {
+            0
+        }
+    }
 }
 
 impl Default for QuietPrefs {
@@ -69,6 +84,7 @@ impl Default for QuietPrefs {
             start_with_windows: false,
             disk_guard: true,
             disk_min_mb: 2048,
+            stall_minutes: 5,
             warn_suspicious: true,
             update_check: false,
             update_checked_at: 0,
@@ -81,7 +97,7 @@ impl Default for QuietPrefs {
 
 // ---------------------------------------------------------------- disk guard
 
-fn fmt_bytes(bytes: u64) -> String {
+pub fn fmt_bytes(bytes: u64) -> String {
     const GIB: f64 = 1024.0 * 1024.0 * 1024.0;
     const MIB: f64 = 1024.0 * 1024.0;
     let b = bytes as f64;

@@ -2526,6 +2526,25 @@ impl Store {
         self.write_json_guarded("calendar_cache", &self.calendar_cache_path(), cache)
     }
 
+    fn feed_health_path(&self) -> PathBuf {
+        self.dir.join("feed_health.json")
+    }
+
+    /// How the last refreshes of each feed went, by feed id.
+    pub fn load_feed_health(
+        &self,
+    ) -> Result<BTreeMap<String, crate::feed_health::FeedHealth>, StoreError> {
+        Ok(Self::read_json_with_backup(&self.feed_health_path())?.unwrap_or_default())
+    }
+
+    pub fn save_feed_health(
+        &self,
+        health: &BTreeMap<String, crate::feed_health::FeedHealth>,
+    ) -> Result<(), StoreError> {
+        let bytes = serde_json::to_vec_pretty(health)?;
+        Self::write_atomic(&self.feed_health_path(), &bytes)
+    }
+
     fn tags_path(&self) -> PathBuf {
         self.dir.join("tags.json")
     }

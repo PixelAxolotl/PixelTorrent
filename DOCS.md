@@ -134,6 +134,10 @@ The layout is recorded per job. Delete data uses it to know which files and fold
 - **Connections per torrent** (default 50) and **Connections in total** (default 200) cap peer connections.
 - Waiting jobs run in queue order. Sort by Queue to use Move up and Move down in the toolbar or context menu.
 
+### Stalled Downloads
+
+A running download that has received nothing for five minutes is marked **stalled**, with what is known about why (no peers found, no one has everything, peers not sending). The mark goes away when data arrives. The interval is in Settings, Background; 0 turns the mark off.
+
 ### Force Recheck and Set Location
 
 - **Force recheck** (row menu) hashes the selected files against the torrent's piece hashes and reports verified, missing, and damaged pieces. Run it on a complete file to confirm it; missing or damaged pieces start a repair. Pause state, queue position, file selection and priorities, per-torrent limits, and force-start are preserved. Shared pieces whose bytes in unselected files are absent or unreadable are reported as Skipped.
@@ -224,6 +228,10 @@ The feed's filter box narrows this list. Clear the filter to see every item agai
 ### Editing and Removing Feeds
 
 The sidebar Edit button reopens the feed dialog with its current link, name, quality ceiling, save folder, and per-show folder option, so a feed's URL can be changed in place. Remove deletes the feed from your list. Neither action automatically deletes torrents you have already downloaded.
+
+### Feed Health
+
+**Feed health** on the Following tab shows, for each feed, the last successful refresh, how many releases it brought, and recent failures. A refresh with nothing new counts as working. The number on the button is the feeds that are failing or had nothing new for 30 days.
 
 ## 1.6 RSS Downloader Rules
 
@@ -387,6 +395,7 @@ Light and Dark buttons. The change saves immediately without pressing Save setti
 - **Notifications:** tell me when a download finishes or fails, and warn about program files (`.exe`, `.msi`, `.bat` and similar), which are left unticked in the file list.
 - **Tray and startup:** keep running in the tray when the window is closed, and start at login.
 - **Disk space:** pause downloads when the drive has less free space than the limit you set.
+- **Stalled downloads:** after how many minutes without data a download is marked stalled.
 - **Blocklist:** use the recommended list and refresh it every so many days.
 - **Opening links and files:** make PixelTorrent the default for magnet links and `.torrent` files.
 - **Updates:** check GitHub once a day for a newer version. Nothing is installed for you.
@@ -397,6 +406,8 @@ Light and Dark buttons. The change saves immediately without pressing Save setti
 Set a PIN or password to hide the window's contents. It locks at startup, when the window is minimized or hidden in the tray, and with **Lock now**. Downloads and feeds keep running, and links opened meanwhile wait until you unlock. It is a privacy screen, not encryption. Wayland does not tell apps about minimizing, so it does not lock then. If you forget the PIN, close the app and delete `lock.json` from the data folder.
 
 ### Statistics
+
+**Disk space after the unfinished downloads** lists each drive with what is free, what is still to download and what will be left. A warning also shows at the top of the window when something will not fit.
 
 Read-only lifetime and session statistics; see [1.13 Appearance, Statistics, and Saved Files](#113-appearance-statistics-and-saved-files).
 

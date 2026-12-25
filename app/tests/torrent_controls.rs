@@ -453,12 +453,14 @@ fn background_form_is_validated_and_keeps_timestamps() {
         notify_complete: false,
         disk_guard: true,
         disk_min_mb: "512".into(),
+        stall_minutes: "10".into(),
         blocklist_update_days: "3".into(),
         minimize_to_tray: true,
         ..Default::default()
     };
     let saved = commands::apply_quiet(&store, &good).unwrap();
     assert_eq!(saved.quiet.disk_min_mb, 512);
+    assert_eq!(saved.quiet.stall_secs(), 600);
     assert!(saved.quiet.minimize_to_tray && !saved.quiet.notify_complete);
     assert_eq!(saved.quiet.blocklist_updated_at, 77);
     for (mb, days) in [("x", "3"), ("512", "0"), ("512", "400"), ("512", "x")] {
@@ -468,6 +470,13 @@ fn background_form_is_validated_and_keeps_timestamps() {
             ..good.clone()
         };
         assert!(commands::apply_quiet(&store, &bad).is_err(), "{mb} {days}");
+    }
+    for minutes in ["", "x", "1441"] {
+        let bad = QuietInput {
+            stall_minutes: minutes.into(),
+            ..good.clone()
+        };
+        assert!(commands::apply_quiet(&store, &bad).is_err(), "{minutes}");
     }
     assert_eq!(store.load_settings().unwrap().quiet.disk_min_mb, 512);
 }

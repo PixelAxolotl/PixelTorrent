@@ -1,3 +1,4 @@
+use crate::disk_forecast::{NeedFile, Remaining, SpaceNeed};
 use crate::file_marks::FileMarks;
 use crate::guarded_storage::{Expect, FileId, Stamp};
 use crate::library_folders::{self, LibraryFolders};
@@ -99,6 +100,29 @@ pub struct Job {
     pub fetched_bytes: u64,
     pub ratio: f32,
     pub added_at: u64,
+    /// Set while a running download has received nothing for a while.
+    pub stalled: Option<Stalled>,
+}
+
+/// A running download that gets no data.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize)]
+pub struct Stalled {
+    pub secs: u64,
+    /// What is known about the cause.
+    pub reason: String,
+}
+
+/// Why a running download gets no data, as far as its peers tell.
+fn stall_reason(stats: &TorrentStats) -> String {
+    match (stats.peers, stats.seeds, stats.peers_seen) {
+        (0, _, 0) => "no peers found".to_owned(),
+        (0, _, 1) => "the only peer found cannot be reached".to_owned(),
+        (0, _, seen) => format!("none of the {seen} peers found can be reached"),
+        (1, 0, _) => "1 peer connected, it does not have everything".to_owned(),
+        (peers, 0, _) => format!("{peers} peers connected, none has everything"),
+        (1, _, _) => "1 peer connected, not sending".to_owned(),
+        (peers, _, _) => format!("{peers} peers connected, none is sending"),
+    }
 }
 
 /// Shown on a job the VPN kill switch paused, while the VPN is away.
@@ -1008,6 +1032,8 @@ struct JobEntry<H> {
     stats: TorrentStats,
     /// `stats` were taken during a check, or not yet since the last open.
     checking: bool,
+    /// Seconds a running download has gone without data.
+    idle_secs: u64,
     uploaded_total: u64,
     last_uploaded: u64,
     /// Raw bytes fetched from peers, accumulated across handle resets.
@@ -1069,6 +1095,8 @@ pub struct Engine<B: Backend> {
     seed_time_secs: u64,
     /// When a seeding goal is met: remove the job (false pauses it).
     seed_remove: bool,
+    /// Seconds without data after which a download counts as stalled; 0 = never.
+    stall_after: u64,
     last_tick: Option<Instant>,
     /// Per-torrent overrides; absent means all-global.
     limits: HashMap<String, TorrentLimits>,
@@ -1466,6 +1494,7 @@ impl<B: Backend> Engine<B> {
             share_ratio: 0.0,
             seed_time_secs: 0,
             seed_remove: false,
+            stall_after: crate::quiet::QuietPrefs::default().stall_secs(),
             last_tick: None,
             limits: HashMap::new(),
             forced: HashSet::new(),
@@ -1898,6 +1927,11 @@ impl<B: Backend> Engine<B> {
         self.seed_remove = remove;
     }
 
+    /// Flag downloads that get no data for this many seconds (0 = never).
+    pub fn set_stall_after(&mut self, secs: u64) {
+        self.stall_after = secs;
+    }
+
     pub fn share_ratio(&self) -> f32 {
         self.share_ratio
     }
@@ -2050,6 +2084,7 @@ impl<B: Backend> Engine<B> {
             self.resume_handle(id, &handle)?;
             let job = self.jobs.get_mut(id).expect("checked above");
             job.state = JobState::Active;
+            job.idle_secs = 0;
             job.error = None;
             return Ok(());
         }
@@ -2143,6 +2178,7 @@ impl<B: Backend> Engine<B> {
             job.checking = true;
             job.finished_on_load = false;
             job.state = JobState::Active;
+            job.idle_secs = 0;
             job.error = None;
         }
         if let Some(only) = self.pending_only.remove(id) {
@@ -2495,6 +2531,7 @@ impl<B: Backend> Engine<B> {
                 handle: None,
                 stats: TorrentStats::default(),
                 checking: false,
+                idle_secs: 0,
                 uploaded_total: 0,
                 last_uploaded: 0,
                 fetched_total: 0,
@@ -2571,6 +2608,7 @@ impl<B: Backend> Engine<B> {
                 handle: None,
                 stats: TorrentStats::default(),
                 checking: false,
+                idle_secs: 0,
                 uploaded_total: 0,
                 last_uploaded: 0,
                 fetched_total: 0,
@@ -4196,6 +4234,7 @@ impl<B: Backend> Engine<B> {
                     handle: None,
                     stats: TorrentStats::default(),
                     checking: false,
+                    idle_secs: 0,
                     uploaded_total: file.uploaded_total,
                     last_uploaded: 0,
                     fetched_total: 0,
@@ -4259,6 +4298,7 @@ impl<B: Backend> Engine<B> {
                     handle: None,
                     stats: TorrentStats::default(),
                     checking: false,
+                    idle_secs: 0,
                     uploaded_total: 0,
                     last_uploaded: 0,
                     fetched_total: 0,
@@ -4370,12 +4410,20 @@ impl<B: Backend> Engine<B> {
                     }
                     job.uploaded_total += session_up.saturating_sub(job.last_uploaded);
                     job.last_uploaded = session_up;
+                    let fetched_before = job.fetched_total;
                     job.add_fetched(stats.fetched_bytes);
                     job.active_secs += elapsed;
                     // While checking, the bytes are those looked at, not those here.
                     let complete = !checking
                         && stats.size_bytes > 0
                         && stats.downloaded_bytes >= stats.size_bytes;
+                    let got_data = job.fetched_total > fetched_before
+                        || stats.downloaded_bytes > job.stats.downloaded_bytes;
+                    if checking || complete || got_data || job.state != JobState::Active {
+                        job.idle_secs = 0;
+                    } else {
+                        job.idle_secs += elapsed;
+                    }
                     // It was all here before (an import): nothing finished now.
                     let found = complete && first_look && job.fetched_total == 0;
                     if complete && (found || job.state == JobState::Active) {
@@ -5299,6 +5347,13 @@ impl<B: Backend> Engine<B> {
                 } else {
                     (job.state, job.error.clone())
                 };
+                let stalled = (state == JobState::Active
+                    && self.stall_after > 0
+                    && job.idle_secs >= self.stall_after)
+                    .then(|| Stalled {
+                        secs: job.idle_secs,
+                        reason: stall_reason(stats),
+                    });
                 let ratio = if stats.size_bytes > 0 {
                     job.uploaded_total as f32 / stats.size_bytes as f32
                 } else {
@@ -5320,9 +5375,69 @@ impl<B: Backend> Engine<B> {
                     fetched_bytes: job.fetched_total,
                     ratio,
                     added_at: job.added_at,
+                    stalled,
                 })
             })
             .collect()
+    }
+
+    /// What the unfinished downloads still have to write, for the disk space
+    /// forecast. Paused ones are left out: they do not go on by themselves.
+    /// Takes `self` mutably because the size of a queued torrent is looked up
+    /// once and kept.
+    pub fn space_needs(&mut self) -> Vec<SpaceNeed> {
+        let wanted = |job: &Job| match job.state {
+            JobState::Queued | JobState::Checking => true,
+            JobState::Active => job.progress < 100.0,
+            JobState::Paused => job.waits_for_vpn() && job.progress < 100.0,
+            _ => false,
+        };
+        let jobs = self.jobs().into_iter().filter(wanted);
+        let save_path = self.effective_output_dir("");
+        jobs.map(|job| {
+            let entry = &self.jobs[&job.id];
+            let base = match entry.output_dir.as_str() {
+                "" => &save_path,
+                dir => dir,
+            };
+            let dir = std::path::PathBuf::from(content_dir(base, &entry.folder));
+            let remaining = if let Some(handle) = entry.handle.clone() {
+                self.files_left(&job.id, &handle, &dir)
+            } else {
+                if entry.stats.size_bytes == 0 {
+                    self.restore_stats(&job.id);
+                }
+                let stats = &self.jobs[&job.id].stats;
+                match stats.size_bytes {
+                    0 => Remaining::Unknown,
+                    size => Remaining::Bytes(size.saturating_sub(stats.downloaded_bytes)),
+                }
+            };
+            SpaceNeed {
+                name: job.name,
+                dir,
+                remaining,
+            }
+        })
+        .collect()
+    }
+
+    fn files_left(&self, id: &str, handle: &B::Handle, dir: &std::path::Path) -> Remaining {
+        let Some(files) = self.backend.file_list(handle) else {
+            return Remaining::Unknown;
+        };
+        let selected = self.selection(id);
+        let progress = &self.jobs[id].disk.progress;
+        let files = files
+            .into_iter()
+            .filter(|f| selected.as_ref().is_none_or(|s| s.contains(&f.index)))
+            .map(|f| NeedFile {
+                path: dir.join(&f.path),
+                len: f.len,
+                have: progress.get(f.index).copied().unwrap_or(0),
+            })
+            .collect();
+        Remaining::Files(files)
     }
 }
 

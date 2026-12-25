@@ -3692,6 +3692,7 @@ pub struct QuietInput {
     pub start_with_windows: bool,
     pub disk_guard: bool,
     pub disk_min_mb: String,
+    pub stall_minutes: String,
     pub warn_suspicious: bool,
     pub update_check: bool,
     pub blocklist_auto_update: bool,
@@ -3709,6 +3710,13 @@ pub fn apply_quiet(store: &Store, input: &QuietInput) -> Result<Settings, CmdErr
     if disk_min_mb > 100_000_000 {
         return Err(bad_settings("disk space", "is far too large"));
     }
+    let stall_minutes: u32 = input
+        .stall_minutes
+        .trim()
+        .parse()
+        .ok()
+        .filter(|minutes| *minutes <= 1440)
+        .ok_or_else(|| bad_settings("stalled downloads", "must be 0-1440 minutes"))?;
     let days: u32 = input
         .blocklist_update_days
         .trim()
@@ -3726,6 +3734,7 @@ pub fn apply_quiet(store: &Store, input: &QuietInput) -> Result<Settings, CmdErr
     q.start_with_windows = input.start_with_windows;
     q.disk_guard = input.disk_guard;
     q.disk_min_mb = disk_min_mb;
+    q.stall_minutes = stall_minutes;
     q.warn_suspicious = input.warn_suspicious;
     q.update_check = input.update_check;
     q.blocklist_auto_update = input.blocklist_auto_update;

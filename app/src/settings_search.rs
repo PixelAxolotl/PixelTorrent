@@ -69,6 +69,7 @@ pub const SETTINGS: &[Setting] = &[
     entry("autostart", 13, "Start when I log in", "startup boot autostart login windows"),
     entry("disk-guard", 13, "Pause when the drive is nearly full", "disk space storage low"),
     entry("disk-min", 13, "Free space to keep", "disk storage megabytes mb"),
+    entry("stall-minutes", 13, "Flag stalled downloads after", "stuck no progress minutes"),
     entry("blocklist-recommended", 13, "Use the recommended blocklist", "block bad addresses ip"),
     entry("blocklist-auto", 13, "Refresh the blocklist automatically", "update ip"),
     entry("blocklist-days", 13, "Days between blocklist refreshes", "update interval"),

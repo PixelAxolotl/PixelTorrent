@@ -20,6 +20,7 @@ fn job_with_fetched(id: &str, state: JobState, down: u64, up: u64, fetched: u64)
         fetched_bytes: fetched,
         ratio: 0.0,
         added_at: 0,
+        stalled: None,
     }
 }
 

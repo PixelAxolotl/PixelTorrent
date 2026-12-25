@@ -24,7 +24,9 @@ use pixeltorrent::blocklist;
 use pixeltorrent::commands::QbPreviewRow;
 use pixeltorrent::commands::{self, CmdError, Selection, SortField, StatusCounts, StatusFilter};
 use pixeltorrent::decisions::{self, DecisionRecord};
+use pixeltorrent::disk_forecast;
 use pixeltorrent::engine::{AddOptions, Backend, Engine, EngineCaps, Job, JobState};
+use pixeltorrent::feed_health;
 use pixeltorrent::following;
 use pixeltorrent::geoip;
 use pixeltorrent::instance;
@@ -284,6 +286,13 @@ fn fmt_eta(secs: u64) -> String {
     }
 }
 
+fn format_minutes(secs: u64) -> String {
+    match secs / 60 {
+        m @ 0..60 => format!("{m} min"),
+        m => format!("{}h {:02}m", m / 60, m % 60),
+    }
+}
+
 fn state_text(state: &JobState) -> &'static str {
     match state {
         JobState::Queued => "queued",
@@ -310,6 +319,13 @@ fn job_row(job: &Job, tags: &Tags, selected: bool) -> JobRow {
         if let Some(eta) = job.eta_secs {
             parts.push(format!("ETA {}", fmt_eta(eta)));
         }
+    }
+    if let Some(stalled) = &job.stalled {
+        parts.push(format!(
+            "Stalled for {}: {}",
+            format_minutes(stalled.secs),
+            stalled.reason
+        ));
     }
     if let Some(e) = &job.error {
         parts.push(e.clone());
@@ -380,6 +396,7 @@ fn job_row(job: &Job, tags: &Tags, selected: bool) -> JobRow {
         added_text: detail_date(Some(job.added_at)).into(),
         tags_text: job_tags.join(", ").into(),
         selected,
+        stalled: job.stalled.is_some(),
     }
 }
 
@@ -1325,6 +1342,13 @@ fn detail_view(engine: &Engine<PeerSession>, tags: &Tags, id: &str) -> Option<De
         }
         None => (Vec::new(), Vec::new(), "Pieces: —".to_owned()),
     };
+    if let Some(stalled) = &j.stalled {
+        general += &format!(
+            "\nStalled for {}: {}",
+            format_minutes(stalled.secs),
+            stalled.reason
+        );
+    }
     if j.state == JobState::Active {
         general += &format!(
             "\n{} down · {} up · {} peers",
@@ -2600,6 +2624,61 @@ fn split_feed_row_key(key: &str) -> Option<(&str, &str)> {
     key.split_once('\x1f')
 }
 
+fn show_feed_health(window: &Main, store: &Store, feeds: &[Feed]) -> Result<(), String> {
+    let mut health = store.load_feed_health().map_err(|e| e.to_string())?;
+    let now = rss::now_unix();
+    let mut problems = 0;
+    let rows: Vec<FeedHealthRow> = feeds
+        .iter()
+        .map(|feed| {
+            let health = health.remove(&feed.id).unwrap_or_default();
+            let state = health.state(now);
+            let (label, problem) = match state {
+                feed_health::State::NotChecked => ("Not checked yet".to_owned(), false),
+                feed_health::State::Working => ("Working".to_owned(), false),
+                feed_health::State::Failing(1) => ("Last refresh failed".to_owned(), true),
+                feed_health::State::Failing(n) => (format!("Failed {n} times in a row"), true),
+                feed_health::State::Inactive(days) => {
+                    (format!("Nothing new for {days} days"), true)
+                }
+            };
+            problems += i32::from(problem);
+            let detail = if health.ok_at == 0 {
+                "No successful refresh yet.".to_owned()
+            } else {
+                let new = match health.new_count {
+                    0 => format!(
+                        "no new releases (last new one {})",
+                        feed_health::ago(now, health.new_at)
+                    ),
+                    1 => "1 new release".to_owned(),
+                    n => format!("{n} new releases"),
+                };
+                format!(
+                    "Last successful refresh {}: {new}.",
+                    feed_health::ago(now, health.ok_at)
+                )
+            };
+            let failures = health
+                .failures
+                .iter()
+                .map(|f| format!("Failed {}: {}", feed_health::ago(now, f.at), f.error))
+                .collect::<Vec<_>>()
+                .join("\n");
+            FeedHealthRow {
+                title: feed_display_title(feed).into(),
+                state: label.into(),
+                problem,
+                detail: detail.into(),
+                failures: failures.into(),
+            }
+        })
+        .collect();
+    window.set_feed_health(ModelRc::new(Rc::new(VecModel::from(rows))));
+    window.set_feed_problems(problems);
+    Ok(())
+}
+
 fn update_feed_panel(window: &Main, store: &Store) -> Result<(), String> {
     let feeds = store.load_feeds().map_err(|e| e.to_string())?;
     let rules = store.load_rules().map_err(|e| e.to_string())?;
@@ -2644,6 +2723,7 @@ fn update_feed_panel(window: &Main, store: &Store) -> Result<(), String> {
         subtitle: commands::feed_count(feeds.len()).into(),
         count: counts.values().sum::<usize>().to_string().into(),
     }];
+    show_feed_health(window, store, &feeds)?;
     providers.extend(feeds.iter().map(|f| FeedProviderRow {
         id: f.id.clone().into(),
         title: feed_display_title(f).into(),
@@ -4312,6 +4392,7 @@ fn push_settings_to_ui(window: &Main, settings: &Settings) {
     window.set_q_autostart(q.start_with_windows);
     window.set_q_disk_guard(q.disk_guard);
     window.set_q_disk_min_mb(q.disk_min_mb.to_string().into());
+    window.set_q_stall_minutes(q.stall_minutes.to_string().into());
     window.set_q_warn_suspicious(q.warn_suspicious);
     window.set_q_update_check(q.update_check);
     window.set_q_blocklist_auto(q.blocklist_auto_update);
@@ -4836,6 +4917,10 @@ fn lock_window(window: &Main, shared: &Arc<Shared>) {
     window.set_count_seeding(0);
     window.set_count_finished(0);
     window.set_count_attention(0);
+    window.set_drive_rows(ModelRc::default());
+    window.set_disk_warning("".into());
+    window.set_feed_health(ModelRc::default());
+    window.set_feed_problems(0);
     lock_held(shared).hold_again(&window.get_status());
     window.set_status("".into());
     window.set_unlock_pin("".into());
@@ -5312,6 +5397,8 @@ fn handle_launch_items(shared: &Arc<Shared>) {
 struct QuietState {
     notices: quiet::NoticeTracker,
     disk_blocked: bool,
+    drives: Vec<disk_forecast::DriveForecast>,
+    reserve: u64,
 }
 
 static BACKGROUND_BUSY: AtomicBool = AtomicBool::new(false);
@@ -5338,8 +5425,10 @@ fn quiet_tick(shared: &Arc<Shared>, state: &mut QuietState, tick: u64) {
     shared
         .to_tray
         .store(prefs.minimize_to_tray, Ordering::Relaxed);
+    lock_engine(shared).set_stall_after(prefs.stall_secs());
 
     if tick.is_multiple_of(5) {
+        update_disk_forecast(shared, state, &prefs, &save_dir);
         let drive = quiet::drive_label(&save_dir);
         let free = quiet::free_bytes(Path::new(&save_dir));
         let reason = quiet::disk_block_reason(free, &prefs, state.disk_blocked, &drive);
@@ -5382,6 +5471,79 @@ fn quiet_tick(shared: &Arc<Shared>, state: &mut QuietState, tick: u64) {
             BACKGROUND_BUSY.store(false, Ordering::SeqCst);
         });
     }
+}
+
+/// Free space per drive after the unfinished downloads. The drives are looked
+/// at with no lock held.
+fn update_disk_forecast(
+    shared: &Arc<Shared>,
+    state: &mut QuietState,
+    prefs: &quiet::QuietPrefs,
+    save_dir: &str,
+) {
+    // Locking clears the figures, so they are sent again after unlocking.
+    if shared.is_locked() {
+        state.drives.clear();
+        return;
+    }
+    let needs = lock_engine(shared).space_needs();
+    let drives = disk_forecast::forecast(&needs, Path::new(save_dir), &mut disk_forecast::volume);
+    let reserve = prefs.disk_reserve();
+    if drives == state.drives && reserve == state.reserve {
+        return;
+    }
+    state.drives = drives.clone();
+    state.reserve = reserve;
+    let main = lock_main(shared).clone();
+    let shared = shared.clone();
+    let _ = slint::invoke_from_event_loop(move || {
+        if let Some(w) = main.and_then(|w| w.upgrade()) {
+            if !shared.is_locked() {
+                show_disk_forecast(&w, &drives, reserve);
+            }
+        }
+    });
+}
+
+fn show_disk_forecast(window: &Main, drives: &[disk_forecast::DriveForecast], reserve: u64) {
+    let rows: Vec<DriveRow> = drives
+        .iter()
+        .map(|d| {
+            let detail = match (d.free, d.left()) {
+                (Some(free), Some(left)) => format!(
+                    "{} free · {} to download · {}",
+                    quiet::fmt_bytes(free),
+                    quiet::fmt_bytes(d.needed),
+                    if left < 0 {
+                        format!("{} short", quiet::fmt_bytes(left.unsigned_abs()))
+                    } else {
+                        format!("{} left", quiet::fmt_bytes(left.unsigned_abs()))
+                    }
+                ),
+                _ => format!(
+                    "{} to download · free space unknown",
+                    quiet::fmt_bytes(d.needed)
+                ),
+            };
+            let note = match d.unknown.as_slice() {
+                [] => String::new(),
+                names => format!("Size not known yet, not counted: {}", names.join(", ")),
+            };
+            DriveRow {
+                label: d.label.as_str().into(),
+                detail: detail.into(),
+                note: note.into(),
+                warning: d.level(reserve) != disk_forecast::Level::Enough,
+            }
+        })
+        .collect();
+    let warning = drives
+        .iter()
+        .filter_map(|d| d.warning(reserve))
+        .collect::<Vec<_>>()
+        .join(" · ");
+    window.set_drive_rows(ModelRc::new(Rc::new(VecModel::from(rows))));
+    window.set_disk_warning(warning.into());
 }
 
 /// Edit the saved quiet prefs under the store lock.

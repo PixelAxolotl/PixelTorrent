@@ -288,7 +288,7 @@ fn gather(
     problems: &mut Vec<String>,
 ) -> Gathered {
     let store = lock_store(shared);
-    let (new_items, fetch_errors) = rss::commit_results(&store, feeds, results);
+    let (new_items, fetch_errors) = rss::commit_results(&store, feeds, results, now);
     let live_keys: HashSet<ItemKey> = new_items.iter().map(item_key).collect();
     // Before the shows are loaded, so this same poll takes what was just queued.
     let (auto_followed, errors) = pixeltorrent::calendar::auto_follow(&store, now);

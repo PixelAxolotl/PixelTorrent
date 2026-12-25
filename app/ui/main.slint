@@ -31,6 +31,7 @@ struct JobRow {
     added-text: string,
     tags-text: string,
     selected: bool,
+    stalled: bool,
 }
 
 struct SchedRow {
@@ -94,6 +95,21 @@ export struct ResultGroup {
     best: ReleaseRow,
     others: [ReleaseRow],
     open: bool,
+}
+
+struct FeedHealthRow {
+    title: string,
+    state: string,
+    problem: bool,
+    detail: string,
+    failures: string,
+}
+
+struct DriveRow {
+    label: string,
+    detail: string,
+    note: string,
+    warning: bool,
 }
 
 struct FeedProviderRow {
@@ -691,14 +707,14 @@ component StateBadge inherits Rectangle {
     background:
         state == "active" || state == "checking" ? Theme.info-bg :
         state == "done" ? Theme.success-bg :
-        state == "paused" ? Theme.warning-bg :
+        state == "paused" || state == "stalled" ? Theme.warning-bg :
         root.failed ? Theme.danger-bg :
         Theme.surface-alt;
     border-width: 1px;
     border-color:
         state == "active" || state == "checking" ? Theme.info.with-alpha(0.5) :
         state == "done" ? Theme.success.with-alpha(0.5) :
-        state == "paused" ? Theme.warning.with-alpha(0.5) :
+        state == "paused" || state == "stalled" ? Theme.warning.with-alpha(0.5) :
         root.failed ? Theme.danger-border :
         Theme.border;
     HorizontalLayout {
@@ -712,7 +728,7 @@ component StateBadge inherits Rectangle {
             color:
                 state == "active" || state == "checking" ? Theme.info :
                 state == "done" ? Theme.success :
-                state == "paused" ? Theme.warning :
+                state == "paused" || state == "stalled" ? Theme.warning :
                 root.failed ? Theme.danger :
                 Theme.text-muted;
             vertical-alignment: center;
@@ -973,7 +989,7 @@ component TorrentCell inherits Rectangle {
     }
 
     if root.field == "status": StateBadge {
-        state: root.job.state;
+        state: root.job.stalled ? "stalled" : root.job.state;
         x: parent.width - self.width;
         y: (parent.height - self.height) / 2;
     }
@@ -1255,6 +1271,7 @@ component FeedViewTabs inherits HorizontalLayout {
     in property <int> loose;
     in property <int> unread;
     in property <bool> compact: false;
+    in property <int> problems;
     callback pick(int);
     spacing: 4px;
     PtButton { y: (parent.height - self.height) / 2; text: root.compact ? "All" : "All items"; compact: true; selected: root.view == 3; clicked => { root.pick(3); } }
@@ -1262,6 +1279,7 @@ component FeedViewTabs inherits HorizontalLayout {
     PtButton { y: (parent.height - self.height) / 2; text: (root.compact ? "Shows " : "All shows ") + root.shows; compact: true; selected: root.view == 1; clicked => { root.pick(1); } }
     PtButton { y: (parent.height - self.height) / 2; text: (root.compact ? "Other " : "Not recognised ") + root.loose; compact: true; selected: root.view == 2; clicked => { root.pick(2); } }
     PtButton { y: (parent.height - self.height) / 2; text: "Unread " + root.unread; compact: true; selected: root.view == 4; clicked => { root.pick(4); } }
+    PtButton { y: (parent.height - self.height) / 2; text: (root.compact ? "Health" : "Feed health") + (root.problems > 0 ? " (\{root.problems})" : ""); compact: true; selected: root.view == 5; clicked => { root.pick(5); } }
 }
 
 component FeedBadge inherits Rectangle {
@@ -2539,6 +2557,10 @@ export component Main inherits Window {
     in-out property <string> status;
     in-out property <string> summary-text;
     in-out property <[FeedProviderRow]> feed-providers;
+    in property <[FeedHealthRow]> feed-health;
+    in property <int> feed-problems;
+    in property <[DriveRow]> drive-rows;
+    in property <string> disk-warning;
     in-out property <[FeedItemRow]> feed-items;
     in-out property <string> selected-feed-id;
     in-out property <string> selected-feed-entry;
@@ -2668,6 +2690,7 @@ export component Main inherits Window {
     in-out property <bool> q-autostart: false;
     in-out property <bool> q-disk-guard: true;
     in-out property <string> q-disk-min-mb: "2048";
+    in-out property <string> q-stall-minutes: "5";
     in-out property <bool> q-warn-suspicious: true;
     in-out property <bool> q-update-check: false;
     in-out property <bool> q-blocklist-auto: false;
@@ -3409,6 +3432,33 @@ export component Main inherits Window {
                         }
                     }
 
+                    // Downloads that will not fit: click shows the figures.
+                    if root.disk-warning != "": Rectangle {
+                        height: 28px;
+                        border-radius: 14px;
+                        background: Theme.warning-bg;
+                        border-width: 1px;
+                        border-color: Theme.warning.with-alpha(0.5);
+                        y: (parent.height - self.height) / 2;
+                        HorizontalLayout {
+                            padding-left: 12px;
+                            padding-right: 12px;
+                            Text {
+                                text: root.disk-warning;
+                                font-size: 12px;
+                                color: Theme.warning;
+                                vertical-alignment: center;
+                            }
+                        }
+                        TouchArea {
+                            mouse-cursor: pointer;
+                            clicked => {
+                                root.active-tab = 3;
+                                root.settings-jump = 8;
+                            }
+                        }
+                    }
+
                     // Live transfer summary: click toggles Normal/Reduced,
                     // right-click opens the preset menu.
                     if root.summary-text != "": Rectangle {
@@ -4005,7 +4055,7 @@ export component Main inherits Window {
                                                         vertical-alignment: center;
                                                     }
                                                     Rectangle { horizontal-stretch: 1; }
-                                                    StateBadge { state: job.state; }
+                                                    StateBadge { state: job.stalled ? "stalled" : job.state; }
                                                     Text {
                                                         text: job.progress-text;
                                                         font-size: 12px;
@@ -4641,9 +4691,11 @@ export component Main inherits Window {
                                             shows: root.all-shows-count;
                                             loose: root.loose-count;
                                             unread: root.unread-count;
+                                            problems: root.feed-problems;
                                             pick(v) => { root.feed-view = v; root.filter-feed-entries(root.feed-item-query); }
                                         }
                                         PtInput {
+                                            visible: root.feed-view != 5;
                                             placeholder-text: "Find a show in this feed";
                                             text <=> root.show-query;
                                             edited(v) => { root.refresh-shows(); }
@@ -4657,23 +4709,25 @@ export component Main inherits Window {
                                             shows: root.all-shows-count;
                                             loose: root.loose-count;
                                             unread: root.unread-count;
+                                            problems: root.feed-problems;
                                             pick(v) => { root.feed-view = v; root.filter-feed-entries(root.feed-item-query); }
                                         }
                                         Rectangle { horizontal-stretch: 1; }
                                         PtInput {
                                             width: 220px;
+                                            visible: root.feed-view != 5;
                                             placeholder-text: "Find a show in this feed";
                                             text <=> root.show-query;
                                             edited(v) => { root.refresh-shows(); }
                                         }
                                     }
 
-                                    if root.feed-view != 2 && root.show-cards.length == 0: EmptyState {
+                                    if root.feed-view != 2 && root.feed-view != 5 && root.show-cards.length == 0: EmptyState {
                                         vertical-stretch: 1;
                                         title: root.feed-view == 0 ? "You are not following anything yet" : "No shows found";
                                         subtitle: root.feed-view == 0 ? "Open Shows and press Follow." : "Press Update all to fetch the feed.";
                                     }
-                                    if root.feed-view != 2 && root.show-cards.length > 0: ListView {
+                                    if root.feed-view != 2 && root.feed-view != 5 && root.show-cards.length > 0: ListView {
                                         for card in root.show-cards: FeedRowShell {
                                             height: 62px;
                                             HorizontalLayout {
@@ -4715,6 +4769,31 @@ export component Main inherits Window {
                                                         }
                                                     }
                                                 }
+                                            }
+                                        }
+                                    }
+
+                                    if root.feed-view == 5 && root.feed-health.length == 0: EmptyState {
+                                        vertical-stretch: 1;
+                                        title: "No feeds yet";
+                                        subtitle: "Add a feed to see how its refreshes go.";
+                                    }
+                                    if root.feed-view == 5 && root.feed-health.length > 0: ScrollView {
+                                        VerticalLayout {
+                                            alignment: start;
+                                            for feed in root.feed-health: Rectangle {
+                                                VerticalLayout {
+                                                    padding: 8px;
+                                                    spacing: 3px;
+                                                    HorizontalLayout {
+                                                        spacing: 8px;
+                                                        Text { text: feed.title; font-size: 13px; font-weight: 600; color: Theme.text; overflow: elide; horizontal-stretch: 1; }
+                                                        Text { text: feed.state; font-size: 11px; font-weight: 600; color: feed.problem ? Theme.warning : Theme.success; }
+                                                    }
+                                                    Text { text: feed.detail; font-size: 11px; color: Theme.text-muted; wrap: word-wrap; }
+                                                    if feed.failures != "": Text { text: feed.failures; font-size: 11px; color: Theme.text-dim; wrap: word-wrap; }
+                                                }
+                                                Rectangle { y: parent.height - 1px; height: 1px; width: parent.width; background: Theme.border-subtle; }
                                             }
                                         }
                                     }
@@ -4778,6 +4857,7 @@ export component Main inherits Window {
                                                 shows: root.all-shows-count;
                                                 loose: root.loose-count;
                                                 unread: root.unread-count;
+                                            problems: root.feed-problems;
                                                 pick(v) => { root.feed-view = v; root.filter-feed-entries(root.feed-item-query); }
                                             }
                                             Rectangle { horizontal-stretch: 1; }
@@ -6889,6 +6969,28 @@ export component Main inherits Window {
                                             }
                                         }
                                         Text {
+                                            text: "Stalled downloads";
+                                            font-size: 12px;
+                                            font-weight: 700;
+                                            color: Theme.text;
+                                        }
+                                        HorizontalLayout {
+                                            spacing: 10px;
+                                            Text {
+                                                text: "Flag after this many minutes without data (0 = never)";
+                                                width: 240px;
+                                                font-size: 12px;
+                                                color: Theme.text-muted;
+                                                vertical-alignment: center;
+                                                wrap: word-wrap;
+                                                FindMark { key: "stall-minutes"; }
+                                            }
+                                            PtInput {
+                                                text <=> root.q-stall-minutes;
+                                                horizontal-stretch: 1;
+                                            }
+                                        }
+                                        Text {
                                             text: "Blocklist";
                                             font-size: 12px;
                                             font-weight: 700;
@@ -7185,6 +7287,19 @@ export component Main inherits Window {
                                         }
                                     }
 
+                                    SectionCard {
+                                        title: "Disk space after the unfinished downloads";
+                                        for drive in root.drive-rows: VerticalLayout {
+                                            spacing: 2px;
+                                            HorizontalLayout {
+                                                spacing: 10px;
+                                                Text { text: drive.label; font-size: 13px; font-weight: 600; color: Theme.text; horizontal-stretch: 1; overflow: elide; }
+                                                Text { text: drive.detail; font-size: 13px; color: drive.warning ? Theme.warning : Theme.text-muted; }
+                                            }
+                                            if drive.note != "": Text { text: drive.note; font-size: 11px; color: Theme.text-dim; wrap: word-wrap; }
+                                        }
+                                        Hint { text: "Counts the selected files of queued and running downloads. Paused downloads are left out."; }
+                                    }
                                     SectionCard {
                                         title: "Lifetime and session";
                                         for row[i] in root.stats-rows: Rectangle {

@@ -14,7 +14,9 @@ pub mod create;
 pub mod decisions;
 #[cfg(unix)]
 pub mod desktop;
+pub mod disk_forecast;
 pub mod engine;
+pub mod feed_health;
 pub mod file_marks;
 pub mod following;
 pub mod geoip;

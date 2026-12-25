@@ -549,7 +549,7 @@ fn fetch_all_then_commit_results_matches_poll_feeds() {
     // Split form: network phase without the store lock, then commit phase.
     let feeds = store_b.load_feeds().unwrap();
     let results = fetch_all(&http, &feeds, NOW);
-    let (links, errors) = commit_results(&store_b, &feeds, results);
+    let (links, errors) = commit_results(&store_b, &feeds, results, NOW);
     assert!(report.errors.is_empty());
     assert!(errors.is_empty());
     assert_eq!(

@@ -1,4 +1,5 @@
 use crate::store::{Feed, Store, StoreError};
+use std::collections::{HashMap, HashSet};
 use std::time::{SystemTime, UNIX_EPOCH};
 
 use std::sync::atomic::{AtomicBool, Ordering};
@@ -809,10 +810,42 @@ pub fn commit_results(
     store: &Store,
     feeds: &[Feed],
     results: Vec<Result<FetchedFeed, String>>,
+    now: u64,
 ) -> CandidateSet {
     let mut links = Vec::new();
     let mut errors = Vec::new();
+    let known: HashMap<String, Vec<crate::store::CachedEntry>> = store
+        .load_all_entry_caches()
+        .unwrap_or_default()
+        .into_iter()
+        .collect();
+    let mut health = store.load_feed_health().unwrap_or_default();
+    health.retain(|id, _| feeds.iter().any(|f| &f.id == id));
     for (feed, result) in feeds.iter().zip(results) {
+        match &result {
+            Ok(fetched) => {
+                let old: HashSet<&str> = known
+                    .get(&feed.id)
+                    .map(|list| list.iter().map(|e| e.key.as_str()).collect())
+                    .unwrap_or_default();
+                let new: HashSet<&str> = fetched
+                    .all
+                    .iter()
+                    .map(|item| item.key.as_str())
+                    .filter(|key| !old.contains(key))
+                    .collect();
+                health
+                    .entry(feed.id.clone())
+                    .or_default()
+                    .refreshed(now, new.len());
+            }
+            // The VPN is away: the feed was not asked.
+            Err(e) if e == WAITING_FOR_VPN => {}
+            Err(e) => health
+                .entry(feed.id.clone())
+                .or_default()
+                .failed(now, &feed.url, e),
+        }
         match result {
             Ok(fetched) => {
                 let keys: Vec<String> = fetched.fresh.iter().map(|item| item.key.clone()).collect();
@@ -843,6 +876,10 @@ pub fn commit_results(
             Err(e) => errors.push((feed.id.clone(), e)),
         }
     }
+    // Only shown to the user, so a failure to save it does not fail the poll.
+    if let Err(e) = store.save_feed_health(&health) {
+        log::warn!("rss: cannot save the feed health: {e}");
+    }
     (links, errors)
 }
 
@@ -869,7 +906,7 @@ pub fn fetch_candidates<H: Http>(
         }
     };
     let results = fetch_all_following(http, &feeds, &rules, &series, now);
-    Ok(commit_results(store, &feeds, results))
+    Ok(commit_results(store, &feeds, results, now))
 }
 
 pub fn poll_feeds<H: Http>(

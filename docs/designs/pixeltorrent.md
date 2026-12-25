@@ -121,6 +121,12 @@ Settings, Advanced: "Only download while my VPN is connected", "VPN connection" 
 - "Pause feed checks too" holds feeds, list downloads and update checks to the VPN. Off, they use the normal connection. .torrent files are held to the VPN either way, through the configured proxy. While the VPN is away, feed and series downloads of .torrent files wait without counting as failed attempts.
 - Known gap: name lookups use the system resolver.
 
+### Stalled downloads, disk space forecast and feed health
+
+- A running download that has received nothing for `stall_minutes` (default 5, 0 = off) is shown as "stalled", with what its peers tell about the cause. The flag clears when data arrives. It changes nothing else.
+- The forecast adds up, per drive, what the selected files of queued and running downloads still have to write (`disk_forecast.rs`). Space a file already takes counts as written. Paused downloads are left out, except those the VPN paused. Torrents without a known file list are named instead of counted. A toolbar warning appears when a drive will not fit them, or will end below the low-disk pause limit.
+- `feed_health.json` records, per feed, the last successful refresh, its new releases and the last five failures (without the feed's address, which may hold a token). A feed with nothing new for 30 days is shown as inactive. A check skipped because the VPN is away is not a failure.
+
 ## Alternatives Considered
 
 Kept: managed Rust torrent core for direct peer-cap and queue control with no C++ toolchain.
