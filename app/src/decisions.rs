@@ -97,6 +97,9 @@ pub fn explain_reason(
         }
         "season-covered" => "Skipped: this season is already covered.".to_owned(),
         "already-upgraded" => "Skipped: this episode was already upgraded once.".to_owned(),
+        "codec-preference-lost" => {
+            "Skipped: the same episode is coming in the show's preferred codec.".to_owned()
+        }
         "video-codec-mismatch" => {
             "Skipped: video codec does not match the show's required codec.".to_owned()
         }

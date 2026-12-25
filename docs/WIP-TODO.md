@@ -10,7 +10,6 @@ Open items that are wanted but not built yet. Shipped work and past plans are su
   - Settle first: what happens for people whose library would be inside their download folder.
 - **Creating v2 / hybrid torrents**: Create torrent makes v1 only.
 - **Fast extension (BEP 6) and LEDBAT for uTP**: optional. An earlier version was lost with rqbit commit `c949afb`; the plan is still on local branch `feat/protocol-support`.
-- **Codec preference prompt on Follow**: undecided.
 - **Calendar follow-ups**: Sub/Dub labels (AniList has no such data); matching releases that number a later season when the show is not followed yet (only season 1 or no season is matched).
 
 ## Known small issues

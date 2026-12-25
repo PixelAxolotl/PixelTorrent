@@ -661,6 +661,7 @@ pub fn auto_follow(store: &Store, now: u64) -> (Vec<String>, Vec<String>) {
             // Season 0 means absolute numbering. A bare number would be read
             // as the newest season in the feed, which may be another one.
             from: Some((Some(season.unwrap_or(0)), episode)),
+            codec: None,
         };
         let followed = commands::confirm_follow_with(
             store,

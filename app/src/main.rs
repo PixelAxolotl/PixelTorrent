@@ -684,6 +684,7 @@ fn open_follow_dialog(
     w.set_follow_release(release);
     w.set_follow_start(start.as_str().into());
     w.set_follow_from_episode(from.into());
+    w.set_follow_codec("".into());
     {
         let store = lock_store(shared);
         refresh_follow_preview(w, shared, &store);
@@ -702,7 +703,15 @@ fn refresh_follow_lists(w: &Main, shared: &Arc<Shared>) {
 }
 
 /// Parse the Follow dialog's start choice + episode box.
-fn follow_options(start: &str, from: &str) -> Result<following::FollowOptions, String> {
+fn follow_options(
+    start: &str,
+    from: &str,
+    codec: &str,
+) -> Result<following::FollowOptions, String> {
+    let codec = following::FOLLOW_CODECS
+        .iter()
+        .find(|c| c.eq_ignore_ascii_case(codec.trim()))
+        .map(|c| (*c).to_owned());
     let start = FollowStart::from_label(start).unwrap_or(FollowStart::AllCached);
     let from = if start == FollowStart::FromEpisode {
         Some(
@@ -712,7 +721,7 @@ fn follow_options(start: &str, from: &str) -> Result<following::FollowOptions, S
     } else {
         None
     };
-    Ok(following::FollowOptions { start, from })
+    Ok(following::FollowOptions { start, from, codec })
 }
 
 fn follow_rows(preview: &following::FollowPreview, show: &str) -> Vec<FollowRow> {
@@ -750,8 +759,9 @@ fn refresh_follow_preview(w: &Main, shared: &Arc<Shared>, store: &Store) {
     let release = w.get_follow_release().to_string();
     let start = w.get_follow_start().to_string();
     let from = w.get_follow_from_episode().to_string();
+    let codec = w.get_follow_codec().to_string();
     let empty = || ModelRc::new(Rc::new(VecModel::from(Vec::<FollowRow>::new())));
-    let opts = match follow_options(&start, &from) {
+    let opts = match follow_options(&start, &from, &codec) {
         Ok(o) => o,
         Err(e) => {
             w.set_follow_preview_summary("".into());
@@ -4609,20 +4619,10 @@ fn accept_dropped_torrents(window: &Main, shared: &Arc<Shared>) {
         }
         #[cfg(windows)]
         if tells_minimized(event) {
-            let to_tray = shared.to_tray.load(Ordering::Relaxed)
-                && shared
-                    .tray
-                    .lock()
-                    .unwrap_or_else(|e| e.into_inner())
-                    .is_some();
             let weak = weak.clone();
             let shared = shared.clone();
             let _ = slint::invoke_from_event_loop(move || {
                 let Some(w) = weak.upgrade() else { return };
-                if to_tray {
-                    hide_main_window(&w, &shared);
-                    return;
-                }
                 lock_window(&w, &shared);
                 if shared.is_locked() && is_minimized(&w) {
                     hide_minimized_frame(&w);
@@ -8706,7 +8706,8 @@ fn main() {
             let feed_id = w.get_follow_feed_id().to_string();
             let show = w.get_follow_title().to_string();
             let release = w.get_follow_release().to_string();
-            let opts = match follow_options(start.as_ref(), from.as_ref()) {
+            let codec = w.get_follow_codec().to_string();
+            let opts = match follow_options(start.as_ref(), from.as_ref(), &codec) {
                 Ok(o) => o,
                 Err(e) => {
                     w.set_follow_preview_error(e.into());

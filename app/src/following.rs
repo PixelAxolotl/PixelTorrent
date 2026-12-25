@@ -573,13 +573,22 @@ pub fn follow_release(
 pub struct FollowOptions {
     pub start: crate::series::FollowStart,
     pub from: Option<(Option<u32>, u32)>,
+    /// Preferred video codec chosen in the dialog (`HEVC`, `H.264`, `AV1`).
+    /// `None` is "No preference": the show keeps what it takes from the
+    /// release it was followed from, as before. It is a soft preference,
+    /// never a filter.
+    pub codec: Option<String>,
 }
+
+/// Video codecs offered in the Follow dialog, as the release parser names them.
+pub const FOLLOW_CODECS: [&str; 3] = ["HEVC", "H.264", "AV1"];
 
 impl Default for FollowOptions {
     fn default() -> Self {
         Self {
             start: crate::series::FollowStart::AllCached,
             from: None,
+            codec: None,
         }
     }
 }
@@ -703,6 +712,7 @@ fn build_follow_series(
     feed_id: &str,
     show: &str,
     release: &str,
+    codec: Option<&str>,
     extra: &FollowExtra,
 ) -> Result<Series, CmdError> {
     let title = show.trim();
@@ -788,6 +798,11 @@ fn build_follow_series(
             }
         }
     }
+    // A codec picked in the dialog replaces the one inherited from the
+    // release. Both preview and confirm build the series here, so they agree.
+    if let Some(c) = codec.map(str::trim).filter(|c| !c.is_empty()) {
+        series.profile.preferred_codec = c.to_owned();
+    }
     Ok(series)
 }
 
@@ -869,9 +884,20 @@ fn preview_from_series(
     });
     draft.follow_from = resolved_from;
 
+    // Equal quality: the preferred codec goes first so it wins the episode
+    // and the other codec is the duplicate. Without a preference this key is
+    // always false and the order is unchanged.
+    let preferred_codec = draft.profile.preferred_codec.trim().to_owned();
+    let codec_match = |title: &str| {
+        !preferred_codec.is_empty()
+            && release::parse(title)
+                .video_codec
+                .is_some_and(|c| c.eq_ignore_ascii_case(&preferred_codec))
+    };
     candidates.sort_by(|a, b| {
         release_rank(&b.1.title)
             .cmp(&release_rank(&a.1.title))
+            .then_with(|| codec_match(&b.1.title).cmp(&codec_match(&a.1.title)))
             .then_with(|| b.1.time.cmp(&a.1.time))
             .then_with(|| a.1.title.cmp(&b.1.title))
     });
@@ -921,6 +947,20 @@ fn preview_from_series(
                 _ => preview.skipped_alternates += 1,
             },
         }
+        // A duplicate that lost to the preferred codec says so.
+        let mut reason = decision.reason;
+        if reason == "duplicate"
+            && !preferred_codec.is_empty()
+            && !codec_match(&entry.title)
+            && decision.keys.iter().any(|k| {
+                working
+                    .episodes
+                    .get(k)
+                    .is_some_and(|st| st.video_codec.eq_ignore_ascii_case(&preferred_codec))
+            })
+        {
+            reason = "codec-preference-lost".to_owned();
+        }
         preview.rows.push(FollowPreviewRow {
             feed_id,
             title: entry.title,
@@ -928,7 +968,7 @@ fn preview_from_series(
             key: entry.key,
             time: entry.time,
             action: decision.action,
-            reason: decision.reason,
+            reason,
             episodes: decision.episodes,
             summary,
             will_download,
@@ -975,7 +1015,7 @@ pub fn preview_follow_with(
             "choose a starting episode for this follow option",
         ));
     }
-    let series = build_follow_series(store, feed_id, show, release, extra)?;
+    let series = build_follow_series(store, feed_id, show, release, opts.codec.as_deref(), extra)?;
     let feeds = store.load_feeds()?;
     let caches = store.load_all_entry_caches()?;
     let mut preview = preview_from_series(&series, &feeds, &caches, opts, now);
@@ -1029,7 +1069,8 @@ pub fn confirm_follow_with(
             "choose a starting episode for this follow option",
         ));
     }
-    let mut series = build_follow_series(store, feed_id, show, release, extra)?;
+    let mut series =
+        build_follow_series(store, feed_id, show, release, opts.codec.as_deref(), extra)?;
     let feeds = store.load_feeds()?;
     let caches = store.load_all_entry_caches()?;
     let preview = preview_from_series(&series, &feeds, &caches, opts, now);

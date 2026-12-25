@@ -33,7 +33,11 @@ fn seed(store: &Store, feed_id: &str, entries: &[CachedEntry]) {
 }
 
 fn opts(start: FollowStart, from: Option<(Option<u32>, u32)>) -> FollowOptions {
-    FollowOptions { start, from }
+    FollowOptions {
+        start,
+        from,
+        codec: None,
+    }
 }
 
 const EP1: &str = "[Sub] Quiet Harbor - 01 [1080p]";

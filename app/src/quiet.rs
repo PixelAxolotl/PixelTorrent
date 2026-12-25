@@ -22,7 +22,7 @@ pub struct QuietPrefs {
     pub notify_choice_made: bool,
     /// Desktop notice when a download fails.
     pub notify_errors: bool,
-    /// Closing/minimizing the window hides it to the tray instead.
+    /// Closing the window hides it to the tray instead; minimizing stays on the taskbar.
     pub minimize_to_tray: bool,
     /// Launch with Windows, hidden in the tray.
     pub start_with_windows: bool,

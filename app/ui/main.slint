@@ -2834,6 +2834,8 @@ export component Main inherits Window {
     in-out property <string> follow-release: "";
     in-out property <string> follow-start: "all";
     in-out property <string> follow-from-episode: "";
+    // Preferred video codec for the followed show: "" = no preference.
+    in-out property <string> follow-codec: "";
     in-out property <string> follow-preview-summary: "";
     in-out property <string> follow-preview-error: "";
     in-out property <[FollowRow]> follow-preview-rows: [];
@@ -8692,7 +8694,7 @@ export component Main inherits Window {
         x: (root.width - self.width) / 2;
         y: (root.height - self.height) / 2;
         width: 560px;
-        height: 470px;
+        height: 530px;
         close-policy: PopupClosePolicy.close-on-click-outside;
 
         Rectangle {
@@ -8763,6 +8765,26 @@ export component Main inherits Window {
                             }
                         }
                     }
+                }
+                HorizontalLayout {
+                    spacing: 6px;
+                    alignment: start;
+                    Text {
+                        text: "Preferred codec";
+                        font-size: 11px;
+                        color: Theme.text-muted;
+                        vertical-alignment: center;
+                    }
+                    PtButton { text: "No preference"; compact: true; selected: root.follow-codec == ""; clicked => { root.follow-codec = ""; root.follow-preview-changed(root.follow-start, root.follow-from-episode); } }
+                    PtButton { text: "HEVC"; compact: true; selected: root.follow-codec == "HEVC"; clicked => { root.follow-codec = "HEVC"; root.follow-preview-changed(root.follow-start, root.follow-from-episode); } }
+                    PtButton { text: "H.264"; compact: true; selected: root.follow-codec == "H.264"; clicked => { root.follow-codec = "H.264"; root.follow-preview-changed(root.follow-start, root.follow-from-episode); } }
+                    PtButton { text: "AV1"; compact: true; selected: root.follow-codec == "AV1"; clicked => { root.follow-codec = "AV1"; root.follow-preview-changed(root.follow-start, root.follow-from-episode); } }
+                }
+                Text {
+                    text: "A preference only: if an episode exists in another codec only, it still downloads.";
+                    font-size: 10px;
+                    color: Theme.text-dim;
+                    wrap: word-wrap;
                 }
                 if root.follow-preview-error != "": Text {
                     text: root.follow-preview-error;
