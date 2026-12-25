@@ -6,6 +6,7 @@ use crate::peersession::ListedFile;
 use crate::presence::{Check, Checker};
 use crate::store::{Settings, Store, StoreError};
 use serde::{Deserialize, Serialize};
+use std::cmp::Reverse;
 use std::collections::{HashMap, HashSet};
 use std::fmt;
 use std::io;
@@ -102,6 +103,7 @@ pub struct Job {
     pub added_at: u64,
     /// Set while a running download has received nothing for a while.
     pub stalled: Option<Stalled>,
+    pub priority: Priority,
 }
 
 /// A running download that gets no data.
@@ -199,6 +201,8 @@ pub struct TrackerRow {
 #[derive(Debug, Clone)]
 pub struct JobDetails {
     pub job: Job,
+    /// Oldest first.
+    pub activity: Vec<crate::activity::Event>,
     pub peers: Vec<PeerRow>,
     pub files: Vec<FileInfo>,
     pub save_dir: String,
@@ -235,6 +239,30 @@ pub struct JobDetails {
     pub peer_limit: u32,
     /// Fetched-but-discarded bytes (see `TorrentStats::wasted_bytes`).
     pub wasted_bytes: u64,
+}
+
+/// Which queued torrents start first. Does not touch file priorities.
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq, PartialOrd, Ord, Serialize, Deserialize)]
+#[serde(rename_all = "lowercase")]
+pub enum Priority {
+    Low,
+    #[default]
+    Normal,
+    High,
+    Urgent,
+}
+
+impl Priority {
+    pub const ALL: [Priority; 4] = [Self::Low, Self::Normal, Self::High, Self::Urgent];
+
+    pub fn label(self) -> &'static str {
+        match self {
+            Self::Low => "Low",
+            Self::Normal => "Normal",
+            Self::High => "High",
+            Self::Urgent => "Urgent",
+        }
+    }
 }
 
 /// Per-torrent overrides of the global speed caps and seed ratio goal.
@@ -725,6 +753,12 @@ pub trait Backend {
     // File list for a magnet link WITHOUT adding a job (metadata fetch only).
     fn resolve_files(&self, link: &str) -> Result<Vec<ListedFile>, EngineError>;
     fn peer_rows(&self, handle: &Self::Handle) -> Vec<PeerRow>;
+    /// Trackers added by hand, used from the next open on.
+    fn set_extra_trackers(&mut self, _infohash: &str, _trackers: &[String]) {}
+    /// The trackers this torrent gets without the ones added by hand.
+    fn known_trackers(&self, _infohash: &str) -> Vec<String> {
+        Vec::new()
+    }
     fn tracker_rows(&self, _handle: &Self::Handle, _infohash: &str) -> Vec<TrackerRow> {
         Vec::new()
     }
@@ -845,6 +879,13 @@ struct ResumeFile {
     unhandled: Option<bool>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     marks: Option<FileMarks>,
+    #[serde(default)]
+    priority: Priority,
+    /// Added from a second copy of this torrent.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    extra_trackers: Vec<String>,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    activity: Vec<crate::activity::Event>,
 }
 
 /// The file kept for a removed download.
@@ -1034,6 +1075,9 @@ struct JobEntry<H> {
     checking: bool,
     /// Seconds a running download has gone without data.
     idle_secs: u64,
+    priority: Priority,
+    extra_trackers: Vec<String>,
+    activity: Vec<crate::activity::Event>,
     uploaded_total: u64,
     last_uploaded: u64,
     /// Raw bytes fetched from peers, accumulated across handle resets.
@@ -1097,6 +1141,8 @@ pub struct Engine<B: Backend> {
     seed_remove: bool,
     /// Seconds without data after which a download counts as stalled; 0 = never.
     stall_after: u64,
+    /// A stalled download lends its slot to the next one in the queue.
+    smart_queue: bool,
     last_tick: Option<Instant>,
     /// Per-torrent overrides; absent means all-global.
     limits: HashMap<String, TorrentLimits>,
@@ -1495,6 +1541,7 @@ impl<B: Backend> Engine<B> {
             seed_time_secs: 0,
             seed_remove: false,
             stall_after: crate::quiet::QuietPrefs::default().stall_secs(),
+            smart_queue: false,
             last_tick: None,
             limits: HashMap::new(),
             forced: HashSet::new(),
@@ -1944,11 +1991,248 @@ impl<B: Backend> Engine<B> {
         &mut self.backend
     }
 
+    /// Download slots in use. With the smart queue on, a stalled download
+    /// gives its slot away, though never more than `max_active` of them do:
+    /// a queue of dead torrents must not all end up running.
     fn active_count(&self) -> usize {
-        self.jobs
+        let (mut running, mut stalled) = (0, 0);
+        for (id, job) in &self.jobs {
+            if job.state == JobState::Active && !self.forced.contains(id) {
+                running += 1;
+                stalled += usize::from(self.is_stalled(job));
+            }
+        }
+        if self.smart_queue {
+            running - stalled.min(self.caps.max_active as usize)
+        } else {
+            running
+        }
+    }
+
+    fn is_stalled(&self, job: &JobEntry<B::Handle>) -> bool {
+        job.state == JobState::Active
+            && !job.checking
+            && self.stall_after > 0
+            && job.idle_secs >= self.stall_after
+    }
+
+    /// The queue in the order it is served: by priority, then by hand.
+    fn ranked(&self) -> Vec<String> {
+        let mut ids = self.order.clone();
+        ids.sort_by_key(|id| Reverse(self.priority(id)));
+        ids
+    }
+
+    pub fn priority(&self, id: &str) -> Priority {
+        self.jobs.get(id).map(|j| j.priority).unwrap_or_default()
+    }
+
+    /// Running downloads are not interrupted: it counts for the next free slot.
+    pub fn set_priority(&mut self, id: &str, priority: Priority) -> Result<(), EngineError> {
+        let job = self
+            .jobs
+            .get_mut(id)
+            .ok_or_else(|| EngineError::UnknownId(id.to_owned()))?;
+        job.priority = priority;
+        self.save_job_resume(id, &self.jobs[id])?;
+        self.admit();
+        Ok(())
+    }
+
+    pub fn set_smart_queue(&mut self, on: bool) {
+        if self.smart_queue == on {
+            return;
+        }
+        self.smart_queue = on;
+        if on {
+            self.admit();
+        } else {
+            self.return_borrowed();
+        }
+    }
+
+    /// Back within the limit, when a stalled download recovered and another
+    /// has its slot: the one served last waits again.
+    fn return_borrowed(&mut self) {
+        let max = self.caps.max_active as usize;
+        // A finished torrent being opened again only seeds after its check.
+        let seeding = |job: &&JobEntry<B::Handle>| {
+            job.state == JobState::Active && job.checking && job.completed_at.is_some()
+        };
+        for id in self.ranked().into_iter().rev() {
+            let reopening = self.jobs.values().filter(seeding).count();
+            if self.active_count().saturating_sub(reopening) <= max {
+                break;
+            }
+            let Some(job) = self.jobs.get(&id) else {
+                continue;
+            };
+            if self.forced.contains(&id)
+                || job.state != JobState::Active
+                || job.checking
+                || (self.smart_queue && self.is_stalled(job))
+            {
+                continue;
+            }
+            let Some(handle) = job.handle.clone() else {
+                continue;
+            };
+            match self.stop_torrent(&id, &handle, B::pause_torrent) {
+                Ok(()) => {
+                    if let Some(job) = self.jobs.get_mut(&id) {
+                        job.state = JobState::Queued;
+                        job.idle_secs = 0;
+                    }
+                }
+                Err(e) => log::warn!("engine: cannot queue {id} again: {e}"),
+            }
+        }
+    }
+
+    /// Add to each torrent's activity what changed since the last look.
+    fn note_activity(&mut self) {
+        use crate::activity::{record, Kind, Now};
+        let at = now_unix();
+        let mut changed = Vec::new();
+        for id in self.order.clone() {
+            let vpn = self.vpn_paused.contains(&id);
+            let Some(job) = self.jobs.get_mut(&id) else {
+                continue;
+            };
+            let plain = |kind| Some((kind, String::new()));
+            let state = if job.disk.hold.is_some() {
+                plain(Kind::Missing)
+            } else {
+                match job.state {
+                    _ if job.disk.unchecked && job.state != JobState::Paused => {
+                        plain(Kind::Checking)
+                    }
+                    JobState::Active if job.checking => plain(Kind::Checking),
+                    // All there: it is about to be called seeding.
+                    JobState::Active if job.is_complete() => None,
+                    JobState::Active => plain(Kind::Downloading),
+                    JobState::Queued => plain(Kind::Queued),
+                    JobState::Checking => plain(Kind::Checking),
+                    JobState::Paused if vpn => Some((Kind::Paused, VPN_WAITING.to_owned())),
+                    JobState::Paused => plain(Kind::Paused),
+                    JobState::Done => plain(Kind::Seeding),
+                    JobState::Missing | JobState::PartlyMissing => plain(Kind::Missing),
+                    JobState::Error => Some((Kind::Error, job.error.clone().unwrap_or_default())),
+                }
+            };
+            let now = Now {
+                at,
+                added_at: job.added_at,
+                completed_at: job.completed_at,
+                state,
+            };
+            if record(&mut job.activity, now) {
+                changed.push(id);
+            }
+        }
+        for id in changed {
+            if let Err(e) = self.save_job_resume(&id, &self.jobs[&id]) {
+                log::warn!("engine: cannot save the activity of {id}: {e}");
+            }
+        }
+    }
+
+    /// Trackers of `offered` this torrent does not use yet. Empty for a
+    /// private torrent, whose tracker list is left alone.
+    pub fn new_trackers(&self, id: &str, offered: &[String]) -> Vec<String> {
+        let Some(job) = self.jobs.get(id) else {
+            return Vec::new();
+        };
+        // A magnet added since the start has its metadata only in the backend.
+        let torrent = self.torrent_of(id);
+        let torrent = torrent.or_else(|| self.backend.resolved_torrent_bytes(id));
+        if torrent.is_some_and(|t| crate::peersession::torrent_is_private(&t)) {
+            return Vec::new();
+        }
+        let mut known: HashSet<String> = self.backend.known_trackers(id).into_iter().collect();
+        known.extend(job.extra_trackers.iter().cloned());
+        offered
             .iter()
-            .filter(|(id, j)| j.state == JobState::Active && !self.forced.contains(*id))
-            .count()
+            .map(|url| url.trim().to_owned())
+            .filter(|url| {
+                ["http://", "https://", "udp://"]
+                    .iter()
+                    .any(|scheme| url.starts_with(scheme))
+            })
+            .filter(|url| known.insert(url.clone()))
+            .collect()
+    }
+
+    /// Add trackers to a torrent that is already listed. An open one is opened
+    /// again so they are used now. Returns how many were new.
+    pub fn add_trackers(&mut self, id: &str, offered: &[String]) -> Result<usize, EngineError> {
+        if !self.jobs.contains_key(id) {
+            return Err(EngineError::UnknownId(id.to_owned()));
+        }
+        let new = self.new_trackers(id, offered);
+        if new.is_empty() {
+            return Ok(0);
+        }
+        let added = new.len();
+        let job = self.jobs.get_mut(id).expect("checked above");
+        job.extra_trackers.extend(new);
+        let extra = job.extra_trackers.clone();
+        self.backend.set_extra_trackers(id, &extra);
+        self.save_job_resume(id, &self.jobs[id])?;
+        self.reopen(id)?;
+        Ok(added)
+    }
+
+    /// Close and open a torrent in place. One that is being checked, moved or
+    /// held is left: it reads its trackers the next time it opens.
+    fn reopen(&mut self, id: &str) -> Result<(), EngineError> {
+        if self.moving.contains(id) || self.is_held(id) || !self.network_open() {
+            return Ok(());
+        }
+        let Some(job) = self.jobs.get(id) else {
+            return Ok(());
+        };
+        let state = job.state;
+        let Some(handle) = job.handle.clone() else {
+            return Ok(());
+        };
+        // One in error stays stopped until the user resumes it.
+        if job.checking || job.disk.start_when_checked || state == JobState::Error {
+            return Ok(());
+        }
+        // These go with the handle: keep them for the next open.
+        let selected = self.selection(id);
+        let priorities = self.backend.current_priorities(&handle);
+        let metadata = self.backend.resolved_torrent_bytes(id);
+        self.stop_torrent(id, &handle, B::remove_torrent)?;
+        if let Some(selected) = selected {
+            self.pending_only
+                .insert(id.to_owned(), selected.into_iter().collect());
+        }
+        if let Some(priorities) = priorities {
+            self.pending_priorities.insert(id.to_owned(), priorities);
+        }
+        self.applied_limits.remove(id);
+        if let Some(job) = self.jobs.get_mut(id) {
+            job.handle = None;
+            job.restored = true;
+            // A magnet added since the start has none saved yet, and would
+            // be sent to the file check instead of being opened.
+            job.disk.metadata = job.disk.metadata.take().or(metadata);
+            job.last_uploaded = 0;
+            if state != JobState::Paused {
+                job.state = JobState::Queued;
+            }
+        }
+        // It was running, so it keeps its slot.
+        if matches!(state, JobState::Active | JobState::Done) {
+            match self.admit_one(id, None) {
+                Ok(()) | Err(EngineError::NotReady(_)) => {}
+                Err(e) => return Err(e),
+            }
+        }
+        self.rebalance();
+        Ok(())
     }
 
     fn resume_for(&self, id: &str) -> Result<Option<ResumeFile>, EngineError> {
@@ -2381,13 +2665,9 @@ impl<B: Backend> Engine<B> {
             return;
         }
         while self.active_count() < self.caps.max_active as usize {
-            let next = self
-                .order
-                .iter()
-                .find(|id| {
-                    !waiting.contains(*id) && !self.forced.contains(*id) && self.may_start(id)
-                })
-                .cloned();
+            let next = self.ranked().into_iter().find(|id| {
+                !waiting.contains(id) && !self.forced.contains(id) && self.may_start(id)
+            });
             match next {
                 Some(id) => match self.admit_one(&id, None) {
                     Ok(()) => {}
@@ -2514,6 +2794,8 @@ impl<B: Backend> Engine<B> {
             JobState::Queued
         };
         self.store.forget_by_hand(&infohash);
+        // Nothing is kept from an earlier job of the same torrent.
+        self.backend.set_extra_trackers(&infohash, &[]);
         self.order.push(infohash.clone());
         let disk = self.new_disk_state();
         self.jobs.insert(
@@ -2532,6 +2814,9 @@ impl<B: Backend> Engine<B> {
                 stats: TorrentStats::default(),
                 checking: false,
                 idle_secs: 0,
+                priority: Priority::Normal,
+                extra_trackers: Vec::new(),
+                activity: Vec::new(),
                 uploaded_total: 0,
                 last_uploaded: 0,
                 fetched_total: 0,
@@ -2591,6 +2876,8 @@ impl<B: Backend> Engine<B> {
             JobState::Queued
         };
         self.store.forget_by_hand(&infohash);
+        // Nothing is kept from an earlier job of the same torrent.
+        self.backend.set_extra_trackers(&infohash, &[]);
         self.order.push(infohash.clone());
         let disk = self.new_disk_state();
         self.jobs.insert(
@@ -2609,6 +2896,9 @@ impl<B: Backend> Engine<B> {
                 stats: TorrentStats::default(),
                 checking: false,
                 idle_secs: 0,
+                priority: Priority::Normal,
+                extra_trackers: Vec::new(),
+                activity: Vec::new(),
                 uploaded_total: 0,
                 last_uploaded: 0,
                 fetched_total: 0,
@@ -2741,6 +3031,9 @@ impl<B: Backend> Engine<B> {
             kept_seen: job.disk.kept_seen.clone(),
             unhandled: job.unhandled,
             marks: self.backend.file_marks(id),
+            priority: job.priority,
+            extra_trackers: job.extra_trackers.clone(),
+            activity: job.activity.clone(),
             // What the backend has now wins over what was loaded: a v2
             // magnet's piece layers arrive after its metadata.
             metadata: raw
@@ -3034,11 +3327,16 @@ impl<B: Backend> Engine<B> {
             .iter()
             .position(|other| other == id)
             .ok_or_else(|| EngineError::UnknownId(id.to_owned()))?;
-        let len = self.order.len();
-        let target = pos
-            .saturating_add_signed(delta as isize)
-            .min(len.saturating_sub(1));
-        if target != pos {
+        // The neighbour of the same priority: the others are not in between.
+        let priority = self.priority(id);
+        let same = |other: &&String| self.priority(other) == priority;
+        let target = if delta < 0 {
+            self.order[..pos].iter().rposition(|o| same(&o))
+        } else {
+            let after = &self.order[pos + 1..];
+            after.iter().position(|o| same(&o)).map(|i| pos + 1 + i)
+        };
+        if let Some(target) = target {
             self.order.swap(pos, target);
         }
         Ok(())
@@ -3224,6 +3522,7 @@ impl<B: Backend> Engine<B> {
             .unwrap_or_default();
         Ok(JobDetails {
             job,
+            activity: entry.activity.clone(),
             peers: self.peer_rows(id)?,
             files,
             save_dir,
@@ -4106,6 +4405,7 @@ impl<B: Backend> Engine<B> {
     }
 
     pub fn save_all(&mut self) -> Result<(), EngineError> {
+        self.note_activity();
         let ids: Vec<String> = self.order.clone();
         let mut first_err: Option<EngineError> = None;
         for id in ids {
@@ -4179,8 +4479,11 @@ impl<B: Backend> Engine<B> {
                 .unwrap_or(usize::MAX)
         };
         pending.sort_by_key(|(id, _)| position(id));
+        self.order.extend(pending.iter().map(|(id, _)| id.clone()));
+        // Slots go by priority; the list itself keeps the order set by hand.
+        pending.sort_by_key(|(_, file)| Reverse(file.priority));
         for (id, file) in pending {
-            self.order.push(id.clone());
+            self.backend.set_extra_trackers(&id, &file.extra_trackers);
             let layout = file.layout_resolved();
             let folder = file.folder_resolved(&id);
             if let Some(only) = &file.only_files {
@@ -4235,6 +4538,9 @@ impl<B: Backend> Engine<B> {
                     stats: TorrentStats::default(),
                     checking: false,
                     idle_secs: 0,
+                    priority: file.priority,
+                    extra_trackers: file.extra_trackers.clone(),
+                    activity: file.activity.clone(),
                     uploaded_total: file.uploaded_total,
                     last_uploaded: 0,
                     fetched_total: 0,
@@ -4299,6 +4605,9 @@ impl<B: Backend> Engine<B> {
                     stats: TorrentStats::default(),
                     checking: false,
                     idle_secs: 0,
+                    priority: Priority::Normal,
+                    extra_trackers: Vec::new(),
+                    activity: Vec::new(),
                     uploaded_total: 0,
                     last_uploaded: 0,
                     fetched_total: 0,
@@ -4546,7 +4855,11 @@ impl<B: Backend> Engine<B> {
                 }
             }
         }
+        if self.smart_queue {
+            self.return_borrowed();
+        }
         self.admit();
+        self.note_activity();
     }
 
     /// Finished in an earlier run that ended before the rest was done.
@@ -5299,8 +5612,9 @@ impl<B: Backend> Engine<B> {
         Ok(())
     }
 
+    /// In the order the queue serves them.
     pub fn jobs(&self) -> Vec<Job> {
-        self.order
+        self.ranked()
             .iter()
             .filter_map(|id| {
                 let job = self.jobs.get(id)?;
@@ -5376,6 +5690,7 @@ impl<B: Backend> Engine<B> {
                     ratio,
                     added_at: job.added_at,
                     stalled,
+                    priority: job.priority,
                 })
             })
             .collect()

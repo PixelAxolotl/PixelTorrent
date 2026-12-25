@@ -627,6 +627,7 @@ pub fn wire(window: &Main, shared: &Arc<Shared>) {
                 web_seeds: w.get_create_webseeds().to_string(),
                 piece: w.get_create_piece().to_string(),
                 private: w.get_create_private(),
+                format: create::Format::parse(&w.get_create_format()),
             };
             w.set_create_busy(true);
             w.set_create_status("Hashing files…".into());
@@ -641,7 +642,7 @@ pub fn wire(window: &Main, shared: &Arc<Shared>) {
                             format!(
                                 "Saved {} ({} pieces of {} KiB)",
                                 made.path.display(),
-                                made.total_bytes.div_ceil(made.piece_length as u64),
+                                made.pieces,
                                 made.piece_length / 1024
                             )
                             .into(),

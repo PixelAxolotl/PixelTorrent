@@ -196,6 +196,7 @@ fn job(id: &str, name: &str, state: JobState) -> Job {
         ratio: 0.0,
         added_at: 0,
         stalled: None,
+        priority: Default::default(),
     }
 }
 

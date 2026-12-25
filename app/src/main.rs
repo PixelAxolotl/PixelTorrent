@@ -14,6 +14,7 @@ mod window_tests;
 mod wiring;
 mod worker;
 
+use pixeltorrent::activity;
 use pixeltorrent::add_flow::{
     self, AddChoices, AddDestination, AddItem, AddQueue, FileDialogKind, FileDialogState,
     PendingSource,
@@ -25,7 +26,7 @@ use pixeltorrent::commands::QbPreviewRow;
 use pixeltorrent::commands::{self, CmdError, Selection, SortField, StatusCounts, StatusFilter};
 use pixeltorrent::decisions::{self, DecisionRecord};
 use pixeltorrent::disk_forecast;
-use pixeltorrent::engine::{AddOptions, Backend, Engine, EngineCaps, Job, JobState};
+use pixeltorrent::engine::{AddOptions, Backend, Engine, EngineCaps, Job, JobState, Priority};
 use pixeltorrent::feed_health;
 use pixeltorrent::following;
 use pixeltorrent::geoip;
@@ -40,11 +41,11 @@ use pixeltorrent::reattach::{self, Action};
 use pixeltorrent::release;
 use pixeltorrent::rss::{self, AppHttp, NewLink, RealHttp};
 use pixeltorrent::rules::{self, DownloadRule, FacetFilter, SimpleFacets};
-use pixeltorrent::series::{record_episode, FollowStart, JobAction};
+use pixeltorrent::series::{self, record_episode, FollowStart, JobAction, SeasonFilter};
 use pixeltorrent::series_poll;
 use pixeltorrent::settings_search;
 use pixeltorrent::stats;
-use pixeltorrent::store::{CachedEntry, ContentLayout, Feed, Settings, Store, UiPrefs};
+use pixeltorrent::store::{self, CachedEntry, ContentLayout, Feed, Settings, Store, UiPrefs};
 use pixeltorrent::tags::Tags;
 use pixeltorrent::trackers;
 use pixeltorrent::vpn::{self, Resolution, VpnEvent};
@@ -363,6 +364,9 @@ fn job_row(job: &Job, tags: &Tags, selected: bool) -> JobRow {
     }
     if let Some(e) = &job.error {
         parts.push(e.clone());
+    }
+    if job.priority != Priority::Normal {
+        parts.push(format!("{} priority", job.priority.label()));
     }
     if !job_tags.is_empty() {
         parts.push(job_tags.join(", "));
@@ -768,6 +772,15 @@ fn open_follow_dialog(
         let codec =
             following::dialog_codec(&store, &show_name, &release_name, series_id.as_deref());
         w.set_follow_codec(codec.into());
+        let id = series_id.unwrap_or_else(|| store::series_id_for(show_name.trim()));
+        let seasons = store
+            .load_series()
+            .ok()
+            .and_then(|all| all.into_iter().find(|s| s.id == id))
+            .map(|s| s.seasons)
+            .unwrap_or_default();
+        w.set_follow_seasons(season_text(&seasons).into());
+        w.set_follow_unnumbered(seasons.unnumbered);
         refresh_follow_preview(w, shared, &store);
     }
     w.set_follow_open(true);
@@ -788,7 +801,9 @@ fn follow_options(
     start: &str,
     from: &str,
     codec: &str,
+    seasons: (&str, bool),
 ) -> Result<following::FollowOptions, String> {
+    let seasons = season_filter(seasons.0, seasons.1)?;
     // Empty is "No preference"; a saved codec the dialog has no button for
     // is left as it is.
     let codec = match codec.trim() {
@@ -807,7 +822,28 @@ fn follow_options(
     } else {
         None
     };
-    Ok(following::FollowOptions { start, from, codec })
+    Ok(following::FollowOptions {
+        start,
+        from,
+        codec,
+        seasons: Some(seasons),
+    })
+}
+
+/// The seasons typed in a dialog; empty is every season.
+fn season_filter(text: &str, unnumbered: bool) -> Result<SeasonFilter, String> {
+    let only =
+        series::parse_seasons(text).ok_or_else(|| "enter seasons like 2 or 1, 3-4".to_owned())?;
+    Ok(SeasonFilter {
+        unnumbered: unnumbered && !only.is_empty(),
+        only,
+    })
+}
+
+/// Show a saved season list the way it is typed.
+fn season_text(filter: &SeasonFilter) -> String {
+    let words: Vec<String> = filter.only.iter().map(u32::to_string).collect();
+    words.join(", ")
 }
 
 fn follow_rows(preview: &following::FollowPreview, show: &str) -> Vec<FollowRow> {
@@ -847,7 +883,8 @@ fn refresh_follow_preview(w: &Main, shared: &Arc<Shared>, store: &Store) {
     let from = w.get_follow_from_episode().to_string();
     let codec = w.get_follow_codec().to_string();
     let empty = || ModelRc::new(Rc::new(VecModel::from(Vec::<FollowRow>::new())));
-    let opts = match follow_options(&start, &from, &codec) {
+    let seasons = w.get_follow_seasons().to_string();
+    let opts = match follow_options(&start, &from, &codec, (&seasons, w.get_follow_unnumbered())) {
         Ok(o) => o,
         Err(e) => {
             w.set_follow_preview_summary("".into());
@@ -1345,7 +1382,33 @@ fn save_stats_if_dirty(shared: &Arc<Shared>) {
 }
 
 // Plain-data details for the selected torrent. None when the id is gone.
+/// Newest first, in local time.
+fn activity_rows(events: &[activity::Event]) -> Vec<DetailActivityRow> {
+    events
+        .iter()
+        .rev()
+        .map(|event| {
+            let at = automation::local_unix(event.at);
+            let what = match event.note.as_str() {
+                "" => event.kind.label().to_owned(),
+                note => format!("{}: {note}", event.kind.label()),
+            };
+            DetailActivityRow {
+                when: format!(
+                    "{} {:02}:{:02}",
+                    stats::fmt_date(at),
+                    at % 86_400 / 3600,
+                    at % 3600 / 60
+                )
+                .into(),
+                what: what.into(),
+            }
+        })
+        .collect()
+}
+
 struct DetailView {
+    activity: Vec<DetailActivityRow>,
     general: String,
     progress: f32,
     pieces: Vec<f32>,
@@ -1409,6 +1472,9 @@ fn detail_view(engine: &Engine<PeerSession>, tags: &Tags, id: &str) -> Option<De
         }
         None => (Vec::new(), Vec::new(), "Pieces: —".to_owned()),
     };
+    if j.priority != Priority::Normal {
+        general += &format!("\nPriority: {}", j.priority.label());
+    }
     if let Some(stalled) = &j.stalled {
         general += &format!(
             "\nStalled for {}: {}",
@@ -1580,6 +1646,7 @@ fn detail_view(engine: &Engine<PeerSession>, tags: &Tags, id: &str) -> Option<De
         })
         .collect();
     Some(DetailView {
+        activity: activity_rows(&d.activity),
         general,
         progress: (j.progress / 100.0).clamp(0.0, 1.0),
         pieces,
@@ -1609,6 +1676,9 @@ fn clear_details(w: &Main) {
     w.set_detail_files(ModelRc::new(Rc::new(VecModel::from(
         Vec::<DetailFileRow>::new(),
     ))));
+    w.set_detail_activity(ModelRc::new(Rc::new(VecModel::from(Vec::<
+        DetailActivityRow,
+    >::new()))));
 }
 
 fn show_details(w: &Main, id: &str, v: DetailView) {
@@ -1625,6 +1695,9 @@ fn show_details(w: &Main, id: &str, v: DetailView) {
         w.set_detail_trackers(model);
     }
     w.set_detail_files(ModelRc::new(Rc::new(VecModel::from(v.files))));
+    if let Some(model) = changed_model(w.get_detail_activity(), v.activity) {
+        w.set_detail_activity(model);
+    }
 }
 
 fn push_details(w: &Main, shared: &Arc<Shared>, engine: &Engine<PeerSession>, id: &str) {
@@ -1880,9 +1953,14 @@ fn open_next_add(shared: &Arc<Shared>) {
         return;
     };
     let mut problems = Vec::new();
-    loop {
+    // A question about trackers holds the rest back until it is answered.
+    while w.get_offer_id().is_empty() {
         let next = lock_add(shared).open_next(shared.is_locked());
         let Some((item, choices)) = next else { break };
+        if offer_trackers(shared, &w, &item.source) {
+            lock_add(shared).close();
+            break;
+        }
         match open_add_item(shared, &w, &item, choices) {
             Ok(()) => break,
             Err(e) => {
@@ -1910,6 +1988,20 @@ fn save_waiting(shared: &Arc<Shared>) -> Result<(), String> {
         lock_add(shared).save_failed();
         problem
     })
+}
+
+/// A torrent that is listed already is not added again. When the copy knows
+/// more trackers, ask whether to use them. True when it was asked.
+fn offer_trackers(shared: &Arc<Shared>, w: &Main, source: &PendingSource) -> bool {
+    let offer = add_flow::tracker_offer(&*lock_engine(shared), source);
+    let Some(offer) = offer else {
+        return false;
+    };
+    let trackers: Vec<SharedString> = offer.trackers.into_iter().map(Into::into).collect();
+    w.set_offer_id(offer.id.into());
+    w.set_offer_name(offer.name.into());
+    w.set_offer_trackers(ModelRc::new(Rc::new(VecModel::from(trackers))));
+    true
 }
 
 fn open_add_item(
@@ -3450,6 +3542,7 @@ fn spawn_episode_dialog(
                                 MissingStatus::Skipped => match e.skip_reason {
                                     Some(SkipReason::UserSkipped) if e.is_pack() => "Dismissed",
                                     Some(SkipReason::UserSkipped) => "Skipped by you",
+                                    Some(SkipReason::SeasonNotFollowed) => "Season not followed",
                                     Some(SkipReason::BeforeFollowStart) => {
                                         "Before your follow start"
                                     }
@@ -4468,6 +4561,7 @@ fn push_settings_to_ui(window: &Main, settings: &Settings) {
     window.set_q_disk_min_mb(q.disk_min_mb.to_string().into());
     window.set_q_keep_awake(q.keep_awake);
     window.set_q_stall_minutes(q.stall_minutes.to_string().into());
+    window.set_q_smart_queue(q.smart_queue);
     window.set_q_warn_suspicious(q.warn_suspicious);
     window.set_q_update_check(q.update_check);
     window.set_q_blocklist_auto(q.blocklist_auto_update);
@@ -5508,7 +5602,11 @@ fn quiet_tick(shared: &Arc<Shared>, state: &mut QuietState, tick: u64) {
     shared
         .to_tray
         .store(prefs.minimize_to_tray, Ordering::Relaxed);
-    lock_engine(shared).set_stall_after(prefs.stall_secs());
+    {
+        let mut engine = lock_engine(shared);
+        engine.set_stall_after(prefs.stall_secs());
+        engine.set_smart_queue(prefs.smart_queue);
+    }
 
     if tick.is_multiple_of(5) {
         update_disk_forecast(shared, state, &prefs, &save_dir);
@@ -6216,6 +6314,7 @@ fn main() {
     wiring::settings::wire(&window, &shared);
     wiring::system::wire(&window, &shared);
     wiring::magnets::wire(&window, &shared);
+    wiring::tools::wire(&window, &shared);
 
     worker::spawn(&window, &shared, request_rx);
     accept_dropped_torrents(&window, &shared);

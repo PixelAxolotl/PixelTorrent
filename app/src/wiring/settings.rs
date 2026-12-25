@@ -357,6 +357,7 @@ fn wire_quiet(window: &Main, shared: &Arc<Shared>) {
                 disk_min_mb: w.get_q_disk_min_mb().to_string(),
                 keep_awake: w.get_q_keep_awake(),
                 stall_minutes: w.get_q_stall_minutes().to_string(),
+                smart_queue: w.get_q_smart_queue(),
                 warn_suspicious: w.get_q_warn_suspicious(),
                 update_check: w.get_q_update_check(),
                 blocklist_auto_update: w.get_q_blocklist_auto(),

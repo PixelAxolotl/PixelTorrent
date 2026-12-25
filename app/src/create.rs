@@ -6,6 +6,30 @@
 use std::path::{Path, PathBuf};
 
 use crate::commands::CmdError;
+use crate::create_v2::{self, Value};
+
+/// Which clients the torrent is for.
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
+pub enum Format {
+    /// Every client.
+    #[default]
+    V1,
+    /// Every client, with the v2 hashes too.
+    Hybrid,
+    /// Only clients that know BitTorrent v2.
+    V2,
+}
+
+impl Format {
+    /// The format of a choice in the window.
+    pub fn parse(label: &str) -> Self {
+        match label {
+            "Hybrid" => Self::Hybrid,
+            "v2" => Self::V2,
+            _ => Self::V1,
+        }
+    }
+}
 
 #[derive(Debug, Clone, Default)]
 pub struct CreateInput {
@@ -18,6 +42,7 @@ pub struct CreateInput {
     /// "Auto" or a size such as "512 KiB" / "4 MiB".
     pub piece: String,
     pub private: bool,
+    pub format: Format,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -26,6 +51,8 @@ pub struct Created {
     pub info_hash: String,
     pub piece_length: u32,
     pub total_bytes: u64,
+    /// Each file starts a piece of its own in a v2 or hybrid torrent.
+    pub pieces: u64,
 }
 
 fn bad(msg: impl Into<String>) -> CmdError {
@@ -249,6 +276,74 @@ pub fn create(input: &CreateInput) -> Result<Created, CmdError> {
     }
     let piece_length = parse_piece(&input.piece)?.unwrap_or_else(|| auto_piece_length(total_bytes));
     let source = source.canonicalize().map_err(|e| bad(e.to_string()))?;
+    let (bytes, info_hash, pieces) = match input.format {
+        Format::V1 => {
+            let (bytes, info_hash) = make_v1(&source, input, trackers, piece_length)?;
+            (bytes, info_hash, total_bytes.div_ceil(piece_length as u64))
+        }
+        format => {
+            let hybrid = format == Format::Hybrid;
+            let made =
+                create_v2::make(&source, piece_length, input.private, hybrid).map_err(bad)?;
+            let bytes = with_outer_keys(made.info, made.piece_layers, input, trackers);
+            (bytes, made.info_hash, made.pieces)
+        }
+    };
+    let bytes = append_url_list(bytes, &web_seeds);
+    let out = output_path(&PathBuf::from(input.source.trim()));
+    std::fs::write(&out, &bytes)
+        .map_err(|e| bad(format!("could not write {}: {e}", out.display())))?;
+    Ok(Created {
+        path: out,
+        info_hash,
+        piece_length,
+        total_bytes,
+        pieces,
+    })
+}
+
+fn created_at() -> Option<u64> {
+    std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .ok()
+        .map(|d| d.as_secs())
+}
+
+/// The whole `.torrent` around a v2 or hybrid `info`.
+fn with_outer_keys(
+    info: Value,
+    piece_layers: Value,
+    input: &CreateInput,
+    trackers: Vec<String>,
+) -> Vec<u8> {
+    let mut top = std::collections::BTreeMap::new();
+    let mut set = |key: &str, value| top.insert(key.as_bytes().to_vec(), value);
+    if !trackers.is_empty() {
+        let tier = trackers.iter().map(|t| Value::text(t)).collect();
+        set("announce-list", Value::List(vec![Value::List(tier)]));
+    }
+    let comment = input.comment.trim();
+    if !comment.is_empty() {
+        set("comment", Value::text(comment));
+    }
+    set("created by", Value::text("PixelTorrent"));
+    if let Some(now) = created_at() {
+        set("creation date", Value::Int(now));
+    }
+    set("encoding", Value::text("utf-8"));
+    set("info", info);
+    set("piece layers", piece_layers);
+    let mut bytes = Vec::new();
+    Value::Dict(top).encode(&mut bytes);
+    bytes
+}
+
+fn make_v1(
+    source: &Path,
+    input: &CreateInput,
+    trackers: Vec<String>,
+    piece_length: u32,
+) -> Result<(Vec<u8>, String), CmdError> {
     let rt = tokio::runtime::Builder::new_multi_thread()
         .worker_threads(2)
         .enable_all()
@@ -259,7 +354,7 @@ pub fn create(input: &CreateInput) -> Result<Created, CmdError> {
             // The spawner grabs the runtime handle, so it is built inside it.
             let spawner = librqbit::spawn_utils::BlockingSpawner::new(2);
             librqbit::create_torrent(
-                &source,
+                source,
                 librqbit::CreateTorrentOptions {
                     name: None,
                     trackers,
@@ -276,19 +371,7 @@ pub fn create(input: &CreateInput) -> Result<Created, CmdError> {
         made.meta.comment = Some(librqbit::ByteBufOwned::from(comment.as_bytes()));
     }
     made.meta.created_by = Some(librqbit::ByteBufOwned::from(&b"PixelTorrent"[..]));
-    made.meta.creation_date = std::time::SystemTime::now()
-        .duration_since(std::time::UNIX_EPOCH)
-        .ok()
-        .map(|d| d.as_secs() as usize);
+    made.meta.creation_date = created_at().map(|secs| secs as usize);
     let bytes = made.as_bytes().map_err(|e| bad(format!("{e:#}")))?.to_vec();
-    let bytes = append_url_list(bytes, &web_seeds);
-    let out = output_path(&PathBuf::from(input.source.trim()));
-    std::fs::write(&out, &bytes)
-        .map_err(|e| bad(format!("could not write {}: {e}", out.display())))?;
-    Ok(Created {
-        path: out,
-        info_hash: made.info_hash().as_string(),
-        piece_length,
-        total_bytes,
-    })
+    Ok((bytes, made.info_hash().as_string()))
 }

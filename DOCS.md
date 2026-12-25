@@ -115,7 +115,7 @@ For a magnet link, PixelTorrent must receive metadata from peers before it can s
 
 ### BitTorrent v2 and Hybrid Torrents
 
-v1, v2-only and hybrid torrents can be added from a `.torrent` file or a magnet link (`btih`, `btmh` or both), downloaded and seeded. Copy magnet link gives `btmh` for a v2-only torrent and both hashes for a hybrid. A v2 magnet's piece layers come from peers along with its metadata; until they arrive, checking existing data reports that with a message instead of calling the data damaged. Create torrent makes v1 torrents only.
+v1, v2-only and hybrid torrents can be added from a `.torrent` file or a magnet link (`btih`, `btmh` or both), downloaded and seeded. Copy magnet link gives `btmh` for a v2-only torrent and both hashes for a hybrid. A v2 magnet's piece layers come from peers along with its metadata; until they arrive, checking existing data reports that with a message instead of calling the data damaged. Create torrent makes v1 (the default), hybrid or v2 torrents.
 
 ### Content Layouts
 
@@ -234,6 +234,10 @@ The sidebar Edit button reopens the feed dialog with its current link, name, qua
 ### Feed Health
 
 **Feed health** on the Following tab shows, for each feed, the last successful refresh, how many releases it brought, and recent failures. A refresh with nothing new counts as working. The number on the button is the feeds that are failing or had nothing new for 30 days.
+
+### Names, seasons and feed lists
+
+**Names** on a followed show's card adds other titles it is released under and limits it to some seasons; the list below shows what each release in your feeds would do. **Import** and **Export** on the Following tab exchange feeds with other readers as OPML. **Tag rules** in the Torrents sidebar tags torrents by feed, resolution, release group, codec or size.
 
 ## 1.6 RSS Downloader Rules
 
@@ -434,7 +438,7 @@ Download order (sequential or not), super-seeding, web seeds, connection encrypt
 
 ### Create Torrent
 
-Make a `.torrent` (v1) from a file or folder, with trackers, comment, web seeds, piece size and a private flag. It is saved next to what you chose.
+Make a `.torrent` from a file or folder, with trackers, comment, web seeds, piece size, format and a private flag. The format is v1 (works everywhere, the default), Hybrid (v1 and v2 hashes) or v2 only. It is saved next to what you chose.
 
 ### Advanced
 
@@ -813,7 +817,7 @@ PixelTorrent/
 │   │   ├── library_folders.rs Library folder list, kept apart from torrent folders
 │   │   ├── organize.rs        Tidy library: finished episodes into the library folder
 │   │   ├── automation.rs      Automation, schedule and transfer settings (with autorun.rs, automation_ui.rs)
-│   │   ├── create.rs          Create torrent
+│   │   ├── create.rs          Create torrent (v2 and hybrid: create_v2.rs)
 │   │   ├── calendar*.rs       Calendar tab (with anilist.rs and schedule.rs)
 │   │   ├── applock.rs         App lock (waiting links: add_flow.rs, sealed.rs)
 │   │   ├── vpn.rs             VPN binding, drop and return

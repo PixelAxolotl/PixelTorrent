@@ -7,4 +7,5 @@ pub mod feeds;
 pub mod magnets;
 pub mod settings;
 pub mod system;
+pub mod tools;
 pub mod torrents;

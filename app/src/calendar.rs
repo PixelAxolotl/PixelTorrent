@@ -733,6 +733,7 @@ pub fn auto_follow(store: &Store, now: u64) -> (Vec<String>, Vec<String>) {
         // Nobody chose this feed: a show followed before keeps its feeds.
         plan.extra.only_this_feed = false;
         let options = FollowOptions {
+            seasons: None,
             start: FollowStart::FromEpisode,
             // Season 0 means absolute numbering. A bare number would be read
             // as the newest season in the feed, which may be another one.

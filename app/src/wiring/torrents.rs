@@ -29,6 +29,11 @@ fn wire_adding(window: &Main, shared: &Arc<Shared>) {
                 magnets::open_review(&w, &shared, &link);
                 return;
             }
+            let source = PendingSource::Magnet(link.clone());
+            if offer_trackers(&shared, &w, &source) {
+                w.set_magnet_link("".into());
+                return;
+            }
             // A bad link stays in the box, to be corrected.
             if let Err(e) = commands::check_magnet_new(&*lock_engine(&shared), &link) {
                 report_cmd_error(&w, "command failed", &e);
@@ -132,6 +137,59 @@ fn wire_actions(window: &Main, shared: &Arc<Shared>) {
                              id: &str| {
         commands::move_job_up(engine, id)
     });
+
+    {
+        let weak = window.as_weak();
+        let shared = shared.clone();
+        window.on_set_priority_selection(move |label| {
+            let Some(w) = weak.upgrade() else { return };
+            if shared.is_locked() {
+                return;
+            }
+            let Some(priority) = Priority::ALL.into_iter().find(|p| label == p.label()) else {
+                return;
+            };
+            let ids = selected_ids(&w);
+            let mut engine = lock_engine(&shared);
+            let store = lock_store(&shared);
+            match commands::set_jobs_priority(&mut engine, &ids, priority) {
+                Ok(()) => {
+                    w.set_menu_priority(priority.label().into());
+                    refresh(&w, &shared, &engine, &store);
+                }
+                Err(e) => report_cmd_error(&w, "command failed", &e),
+            }
+        });
+    }
+
+    {
+        let shared = shared.clone();
+        window.on_dismiss_offered_trackers(move || next_add_later(&shared));
+    }
+
+    {
+        let weak = window.as_weak();
+        let shared = shared.clone();
+        window.on_add_offered_trackers(move || {
+            let Some(w) = weak.upgrade() else { return };
+            if shared.is_locked() {
+                return;
+            }
+            let id = w.get_offer_id().to_string();
+            let trackers: Vec<String> = w.get_offer_trackers().iter().map(Into::into).collect();
+            w.set_offer_id("".into());
+            next_add_later(&shared);
+            let mut engine = lock_engine(&shared);
+            let store = lock_store(&shared);
+            match engine.add_trackers(&id, &trackers) {
+                Ok(added) => {
+                    w.set_status(format!("{added} tracker(s) added").into());
+                    refresh(&w, &shared, &engine, &store);
+                }
+                Err(e) => report_cmd_error(&w, "command failed", &CmdError::from(e)),
+            }
+        });
+    }
 
     action!(on_move_job_down, |engine: &mut Engine<PeerSession>,
                                _: &Store,
@@ -431,6 +489,13 @@ fn wire_selection(window: &Main, shared: &Arc<Shared>) {
         window.on_prepare_job_menu(move || {
             let Some(w) = weak.upgrade() else { return };
             refresh_selection_tag_menu(&w, &shared);
+            // Ticked in the menu when every selected torrent has it.
+            let ids = selected_ids(&w);
+            let engine = lock_engine(&shared);
+            let mut shared_one = ids.iter().map(|id| engine.priority(id));
+            let first = shared_one.next();
+            let same = first.filter(|first| shared_one.all(|p| p == *first));
+            w.set_menu_priority(same.map_or("", Priority::label).into());
         });
     }
 
@@ -847,4 +912,10 @@ fn wire_list_view(window: &Main, shared: &Arc<Shared>) {
             recompute_jobs(&w, &shared);
         });
     }
+}
+
+/// Go on with what waited behind the tracker question.
+fn next_add_later(shared: &Arc<Shared>) {
+    let shared = shared.clone();
+    let _ = slint::invoke_from_event_loop(move || open_next_add(&shared));
 }

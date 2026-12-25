@@ -34,6 +34,7 @@ fn seed(store: &Store, feed_id: &str, entries: &[CachedEntry]) {
 
 fn opts(start: FollowStart, from: Option<(Option<u32>, u32)>) -> FollowOptions {
     FollowOptions {
+        seasons: None,
         start,
         from,
         codec: None,
@@ -463,6 +464,7 @@ fn dialog_codec_opens_on_the_release_and_no_preference_clears_it() {
     assert_eq!(codec, "HEVC");
 
     let none = FollowOptions {
+        seasons: None,
         codec: Some(String::new()),
         ..opts(FollowStart::AllCached, None)
     };

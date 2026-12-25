@@ -44,6 +44,7 @@ impl MissingStatus {
 pub enum SkipReason {
     UserSkipped,
     BeforeFollowStart,
+    SeasonNotFollowed,
     MixedNumbering,
 }
 
@@ -635,6 +636,7 @@ fn draft_series(series: &Series) -> Series {
     draft.follow_from = None;
     draft.follow_after = None;
     draft.skipped_episodes.clear();
+    draft.seasons = Default::default();
     draft
 }
 
@@ -1102,7 +1104,16 @@ pub fn compute_missing_with_jobs(
                         "Waiting for a better release.".to_owned(),
                     )
                 } else {
-                    match follow_boundary_allows(series, &[pair]) {
+                    match series
+                        .seasons
+                        .allows(&[pair], &[])
+                        .and_then(|()| follow_boundary_allows(series, &[pair]))
+                    {
+                    Err("season-not-followed" | "no-season-number") => (
+                        MissingStatus::Skipped,
+                        Some(SkipReason::SeasonNotFollowed),
+                        "Not one of the seasons you follow.".to_owned(),
+                    ),
                     Err("outside-follow-start") => (
                         MissingStatus::Skipped,
                         Some(SkipReason::BeforeFollowStart),

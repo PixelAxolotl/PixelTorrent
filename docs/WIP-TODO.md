@@ -4,13 +4,14 @@ Open items that are wanted but not built yet. Shipped work and past plans are su
 
 ## Bigger features
 
-- **Creating v2 / hybrid torrents**: Create torrent makes v1 only.
 - **LEDBAT for uTP**: optional. `librqbit-utp` 0.7 (a crates.io crate, not part of the fork) only has CUBIC, and its controllers cannot be replaced from outside. It needs a fork of that crate, or support upstream. An earlier version was lost with rqbit commit `c949afb`; the plan is on branch `feat/protocol-support`.
 - **Calendar follow-ups**: Sub/Dub labels (AniList has no such data). A later season is read from its AniList name ("2nd Season", "Season 3", "II"); one without such a marker, split into parts, or released with numbers counting on from season 1 is not matched before the show is followed.
 
 ## Known small issues
 
 - A hybrid added twice by magnet links of its two hashes before either has fetched its metadata is listed twice.
+
+- Tag rules by feed miss a download released after a preferred-group wait, and one added by hand from a feed.
 
 ## Seen in testing, to check again
 

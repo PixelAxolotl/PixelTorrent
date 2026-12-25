@@ -454,6 +454,7 @@ fn background_form_is_validated_and_keeps_timestamps() {
         disk_guard: true,
         disk_min_mb: "512".into(),
         stall_minutes: "10".into(),
+        smart_queue: false,
         blocklist_update_days: "3".into(),
         minimize_to_tray: true,
         keep_awake: true,
@@ -480,6 +481,7 @@ fn background_form_is_validated_and_keeps_timestamps() {
     for minutes in ["", "x", "1441"] {
         let bad = QuietInput {
             stall_minutes: minutes.into(),
+            smart_queue: false,
             ..good.clone()
         };
         assert!(commands::apply_quiet(&store, &bad).is_err(), "{minutes}");

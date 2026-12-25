@@ -24,6 +24,7 @@ fn job_with_fetched(id: &str, state: JobState, down: u64, up: u64, fetched: u64)
         ratio: 0.0,
         added_at: 0,
         stalled: None,
+        priority: Default::default(),
     }
 }
 

@@ -104,6 +104,65 @@ pub enum ExplicitState {
     Failed(String),
 }
 
+/// Seasons a followed show is limited to. An empty list means every season.
+#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
+pub struct SeasonFilter {
+    #[serde(default)]
+    pub only: Vec<u32>,
+    /// Whether a release whose name carries no season number is still taken.
+    #[serde(default)]
+    pub unnumbered: bool,
+}
+
+impl SeasonFilter {
+    /// Check every episode and season pack of a release. A release reaching
+    /// into any other season is skipped as a whole.
+    pub fn allows(
+        &self,
+        episodes: &[(Option<u32>, u32)],
+        pack_seasons: &[u32],
+    ) -> Result<(), &'static str> {
+        if self.only.is_empty() {
+            return Ok(());
+        }
+        let outside = |s: &u32| !self.only.contains(s);
+        if episodes.iter().filter_map(|e| e.0.as_ref()).any(outside)
+            || pack_seasons.iter().any(outside)
+        {
+            return Err("season-not-followed");
+        }
+        if !self.unnumbered && episodes.iter().any(|e| e.0.is_none()) {
+            return Err("no-season-number");
+        }
+        Ok(())
+    }
+}
+
+/// Parse a season list such as "1, 3-4" or "S2". Empty text is every season.
+pub fn parse_seasons(text: &str) -> Option<Vec<u32>> {
+    let number = |t: &str| {
+        let t = t.trim();
+        let t = t.strip_prefix(['s', 'S']).unwrap_or(t);
+        t.parse::<u32>().ok().filter(|n| (1..=999).contains(n))
+    };
+    let mut out = Vec::new();
+    for part in text.split([',', ' ']).filter(|p| !p.is_empty()) {
+        match part.split_once('-') {
+            Some((a, b)) => {
+                let (a, b) = (number(a)?, number(b)?);
+                if a > b {
+                    return None;
+                }
+                out.extend(a..=b);
+            }
+            None => out.push(number(part)?),
+        }
+    }
+    out.sort_unstable();
+    out.dedup();
+    Some(out)
+}
+
 /// Structured acceptance rule for one series. All fields `serde(default)` so
 /// old files without them still load.
 #[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
@@ -230,6 +289,9 @@ pub struct Series {
     /// Releases chosen by hand from the Missing list, waiting for intake.
     #[serde(default)]
     pub explicit_requests: Vec<ExplicitRequest>,
+    /// Seasons this follow is limited to.
+    #[serde(default)]
+    pub seasons: SeasonFilter,
 }
 
 impl Series {
@@ -253,6 +315,7 @@ impl Series {
             follow_queue: Vec::new(),
             skipped_episodes: Vec::new(),
             explicit_requests: Vec::new(),
+            seasons: SeasonFilter::default(),
         }
     }
 }
@@ -596,6 +659,13 @@ fn evaluate_candidate_inner(
         if let Some(reason) = profile_allows(&series.profile, &parsed) {
             return mk(JobAction::Ignore, &reason, Vec::new(), Vec::new());
         }
+        let chosen =
+            explicit.is_some_and(|(s, _)| s.is_some_and(|s| parsed.pack_seasons.contains(&s)));
+        if let Err(reason) = series.seasons.allows(&[], &parsed.pack_seasons) {
+            if !chosen {
+                return mk(JobAction::Ignore, reason, Vec::new(), Vec::new());
+            }
+        }
         return evaluate_season_pack(series, &parsed, mk, explicit, replaceable);
     }
     if let Some(reason) = profile_allows(&series.profile, &parsed) {
@@ -637,6 +707,11 @@ fn evaluate_candidate_inner(
         return mk(JobAction::Ignore, "you-skipped", keys, episodes);
     }
     if let Err(reason) = follow_boundary_allows(series, &episodes) {
+        if !explicit.is_some_and(|e| episodes.contains(&e)) {
+            return mk(JobAction::Ignore, reason, keys, episodes);
+        }
+    }
+    if let Err(reason) = series.seasons.allows(&episodes, &[]) {
         if !explicit.is_some_and(|e| episodes.contains(&e)) {
             return mk(JobAction::Ignore, reason, keys, episodes);
         }

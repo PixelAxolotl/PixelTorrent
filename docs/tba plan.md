@@ -50,26 +50,26 @@ Keep assignments in the task tracker or agent chat so parallel agents don't all 
 - [x] **PT-11 · Force recheck** — Verify local files on demand, report missing or damaged pieces and let the user resume to repair them. Preserve file selection and pause state.
 - [x] **PT-12 · Set location** — Support moving torrent data and pointing a torrent at files already moved. Verify the destination, avoid overwrites and keep the original location recoverable on failure.
 - [x] **PT-13 · Stalled torrent detection** — Flag active downloads with no progress over a defined interval. Show observable causes when available and clear the flag when progress resumes.
-- [ ] **PT-14 · Smart queue** — Optionally let another queued torrent use a stalled download's slot. Respect manual pauses, force starts and queue limits when the stalled torrent recovers.
+- [x] **PT-14 · Smart queue** — Optionally let another queued torrent use a stalled download's slot. Respect manual pauses, force starts and queue limits when the stalled torrent recovers.
 - [x] **PT-15 · Batch magnet import** — Accept multiple pasted links, flag invalid entries and duplicates, then let the user review and add the selected items together.
 - [ ] **PT-16 · File selection presets** — Save exclusions for samples, extras or extensions. Preview the selected files once metadata arrives and allow per-torrent overrides.
-- [ ] **PT-17 · Torrent priority levels** — Offer Low, Normal, High and Urgent for whole torrents. Preserve manual order within a priority and keep file priorities independent.
+- [x] **PT-17 · Torrent priority levels** — Offer Low, Normal, High and Urgent for whole torrents. Preserve manual order within a priority and keep file priorities independent.
 - [x] **PT-18 · Disk space forecast** — Estimate free space per drive after queued and active downloads finish. Count remaining selected bytes and identify torrents whose size is still unknown.
-- [ ] **PT-19 · Duplicate torrent handling** — When adding an existing torrent, preview new trackers and offer to merge them without creating a second job or changing private torrent behavior.
+- [x] **PT-19 · Duplicate torrent handling** — When adding an existing torrent, preview new trackers and offer to merge them without creating a second job or changing private torrent behavior.
 - [x] **PT-20 · Temporary speed limits** — Apply reduced speeds for 15 minutes, an hour or until a chosen time. Show the expiry and return to the applicable schedule or preset afterward.
 
 ## RSS and automation
 
 - [x] **PT-21 · Follow preview** — Show the episodes and release count that would enter the queue before the user confirms Follow. Update the preview as options change. Cancel leaves the show and queue untouched.
 - [ ] **PT-22 · Release group preferences** — Let users rank preferred groups, set a wait window and see when a fallback release becomes eligible.
-- [ ] **PT-23 · Show aliases editor** — Manage alternative titles and abbreviations for a followed show. Preview matching cached releases and warn when another show uses the same alias.
-- [ ] **PT-24 · Season-specific following** — Restrict a follow to selected seasons. Show how releases without a season number will be handled.
+- [x] **PT-23 · Show aliases editor** — Manage alternative titles and abbreviations for a followed show. Preview matching cached releases and warn when another show uses the same alias.
+- [x] **PT-24 · Season-specific following** — Restrict a follow to selected seasons. Show how releases without a season number will be handled.
 - [x] **PT-25 · Feed health dashboard** — Show last successful refresh, recent failures, new item counts and inactive feeds. Distinguish a successful refresh with no new releases from a failed refresh.
 - [ ] **PT-26 · RSS rule testing** — Extend Matching Articles Preview to show rejected releases and the conditions they failed. Testing unsaved edits must leave downloads and read state unchanged.
-- [ ] **PT-27 · Automatic tagging rules** — Apply tags based on feed, resolution, release group, codec or size. Preserve manual tags and avoid duplicates.
+- [x] **PT-27 · Automatic tagging rules** — Apply tags based on feed, resolution, release group, codec or size. Preserve manual tags and avoid duplicates.
 - [ ] **PT-28 · Download approval inbox** — Hold matches from selected rules for review. Allow approval or dismissal and remember the decision across refreshes.
 - [ ] **PT-29 · Catch-up mode** — Limit how many older episodes enter the queue each day while allowing new releases through. Show how many are left and let the user stop the catch-up.
-- [ ] **PT-30 · OPML import and export** — Exchange RSS subscriptions with other readers. Preview duplicate or invalid feeds and warn before exporting addresses that may contain private tokens.
+- [x] **PT-30 · OPML import and export** — Exchange RSS subscriptions with other readers. Preview duplicate or invalid feeds and warn before exporting addresses that may contain private tokens.
 
 ## Windows integration and convenience
 
@@ -89,7 +89,7 @@ Keep assignments in the task tracker or agent chat so parallel agents don't all 
 - [ ] **PT-41 · Live speed graph** — Show upload and download rates over the last minute, hour or day with labeled units and time ranges.
 - [ ] **PT-42 · Command palette** — Open a searchable list of actions and settings with Ctrl+K. Support keyboard navigation and explain unavailable commands.
 - [ ] **PT-43 · Saved filters** — Save named combinations of status, tags, size and other conditions for quick access from the sidebar.
-- [ ] **PT-44 · Torrent activity timeline** — Show when a torrent was added, checked, paused, resumed, completed and seeded. Keep this distinct from RSS decisions in PT-06.
+- [x] **PT-44 · Torrent activity timeline** — Show when a torrent was added, checked, paused, resumed, completed and seeded. Keep this distinct from RSS decisions in PT-06.
 - [x] **PT-45 · System theme** — Add a System appearance option that responds to Windows theme changes while preserving explicit Light and Dark choices.
 - [x] **PT-46 · Accent colors** — Offer accessible accent choices in both themes, keep pink as the default and provide a reset action.
 - [ ] **PT-47 · Settings search** — Filter the scrolling Settings page by setting or section name. Jump to a result without losing unsaved edits.

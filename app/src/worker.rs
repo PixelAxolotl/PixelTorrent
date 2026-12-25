@@ -190,7 +190,10 @@ impl Worker {
 
         let update = Update {
             // Taken last: the network work above can take seconds.
-            snapshot: snapshot(&self.shared),
+            snapshot: {
+                apply_tag_rules(&self.shared);
+                snapshot(&self.shared)
+            },
             stats,
             files_ready,
             answers,
@@ -645,6 +648,20 @@ fn refresh_trackers(shared: &Arc<Shared>, problems: &mut Vec<String>) {
             Ok(None) => {}
             Err(save) => problems.push(format!("trackers: save: {save}")),
         },
+    }
+}
+
+/// Tag torrents that newly meet a tag rule (names and sizes arrive late).
+fn apply_tag_rules(shared: &Arc<Shared>) {
+    if lock_tags(shared).rules.is_empty() {
+        return;
+    }
+    let jobs = lock_engine(shared).jobs();
+    let store = lock_store(shared);
+    match commands::apply_tag_rules(&store, &jobs) {
+        Ok(Some(tags)) => *lock_tags(shared) = tags,
+        Ok(None) => {}
+        Err(e) => log::warn!("tag rules: {}", e.message),
     }
 }
 

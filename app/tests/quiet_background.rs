@@ -111,6 +111,7 @@ fn job(id: &str, state: JobState, error: Option<&str>) -> Job {
         ratio: 0.0,
         added_at: 0,
         stalled: None,
+        priority: Default::default(),
     }
 }
 

@@ -1,4 +1,5 @@
 use pixeltorrent::create::*;
+use pixeltorrent::verification::verify_torrent;
 
 fn dir(tag: &str) -> std::path::PathBuf {
     let d = std::env::temp_dir().join(format!("pt-create-{tag}-{}", std::process::id()));
@@ -60,6 +61,7 @@ fn creates_a_valid_torrent_for_a_folder() {
         web_seeds: "https://seed.example/files/".into(),
         piece: "16 KiB".into(),
         private: true,
+        format: Format::V1,
     })
     .unwrap();
     assert_eq!(made.path, d.join("Show.torrent"));
@@ -140,4 +142,46 @@ fn a_torrent_without_trackers_has_no_announce_list() {
     .unwrap();
     let bytes = std::fs::read(&made.path).unwrap();
     assert!(!bytes.windows(13).any(|w| w == b"announce-list"));
+}
+
+#[test]
+fn creates_v2_and_hybrid_torrents_that_check_out() {
+    for (format, label) in [(Format::Hybrid, "hybrid"), (Format::V2, "v2")] {
+        let d = dir(label);
+        let src = d.join("Show");
+        std::fs::create_dir_all(src.join("sub")).unwrap();
+        // Longer than a piece, shorter, empty, and exactly one piece.
+        let files: &[(&str, usize)] = &[
+            ("a.bin", 200_000),
+            ("b.bin", 1_000),
+            ("empty", 0),
+            ("sub/c.bin", 32 * 1024),
+        ];
+        for (name, len) in files {
+            let data: Vec<u8> = (0..*len).map(|i| (i % 251) as u8).collect();
+            std::fs::write(src.join(name), data).unwrap();
+        }
+        let made = create(&CreateInput {
+            source: src.to_string_lossy().into_owned(),
+            piece: "32 KiB".into(),
+            trackers: "udp://t.example:1337/announce".into(),
+            format,
+            ..Default::default()
+        })
+        .unwrap();
+        assert_eq!(made.pieces, 7 + 1 + 1);
+        let bytes = std::fs::read(&made.path).unwrap();
+        let meta = librqbit::torrent_from_bytes(&bytes).unwrap();
+        // The hash tree of every file against `piece layers`.
+        meta.validate_with_piece_layers().unwrap();
+        let v2 = meta.info_hash_v2.unwrap();
+        let listed = match format {
+            Format::V2 => v2.truncate_for_dht(),
+            _ => meta.info_hash,
+        };
+        assert_eq!(made.info_hash, listed.as_string());
+        // And the files against the hashes.
+        let report = verify_torrent(&bytes, &src, None).unwrap();
+        assert!(report.complete, "{}", report.summary());
+    }
 }

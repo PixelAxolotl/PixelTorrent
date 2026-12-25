@@ -36,6 +36,9 @@ pub struct QuietPrefs {
     pub keep_awake: bool,
     /// Minutes without data after which a download is shown as stalled (0 = never).
     pub stall_minutes: u32,
+    /// Let a waiting torrent use the slot of a stalled one. Off until the
+    /// user turns it on.
+    pub smart_queue: bool,
     /// Un-tick risky file types in the picker and warn when they finish.
     pub warn_suspicious: bool,
     /// Ask GitHub once a day whether a newer release exists.
@@ -95,6 +98,7 @@ impl Default for QuietPrefs {
             disk_min_mb: 2048,
             keep_awake: false,
             stall_minutes: 5,
+            smart_queue: false,
             warn_suspicious: true,
             update_check: false,
             update_checked_at: 0,

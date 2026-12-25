@@ -276,6 +276,8 @@ pub struct PeerSession {
     limits: Arc<Mutex<HashMap<String, u32>>>,
     pending_dirs: Arc<Mutex<HashMap<String, String>>>,
     pending_specs: Arc<Mutex<HashMap<String, AddSpec>>>,
+    /// Trackers added from a second copy of a torrent.
+    extra_trackers: Arc<Mutex<HashMap<String, Vec<String>>>>,
     /// One-shot overwrite flags set via `set_import_overwrite`, consumed by
     /// the next `add_torrent` for that infohash.
     pending_overwrite: Arc<Mutex<HashSet<String>>>,
@@ -720,6 +722,7 @@ impl PeerSession {
             limits: Arc::new(Mutex::new(HashMap::new())),
             pending_dirs: Arc::new(Mutex::new(HashMap::new())),
             pending_specs: Arc::new(Mutex::new(HashMap::new())),
+            extra_trackers: Arc::new(Mutex::new(HashMap::new())),
             pending_overwrite: Arc::new(Mutex::new(HashSet::new())),
             resolved: Arc::new(Mutex::new(HashMap::new())),
             trackers: Arc::new(Mutex::new(Vec::new())),
@@ -822,7 +825,9 @@ impl PeerSession {
         let trackers = if torrent_is_private(&torrent_bytes) {
             Vec::new()
         } else {
-            guard(&self.trackers).clone()
+            let mut all = guard(&self.trackers).clone();
+            all.extend(self.added_trackers(infohash));
+            all
         };
         // A guarded open creates its own files, after comparing every path.
         let prepared = match &guarded {
@@ -915,6 +920,11 @@ impl PeerSession {
 }
 
 impl PeerSession {
+    fn added_trackers(&self, infohash: &str) -> Vec<String> {
+        let all = guard(&self.extra_trackers);
+        all.get(infohash).cloned().unwrap_or_default()
+    }
+
     /// The job id of an open torrent: see [`names_torrent`].
     fn job_key(&self, handle: &librqbit::ManagedTorrent) -> String {
         let id = handle.info_hash().as_string();
@@ -1015,6 +1025,28 @@ impl crate::engine::RememberSource for PeerSession {
 
 impl Backend for PeerSession {
     type Handle = Option<Arc<librqbit::ManagedTorrent>>;
+
+    fn set_extra_trackers(&mut self, infohash: &str, trackers: &[String]) {
+        let mut all = guard(&self.extra_trackers);
+        if trackers.is_empty() {
+            all.remove(infohash);
+        } else {
+            all.insert(infohash.to_owned(), trackers.to_vec());
+        }
+    }
+
+    fn known_trackers(&self, infohash: &str) -> Vec<String> {
+        let mut known = match guard(&self.sources).get(infohash) {
+            Some(Source::Magnet { link }) => magnet_trackers(link),
+            Some(Source::TorrentBytes { bytes }) => torrent_trackers(bytes),
+            None => Vec::new(),
+        };
+        if let Some(bytes) = guard(&self.resolved).get(infohash) {
+            known.extend(torrent_trackers(bytes));
+        }
+        known.extend(guard(&self.trackers).iter().cloned());
+        known
+    }
 
     fn configure_add(&mut self, infohash: &str, spec: &AddSpec) {
         guard(&self.pending_specs).insert(infohash.to_owned(), spec.clone());
@@ -1327,11 +1359,17 @@ impl Backend for PeerSession {
             Some(Source::TorrentBytes { bytes }) => torrent_trackers(bytes),
             None => resolved.map(|b| torrent_trackers(&b)).unwrap_or_default(),
         };
-        let extras = if private {
+        let mut extras = if private {
             Vec::new()
         } else {
             guard(&self.trackers).clone()
         };
+        let added = if private {
+            Vec::new()
+        } else {
+            self.added_trackers(infohash)
+        };
+        extras.extend(added.iter().cloned());
         if source_urls.is_empty() && extras.is_empty() {
             return Vec::new();
         }
@@ -1342,7 +1380,9 @@ impl Backend for PeerSession {
             .into_iter()
             .map(|(url, tier)| crate::engine::TrackerRow {
                 protocol: tracker_protocol(&url),
-                message: if tier == 0 {
+                message: if added.contains(&url) {
+                    "Added by you".to_owned()
+                } else if tier == 0 {
                     "Configured tracker".to_owned()
                 } else {
                     "Extra tracker list".to_owned()

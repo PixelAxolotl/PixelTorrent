@@ -36,6 +36,7 @@ fn seed(store: &Store, feed_id: &str, titles: &[(&str, u64)]) {
 
 fn with_codec(codec: Option<&str>) -> FollowOptions {
     FollowOptions {
+        seasons: None,
         codec: codec.map(str::to_owned),
         ..Default::default()
     }

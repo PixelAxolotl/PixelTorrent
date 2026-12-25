@@ -30,6 +30,7 @@ What was planned, what shipped, and what is still open. The detailed per-slice p
 | 2026-12-25 | Preferred codec choice in the Follow dialog | `DOCS.md` 1.5 |
 | 2026-12-25 | Small fixes: Locate no longer held up by an offline drive, shows follow a feed whose address changed, speed group restored by Locate, running batches not listed as removed, message when uTP cannot start | `docs/WIP-TODO.md` for what is left |
 | 2026-12-25 | Stalled download flag (PT-13), disk space forecast per drive (PT-18), Feed health view (PT-25) | `DOCS.md` 1.7, `docs/designs/pixeltorrent.md` |
+| 2026-12-25 | Smart queue (PT-14), torrent priorities (PT-17), trackers from a second copy (PT-19), Activity tab (PT-44) | `docs/designs/pixeltorrent.md` |
 | 2026-12-25 | A minimized window stays on the taskbar | `DOCS.md` 1.1 |
 | 2026-12-25 | Calendar bookmarks with Bookmarked and All views; Follow "No preference" means none; the tidy library adds already finished episodes; layout and wording fixes | `DOCS.md` 1.2 and 1.5 |
 | 2026-12-25 | System theme and accent colors, keep awake while downloading, after-download actions, Windows taskbar progress (PT-45, 46, 40, 34, 33) | `DOCS.md` 1.10 and 1.13 |

@@ -225,6 +225,11 @@ struct DetailPeerRow {
     relevance: string,
 }
 
+struct DetailActivityRow {
+    when: string,
+    what: string,
+}
+
 struct DetailTrackerRow {
     url: string,
     tier: string,
@@ -2571,6 +2576,271 @@ component CalendarPage inherits Rectangle {
     }
 }
 
+// Names and seasons of a followed show, tag rules and the OPML import.
+struct TagRuleRow {
+    id: int,
+    text: string,
+}
+
+struct OpmlRow {
+    name: string,
+    url: string,
+    status: string,
+    add: bool,
+}
+
+export global Tools {
+    // 0 closed, 1 names and seasons, 2 tag rules, 3 feed import.
+    in-out property <int> panel;
+    in property <string> error;
+    // Names and seasons.
+    in-out property <string> series-id;
+    in property <string> title;
+    in property <[string]> names;
+    in-out property <string> name-input;
+    in-out property <string> seasons;
+    in-out property <bool> unnumbered;
+    in property <string> seen;
+    in property <string> summary;
+    in property <string> conflicts;
+    in property <[FollowRow]> rows;
+    callback open-show(string);
+    callback add-name();
+    callback remove-name(int);
+    callback preview();
+    callback save-show();
+    // Tag rules.
+    in property <[TagRuleRow]> rules;
+    in property <[string]> feed-names;
+    in-out property <string> rule-tag;
+    in-out property <int> rule-feed;
+    in-out property <int> rule-resolution;
+    in-out property <int> rule-codec;
+    in-out property <string> rule-group;
+    in-out property <string> rule-min;
+    in-out property <string> rule-max;
+    callback open-rules();
+    callback add-rule();
+    callback remove-rule(int);
+    // Feed lists.
+    in property <[OpmlRow]> import-rows;
+    in property <int> import-count;
+    callback import-opml();
+    callback confirm-import();
+    callback export-opml();
+}
+
+component ToolLabel inherits Text {
+    font-size: 11px;
+    color: Theme.text-muted;
+    vertical-alignment: center;
+}
+
+component ToolTitle inherits Text {
+    font-size: 13px;
+    font-weight: 600;
+    color: Theme.text;
+    overflow: elide;
+}
+
+component ToolList inherits Rectangle {
+    vertical-stretch: 1;
+    min-height: 80px;
+    background: Theme.surface-alt;
+    border-width: 1px;
+    border-color: Theme.border;
+    border-radius: Theme.radius;
+    clip: true;
+}
+
+component ShowPanel inherits VerticalLayout {
+    spacing: 8px;
+    ToolTitle { text: "Names and seasons: " + Tools.title; }
+    ToolLabel { text: "Other names this show is released under"; }
+    if Tools.names.length > 0: ScrollView {
+        height: min(96px, Tools.names.length * 28px);
+        VerticalLayout {
+            alignment: start;
+            for name[index] in Tools.names: HorizontalLayout {
+                height: 28px;
+                spacing: 8px;
+                Text { text: name; font-size: 12px; color: Theme.text; vertical-alignment: center; overflow: elide; horizontal-stretch: 1; }
+                PtButton { text: "Remove"; variant: "ghost"; compact: true; y: (parent.height - self.height) / 2; clicked => { Tools.remove-name(index); } }
+            }
+        }
+    }
+    HorizontalLayout {
+        spacing: 8px;
+        PtInput {
+            text <=> Tools.name-input;
+            input-label: "Another name";
+            placeholder-text: "Another title or abbreviation";
+            horizontal-stretch: 1;
+            accepted => { Tools.add-name(); }
+        }
+        PtButton { text: "Add name"; compact: true; clicked => { Tools.add-name(); } }
+    }
+    HorizontalLayout {
+        spacing: 8px;
+        ToolLabel { text: "Seasons"; }
+        PtInput {
+            width: 150px;
+            text <=> Tools.seasons;
+            input-label: "Seasons";
+            placeholder-text: "All, or 2 or 1, 3-4";
+            edited => { Tools.preview(); }
+        }
+        ToolLabel { text: Tools.seen; horizontal-stretch: 1; overflow: elide; }
+    }
+    PtCheck {
+        text: "Also take releases without a season number";
+        checked <=> Tools.unnumbered;
+        visible: Tools.seasons != "";
+        toggled => { Tools.preview(); }
+    }
+    if Tools.conflicts != "": Text { text: Tools.conflicts; font-size: 11px; color: Theme.warning; wrap: word-wrap; }
+    if Tools.error != "": Text { text: Tools.error; font-size: 11px; color: Theme.danger; wrap: word-wrap; }
+    Text { text: Tools.summary; font-size: 12px; font-weight: 600; color: Theme.text; wrap: word-wrap; }
+    ToolList {
+        if Tools.rows.length > 0: ListView {
+            for row in Tools.rows: Rectangle {
+                height: 40px;
+                VerticalLayout {
+                    padding-left: 8px;
+                    padding-right: 8px;
+                    spacing: 1px;
+                    alignment: center;
+                    Text { text: row.title; font-size: 11px; color: Theme.text; overflow: elide; }
+                    Text { text: row.summary; font-size: 10px; color: row.kind == "download" ? Theme.success : Theme.text-muted; overflow: elide; }
+                }
+            }
+        }
+    }
+    HorizontalLayout {
+        alignment: end;
+        spacing: 8px;
+        PtButton { text: "Cancel"; compact: true; clicked => { Tools.panel = 0; } }
+        PtButton { text: "Save"; variant: "primary"; compact: true; clicked => { Tools.save-show(); } }
+    }
+}
+
+component RulesPanel inherits VerticalLayout {
+    spacing: 8px;
+    ToolTitle { text: "Tag rules"; }
+    Text {
+        text: "A torrent gets the tag when it meets every condition. Rules never remove tags, and a tag you take off stays off. The feed condition covers automatic downloads made from now on.";
+        font-size: 11px;
+        color: Theme.text-muted;
+        wrap: word-wrap;
+    }
+    ToolList {
+        if Tools.rules.length == 0: Text { text: "No tag rules yet."; font-size: 11px; color: Theme.text-dim; horizontal-alignment: center; vertical-alignment: center; }
+        if Tools.rules.length > 0: ListView {
+            for rule in Tools.rules: Rectangle {
+                height: 32px;
+                HorizontalLayout {
+                    padding-left: 8px;
+                    padding-right: 8px;
+                    spacing: 8px;
+                    Text { text: rule.text; font-size: 11px; color: Theme.text; vertical-alignment: center; overflow: elide; horizontal-stretch: 1; }
+                    PtButton { text: "Delete"; variant: "ghost"; compact: true; y: (parent.height - self.height) / 2; clicked => { Tools.remove-rule(rule.id); } }
+                }
+            }
+        }
+    }
+    HorizontalLayout {
+        spacing: 8px;
+        ToolLabel { text: "Tag"; width: 80px; }
+        PtInput { text <=> Tools.rule-tag; input-label: "Tag"; placeholder-text: "Tag to apply"; horizontal-stretch: 1; }
+    }
+    HorizontalLayout {
+        spacing: 8px;
+        ToolLabel { text: "Feed"; width: 80px; }
+        ComboBox { model: Tools.feed-names; current-index <=> Tools.rule-feed; horizontal-stretch: 1; }
+    }
+    HorizontalLayout {
+        spacing: 8px;
+        ToolLabel { text: "Resolution"; width: 80px; }
+        ComboBox { model: ["Any", "720p", "1080p", "2160p"]; current-index <=> Tools.rule-resolution; horizontal-stretch: 1; }
+        ToolLabel { text: "Codec"; }
+        ComboBox { model: ["Any", "HEVC", "H.264", "AV1"]; current-index <=> Tools.rule-codec; horizontal-stretch: 1; }
+    }
+    HorizontalLayout {
+        spacing: 8px;
+        ToolLabel { text: "Group"; width: 80px; }
+        PtInput { text <=> Tools.rule-group; input-label: "Release group"; placeholder-text: "Any release group"; horizontal-stretch: 1; }
+    }
+    HorizontalLayout {
+        spacing: 8px;
+        ToolLabel { text: "Size in MB"; width: 80px; }
+        PtInput { text <=> Tools.rule-min; input-label: "Smallest size in MB"; placeholder-text: "At least"; horizontal-stretch: 1; }
+        PtInput { text <=> Tools.rule-max; input-label: "Largest size in MB"; placeholder-text: "At most"; horizontal-stretch: 1; }
+    }
+    if Tools.error != "": Text { text: Tools.error; font-size: 11px; color: Theme.danger; wrap: word-wrap; }
+    HorizontalLayout {
+        alignment: end;
+        spacing: 8px;
+        PtButton { text: "Close"; compact: true; clicked => { Tools.panel = 0; } }
+        PtButton { text: "Add rule"; variant: "primary"; compact: true; clicked => { Tools.add-rule(); } }
+    }
+}
+
+component ImportPanel inherits VerticalLayout {
+    spacing: 8px;
+    ToolTitle { text: "Import feeds"; }
+    ToolLabel { text: "Only names and addresses are added. Shows followed on every feed, and rules for all feeds, apply to them too."; wrap: word-wrap; }
+    ToolList {
+        if Tools.import-rows.length == 0: Text { text: "The file lists no feeds."; font-size: 11px; color: Theme.text-dim; horizontal-alignment: center; vertical-alignment: center; }
+        if Tools.import-rows.length > 0: ListView {
+            for row in Tools.import-rows: Rectangle {
+                height: 40px;
+                HorizontalLayout {
+                    padding-left: 8px;
+                    padding-right: 8px;
+                    spacing: 8px;
+                    VerticalLayout {
+                        alignment: center;
+                        horizontal-stretch: 1;
+                        Text { text: row.name; font-size: 11px; color: Theme.text; overflow: elide; }
+                        Text { text: row.url; font-size: 10px; color: Theme.text-dim; overflow: elide; }
+                    }
+                    Text { text: row.status; font-size: 10px; font-weight: 600; color: row.add ? Theme.success : Theme.text-muted; vertical-alignment: center; }
+                }
+            }
+        }
+    }
+    if Tools.error != "": Text { text: Tools.error; font-size: 11px; color: Theme.danger; wrap: word-wrap; }
+    HorizontalLayout {
+        alignment: end;
+        spacing: 8px;
+        PtButton { text: "Cancel"; compact: true; clicked => { Tools.panel = 0; } }
+        PtButton {
+            text: "Add " + Tools.import-count + (Tools.import-count == 1 ? " feed" : " feeds");
+            variant: "primary";
+            compact: true;
+            enabled: Tools.import-count > 0;
+            clicked => { Tools.confirm-import(); }
+        }
+    }
+}
+
+component ToolPanels inherits Rectangle {
+    background: #b8000000;
+    TouchArea { clicked => { Tools.panel = 0; } }
+    Rectangle {
+        width: min(560px, parent.width - 32px);
+        height: min(600px, parent.height - 32px);
+        background: Theme.surface;
+        border-width: 1px;
+        border-color: Theme.border;
+        border-radius: Theme.radius-lg;
+        TouchArea { clicked => {} }
+        if Tools.panel == 1: ShowPanel { x: 16px; y: 16px; width: parent.width - 32px; height: parent.height - 32px; }
+        if Tools.panel == 2: RulesPanel { x: 16px; y: 16px; width: parent.width - 32px; height: parent.height - 32px; }
+        if Tools.panel == 3: ImportPanel { x: 16px; y: 16px; width: parent.width - 32px; height: parent.height - 32px; }
+    }
+}
+
 export component Main inherits Window {
     default-font-family: "Zen Kaku Gothic New";
     in-out property <bool> dark-theme <=> Theme.dark;
@@ -2727,6 +2997,7 @@ export component Main inherits Window {
     in-out property <bool> q-disk-guard: true;
     in-out property <string> q-disk-min-mb: "2048";
     in-out property <string> q-stall-minutes: "5";
+    in-out property <bool> q-smart-queue: false;
     in-out property <bool> q-warn-suspicious: true;
     in-out property <bool> q-update-check: false;
     in-out property <bool> q-blocklist-auto: false;
@@ -2805,6 +3076,15 @@ export component Main inherits Window {
 
     in-out property <int> active-tab: 0;
     in-out property <int> detail-tab: 0;
+    in-out property <[DetailActivityRow]> detail-activity;
+    in-out property <string> menu-priority;
+    callback set-priority-selection(string);
+    // A second copy of a listed torrent brought trackers; shown while set.
+    in-out property <string> offer-id;
+    in-out property <string> offer-name;
+    in-out property <[string]> offer-trackers;
+    callback add-offered-trackers();
+    callback dismiss-offered-trackers();
 
     // Single root-level context menu state
     property <string> menu-job-id: "";
@@ -2844,7 +3124,7 @@ export component Main inherits Window {
     property <length> tags-menu-height: 42px + min(240px, root.tag-menu.length * 30px);
     property <length> tags-menu-x: 0px;
     property <length> tags-menu-y: 0px;
-    property <length> menu-height: 461px + menu-held-height;
+    property <length> menu-height: 492px + menu-held-height;
     property <bool> filter-esc-blur: false;
     // Dialogs and overlays that own the keyboard while open.
     property <bool> overlay-open:
@@ -2852,7 +3132,9 @@ export component Main inherits Window {
         || root.picking-title != "" || root.show-tags-title != ""
         || root.dl-open || root.feed-form-open || root.remove-open
         || root.follow-open || root.location-open || root.episode-history-open || root.qp-open
-        || root.batch-open;
+        || root.batch-open || root.offer-id != "" || Tools.panel != 0;
+    property <length> priority-menu-x: 0px;
+    property <length> priority-menu-y: 0px;
     property <length> copy-menu-x: 0px;
     property <length> copy-menu-y: 0px;
     in-out property <string> copy-name: "";
@@ -2963,6 +3245,7 @@ export component Main inherits Window {
     in-out property <string> create-webseeds;
     in-out property <string> create-piece: "Auto";
     in-out property <bool> create-private;
+    in-out property <string> create-format: "v1";
     in-out property <string> create-status;
     in-out property <bool> create-busy;
     callback create-pick-file();
@@ -3048,6 +3331,9 @@ export component Main inherits Window {
     in-out property <string> follow-from-episode: "";
     // Preferred video codec for the followed show: "" = no preference.
     in-out property <string> follow-codec: "";
+    // Seasons to follow ("" = all) and whether unnumbered releases count.
+    in-out property <string> follow-seasons: "";
+    in-out property <bool> follow-unnumbered: false;
     in-out property <string> follow-preview-summary: "";
     in-out property <string> follow-preview-error: "";
     in-out property <[FollowRow]> follow-preview-rows: [];
@@ -3343,6 +3629,7 @@ export component Main inherits Window {
         key-pressed(event) => {
             if root.locked { return reject; }
             if event.text == Key.Escape {
+                if Tools.panel != 0 { Tools.panel = 0; return accept; }
                 if root.batch-open { root.batch-cancel(); return accept; }
                 if root.open-pick-title != "" { root.open-pick-title = ""; return accept; }
                 if root.unfollow-id != "" { root.unfollow-id = ""; return accept; }
@@ -3933,6 +4220,12 @@ export component Main inherits Window {
                                         active: root.tag-filter == tag.name;
                                         clicked => { root.tag-filter-changed(root.tag-filter == tag.name ? "" : tag.name); }
                                     }
+                                    HorizontalLayout {
+                                        alignment: start;
+                                        padding-left: 4px;
+                                        padding-top: 4px;
+                                        PtButton { text: "Tag rules"; variant: "ghost"; compact: true; clicked => { Tools.open-rules(); } }
+                                    }
                                 }
                             }
                             PtSplitter { size <=> root.nav-w; height: parent.height; x: parent.width - self.width; }
@@ -4280,6 +4573,14 @@ export component Main inherits Window {
                                                     y: (parent.height - self.height) / 2;
                                                     clicked => { root.detail-tab = 4; }
                                                 }
+                                                PtButton {
+                                                    text: "Activity";
+                                                    compact: true;
+                                                    variant: "ghost";
+                                                    selected: root.detail-tab == 5;
+                                                    y: (parent.height - self.height) / 2;
+                                                    clicked => { root.detail-tab = 5; }
+                                                }
 
                                     }
 
@@ -4393,6 +4694,34 @@ export component Main inherits Window {
                                                     font-size: 12px;
                                                     color: Theme.text;
                                                     wrap: word-wrap;
+                                                }
+                                            }
+                                        }
+
+                                        if root.detail-tab == 5 && root.detail-activity.length == 0: EmptyState {
+                                            title: "Nothing recorded yet";
+                                            subtitle: "What happens to this torrent is listed here.";
+                                        }
+                                        if root.detail-tab == 5 && root.detail-activity.length > 0: ScrollView {
+                                            VerticalLayout {
+                                                padding: 12px;
+                                                spacing: 4px;
+                                                alignment: start;
+                                                for row in root.detail-activity: HorizontalLayout {
+                                                    spacing: 16px;
+                                                    Text {
+                                                        width: 110px;
+                                                        text: row.when;
+                                                        font-size: 12px;
+                                                        color: Theme.text-dim;
+                                                    }
+                                                    Text {
+                                                        horizontal-stretch: 1;
+                                                        text: row.what;
+                                                        font-size: 12px;
+                                                        color: Theme.text;
+                                                        overflow: elide;
+                                                    }
                                                 }
                                             }
                                         }
@@ -4637,6 +4966,18 @@ export component Main inherits Window {
                                     clicked => { root.refresh-feeds(); }
                                 }
                                 PtButton {
+                                    text: "Import";
+                                    compact: true;
+                                    y: (parent.height - self.height) / 2;
+                                    clicked => { Tools.import-opml(); }
+                                }
+                                PtButton {
+                                    text: "Export";
+                                    compact: true;
+                                    y: (parent.height - self.height) / 2;
+                                    clicked => { Tools.export-opml(); }
+                                }
+                                PtButton {
                                     text: "Mark items read";
                                     compact: true;
                                     y: (parent.height - self.height) / 2;
@@ -4858,6 +5199,13 @@ export component Main inherits Window {
                                                     Text { text: card.detail; font-size: 11px; color: Theme.text-muted; overflow: elide; }
                                                 }
                                                 Text { text: card.tags; font-size: 11px; color: Theme.accent-text; vertical-alignment: center; }
+                                                if card.series-id != "": PtButton {
+                                                    text: "Names";
+                                                    variant: "ghost";
+                                                    compact: true;
+                                                    y: (parent.height - self.height) / 2;
+                                                    clicked => { Tools.open-show(card.series-id); }
+                                                }
                                                 PtButton {
                                                     text: "Tags";
                                                     variant: "ghost";
@@ -7203,6 +7551,11 @@ export component Main inherits Window {
                                                 horizontal-stretch: 1;
                                             }
                                         }
+                                        PtCheck {
+                                            text: "Let a waiting torrent use the slot of a stalled one";
+                                            checked <=> root.q-smart-queue;
+                                            FindMark { key: "smart-queue"; }
+                                        }
                                         Text {
                                             text: "Blocklist";
                                             font-size: 12px;
@@ -7930,6 +8283,23 @@ export component Main inherits Window {
                                                 changed(v) => { root.create-piece = v; }
                                             }
                                         }
+                                        HorizontalLayout {
+                                            spacing: 10px;
+                                            Text {
+                                                text: "Format";
+                                                width: 240px;
+                                                font-size: 12px;
+                                                color: Theme.text-muted;
+                                                vertical-alignment: center;
+                                                FindMark { key: "torrent-format"; }
+                                            }
+                                            ChoiceChips {
+                                                options: ["v1", "Hybrid", "v2"];
+                                                value: root.create-format;
+                                                changed(v) => { root.create-format = v; }
+                                            }
+                                        }
+                                        Hint { text: "v1 works in every client. Hybrid does too, and adds BitTorrent v2 hashes. v2 works only in clients that know BitTorrent v2."; }
                                         PtCheck {
                                             text: "Private torrent (no DHT or peer exchange)";
                                             checked <=> root.create-private;
@@ -8467,6 +8837,7 @@ export component Main inherits Window {
     }
 
     // App lock screen: when locked, only this is shown.
+    if Tools.panel != 0 && !root.locked: ToolPanels {}
     if root.locked: Rectangle {
         width: parent.width;
         height: parent.height;
@@ -8687,6 +9058,18 @@ export component Main inherits Window {
                     }
                 }
                 MenuEntry {
+                    label: "Priority";
+                    submenu: true;
+                    clicked => {
+                        context-menu.close();
+                        root.priority-menu-x = root.menu-x + 472px <= root.width
+                            ? root.menu-x + 236px : max(0px, root.menu-x - 236px);
+                        root.priority-menu-y = clamp(root.menu-y + 263px + root.menu-held-height, 0px, root.height - 136px);
+                        root.prepare-job-menu();
+                        priority-menu.show();
+                    }
+                }
+                MenuEntry {
                     label: "Move up";
                     enabled: root.sort-by == "queue" && !root.multi-selection;
                     reason: root.multi-selection ? "Select one torrent" : "Sort by Queue to reorder";
@@ -8721,7 +9104,7 @@ export component Main inherits Window {
                         context-menu.close();
                         root.tags-menu-x = root.menu-x + 472px <= root.width
                             ? root.menu-x + 236px : max(0px, root.menu-x - 236px);
-                        root.tags-menu-y = clamp(root.menu-y + 324px + root.menu-held-height, 0px, root.height - root.tags-menu-height);
+                        root.tags-menu-y = clamp(root.menu-y + 355px + root.menu-held-height, 0px, root.height - root.tags-menu-height);
                         root.prepare-job-menu();
                         tags-menu.show();
                     }
@@ -8802,6 +9185,36 @@ export component Main inherits Window {
                         root.tag-input = "";
                         tag-popup.show();
                         root.tag-focus-pending = true;
+                    }
+                }
+            }
+        }
+    }
+
+    priority-menu := PopupWindow {
+        x: root.priority-menu-x;
+        y: root.priority-menu-y;
+        width: 236px;
+        height: 136px;
+        close-policy: PopupClosePolicy.close-on-click-outside;
+
+        Rectangle {
+            background: Theme.surface;
+            border-width: 1px;
+            border-color: Theme.border;
+            border-radius: Theme.radius-lg;
+
+            VerticalLayout {
+                padding: 6px;
+                spacing: 1px;
+
+                for level in ["Urgent", "High", "Normal", "Low"]: MenuEntry {
+                    label: level;
+                    show-check: true;
+                    checked: root.menu-priority == level;
+                    clicked => {
+                        root.set-priority-selection(level);
+                        priority-menu.close();
                     }
                 }
             }
@@ -9598,6 +10011,24 @@ export component Main inherits Window {
                     font-size: 10px;
                     color: Theme.text-dim;
                     wrap: word-wrap;
+                }
+                HorizontalLayout {
+                    spacing: 8px;
+                    Text { text: "Seasons"; font-size: 11px; color: Theme.text-muted; vertical-alignment: center; }
+                    PtInput {
+                        width: 130px;
+                        text <=> root.follow-seasons;
+                        input-label: "Seasons";
+                        placeholder-text: "All, or 1, 3-4";
+                        edited => { root.follow-preview-changed(root.follow-start, root.follow-from-episode); }
+                    }
+                    PtCheck {
+                        horizontal-stretch: 1;
+                        visible: root.follow-seasons != "";
+                        text: "Take releases with no season number";
+                        checked <=> root.follow-unnumbered;
+                        toggled => { root.follow-preview-changed(root.follow-start, root.follow-from-episode); }
+                    }
                 }
                 if root.follow-preview-error != "": Text {
                     text: root.follow-preview-error;
@@ -10547,6 +10978,75 @@ export component Main inherits Window {
                         compact: true;
                         variant: root.remove-files ? "danger" : "primary";
                         clicked => { root.confirm-remove(); }
+                    }
+                }
+            }
+        }
+    }
+
+    if !root.locked && root.offer-id != "": Rectangle {
+        background: black.with-alpha(0.45);
+        TouchArea { }
+        Rectangle {
+            width: min(440px, parent.width - 32px);
+            height: offer-box.preferred-height;
+            background: Theme.surface;
+            border-width: 1px;
+            border-color: Theme.border;
+            border-radius: Theme.radius-lg;
+
+            offer-box := VerticalLayout {
+                padding: 14px;
+                spacing: 10px;
+                Text {
+                    text: "Already in the list";
+                    font-size: 13px;
+                    font-weight: 700;
+                    color: Theme.text;
+                }
+                Text {
+                    text: root.offer-name;
+                    font-size: 12px;
+                    color: Theme.text;
+                    overflow: elide;
+                }
+                Text {
+                    text: "This copy has trackers the listed one does not. Add them to it?";
+                    font-size: 12px;
+                    color: Theme.text-muted;
+                    wrap: word-wrap;
+                }
+                ScrollView {
+                    height: min(120px, root.offer-trackers.length * 20px);
+                    horizontal-scrollbar-policy: always-off;
+                    VerticalLayout {
+                        padding-right: 12px;
+                        for tracker in root.offer-trackers: Text {
+                            height: 20px;
+                            text: tracker;
+                            font-size: 11px;
+                            color: Theme.text-dim;
+                            vertical-alignment: center;
+                            overflow: elide;
+                        }
+                    }
+                }
+                HorizontalLayout {
+                    alignment: end;
+                    spacing: 8px;
+                    PtButton {
+                        text: "Cancel";
+                        compact: true;
+                        clicked => {
+                            root.offer-id = "";
+                            root.dismiss-offered-trackers();
+                        }
+                    }
+                    PtButton {
+                        text: "Add trackers";
+                        compact: true;
+                        variant: "primary";
+                        clicked => { root.add-offered-trackers(); }
                     }
                 }
             }

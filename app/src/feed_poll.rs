@@ -604,6 +604,7 @@ impl Downloads<'_, '_> {
             );
             let title = self.shows[index].title.clone();
             self.copy_show_tags(&title, &added.job_id);
+            self.note_source(&added.job_id, &added.feed_id, &added.title);
         }
         for failed in &outcome.failed {
             let show = Show::of(&self.shows[failed.series_index]);
@@ -763,6 +764,7 @@ impl Downloads<'_, '_> {
                     self.start_rule_cooldown(rule);
                 }
                 self.copy_show_tags(&plan.series_title, &job_id);
+                self.note_source(&job_id, &item.feed_id, &item.title);
             }
             Err(e) => {
                 self.report
@@ -813,7 +815,8 @@ impl Downloads<'_, '_> {
         let dir = commands::rule_save_dir(&self.settings, Some(&rule));
         let layout = rule.layout.resolve(self.settings.ui.layout());
         match add_release(self.engine, &self.settings, &item.link, bytes, &dir, layout) {
-            Ok(_) => {
+            Ok(job_id) => {
+                self.note_source(&job_id, &item.feed_id, &item.title);
                 self.handled.insert(item_key(item));
                 self.report
                     .decided(item, verdict("rule", "add", "rule"), None, None);
@@ -955,6 +958,14 @@ impl Downloads<'_, '_> {
         });
         if let Err(e) = saved {
             self.report.problems.push(format!("rule save: {e}"));
+        }
+    }
+
+    fn note_source(&mut self, job_id: &str, feed_id: &str, title: &str) {
+        if let Err(e) = commands::record_tag_source(self.store, job_id, feed_id, title) {
+            self.report.problems.push(e.message);
+        } else if let Ok(tags) = self.store.load_tags() {
+            *lock_tags(self.shared) = tags;
         }
     }
 

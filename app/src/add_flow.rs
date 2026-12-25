@@ -5,7 +5,9 @@ use crate::commands::{self, CmdError, StagedAdd};
 use crate::engine::{AddOptions, Engine};
 use crate::instance::LaunchItem;
 use crate::lockcheck::{self, Lock};
-use crate::peersession::{ListedFile, PeerSession, Source};
+use crate::peersession::{
+    magnet_trackers, torrent_is_private, torrent_trackers, ListedFile, PeerSession, Source,
+};
 use crate::store::{ContentLayout, Store};
 use serde::{Deserialize, Serialize};
 use std::collections::VecDeque;
@@ -301,6 +303,55 @@ pub fn apply_resolved(
         }
         _ => Resolved::Ignored,
     }
+}
+
+/// A second copy of a listed torrent that knows trackers the first does not.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct TrackerOffer {
+    pub id: String,
+    pub name: String,
+    pub trackers: Vec<String>,
+}
+
+/// What to offer when `source` is already listed. `None` when it is new, has
+/// nothing to add, or either copy is private.
+pub fn tracker_offer<B: crate::engine::Backend>(
+    engine: &Engine<B>,
+    source: &PendingSource,
+) -> Option<TrackerOffer> {
+    let (ids, offered) = match source {
+        PendingSource::Magnet(link) => {
+            let (id, _) = commands::decode_magnet(link).ok()?;
+            (vec![id], magnet_trackers(link))
+        }
+        PendingSource::File(path) => torrent_offer(&std::fs::read(path).ok()?)?,
+        PendingSource::Torrent { bytes, .. } => torrent_offer(bytes)?,
+    };
+    let jobs = engine.jobs();
+    let job = jobs.into_iter().find(|j| ids.contains(&j.id))?;
+    let trackers = engine.new_trackers(&job.id, &offered);
+    if trackers.is_empty() {
+        return None;
+    }
+    Some(TrackerOffer {
+        id: job.id,
+        name: job.name,
+        trackers,
+    })
+}
+
+/// The hashes a .torrent may be listed under, and its trackers.
+fn torrent_offer(bytes: &[u8]) -> Option<(Vec<String>, Vec<String>)> {
+    if torrent_is_private(bytes) {
+        return None;
+    }
+    let meta = librqbit::torrent_from_bytes(bytes).ok()?;
+    let mut ids = vec![meta.info_hash.as_string()];
+    ids.extend(
+        meta.info_hash_v2
+            .map(|v2| v2.truncate_for_dht().as_string()),
+    );
+    Some((ids, torrent_trackers(bytes)))
 }
 
 /// What adding several links did.

@@ -578,6 +578,8 @@ pub struct FollowOptions {
     /// keeps what it has, or takes it from the release it was followed from.
     /// It is a soft preference, never a filter.
     pub codec: Option<String>,
+    /// Seasons chosen in the dialog. `None` keeps what the show has.
+    pub seasons: Option<crate::series::SeasonFilter>,
 }
 
 /// The codec the Follow dialog opens with: the followed show's own, else the
@@ -605,6 +607,7 @@ impl Default for FollowOptions {
             start: crate::series::FollowStart::AllCached,
             from: None,
             codec: None,
+            seasons: None,
         }
     }
 }
@@ -657,6 +660,8 @@ pub struct FollowPreview {
     pub skipped_mixed: usize,
     /// Skipped alternate releases (duplicates, covered episodes, worse formats).
     pub skipped_alternates: usize,
+    /// Skipped releases from seasons that are not followed.
+    pub skipped_seasons: usize,
     pub highest_known: Option<(Option<u32>, u32)>,
     /// The start cutoff after resolving a bare episode number against the
     /// show's numbering, as persisted when the follow is confirmed.
@@ -691,6 +696,12 @@ impl FollowPreview {
             text.push_str(&format!(
                 " · {} mixed numbering skipped",
                 self.skipped_mixed
+            ));
+        }
+        if self.skipped_seasons > 0 {
+            text.push_str(&format!(
+                " · {} outside your seasons skipped",
+                self.skipped_seasons
             ));
         }
         if self.skipped_alternates > 0 {
@@ -820,6 +831,12 @@ fn build_follow_series(
         series.profile.preferred_codec = c.to_owned();
     }
     Ok(series)
+}
+
+fn apply_seasons(series: &mut Series, opts: &FollowOptions) {
+    if let Some(seasons) = &opts.seasons {
+        series.seasons = seasons.clone();
+    }
 }
 
 fn preview_from_series(
@@ -960,6 +977,7 @@ fn preview_from_series(
             JobAction::Ignore => match decision.reason.as_str() {
                 "outside-follow-start" => preview.skipped_before_start += 1,
                 "mixed-numbering" => preview.skipped_mixed += 1,
+                "season-not-followed" | "no-season-number" => preview.skipped_seasons += 1,
                 _ => preview.skipped_alternates += 1,
             },
         }
@@ -1031,7 +1049,9 @@ pub fn preview_follow_with(
             "choose a starting episode for this follow option",
         ));
     }
-    let series = build_follow_series(store, feed_id, show, release, opts.codec.as_deref(), extra)?;
+    let mut series =
+        build_follow_series(store, feed_id, show, release, opts.codec.as_deref(), extra)?;
+    apply_seasons(&mut series, opts);
     let feeds = store.load_feeds()?;
     let caches = store.load_all_entry_caches()?;
     let mut preview = preview_from_series(&series, &feeds, &caches, opts, now);
@@ -1087,6 +1107,7 @@ pub fn confirm_follow_with(
     }
     let mut series =
         build_follow_series(store, feed_id, show, release, opts.codec.as_deref(), extra)?;
+    apply_seasons(&mut series, opts);
     let feeds = store.load_feeds()?;
     let caches = store.load_all_entry_caches()?;
     let preview = preview_from_series(&series, &feeds, &caches, opts, now);

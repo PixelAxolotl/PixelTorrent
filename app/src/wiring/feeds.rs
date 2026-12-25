@@ -372,7 +372,9 @@ fn wire_follow(window: &Main, shared: &Arc<Shared>) {
             let show = w.get_follow_title().to_string();
             let release = w.get_follow_release().to_string();
             let codec = w.get_follow_codec().to_string();
-            let opts = match follow_options(start.as_ref(), from.as_ref(), &codec) {
+            let seasons = w.get_follow_seasons().to_string();
+            let seasons = (seasons.as_str(), w.get_follow_unnumbered());
+            let opts = match follow_options(start.as_ref(), from.as_ref(), &codec, seasons) {
                 Ok(o) => o,
                 Err(e) => {
                     w.set_follow_preview_error(e.into());

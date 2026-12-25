@@ -102,7 +102,7 @@ Settings gains four sections. Their values live in `automation.json` (struct `Au
 - **Temporary speed limits**: Reduced mode for 15 minutes, an hour or until a clock time (`Settings.reduced_until`, Unix seconds). It beats the schedule while it lasts; an end more than 25 hours ahead is ignored (clock set back).
 - **Several magnet links**: `magnets.rs` splits pasted text and judges each link; `add_flow::add_batch` adds the ticked ones off the UI thread, one engine lock per link. Copied-link detection is opt-in, keeps only a hash of the last clipboard text, offers each torrent once per run, and on Windows skips clipboard content marked as hidden from monitors (password managers).
 - **Transfers**: sequential download on or off (off starts each peer at a random point in the queue), super-seeding (BEP 16; per peer one piece offered at a time, the next only once it shows up elsewhere), web seeds (BEP 19), connection encryption (Disabled, Allow, Prefer, Require) and peer-profile presets (Balanced, Light, Fast, Private; Custom once the numbers no longer match).
-- **Create torrent**: builds a `.torrent` from a file or folder with trackers, piece size, comment, private flag and optional web seeds (`url-list`).
+- **Create torrent**: builds a `.torrent` from a file or folder with trackers, piece size, comment, private flag and optional web seeds (`url-list`). The format is v1 (default), hybrid or v2; the v2 parts are made by `create_v2.rs`, to the same `info` as libtorrent 2 writes (each file of a folder padded to a piece boundary).
 
 Library side (`third-party/rqbit` fork): `mse.rs` implements message stream encryption (768-bit DH, RC4 with the first 1024 bytes dropped, hand-rolled big-int, no new crate). The connecting side offers RC4 (and plaintext unless Require); the listening side sniffs the first byte, so plain and encrypted peers share one port. It is tested against itself only, so interop with other clients is unverified. Web seeds are registered on the session per info hash (the app reads `url-list` from the torrent bytes); each URL gets a fetcher that reserves pieces like a peer, pulls them with HTTP range requests (single-file, multi-file and padding files handled) and feeds the normal write and hash-check path. Up to two URLs per torrent; a URL that fails four times in a row rests ten minutes. Magnet `ws=` links and `httpseeds` (BEP 17) are not read.
 
@@ -125,9 +125,20 @@ Settings, Advanced: "Only download while my VPN is connected", "VPN connection" 
 
 ### Stalled downloads, disk space forecast and feed health
 
-- A running download that has received nothing for `stall_minutes` (default 5, 0 = off) is shown as "stalled", with what its peers tell about the cause. The flag clears when data arrives. It changes nothing else.
+- A running download that has received nothing for `stall_minutes` (default 5, 0 = off) is shown as "stalled", with what its peers tell about the cause. The flag clears when data arrives. It changes nothing else unless the smart queue is on.
+- Smart queue (off by default): a stalled download keeps running but stops counting against the active-download limit, so the next queued torrent starts. At most as many stalled downloads as the limit are discounted. When one recovers, the torrent served last goes back to the queue. Paused and force-started torrents are left alone.
+- Torrent priority (Low, Normal, High, Urgent) decides which queued torrent gets the next free slot; manual order holds within a priority. Running downloads are not interrupted. File priorities are separate.
+- Adding a torrent that is already listed, when the new copy has other trackers, asks whether to add them. No second job is made, and a private torrent's trackers are never changed.
+- The Activity tab lists when a torrent was added, checked, queued, paused, resumed, completed and seeded (up to 100 entries, saved with the torrent).
 - The forecast adds up, per drive, what the selected files of queued and running downloads still have to write (`disk_forecast.rs`). Space a file already takes counts as written. Paused downloads are left out, except those the VPN paused. Torrents without a known file list are named instead of counted. A toolbar warning appears when a drive will not fit them, or will end below the low-disk pause limit.
 - `feed_health.json` records, per feed, the last successful refresh, its new releases and the last five failures (without the feed's address, which may hold a token). A feed with nothing new for 30 days is shown as inactive. A check skipped because the VPN is away is not a failure.
+
+### Show names and seasons, tag rules, feed lists
+
+- **Names** on a followed show (PT-23): other titles and abbreviations it is released under, with a preview of the cached releases they match and a warning when another show on the same feeds uses one. Removing a name also forgets the "not recognised" picks that added it.
+- **Seasons** (PT-24): a follow can be limited to some seasons, in the Follow dialog or later. A release reaching into another season is skipped as a whole. Releases without a season number are skipped unless "Also take releases without a season number" is ticked. Choosing a release by hand still works.
+- **Tag rules** (PT-27, `tags.json`): a tag for torrents meeting all of feed, resolution, release group, codec and size. Each rule tags a torrent once, so a tag taken off stays off. The feed condition knows only automatic downloads made after this feature arrived.
+- **OPML** (PT-30): import previews new, already added, repeated and invalid addresses; export asks first when an address looks like it carries a password or token.
 
 ## Alternatives Considered
 

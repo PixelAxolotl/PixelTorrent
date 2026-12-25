@@ -140,6 +140,11 @@ pub fn explain_reason(
             "Skipped: this release uses a different episode numbering scheme than your follow setting."
                 .to_owned()
         }
+        "season-not-followed" => "Skipped: you do not follow this season.".to_owned(),
+        "no-season-number" => {
+            "Skipped: the name has no season number, and this follow is limited to certain seasons."
+                .to_owned()
+        }
         "no-episode" => "Skipped: no episode number found in the title.".to_owned(),
         "title-mismatch" => "Not for this show.".to_owned(),
         "torrent-fetch-failed" => {

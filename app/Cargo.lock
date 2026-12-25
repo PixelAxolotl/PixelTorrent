@@ -4781,6 +4781,7 @@ dependencies = [
  "librqbit-dualstack-sockets",
  "log",
  "network-interface",
+ "quick-xml",
  "reqwest",
  "rfd",
  "ring",

@@ -1,3 +1,4 @@
+pub mod activity;
 pub mod add_flow;
 pub mod anilist;
 pub mod appearance;
@@ -12,6 +13,7 @@ pub mod calendar_model;
 pub mod clipboard;
 pub mod commands;
 pub mod create;
+mod create_v2;
 pub mod decisions;
 #[cfg(unix)]
 pub mod desktop;
@@ -31,6 +33,7 @@ pub mod logging;
 pub mod magnets;
 pub mod missing;
 pub mod net;
+pub mod opml;
 pub mod organize;
 mod own_files;
 pub mod peersession;
@@ -50,6 +53,7 @@ pub mod sealed;
 pub mod series;
 pub mod series_poll;
 pub mod settings_search;
+pub mod show_settings;
 pub mod stats;
 pub mod store;
 pub mod tags;

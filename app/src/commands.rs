@@ -122,7 +122,7 @@ fn http_url_ok(s: &str) -> bool {
     matches!(url.scheme(), "http" | "https") && url.host_str().is_some_and(|host| !host.is_empty())
 }
 
-pub(crate) fn decode_magnet(link: &str) -> Result<(String, Option<String>), CmdError> {
+pub fn decode_magnet(link: &str) -> Result<(String, Option<String>), CmdError> {
     if !link.starts_with("magnet:?xt=") {
         return Err(bad_magnet("link must start with magnet:?xt="));
     }
@@ -2408,6 +2408,51 @@ pub fn create_job_tag(store: &Store, job_id: &str, tag: &str) -> Result<String, 
     Ok(name)
 }
 
+fn bad_tag(e: crate::tags::TagError) -> CmdError {
+    CmdError::new("bad_tag", e.to_string())
+}
+
+pub fn add_tag_rule(store: &Store, rule: crate::tags::TagRule) -> Result<u64, CmdError> {
+    let mut tags = store.load_tags()?;
+    let id = tags.add_rule(rule).map_err(bad_tag)?;
+    store.save_tags(&tags)?;
+    Ok(id)
+}
+
+pub fn remove_tag_rule(store: &Store, id: u64) -> Result<(), CmdError> {
+    let mut tags = store.load_tags()?;
+    if tags.remove_rule(id) {
+        store.save_tags(&tags)?;
+    }
+    Ok(())
+}
+
+/// Remember which feed item an automatic download came from, for tag rules.
+pub fn record_tag_source(
+    store: &Store,
+    job_id: &str,
+    feed_id: &str,
+    title: &str,
+) -> Result<(), CmdError> {
+    let mut tags = store.load_tags()?;
+    tags.record_source(job_id, feed_id, title);
+    store.save_tags(&tags)?;
+    Ok(())
+}
+
+/// Run the tag rules over the torrent list; returns the new tags when changed.
+pub fn apply_tag_rules(store: &Store, jobs: &[Job]) -> Result<Option<crate::tags::Tags>, CmdError> {
+    let mut tags = store.load_tags()?;
+    let subjects = jobs
+        .iter()
+        .map(|j| (j.id.as_str(), j.name.as_str(), j.size_bytes));
+    if !tags.apply_rules(subjects) {
+        return Ok(None);
+    }
+    store.save_tags(&tags)?;
+    Ok(Some(tags))
+}
+
 /// Give a followed show's new download the tags set on the show.
 pub fn copy_show_tags(store: &Store, show: &str, job_id: &str) -> Result<(), CmdError> {
     let mut tags = store.load_tags()?;
@@ -2472,6 +2517,17 @@ pub fn move_job_down<B: crate::engine::Backend>(
     engine.move_down(id).map_err(CmdError::from)
 }
 
+pub fn set_jobs_priority<B: crate::engine::Backend>(
+    engine: &mut Engine<B>,
+    ids: &[String],
+    priority: crate::engine::Priority,
+) -> Result<(), CmdError> {
+    for id in ids {
+        engine.set_priority(id, priority).map_err(CmdError::from)?;
+    }
+    Ok(())
+}
+
 pub fn set_file_enabled<B: crate::engine::Backend>(
     engine: &mut Engine<B>,
     id: &str,
@@ -2529,6 +2585,11 @@ pub struct SmartRule {
     pub audio_codec: String,
     pub version: String,
     pub group: String,
+}
+
+/// Whether an address can be subscribed to.
+pub(crate) fn feed_url_ok(url: &str) -> bool {
+    validate_feed_url(url).is_ok()
 }
 
 fn validate_feed_url(url: &str) -> Result<(), CmdError> {
@@ -3811,6 +3872,7 @@ pub struct QuietInput {
     pub disk_min_mb: String,
     pub keep_awake: bool,
     pub stall_minutes: String,
+    pub smart_queue: bool,
     pub warn_suspicious: bool,
     pub update_check: bool,
     pub blocklist_auto_update: bool,
@@ -3855,6 +3917,7 @@ pub fn apply_quiet(store: &Store, input: &QuietInput) -> Result<Settings, CmdErr
     q.disk_min_mb = disk_min_mb;
     q.keep_awake = input.keep_awake;
     q.stall_minutes = stall_minutes;
+    q.smart_queue = input.smart_queue;
     q.warn_suspicious = input.warn_suspicious;
     q.update_check = input.update_check;
     q.blocklist_auto_update = input.blocklist_auto_update;
