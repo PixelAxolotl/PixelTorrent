@@ -4,11 +4,12 @@
 //! happen with no lock held (see the lock-order note in `main.rs`).
 
 use crate::automation::{self, Automation, ScriptVars};
-use crate::engine::{Backend, CompletedJob, Engine, RememberSource};
-use crate::library_folders::LibraryFolders;
+use crate::engine::{Backend, Engine, Job, RememberSource};
+use crate::library_folders::{self, LibraryFolders};
 use crate::organize::{self, Finished};
 use crate::store::Store;
 use std::path::Path;
+use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Mutex, MutexGuard};
 
 fn lock<T>(m: &Mutex<T>) -> MutexGuard<'_, T> {
@@ -269,8 +270,11 @@ pub fn handle_completions<B: Backend>(
         ) {
             notes.push(format!("history for {} failed: {e}", job.name));
         }
+        // Noted, not added here: a copy would hold up everything else.
         if !job.history_only {
-            notes.extend(add_to_library(engine, store, &job, Path::new(&dir)));
+            if let Err(e) = library_folders::queue(store, [job.id.as_str()]) {
+                notes.push(format!("{} was not added to the library: {e}", job.name));
+            }
         }
         // Before the command starts: it must never run twice.
         let handled = lock(engine).completion_handled(&job);
@@ -301,62 +305,80 @@ pub fn handle_completions<B: Backend>(
     notes
 }
 
-/// Put the episodes that were already finished when the library was turned on,
-/// or moved, into it. Adding one that is there already does nothing. Blocks on
-/// the disk: call it with no lock held.
+/// Note the episodes that were already finished when the library was turned on,
+/// or moved, for `run_library`. Adding one that is there already does nothing.
 pub fn backfill_library<B: Backend>(engine: &Mutex<Engine<B>>, store: &Store) -> Vec<String> {
-    let finished: Vec<_> = {
+    let finished: Vec<String> = {
         let engine = lock(engine);
-        engine
-            .jobs()
-            .into_iter()
-            .filter(|job| job.is_finished() && !engine.is_moving(&job.id))
-            .collect()
+        let jobs = engine.jobs().into_iter();
+        jobs.filter(Job::is_finished).map(|job| job.id).collect()
     };
-    let mut told = Vec::new();
-    for job in finished {
-        // One torrent at a time, so the engine is free while files are linked.
-        let place = lock(engine).location_context(&job.id).ok();
-        let Some(place) = place else {
-            continue;
-        };
-        told.extend(organize::add_finished(
-            store,
-            &Finished {
-                id: &job.id,
-                name: &job.name,
-                dir: &place.content_dir,
-                torrent: place.bytes.as_deref(),
-                selected: place.selected.as_ref(),
-            },
-        ));
-    }
-    told
+    let queued = library_folders::queue(store, finished.iter().map(String::as_str));
+    queued.err().into_iter().collect()
 }
 
-/// Before the completion counts as dealt with, so after a crash it is done again.
-fn add_to_library<B: Backend>(
+/// Put the episodes of the noted torrents into the library. While the library
+/// folder is not there they stay noted, and `waiting` keeps that from being said
+/// each time. A copy can take long: run this on a thread of its own, with no
+/// lock held.
+pub fn run_library<B: Backend>(
     engine: &Mutex<Engine<B>>,
     store: &Store,
-    job: &CompletedJob,
-    dir: &Path,
+    waiting: &AtomicBool,
 ) -> Vec<String> {
-    let folders = LibraryFolders::load(store);
-    if folders.is_ok_and(|f| !f.enabled) {
+    let folders = match LibraryFolders::load(store) {
+        Ok(folders) => folders,
+        Err(e) => return vec![e],
+    };
+    let Some(folder) = folders.current.filter(|_| folders.enabled) else {
         return Vec::new();
+    };
+    let there = || Path::new(&folder.path).is_dir();
+    let mut notes = Vec::new();
+    for id in &folders.pending {
+        if !there() {
+            if !waiting.swap(true, Ordering::SeqCst) {
+                notes.push(format!(
+                    "the library folder {} is not there; finished episodes are added when it is back",
+                    folder.path
+                ));
+            }
+            return notes;
+        }
+        waiting.store(false, Ordering::SeqCst);
+        let found = {
+            let engine = lock(engine);
+            let job = engine.jobs().into_iter().find(|job| job.id == *id);
+            match job {
+                // Later: its files are on their way, or being checked.
+                Some(job) if engine.is_moving(id) || !job.is_finished() => continue,
+                Some(job) => Some((job.name, engine.location_context(id))),
+                None => None,
+            }
+        };
+        match found {
+            Some((name, Ok(place))) => notes.extend(organize::add_finished(
+                store,
+                &Finished {
+                    id,
+                    name: &name,
+                    dir: &place.content_dir,
+                    torrent: place.bytes.as_deref(),
+                    selected: place.selected.as_ref(),
+                },
+            )),
+            Some((name, Err(e))) => {
+                notes.push(format!("{name} was not added to the library: {e}"));
+            }
+            None => log::warn!("library: {id} left the list before it was added"),
+        }
+        // The folder can go away in the middle.
+        if there() {
+            if let Err(e) = library_folders::unqueue(store, id) {
+                notes.push(e);
+                return notes;
+            }
+        }
     }
-    let place = {
-        let engine = lock(engine);
-        let same = engine.generation(&job.id) == Some(job.generation);
-        engine.location_context(&job.id).ok().filter(|_| same)
-    };
-    let (torrent, selected) = place.map_or((None, None), |p| (p.bytes, p.selected));
-    let done = Finished {
-        id: &job.id,
-        name: &job.name,
-        dir,
-        torrent: torrent.as_deref(),
-        selected: selected.as_ref(),
-    };
-    organize::add_finished(store, &done)
+    notes
 }

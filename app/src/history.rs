@@ -97,6 +97,9 @@ pub struct EpisodeRecord {
     pub location: Option<String>,
     #[serde(default)]
     pub video_files: Option<Vec<String>>,
+    /// Where the tidy library put the episodes.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub library_files: Vec<String>,
     #[serde(default)]
     pub upgraded: bool,
     /// The user removed this torrent before it finished downloading.
@@ -142,6 +145,7 @@ impl EpisodeRecord {
             completed_at: None,
             location: None,
             video_files: None,
+            library_files: Vec::new(),
             upgraded,
             removed_incomplete: false,
         })
@@ -265,6 +269,7 @@ impl EpisodeHistory {
                     completed_at: None,
                     location: None,
                     video_files: None,
+                    library_files: Vec::new(),
                     upgraded: eps.iter().any(|(_, e)| e.upgraded),
                     removed_incomplete: false,
                 };

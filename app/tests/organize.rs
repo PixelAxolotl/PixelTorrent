@@ -1,11 +1,12 @@
 //! Finished episodes in the library: names, links, copies, and what is left alone.
 
+use pixeltorrent::commands::episode_history_rows_from;
 use pixeltorrent::engine::{Engine, EngineCaps};
 use pixeltorrent::history::{EpisodeHistory, EpisodeRecord};
-use pixeltorrent::library_folders::{choose, LibraryFolders};
+use pixeltorrent::library_folders::{choose, set_copy, LibraryFolders};
 use pixeltorrent::organize::{add_finished, Finished};
 use pixeltorrent::peersession::{PeerSession, SessionConfig};
-use pixeltorrent::store::{Settings, Store};
+use pixeltorrent::store::{EpisodeHistoryEntry, Settings, Store};
 use std::collections::HashSet;
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicU64, Ordering};
@@ -337,4 +338,67 @@ fn v2_and_hybrid_torrents_are_added_too() {
         assert_eq!(read(first), b"first");
         assert_eq!(read(EPISODE), b"the second");
     }
+}
+
+#[test]
+fn a_file_with_two_episodes_is_named_for_both() {
+    let world = World::new();
+    world.record(&["S01E01", "S01E02", "S01E03", "E07", "E08"]);
+    let notes = world.finish(
+        &[
+            ("My.Show.S01E01-E02.1080p.mkv", b"double"),
+            ("My.Show.S01E03.1080p.mkv", b"three"),
+            // One of the two is not recorded.
+            ("My.Show.S01E03E04.1080p.mkv", b"not ours"),
+        ],
+        None,
+    );
+    assert_eq!(
+        tree(&world.library()),
+        [
+            "My Show/Season 01/My Show - S01E01-E02.mkv",
+            "My Show/Season 01/My Show - S01E03.mkv",
+        ]
+    );
+    assert_eq!(notes.len(), 2, "{notes:?}");
+}
+
+#[test]
+fn with_copy_ticked_the_library_has_a_file_of_its_own() {
+    let world = World::new();
+    set_copy(&world.store, true).unwrap();
+    world.record(&["S01E02"]);
+    let files: &[(&str, &[u8])] = &[("video.mkv", b"episode")];
+    world.finish(files, None);
+    assert_eq!(tree(&world.library()), [EPISODE]);
+    // Writing to the torrent's file does not reach it.
+    std::fs::write(world.show().join("video.mkv"), b"changed").unwrap();
+    assert_eq!(
+        std::fs::read(world.library().join(EPISODE)).unwrap(),
+        b"episode"
+    );
+}
+
+#[test]
+fn the_history_says_where_in_the_library_an_episode_is() {
+    let world = World::new();
+    world.record(&["S01E02"]);
+    let files: &[(&str, &[u8])] = &[("video.mkv", b"episode")];
+    world.finish(files, None);
+    // A completion that comes again notes it once.
+    world.finished(files, None);
+    let history = world.store.episode_history_load().entry;
+    let EpisodeHistoryEntry::Loaded(history) = history else {
+        panic!("no history");
+    };
+    let there = world.library().join(EPISODE);
+    let noted = &history.records[0].library_files;
+    assert_eq!(noted.len(), 1);
+    // Compared as paths: Windows writes the separators the other way.
+    assert_eq!(Path::new(&noted[0]), there);
+    let rows = episode_history_rows_from(&history.records);
+    assert!(rows[0].library_label.starts_with("In the library: "));
+    std::fs::remove_file(there).unwrap();
+    let rows = episode_history_rows_from(&history.records);
+    assert_eq!(rows[0].library_open, "");
 }

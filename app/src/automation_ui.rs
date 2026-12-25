@@ -267,6 +267,7 @@ pub fn refresh(w: &Main, shared: &Arc<Shared>, store: &Store, jobs: &[Job]) {
             let dir = library.current.map_or(String::new(), |f| f.path);
             w.set_library_enabled(library.enabled);
             w.set_library_dir(dir.into());
+            w.set_library_copy(library.copy);
         }
         Err(e) => w.set_auto_status(e.into()),
     }
@@ -340,6 +341,8 @@ pub fn wire(window: &Main, shared: &Arc<Shared>) {
                 let before = LibraryFolders::load(&store)
                     .ok()
                     .and_then(|f| f.current.filter(|_| f.enabled));
+                // First, so that what goes in because of this save is placed so.
+                library_folders::set_copy(&store, w.get_library_copy())?;
                 let after = library_folders::choose(&engine, &store, on, &dir)?;
                 let after = after.current.filter(|_| after.enabled);
                 // Newly on, or a new folder: what already finished goes in too.

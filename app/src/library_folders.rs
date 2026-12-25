@@ -11,6 +11,7 @@ use crate::guarded_storage::folder_id;
 use crate::reattach::{plain, resolve};
 use crate::store::{EpisodeHistoryEntry, Store, StoreError};
 use serde::{Deserialize, Serialize};
+use std::collections::BTreeSet;
 use std::io;
 use std::path::{Path, PathBuf};
 use std::sync::{Mutex, MutexGuard};
@@ -36,6 +37,11 @@ pub struct LibraryFolders {
     pub used: bool,
     /// Library folders of before that had something put in them.
     pub former: Vec<Folder>,
+    /// Copy episodes instead of giving the torrent's file a second name.
+    pub copy: bool,
+    /// Finished torrents whose episodes are still to be added. Saved, so that
+    /// neither a restart nor a folder that is away for a while loses them.
+    pub pending: BTreeSet<String>,
 }
 
 /// A folder as the disk has it.
@@ -197,6 +203,44 @@ pub fn refuse(store: &Store, dirs: &[PathBuf], files: &[PathBuf]) -> Result<(), 
     save(store, &folders)
 }
 
+/// Note finished torrents for the library; nothing while it is off.
+pub fn queue<'a>(store: &Store, ids: impl IntoIterator<Item = &'a str>) -> Result<(), String> {
+    let _changing = changing();
+    let mut folders = LibraryFolders::load(store)?;
+    if !folders.enabled {
+        return Ok(());
+    }
+    let before = folders.pending.len();
+    folders.pending.extend(ids.into_iter().map(str::to_owned));
+    match folders.pending.len() == before {
+        true => Ok(()),
+        false => save(store, &folders),
+    }
+}
+
+/// The torrent is dealt with.
+pub(crate) fn unqueue(store: &Store, id: &str) -> Result<(), String> {
+    let _changing = changing();
+    let mut folders = LibraryFolders::load(store)?;
+    match folders.pending.remove(id) {
+        true => save(store, &folders),
+        false => Ok(()),
+    }
+}
+
+/// Whether episodes are copied from now on. What is in the library stays as it is.
+pub fn set_copy(store: &Store, copy: bool) -> Result<(), String> {
+    let _changing = changing();
+    let mut folders = LibraryFolders::load(store)?;
+    match folders.copy == copy {
+        true => Ok(()),
+        false => {
+            folders.copy = copy;
+            save(store, &folders)
+        }
+    }
+}
+
 fn save(store: &Store, folders: &LibraryFolders) -> Result<(), String> {
     store
         .save_library_folders(folders)
@@ -320,6 +364,10 @@ pub fn choose<B: Backend>(
         folders.used |= folders.former.len() != before;
     }
     folders.enabled = enabled;
+    // Turning it on again adds all that is finished.
+    if !enabled {
+        folders.pending.clear();
+    }
     save(store, &folders)?;
     Ok(folders)
 }

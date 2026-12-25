@@ -6,10 +6,12 @@ use pixeltorrent::engine::{
     AddSpec, Backend, Engine, EngineCaps, EngineError, JobState, PeerRow, RememberSource,
     TorrentStats,
 };
+use pixeltorrent::library_folders::{self, LibraryFolders};
 use pixeltorrent::peersession::ListedFile;
 use pixeltorrent::store::Store;
 use std::collections::HashSet;
 use std::path::PathBuf;
+use std::sync::atomic::AtomicBool;
 use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::{Arc, Mutex};
 
@@ -846,6 +848,9 @@ fn a_finished_episode_goes_into_the_library_from_where_it_was_moved() {
     };
     let notes = autorun::handle_completions(&engine, &store, &auto);
     assert!(notes.iter().any(|n| n.starts_with("moved")), "{notes:?}");
+    // Once the moved torrent is seeding again.
+    engine.lock().unwrap().tick_elapsed(1);
+    let notes = autorun::run_library(&engine, &store, &AtomicBool::new(false));
     assert!(
         notes.iter().any(|n| n.starts_with("added 1 episode")),
         "{notes:?}"
@@ -855,4 +860,39 @@ fn a_finished_episode_goes_into_the_library_from_where_it_was_moved() {
     let content = engine.lock().unwrap().content_dir("aa");
     assert!(content.starts_with(&dest));
     assert_eq!(std::fs::read(content.join("video.mkv")).unwrap(), b"A");
+}
+
+#[test]
+fn the_library_is_filled_later_and_waits_for_its_folder() {
+    let _alone = alone();
+    let (dir, engine, store, _) = move_hist_setup("library");
+    store
+        .transact_episode_history(|history| {
+            history.records[0].series_title = "My Show".into();
+            true
+        })
+        .unwrap();
+    let library = dir.join("library");
+    std::fs::create_dir_all(&library).unwrap();
+    let path = library.to_string_lossy().into_owned();
+    library_folders::choose(&engine.lock().unwrap(), &store, true, &path).unwrap();
+    let pending = || LibraryFolders::load(&store).unwrap().pending;
+
+    autorun::handle_completions(&engine, &store, &Automation::default());
+    assert_eq!(pending().len(), 1, "noted, not added yet");
+    assert_eq!(std::fs::read_dir(&library).unwrap().count(), 0);
+
+    std::fs::remove_dir(&library).unwrap();
+    let waiting = AtomicBool::new(false);
+    let notes = autorun::run_library(&engine, &store, &waiting);
+    assert!(notes[0].contains("is not there"), "{notes:?}");
+    assert!(autorun::run_library(&engine, &store, &waiting).is_empty());
+    assert_eq!(pending().len(), 1);
+
+    std::fs::create_dir(&library).unwrap();
+    let notes = autorun::run_library(&engine, &store, &waiting);
+    assert!(pending().is_empty(), "{notes:?}");
+    assert!(library
+        .join("My Show/Season 01/My Show - S01E01.mkv")
+        .is_file());
 }

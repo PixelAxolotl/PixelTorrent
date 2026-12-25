@@ -9,7 +9,7 @@
 //! again at the next start and finishes the job.
 
 use crate::guarded_storage::{entry, file_id, links, FileId};
-use crate::history::{is_video_file, EpisodeRecord};
+use crate::history::{is_video_file, EpisodeHistory, EpisodeRecord};
 use crate::library::{self, OrganizeMode, TemplateVars};
 use crate::library_folders::{self, LibraryFolders};
 use crate::reattach::{resolve, torrent_files};
@@ -106,8 +106,9 @@ fn is_extra(path: &Path, show: &str) -> bool {
     extra(name) || folders.any(|f| f.len() == 1 && extra(&f))
 }
 
-/// Which recorded episode a file of a batch is; `None` when that is not sure.
-fn match_episode(record: &EpisodeRecord, path: &Path) -> Option<Episode> {
+/// Which recorded episodes a file of a batch holds, in order; `None` when that
+/// is not sure. A file with several holds neighbours of one season.
+fn match_episodes(record: &EpisodeRecord, path: &Path) -> Option<Vec<Episode>> {
     let parsed = parse(&stem(path));
     let title = words(parsed.title.as_deref()?).concat();
     let release = parse(&record.release_title).title.unwrap_or_default();
@@ -115,7 +116,7 @@ fn match_episode(record: &EpisodeRecord, path: &Path) -> Option<Episode> {
     if title.is_empty() || !known.iter().any(|k| words(k).concat() == title) {
         return None;
     }
-    let episodes = match parsed.absolute_ep {
+    let mut episodes = match parsed.absolute_ep {
         _ if !parsed.season_episodes.is_empty() => parsed.season_episodes,
         Some(number) => vec![(None, number)],
         None => {
@@ -123,23 +124,33 @@ fn match_episode(record: &EpisodeRecord, path: &Path) -> Option<Episode> {
             episodes.map(|e| (parsed.season, *e)).collect()
         }
     };
-    let [episode] = episodes[..] else {
+    episodes.sort_unstable();
+    episodes.dedup();
+    let neighbours = episodes
+        .windows(2)
+        .all(|pair| pair[0].0 == pair[1].0 && pair[0].1.checked_add(1) == Some(pair[1].1));
+    if episodes.is_empty() || !neighbours {
         return None;
+    }
+    let recorded = |episode: &Episode| {
+        let pack = episode.0.map(crate::series::pack_key);
+        let mut keys = record.episode_keys.iter();
+        keys.any(|k| Some(k) == pack.as_ref() || episode_of_key(k) == Some(*episode))
     };
-    let pack = episode.0.map(crate::series::pack_key);
-    let mut keys = record.episode_keys.iter();
-    keys.any(|k| Some(k) == pack.as_ref() || episode_of_key(k) == Some(episode))
-        .then_some(episode)
+    episodes.iter().all(recorded).then_some(episodes)
 }
 
-/// Where in the library an episode goes.
-fn place_of(record: &EpisodeRecord, episode: Episode, file: &Path) -> Result<PathBuf, String> {
+/// Where in the library the file of an episode goes; one with several is named
+/// `S01E01-E02`, as media servers read it.
+fn place_of(record: &EpisodeRecord, episodes: &[Episode], file: &Path) -> Result<PathBuf, String> {
     let show = match record.series_title.trim() {
         "" => parse(&record.release_title).title,
         title => Some(title.to_owned()),
     };
     let ext = file.extension().map(|e| e.to_string_lossy().into_owned());
-    let (season, number) = episode;
+    let &[(season, number), ..] = episodes else {
+        return Err("no episode".to_owned());
+    };
     let vars = TemplateVars {
         series: show,
         season,
@@ -152,7 +163,26 @@ fn place_of(record: &EpisodeRecord, episode: Episode, file: &Path) -> Result<Pat
         Some(_) => library::DEFAULT_TEMPLATE,
         None => ABSOLUTE_TEMPLATE,
     };
-    library::render_relative_path(template, &vars).map_err(|e| e.to_string())
+    let place = library::render_relative_path(template, &vars).map_err(|e| e.to_string())?;
+    let Some(&(_, last)) = episodes.get(1..).and_then(<[_]>::last) else {
+        return Ok(place);
+    };
+    let mut name = stem(&place);
+    name.push_str(&match season {
+        Some(_) => format!("-E{last:02}"),
+        None => format!("-{last:02}"),
+    });
+    if let Some(ext) = place.extension() {
+        name = format!("{name}.{}", ext.to_string_lossy());
+    }
+    Ok(place.with_file_name(name))
+}
+
+/// A video, its place in the library, and the show's record it belongs to.
+struct Place<'a> {
+    video: PathBuf,
+    place: PathBuf,
+    record: &'a EpisodeRecord,
 }
 
 /// The library places of the `videos` of a torrent, and how many have none
@@ -160,7 +190,7 @@ fn place_of(record: &EpisodeRecord, episode: Episode, file: &Path) -> Result<Pat
 fn plan(
     records: &[EpisodeRecord],
     videos: Vec<PathBuf>,
-) -> Result<(Vec<(PathBuf, PathBuf)>, usize), String> {
+) -> Result<(Vec<Place<'_>>, usize), String> {
     let mut keys: Vec<&String> = records.iter().flat_map(|r| &r.episode_keys).collect();
     keys.sort_unstable();
     keys.dedup();
@@ -173,19 +203,31 @@ fn plan(
     // One file for one episode needs no telling name.
     if let ([video], [key], Some(record)) = (&videos[..], &keys[..], records.first()) {
         if let Some(episode) = episode_of_key(key) {
-            let place = place_of(record, episode, video)?;
-            return Ok((vec![(video.clone(), place)], 0));
+            let place = place_of(record, &[episode], video)?;
+            let video = video.clone();
+            return Ok((
+                vec![Place {
+                    video,
+                    place,
+                    record,
+                }],
+                0,
+            ));
         }
     }
     let (mut places, mut unclear) = (Vec::new(), 0);
     for video in videos {
         let found = records
             .iter()
-            .find_map(|r| Some((r, match_episode(r, &video)?)));
+            .find_map(|r| Some((r, match_episodes(r, &video)?)));
         match found {
-            Some((record, episode)) => {
-                let place = place_of(record, episode, &video)?;
-                places.push((video, place));
+            Some((record, episodes)) => {
+                let place = place_of(record, &episodes, &video)?;
+                places.push(Place {
+                    video,
+                    place,
+                    record,
+                });
             }
             None => unclear += 1,
         }
@@ -248,10 +290,18 @@ fn add(store: &Store, done: &Finished) -> Result<Vec<String>, String> {
         library_folders::mark_used(store, &folder)?;
     }
     let (mut added, mut notes) = (0, Vec::new());
-    for (video, place) in places {
-        match put(store, &done.dir.join(&video), &root, &place) {
-            Ok(true) => added += 1,
-            Ok(false) => {}
+    let mut there = Vec::new();
+    for Place {
+        video,
+        place,
+        record,
+    } in places
+    {
+        match put(store, &done.dir.join(&video), &root, &place, folders.copy) {
+            Ok((dest, new)) => {
+                added += usize::from(new);
+                there.push((record, dest));
+            }
             Err(e) => {
                 log::error!("library: {}: {e}", video.display());
                 notes.push(format!(
@@ -260,6 +310,9 @@ fn add(store: &Store, done: &Finished) -> Result<Vec<String>, String> {
                 ));
             }
         }
+    }
+    if let Err(e) = remember(store, &there) {
+        log::error!("library: cannot note where {}'s episodes are: {e}", done.id);
     }
     let count = |n: usize, what: &str| format!("{n} {what}{}", if n == 1 { "" } else { "s" });
     if added > 0 {
@@ -274,6 +327,31 @@ fn add(store: &Store, done: &Finished) -> Result<Vec<String>, String> {
         ));
     }
     Ok(notes)
+}
+
+/// Note in the episode history where in the library the episodes are.
+fn remember(store: &Store, there: &[(&EpisodeRecord, PathBuf)]) -> Result<(), String> {
+    if there.is_empty() {
+        return Ok(());
+    }
+    let change = |history: &mut EpisodeHistory| {
+        let mut changed = false;
+        for (from, dest) in there {
+            let path = dest.to_string_lossy().into_owned();
+            let row = history
+                .records
+                .iter_mut()
+                .find(|r| r.same_download(from) && r.added_at == from.added_at);
+            if let Some(row) = row.filter(|r| !r.library_files.contains(&path)) {
+                row.library_files.push(path);
+                changed = true;
+            }
+        }
+        changed
+    };
+    EpisodeHistory::transact_history(store, change)
+        .map(drop)
+        .map_err(|e| e.to_string())
 }
 
 /// Whether the same content is at both places already.
@@ -304,9 +382,16 @@ fn same(source: &Path, there: &Path) -> bool {
     regular && equal().unwrap_or(false)
 }
 
-/// `false`: it is there already. Another file of that name stays, and this one
-/// gets ` (2)` behind its name.
-fn put(store: &Store, source: &Path, root: &Path, place: &Path) -> Result<bool, String> {
+/// Where the file is in the library now, and `false` when it was there already.
+/// Another file of that name stays, and this one gets ` (2)` behind its name.
+/// With `always_copy` it is never a second name of the torrent's file.
+fn put(
+    store: &Store,
+    source: &Path,
+    root: &Path,
+    place: &Path,
+    always_copy: bool,
+) -> Result<(PathBuf, bool), String> {
     // A folder in the library can be a link that leads out of it.
     let real = |path: &Path| {
         resolve(path).map_err(|e| format!("cannot tell where {} is: {e}", path.display()))
@@ -324,10 +409,15 @@ fn put(store: &Store, source: &Path, root: &Path, place: &Path) -> Result<bool, 
             .map_err(|e| e.to_string())?;
         let dest = planned.destination;
         if taken(&dest) {
-            return Ok(false);
+            return Ok((dest, false));
         }
-        match link_or_copy(store, source, &dest, link_counted) {
-            Ok(()) => return Ok(true),
+        // Inside the library a link is still how the finished copy gets its name.
+        let link = |from: &Path, to: &Path| match always_copy && from == source {
+            true => Err(io::ErrorKind::Unsupported.into()),
+            false => link_counted(from, to),
+        };
+        match link_or_copy(store, source, &dest, link) {
+            Ok(()) => return Ok((dest, true)),
             // Something came there just now: look again.
             Err(_) if taken(&dest) => {}
             Err(e) => return Err(e),

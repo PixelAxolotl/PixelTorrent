@@ -82,6 +82,7 @@ fn record(job_id: &str, keys: &[&str], added_at: u64) -> EpisodeRecord {
         added_at,
         completed_at: None,
         location: None,
+        library_files: Vec::new(),
         video_files: None,
         upgraded: false,
         removed_incomplete: false,

@@ -82,7 +82,7 @@ pub const SETTINGS: &[Setting] = &[
     entry("watch-folder", 9, "Watch folder", "add torrent files automatically"),
     entry("move-finished", 9, "Move finished downloads", "completed folder"),
     entry("run-command", 9, "Run a command when a download finishes", "script program"),
-    entry("tidy-library", 9, "Tidy library", "episodes season rename plex jellyfin media"),
+    entry("tidy-library", 9, "Tidy library", "episodes season rename plex jellyfin media copy link hardlink"),
     entry("speed-schedule", 10, "Speed schedule", "time of day night limits windows"),
     entry("speed-groups", 10, "Speed groups", "shared limit budget"),
     entry("sequential", 11, "Download sequentially", "order streaming play while downloading"),

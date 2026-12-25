@@ -1673,6 +1673,9 @@ pub struct EpisodeHistoryRow {
     pub job_id: String,
     pub upgraded: bool,
     pub can_locate: bool,
+    /// Where the tidy library has it, when a file is still there.
+    pub library_label: String,
+    pub library_open: String,
 }
 
 /// History rows for one show, newest first. Checks the filesystem for each
@@ -1731,7 +1734,20 @@ pub fn episode_history_rows_from_with_probe(
                     open_reveal = true;
                 }
             }
+            let in_library: Vec<&String> = record
+                .library_files
+                .iter()
+                .filter(|f| Path::new(f).is_file())
+                .collect();
+            let library_label = match in_library[..] {
+                [] => String::new(),
+                [file] => format!("In the library: {file}"),
+                [file, ..] => format!("In the library: {file} and {} more", in_library.len() - 1),
+            };
+            let library_open = in_library.first().map(|f| (*f).clone()).unwrap_or_default();
             EpisodeHistoryRow {
+                library_label,
+                library_open,
                 episode_keys: record.episode_keys.clone(),
                 release_title: record.release_title.clone(),
                 group: record.group.clone(),
@@ -1889,6 +1905,7 @@ pub fn note_locations_before_removal<B: crate::engine::Backend>(
                                 video_files: snap.and_then(|sn| {
                                     (!sn.video_files.is_empty()).then(|| sn.video_files.clone())
                                 }),
+                                library_files: Vec::new(),
                                 upgraded: st.upgraded,
                                 removed_incomplete: true,
                             });

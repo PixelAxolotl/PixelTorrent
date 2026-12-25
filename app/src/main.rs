@@ -89,6 +89,7 @@ struct Shared {
     add_window: Mutex<Option<slint::Weak<AddWindow>>>,
     /// Set when the library was turned on or moved; the worker fills it.
     library_backfill: AtomicBool,
+    library_thread: Arc<worker::LibraryThread>,
     /// Calendar tab view state; leaf lock.
     calendar: calendar_ui::State,
     /// Speed group chosen at add time, by torrent id; applied on the next tick.
@@ -3475,6 +3476,8 @@ fn spawn_episode_dialog(
                             open_reveal: r.open_reveal,
                             job_id: r.job_id.into(),
                             can_locate: r.can_locate,
+                            library: r.library_label.into(),
+                            library_open: r.library_open.into(),
                         })
                         .collect();
                     w.set_episode_history_rows(ModelRc::new(std::rc::Rc::new(VecModel::from(
@@ -6053,6 +6056,7 @@ fn main() {
         torrent_http,
         requests: Mutex::new(Some(request_tx)),
         library_backfill: AtomicBool::new(false),
+        library_thread: Default::default(),
         files: Mutex::new(None),
         files_window: Mutex::new(None),
         main_window: Mutex::new(None),

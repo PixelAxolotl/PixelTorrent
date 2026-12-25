@@ -266,6 +266,8 @@ struct EpisodeHistoryRow {
     open-reveal: bool,
     job-id: string,
     can-locate: bool,
+    library: string,
+    library-open: string,
 }
 
 // One missing episode in the Episodes dialog, with its matching releases.
@@ -2885,6 +2887,7 @@ export component Main inherits Window {
     callback auto-browse-move();
     in-out property <bool> library-enabled;
     in-out property <string> library-dir;
+    in-out property <bool> library-copy;
     callback library-browse();
     in-out property <bool> sched-enabled;
     in property <[SchedRow]> sched-rows;
@@ -7487,7 +7490,11 @@ export component Main inherits Window {
                                             value <=> root.library-dir;
                                             browse-clicked => { root.library-browse(); }
                                         }
-                                        Hint { text: "Episodes appear as Show/Season 01/Show - S01E02.mkv. The torrent keeps its own files and goes on seeding. On the same drive both names share one file and use no extra space, so do not edit the file in the library; on another drive it is a copy. The folder must be apart from the folders torrents use: not the same, not in one and not around one."; }
+                                        PtCheck {
+                                            text: "Copy episodes instead of linking them";
+                                            checked <=> root.library-copy;
+                                        }
+                                        Hint { text: "Episodes appear as Show/Season 01/Show - S01E02.mkv. The torrent keeps its own files and goes on seeding. On the same drive both names share one file and use no extra space, so do not edit the file in the library; on another drive, or with Copy ticked, it is a copy of its own. The folder must be apart from the folders torrents use: not the same, not in one and not around one."; }
                                     }
                                     HorizontalLayout {
                                         spacing: 12px;
@@ -9754,6 +9761,23 @@ export component Main inherits Window {
                                     font-size: 11px;
                                     color: Theme.text-dim;
                                     overflow: elide;
+                                }
+                                if row.library != "": HorizontalLayout {
+                                    spacing: 8px;
+                                    Text {
+                                        text: row.library;
+                                        font-size: 11px;
+                                        color: Theme.text-dim;
+                                        horizontal-stretch: 1;
+                                        wrap: word-wrap;
+                                    }
+                                    PtButton {
+                                        text: "Show in library";
+                                        compact: true;
+                                        clicked => {
+                                            root.episode-history-show-in-folder(row.library-open, true);
+                                        }
+                                    }
                                 }
                                 HorizontalLayout {
                                     spacing: 8px;

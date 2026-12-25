@@ -3,6 +3,7 @@
 //! window. Locks are taken briefly, in the documented order, never across I/O.
 
 use super::*;
+use pixeltorrent::library_folders::LibraryFolders;
 use std::sync::mpsc::Receiver;
 
 /// Seconds between two tries to fetch the file list of one magnet link.
@@ -25,6 +26,15 @@ enum WorkerEvent {
         result: Result<Vec<u8>, String>,
         layout: ContentLayout,
     },
+}
+
+/// What the thread that fills the tidy library shares with the worker.
+#[derive(Default)]
+pub struct LibraryThread {
+    busy: AtomicBool,
+    /// The library folder was not there.
+    waiting: AtomicBool,
+    notes: Mutex<Vec<String>>,
 }
 
 /// Metadata prefetch state for one queued job without a backend handle.
@@ -313,6 +323,29 @@ impl Worker {
         )
     }
 
+    /// Fill the tidy library on a thread of its own, as a copy to another
+    /// drive takes long.
+    fn run_library(&self, store: Store, problems: &mut Vec<String>) {
+        let thread = self.shared.library_thread.clone();
+        problems.append(&mut thread.notes.lock().unwrap_or_else(|e| e.into_inner()));
+        // While the folder is away, look for it less often.
+        if thread.waiting.load(Ordering::SeqCst) && !self.tick.is_multiple_of(15) {
+            return;
+        }
+        let pending =
+            LibraryFolders::load(&store).is_ok_and(|f| f.enabled && !f.pending.is_empty());
+        if !pending || thread.busy.swap(true, Ordering::SeqCst) {
+            return;
+        }
+        let shared = self.shared.clone();
+        std::thread::spawn(move || {
+            let notes = autorun::run_library(&shared.engine, &store, &thread.waiting);
+            let mut told = thread.notes.lock().unwrap_or_else(|e| e.into_inner());
+            told.extend(notes);
+            thread.busy.store(false, Ordering::SeqCst);
+        });
+    }
+
     /// When a temporary Reduced mode is over, go back to the schedule or the
     /// Normal limits.
     fn end_temporary_limits(&mut self, problems: &mut Vec<String>) {
@@ -363,6 +396,7 @@ impl Worker {
         if shared.library_backfill.swap(false, Ordering::SeqCst) {
             problems.extend(autorun::backfill_library(&shared.engine, &store));
         }
+        self.run_library(store.clone(), problems);
         if auto.watch_enabled && self.tick.is_multiple_of(5) {
             let dir = PathBuf::from(auto.watch_dir.trim());
             for outcome in autorun::scan_watch_folder(&shared.engine, &shared.store, &dir) {

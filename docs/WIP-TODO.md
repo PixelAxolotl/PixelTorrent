@@ -4,7 +4,6 @@ Open items that are wanted but not built yet. Shipped work and past plans are su
 
 ## Bigger features
 
-- **Tidy library follow-ups** (PT-03 itself is built, see the design): try again when the library folder was not there, show the library file in the Episodes window, files with two episodes, a choice between link and copy, and copying to another drive on a thread of its own.
 - **Creating v2 / hybrid torrents**: Create torrent makes v1 only.
 - **LEDBAT for uTP**: optional. `librqbit-utp` 0.7 (a crates.io crate, not part of the fork) only has CUBIC, and its controllers cannot be replaced from outside. It needs a fork of that crate, or support upstream. An earlier version was lost with rqbit commit `c949afb`; the plan is on branch `feat/protocol-support`.
 - **Calendar follow-ups**: Sub/Dub labels (AniList has no such data). A later season is read from its AniList name ("2nd Season", "Season 3", "II"); one without such a marker, split into parts, or released with numbers counting on from season 1 is not matched before the show is followed.
