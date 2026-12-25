@@ -15,6 +15,7 @@ pub mod decisions;
 #[cfg(unix)]
 pub mod desktop;
 pub mod engine;
+pub mod file_marks;
 pub mod following;
 pub mod geoip;
 pub mod guarded_storage;
@@ -38,6 +39,7 @@ pub mod rss;
 pub mod rules;
 pub mod schedule;
 pub mod screenshot;
+pub mod sealed;
 pub mod series;
 pub mod series_poll;
 pub mod stats;

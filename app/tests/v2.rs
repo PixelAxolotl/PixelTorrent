@@ -7,7 +7,8 @@ use std::path::{Path, PathBuf};
 use std::time::{Duration, Instant};
 
 use pixeltorrent::commands::{add_magnet, check_magnet_new, copy_fields};
-use pixeltorrent::engine::{AddSpec, Backend, Engine, EngineCaps};
+use pixeltorrent::engine::{AddOptions, AddSpec, Backend, Engine, EngineCaps, JobState};
+use pixeltorrent::guarded_storage::{file_id, folder_id, Expect};
 use pixeltorrent::peersession::{PeerSession, SessionConfig, Source};
 use pixeltorrent::reattach::{classify, Action};
 use pixeltorrent::store::{ContentLayout, Store};
@@ -342,4 +343,144 @@ fn a_v2_magnet_downloads_and_learns_its_piece_layers() {
 #[test]
 fn a_btmh_magnet_of_a_hybrid_torrent_downloads() {
     download_from_btmh("magnet-hybrid", HYBRID_MULTI);
+}
+
+/// The torrent of `known` over its own whole files in `save/Show`, checked.
+fn open_over_files(
+    dir: &Path,
+    id: &str,
+    link: Option<String>,
+    known: &[u8],
+) -> Engine<PeerSession> {
+    write_files(&dir.join("save/Show"), &MULTI_FILES);
+    let mut engine = engine(dir);
+    match link {
+        Some(link) => {
+            let source = pixeltorrent::peersession::encode_source(&Source::Magnet { link });
+            let backend = engine.backend_mut();
+            backend.remember_restored(id, &source, Some(known));
+        }
+        None => engine.backend().remember_source(
+            id,
+            Source::TorrentBytes {
+                bytes: known.to_vec(),
+            },
+        ),
+    }
+    let options = AddOptions {
+        layout: ContentLayout::Subfolder,
+        ..Default::default()
+    };
+    let save = dir.join("save").to_string_lossy().into_owned();
+    engine
+        .add_with_options(id.to_owned(), "Show".to_owned(), save, options)
+        .unwrap();
+    wait_for("checked", || {
+        engine.tick_elapsed(1);
+        let job = &engine.jobs()[0];
+        job.downloaded_bytes > 0 && matches!(job.state, JobState::Active | JobState::Done)
+    });
+    engine
+}
+
+/// Another file of the same length gets the name.
+fn replace(dir: &Path, path: &Path, data: &[u8]) {
+    let other = dir.join("other.bin");
+    std::fs::write(&other, data).unwrap();
+    std::fs::rename(&other, path).unwrap();
+}
+
+#[test]
+fn delete_data_checks_v2_files_by_their_piece_hashes() {
+    for (tag, torrent) in [("v2", V2_MULTI), ("hybrid", HYBRID_MULTI)] {
+        let dir = fresh_dir(&format!("delete-{tag}"));
+        let (id, _) = hashes(torrent);
+        let mut engine = open_over_files(&dir, &id, None, torrent);
+        let show = dir.join("save/Show");
+        // Files start on a whole piece, so this one is far from the sum of the
+        // lengths before it.
+        let copied = "ünïcødé/日本語.bin";
+        replace(&dir, &show.join(copied), &content(copied, 70_000));
+        replace(&dir, &show.join("a/exact.bin"), &content("mine", 131_072));
+
+        let note = engine.remove(&id, true).unwrap().expect("a note");
+
+        assert!(note.contains("not the ones"), "{tag}: {note}");
+        assert!(show.join("a/exact.bin").exists(), "{tag}");
+        assert!(!show.join(copied).exists(), "{tag}");
+        assert!(!show.join("a/small.bin").exists(), "{tag}");
+    }
+}
+
+/// Nothing to compare a replaced file with, so it stays.
+#[test]
+fn delete_data_keeps_a_replaced_v2_file_while_its_piece_hashes_are_unknown() {
+    let dir = fresh_dir("delete-layers");
+    let (id, v2) = hashes(V2_MULTI);
+    let link = format!("magnet:?xt=urn:btmh:1220{v2}");
+    let mut engine = open_over_files(&dir, &id, Some(link), &without_layers(V2_MULTI));
+    let at = dir.join("save/Show/z_big.bin");
+    let same = content("z_big.bin", 1_100_000);
+    replace(&dir, &at, &same);
+
+    let note = engine.remove(&id, true).unwrap().expect("a note");
+
+    assert!(note.contains("not the ones"), "{note}");
+    assert!(std::fs::read(&at).unwrap() == same);
+}
+
+/// A hybrid named by its `btmh` hash has its piece list under the v1 hash.
+#[test]
+fn a_moved_hybrid_does_not_trust_the_piece_list_of_the_old_place() {
+    let dir = fresh_dir("stale-list");
+    let (v1, v2) = hashes(HYBRID_MULTI);
+    let id = v2[..40].to_owned();
+    let config = SessionConfig {
+        enable_incoming: false,
+        dht_enabled: false,
+        lsd_enabled: false,
+        disable_trackers: true,
+        fastresume_dir: Some(dir.join("lists")),
+        ..SessionConfig::default()
+    };
+    let mut session = PeerSession::new_with_config(dir.join("default"), config).unwrap();
+    session.remember_source(
+        &id,
+        Source::TorrentBytes {
+            bytes: HYBRID_MULTI.to_vec(),
+        },
+    );
+    let (old, new) = (dir.join("old"), dir.join("new"));
+    write_files(&old, &MULTI_FILES);
+    write_files(&new, &MULTI_FILES);
+    let handle = add(&mut session, &id, &old);
+    wait_for("the first check", || {
+        handle.as_ref().unwrap().stats().finished
+    });
+    session.remove_torrent(&handle).unwrap();
+    let list = dir.join("lists").join(format!("{v1}.bitv"));
+    assert!(list.exists());
+
+    // Whole at the start, so that a look at the first pieces finds nothing.
+    flip_byte(&new.join("z_big.bin"), 1_000_000);
+    let plan = verify_torrent(HYBRID_MULTI, &new, None).unwrap().files;
+    let plan = plan.iter().map(|f| {
+        if f.path.starts_with(".pad") {
+            return Expect::Padding;
+        }
+        let file = std::fs::File::open(new.join(&f.path)).unwrap();
+        let meta = file.metadata().unwrap();
+        Expect::Protected {
+            len: meta.len(),
+            mtime: meta.modified().unwrap(),
+            id: file_id(&file).unwrap(),
+        }
+    });
+    let root_id = folder_id(&new).unwrap();
+    let handle = session
+        .add_guarded(&id, &new, root_id, plan.collect())
+        .unwrap();
+    wait_for("the second check", || !session.is_checking(&handle));
+    let have = session.have_pieces(&handle).unwrap().have;
+    assert_eq!(have.iter().filter(|have| !**have).count(), 1);
 }

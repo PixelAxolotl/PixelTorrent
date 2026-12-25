@@ -109,7 +109,7 @@ fn links_that_still_wait_when_the_app_closes_open_once_at_the_next_start() {
     };
 
     let mut queue = start();
-    assert_eq!(queue.to_save(), None, "nothing changed");
+    assert!(queue.to_save().is_none(), "nothing changed");
     for item in [magnet(1), gone.clone(), feed.clone()] {
         assert!(queue.offer(item));
         store.save_waiting_adds(&queue.to_save().unwrap()).unwrap();
@@ -169,6 +169,137 @@ fn locking_keeps_what_was_chosen_for_the_open_link() {
         item == magnet(2) && choices.is_none(),
         "not for the next one"
     );
+}
+
+/// Locked and closed, or closed with the Add window open.
+#[test]
+fn what_was_chosen_for_the_open_link_is_there_at_the_next_start() {
+    for locked in [true, false] {
+        let f = fixture("add-choices-restart");
+        stage(&f);
+        let store = Store::open(f.base.join("data")).unwrap();
+        let mut queue = AddQueue::default();
+        queue.offer(magnet(1));
+        queue.offer(magnet(2));
+        queue.open_next(false).unwrap();
+        let mine = f.base.join("mine");
+        let choices = Some(AddChoices {
+            dest: page(&mine).unwrap(),
+            group: "Night".to_owned(),
+            files: f.files.lock().unwrap().take(),
+        });
+        if locked {
+            queue.put_back(choices);
+            queue.keep(Vec::new(), None);
+        } else {
+            queue.keep(Vec::new(), choices);
+        }
+        store.save_waiting_adds(&queue.to_save().unwrap()).unwrap();
+
+        let mut queue = AddQueue::restored(store.load_waiting_adds());
+        let (item, choices) = queue.open_next(false).unwrap();
+        assert_eq!(item, magnet(1));
+        let choices = choices.expect("the choices");
+        assert_eq!(choices.group, "Night");
+        assert_eq!(choices.files.as_ref().unwrap().checked, [true, false]);
+        *f.files.lock().unwrap() = choices.files;
+        let added = commit(&f, Some(choices.dest)).unwrap();
+        assert_eq!(added, Some(mine.to_string_lossy().into_owned()));
+        queue.close();
+        let (item, choices) = queue.open_next(false).unwrap();
+        assert!(item == magnet(2) && choices.is_none());
+    }
+}
+
+/// The answer to a fetch of the run before must not reach the new one, and a
+/// list nobody fetches any more must not be waited for.
+#[test]
+fn a_file_list_that_was_being_fetched_is_asked_for_again_after_a_restart() {
+    let state = |fetching| FileDialogState {
+        kind: FileDialogKind::NewMagnet {
+            id: "1".to_owned(),
+            link: "magnet:?xt=urn:btih:1".to_owned(),
+            dir: "d".to_owned(),
+            paused: false,
+            tries: 0,
+            generation: next_generation(),
+        },
+        files: Vec::new(),
+        checked: Vec::new(),
+        priority: Vec::new(),
+        fetching,
+    };
+    for fetching in [true, false] {
+        let store = Store::open(fresh_dir("add-fetching")).unwrap();
+        let mut queue = AddQueue::default();
+        queue.offer(magnet(1));
+        queue.open_next(false).unwrap();
+        let before = state(fetching);
+        queue.put_back(Some(AddChoices {
+            dest: page(Path::new("mine")).unwrap(),
+            group: String::new(),
+            files: Some(before.clone()),
+        }));
+        store.save_waiting_adds(&queue.to_save().unwrap()).unwrap();
+        let mut queue = AddQueue::restored(store.load_waiting_adds());
+        let choices = queue.open_next(false).unwrap().1.unwrap();
+        assert_eq!(choices.dest.dir, "mine");
+        assert_eq!(choices.files.is_none(), fetching);
+        assert!(choices.files.is_none_or(|files| files != before));
+    }
+}
+
+#[test]
+fn waiting_links_are_not_saved_as_plain_text() {
+    let dir = fresh_dir("add-sealed");
+    let file = dir.join("waiting-adds.json");
+    let store = Store::open(&dir).unwrap();
+    let contains = |text: &str| {
+        let bytes = std::fs::read(&file).unwrap();
+        bytes.windows(text.len()).any(|w| w == text.as_bytes())
+    };
+    // Written by the version before.
+    let old = vec![magnet(1), magnet(2)];
+    std::fs::write(&file, serde_json::to_vec(&old).unwrap()).unwrap();
+    assert!(contains("btih"));
+
+    assert_eq!(store.load_waiting_adds().items, old);
+    assert!(!contains("btih"), "replaced at the first start");
+    assert_eq!(store.load_waiting_adds().items, old);
+    let mut more = old.clone();
+    more.push(magnet(3));
+    store.save_waiting_adds(&more.clone().into()).unwrap();
+    assert!(!contains("btih"));
+    assert_eq!(store.load_waiting_adds().items, more);
+    let key = dir.join("waiting-adds.key");
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::PermissionsExt;
+        let mode = std::fs::metadata(&key).unwrap().permissions().mode();
+        assert_eq!(mode & 0o777, 0o600);
+    }
+
+    // Without its key it opens nothing, but is not thrown away.
+    std::fs::remove_file(&key).unwrap();
+    assert!(store.load_waiting_adds().items.is_empty());
+    assert!(!file.exists() && dir.join("waiting-adds.damaged").exists());
+    store.save_waiting_adds(&old.clone().into()).unwrap();
+    assert_eq!(store.load_waiting_adds().items, old);
+}
+
+/// When the sealed file cannot be written, the links stay as they were.
+#[test]
+fn old_plain_links_survive_when_they_cannot_be_sealed() {
+    let dir = fresh_dir("add-unsealed");
+    let file = dir.join("waiting-adds.json");
+    let store = Store::open(&dir).unwrap();
+    let old = vec![magnet(1)];
+    std::fs::write(&file, serde_json::to_vec(&old).unwrap()).unwrap();
+    // No file can be made where a folder is.
+    std::fs::create_dir(dir.join("waiting-adds.key")).unwrap();
+    for _ in 0..2 {
+        assert_eq!(store.load_waiting_adds().items, old);
+    }
 }
 
 #[test]
@@ -231,15 +362,15 @@ fn links_accepted_just_before_quitting_are_saved_for_the_next_start() {
     let link = |n: usize| format!("magnet:?xt=urn:btih:{n}");
     let path = PathBuf::from("gone.torrent");
     let mut items = vec![LaunchItem::TorrentFile(path), LaunchItem::Magnet(link(2))];
-    assert_eq!(queue.keep(items.clone()), 0);
-    let sources: Vec<_> = queue.to_save().unwrap();
+    assert_eq!(queue.keep(items.clone(), None), 0);
+    let sources = queue.to_save().unwrap().items;
     let sources: Vec<_> = sources.into_iter().map(|item| item.source).collect();
     let file = PendingSource::File("gone.torrent".to_owned());
     let open = magnet(1).source;
     assert_eq!(sources, [open, file, PendingSource::Magnet(link(2))]);
 
     items.extend((3..MAX_WAITING + 3).map(|n| LaunchItem::Magnet(link(n))));
-    assert_eq!(queue.keep(items), 3, "said at the next start");
+    assert_eq!(queue.keep(items, None), 3, "said at the next start");
     assert!(refused_text(3).ends_with("so 3 more were not kept"));
 }
 

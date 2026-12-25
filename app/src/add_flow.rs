@@ -54,6 +54,24 @@ pub fn refused_text(count: usize) -> String {
     format!("{MAX_WAITING} links wait to be added already, so {refused} not kept")
 }
 
+/// What waits, as it is saved for the next start.
+#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
+pub struct WaitingAdds {
+    pub items: Vec<AddItem>,
+    /// For the first item.
+    #[serde(default)]
+    pub choices: Option<AddChoices>,
+}
+
+impl From<Vec<AddItem>> for WaitingAdds {
+    fn from(items: Vec<AddItem>) -> Self {
+        Self {
+            items,
+            choices: None,
+        }
+    }
+}
+
 /// The Add window shows one item at a time; the others wait here, in order.
 #[derive(Default)]
 pub struct AddQueue {
@@ -66,8 +84,12 @@ pub struct AddQueue {
 
 impl AddQueue {
     /// What still waited when the app was closed.
-    pub fn restored(items: Vec<AddItem>) -> Self {
+    pub fn restored(saved: impl Into<WaitingAdds>) -> Self {
+        let WaitingAdds { items, choices } = saved.into();
         Self {
+            choices: choices
+                .filter(|_| !items.is_empty())
+                .map(AddChoices::for_next_start),
             waiting: items.into(),
             ..Self::default()
         }
@@ -87,9 +109,10 @@ impl AddQueue {
     }
 
     /// The app closes before it could open these: they wait for the next start,
-    /// after the item that is open now. Returns how many did not fit.
-    pub fn keep(&mut self, launched: Vec<LaunchItem>) -> usize {
-        self.put_back(None);
+    /// after the item that is open now with its `choices`. Returns how many did
+    /// not fit.
+    pub fn keep(&mut self, launched: Vec<LaunchItem>, choices: Option<AddChoices>) -> usize {
+        self.put_back(choices);
         let sources = launched.into_iter().map(|item| match item {
             LaunchItem::Magnet(link) => PendingSource::Magnet(link),
             LaunchItem::TorrentFile(path) => {
@@ -108,8 +131,11 @@ impl AddQueue {
     }
 
     /// The items to save for the next start, if they changed since the last call.
-    pub fn to_save(&mut self) -> Option<Vec<AddItem>> {
-        std::mem::take(&mut self.unsaved).then(|| self.waiting.iter().cloned().collect())
+    pub fn to_save(&mut self) -> Option<WaitingAdds> {
+        std::mem::take(&mut self.unsaved).then(|| WaitingAdds {
+            items: self.waiting.iter().cloned().collect(),
+            choices: self.choices.clone().map(AddChoices::for_next_start),
+        })
     }
 
     pub fn save_failed(&mut self) {
@@ -152,6 +178,7 @@ impl AddQueue {
 }
 
 /// What the user had already chosen in the Add window.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct AddChoices {
     pub dest: AddDestination,
     pub group: String,
@@ -159,13 +186,28 @@ pub struct AddChoices {
     pub files: Option<FileDialogState>,
 }
 
+impl AddChoices {
+    /// Nobody goes on fetching a file list after a restart: it starts again.
+    fn for_next_start(mut self) -> Self {
+        self.files = self.files.filter(|state| {
+            let count = state.files.len();
+            !state.fetching
+                && !matches!(state.kind, FileDialogKind::Edit { .. })
+                && (state.checked.len(), state.priority.len()) == (count, count)
+        });
+        self
+    }
+}
+
 /// Destination and start choices read from the Add window at confirm time.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct AddDestination {
     pub dir: String,
     pub paused: bool,
     pub layout: ContentLayout,
 }
 
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub enum FileDialogKind {
     NewFile {
         bytes: Vec<u8>,
@@ -180,7 +222,8 @@ pub enum FileDialogKind {
         paused: bool,
         tries: u8,
         /// Which staging this is, from `next_generation`: file lists asked
-        /// for by another one are dropped.
+        /// for by another one are dropped. Counted anew in every run.
+        #[serde(skip, default = "next_generation")]
         generation: u64,
     },
     Edit {
@@ -190,6 +233,7 @@ pub enum FileDialogKind {
     },
 }
 
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct FileDialogState {
     pub kind: FileDialogKind,
     pub files: Vec<ListedFile>,

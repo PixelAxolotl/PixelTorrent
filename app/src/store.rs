@@ -1,3 +1,4 @@
+use crate::sealed;
 use crate::series::{QualityProfile, Series};
 use serde::de::DeserializeOwned;
 use serde::{Deserialize, Serialize};
@@ -852,11 +853,16 @@ impl Store {
     }
 
     /// Keep what waits for the Add window for the next start. No spare copy: an
-    /// old one would open links again.
-    pub fn save_waiting_adds(&self, items: &[crate::add_flow::AddItem]) -> Result<(), StoreError> {
+    /// old one would open links again. Sealed, see `sealed`.
+    pub fn save_waiting_adds(
+        &self,
+        waiting: &crate::add_flow::WaitingAdds,
+    ) -> Result<(), StoreError> {
         let path = self.waiting_adds_path();
-        if !items.is_empty() {
-            return Self::write_synced(&path, &serde_json::to_vec(items)?);
+        if !waiting.items.is_empty() {
+            let key = sealed::key(&self.waiting_adds_key_path())?;
+            let bytes = sealed::seal(&key, &serde_json::to_vec(waiting)?)?;
+            return Self::write_synced(&path, &bytes);
         }
         match fs::remove_file(&path) {
             Err(e) if e.kind() != io::ErrorKind::NotFound => Err(e.into()),
@@ -864,17 +870,49 @@ impl Store {
         }
     }
 
-    /// Nothing in there is worth stopping the start for.
-    pub fn load_waiting_adds(&self) -> Vec<crate::add_flow::AddItem> {
+    /// Nothing in there is worth stopping the start for. A file of an older
+    /// version is plain text: it is replaced at once, by a rename, so its links
+    /// are not lost when that fails.
+    pub fn load_waiting_adds(&self) -> crate::add_flow::WaitingAdds {
+        use crate::add_flow::{AddItem, WaitingAdds};
         let path = self.waiting_adds_path();
         let Ok(Some(bytes)) = Self::read_optional(&path) else {
-            return Vec::new();
+            return WaitingAdds::default();
         };
-        serde_json::from_slice(&bytes).unwrap_or_else(|e| {
-            log::warn!("store: {} is damaged, ignored: {e}", path.display());
-            let _ = fs::remove_file(&path);
-            Vec::new()
-        })
+        if sealed::is_sealed(&bytes) {
+            let key = fs::read(self.waiting_adds_key_path());
+            let plain = key.and_then(|key| sealed::open(&key, &bytes));
+            let read = plain.and_then(|plain| Ok(serde_json::from_slice(&plain)?));
+            return read.unwrap_or_else(|e| {
+                // Aside, as only the key may be what is wrong.
+                let aside = path.with_extension("damaged");
+                log::warn!(
+                    "store: {} cannot be read, moved to {}: {e}",
+                    path.display(),
+                    aside.display()
+                );
+                let _ = fs::rename(&path, &aside);
+                WaitingAdds::default()
+            });
+        }
+        match serde_json::from_slice::<Vec<AddItem>>(&bytes) {
+            Ok(items) => {
+                let waiting = WaitingAdds::from(items);
+                if let Err(e) = self.save_waiting_adds(&waiting) {
+                    log::warn!("store: {} stays plain text: {e}", path.display());
+                }
+                waiting
+            }
+            Err(e) => {
+                log::warn!("store: {} is damaged, ignored: {e}", path.display());
+                let _ = fs::remove_file(&path);
+                WaitingAdds::default()
+            }
+        }
+    }
+
+    fn waiting_adds_key_path(&self) -> PathBuf {
+        self.dir.join("waiting-adds.key")
     }
 
     fn restore_journal_path(&self) -> PathBuf {

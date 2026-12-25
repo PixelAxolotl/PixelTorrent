@@ -1293,3 +1293,196 @@ fn a_finished_torrent_from_an_older_version_deletes_its_files() {
         assert_eq!(std::fs::read(show.join("replaced.bin")).unwrap(), b"mine");
     }
 }
+
+#[derive(Debug, Clone, Copy, PartialEq)]
+enum Swap {
+    /// Another file gets the name.
+    Renamed,
+    /// Other bytes in the same file, as some copy tools do.
+    Overwritten,
+}
+
+/// Put a file of exactly the same length in the place of `path`.
+fn swap(world: &World, path: &Path, how: Swap, data: &[u8]) {
+    assert_eq!(std::fs::metadata(path).unwrap().len(), data.len() as u64);
+    match how {
+        Swap::Renamed => {
+            let other = world.base.join("other.bin");
+            std::fs::write(&other, data).unwrap();
+            std::fs::rename(&other, path).unwrap();
+        }
+        Swap::Overwritten => std::fs::write(path, data).unwrap(),
+    }
+}
+
+/// Between the last start and the answer to the Delete data question.
+#[test]
+fn a_file_of_the_same_size_in_place_of_the_torrents_is_not_deleted() {
+    let mine = content(20_000, 9);
+    for how in [Swap::Renamed, Swap::Overwritten] {
+        for open in [true, false] {
+            let (mut world, hash) = match open {
+                true => {
+                    let mut world = World::new();
+                    let hash = world.add(&two(), None);
+                    (world, hash)
+                }
+                false => not_open(&two(), None, serde_json::json!({ "paused": true })),
+            };
+            let at = world.show().join("a.bin");
+            swap(&world, &at, how, &mine);
+
+            let note = world.engine.remove(&hash, true).unwrap().expect("a note");
+
+            assert!(note.contains("not the ones"), "{how:?} {open}: {note}");
+            assert!(std::fs::read(&at).unwrap() == mine, "{how:?} {open}");
+            assert!(!world.show().join("sub").exists(), "{how:?} {open}");
+        }
+    }
+}
+
+/// Replaced while the app was closed, and opened again since.
+#[test]
+fn a_file_replaced_before_the_last_start_is_not_deleted_either() {
+    let mine = content(20_000, 9);
+    for how in [Swap::Renamed, Swap::Overwritten] {
+        let (mut world, hash) = not_open(&two(), None, serde_json::json!({}));
+        let at = world.show().join("a.bin");
+        swap(&world, &at, how, &mine);
+        let config = SessionConfig {
+            enable_incoming: false,
+            dht_enabled: false,
+            lsd_enabled: false,
+            disable_trackers: true,
+            ..SessionConfig::default()
+        };
+        let backend = PeerSession::new_with_config(world.base.join("default"), config).unwrap();
+        let caps = EngineCaps {
+            per_torrent: 50,
+            total: 200,
+            max_active: 5,
+        };
+        world.engine = Engine::new(backend, world.store.clone(), caps);
+        world.engine.load_resumes().unwrap();
+        wait_until("opened and checked", || {
+            world.engine.tick_elapsed(1);
+            let job = &world.engine.jobs()[0];
+            job.state == JobState::Active && job.downloaded_bytes > 0
+        });
+        // What is known has to last for another start.
+        world.engine.save_all().unwrap();
+
+        let note = world.engine.remove(&hash, true).unwrap().expect("a note");
+
+        assert!(note.contains("not the ones"), "{how:?}: {note}");
+        assert!(std::fs::read(&at).unwrap() == mine, "{how:?}");
+        assert!(!world.show().join("sub").exists(), "{how:?}");
+    }
+}
+
+/// The same bytes in another file: restored from a backup, or on a new drive.
+#[test]
+fn a_copy_of_the_torrents_own_file_is_deleted() {
+    let data = two();
+    for open in [true, false] {
+        let (mut world, hash) = match open {
+            true => {
+                let mut world = World::new();
+                let hash = world.add(&data, None);
+                (world, hash)
+            }
+            false => not_open(&data, None, serde_json::json!({ "paused": true })),
+        };
+        for (name, bytes) in &data {
+            swap(&world, &world.show().join(name), Swap::Renamed, bytes);
+        }
+        assert_eq!(world.engine.remove(&hash, true).unwrap(), None, "{open}");
+        assert!(!world.show().exists(), "{open}");
+    }
+}
+
+/// Killed while downloading: the last save is older than the last write.
+#[test]
+fn an_unfinished_file_written_after_the_last_save_is_still_the_torrents() {
+    let data = two();
+    let saved = serde_json::json!({
+        "paused": true, "completed_at": null, "finished": false,
+        "progress": [16_384, 20_000],
+    });
+    let (mut world, hash) = not_open(&data, None, saved);
+    let at = world.show().join("a.bin");
+    let mut half = data[0].1.clone();
+    half[17_000..].fill(0);
+    swap(&world, &at, Swap::Overwritten, &half);
+    assert_eq!(world.engine.remove(&hash, true).unwrap(), None);
+    assert!(!world.show().exists());
+}
+
+/// Unticked at the last start, ticked again before it was opened: the app makes
+/// the file itself, so an unfinished one is the torrent's.
+#[test]
+fn an_unfinished_file_ticked_after_a_restart_is_deleted() {
+    let mut world = World::new();
+    // Whole pieces only, so that nothing of b.bin is written with a.bin.
+    let files = [("a.bin", content(32_768, 1)), ("b.bin", content(49_152, 2))];
+    let host = world.base.join("host");
+    write(&host.join("Show/a.bin"), &files[0].1);
+    // Only the first piece of it can be had.
+    let mut broken = files[1].1.clone();
+    broken[16_384..].fill(0);
+    write(&host.join("Show/b.bin"), &broken);
+    let url = format!("http://127.0.0.1:{}/", disk::serve(host));
+    let (bytes, hash) = torrent_in_order(&files, Some(&url));
+    let backend = world.engine.backend();
+    backend.set_web_seeds(true);
+    backend.remember_source(&hash, Source::TorrentBytes { bytes });
+    let options = AddOptions {
+        only_files: Some([0].into()),
+        layout: ContentLayout::Subfolder,
+        ..Default::default()
+    };
+    let save = world.save().to_string_lossy().into_owned();
+    world
+        .engine
+        .add_with_options(hash.clone(), "Show".to_owned(), save, options)
+        .unwrap();
+    wait_until("a.bin is there", || {
+        world.engine.tick_elapsed(1);
+        world.engine.jobs()[0].state == JobState::Done
+    });
+    let ticked = world.show().join("b.bin");
+    assert!(!ticked.exists());
+    world.engine.pause(&hash).unwrap();
+    world.engine.save_all().unwrap();
+
+    let config = SessionConfig {
+        enable_incoming: false,
+        dht_enabled: false,
+        lsd_enabled: false,
+        disable_trackers: true,
+        ..SessionConfig::default()
+    };
+    let backend = PeerSession::new_with_config(world.base.join("default"), config).unwrap();
+    backend.set_web_seeds(true);
+    let caps = EngineCaps {
+        per_torrent: 50,
+        total: 200,
+        max_active: 5,
+    };
+    world.engine = Engine::new(backend, world.store.clone(), caps);
+    let engine = &mut world.engine;
+    engine.load_resumes().unwrap();
+    engine.set_only_files(&hash, [0, 1].into()).unwrap();
+    engine.resume(&hash).unwrap();
+    wait_until("part of b.bin is there", || {
+        engine.tick_elapsed(1);
+        let has = std::fs::read(&ticked).unwrap_or_default();
+        has.len() > 16_384 && has[..16_384] == files[1].1[..16_384]
+    });
+    assert!(std::fs::read(&ticked).unwrap() != files[1].1);
+    // Windows notes the last write when the file is closed, so only now.
+    std::thread::sleep(std::time::Duration::from_millis(2_500));
+
+    assert_eq!(engine.remove(&hash, true).unwrap(), None);
+    assert!(!world.show().exists());
+}

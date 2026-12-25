@@ -60,9 +60,9 @@ pub fn folder_id(path: &Path) -> io::Result<FileId> {
 /// Which file is at a path, and how it was then.
 #[derive(Debug, Clone, Copy)]
 pub(crate) struct Stamp {
-    id: FileId,
-    len: u64,
-    mtime: SystemTime,
+    pub id: FileId,
+    pub len: u64,
+    pub mtime: SystemTime,
     /// Last change of any kind; putting the file there by a rename counts.
     pub changed: SystemTime,
 }

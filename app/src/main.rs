@@ -1854,7 +1854,11 @@ fn restore_choices(shared: &Arc<Shared>, w: &Main, choices: Option<AddChoices>) 
     win.set_save_dir(choices.dest.dir.into());
     win.set_paused(choices.dest.paused);
     win.set_content_layout(choices.dest.layout.as_key().into());
-    win.set_speed_group(choices.group.into());
+    // The group can be gone since: these choices also come from an earlier run.
+    let group = slint::SharedString::from(choices.group);
+    if automation_ui::group_choices(shared).contains(&group) {
+        win.set_speed_group(group);
+    }
     let Some(state) = choices.files else {
         return false;
     };
@@ -4705,7 +4709,8 @@ fn stop_answering(shared: &Arc<Shared>) {
 /// Links that were accepted, but whose turn on the UI thread will not come.
 fn keep_launched(shared: &Arc<Shared>) {
     let items = std::mem::take(&mut *lock_launched(shared));
-    let refused = lock_add(shared).keep(items);
+    let choices = take_choices(shared);
+    let refused = lock_add(shared).keep(items, choices);
     if refused == 0 {
         return;
     }

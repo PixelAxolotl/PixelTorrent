@@ -1,3 +1,4 @@
+use crate::file_marks::FileMarks;
 use crate::guarded_storage::{Expect, FileId, Stamp};
 use crate::peersession::ListedFile;
 use crate::presence::{Check, Checker};
@@ -647,12 +648,25 @@ pub trait Backend {
     ) -> Result<Self::Handle, EngineError> {
         self.add_guarded(infohash, root, root_id, plan)
     }
+    /// Whether it can tell the files of an open torrent from others at all.
+    /// PeerSession does; for a backend that cannot, they are taken as they are.
+    fn marks_files(&self) -> bool {
+        false
+    }
+    /// Which files on disk are the torrent's; `None` when it was never opened.
+    fn file_marks(&self, _infohash: &str) -> Option<FileMarks> {
+        None
+    }
+    /// Those of an earlier run, or `None` to forget them.
+    fn set_file_marks(&mut self, _infohash: &str, _marks: Option<FileMarks>) {}
     /// Kept files, each with a piece where their bytes differ from what was
     /// downloaded since the torrent was last started.
     fn differing(&self, _infohash: &str) -> Vec<(usize, u64)> {
         Vec::new()
     }
     fn pause_torrent(&mut self, handle: &Self::Handle) -> Result<(), EngineError>;
+    /// Write the list of finished pieces to disk now, if there is news.
+    fn save_pieces(&self, _handle: &Self::Handle) {}
     fn resume_torrent(&mut self, handle: &Self::Handle) -> Result<(), EngineError>;
     fn remove_torrent(&mut self, handle: &Self::Handle) -> Result<(), EngineError>;
     fn set_peer_limit(&mut self, handle: &Self::Handle, limit: u32);
@@ -804,6 +818,8 @@ struct ResumeFile {
     /// `true` when only the history is left to do.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     unhandled: Option<bool>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    marks: Option<FileMarks>,
 }
 
 /// The file kept for a removed download.
@@ -1331,6 +1347,9 @@ struct DataDelete {
     completed: bool,
     hold: Option<Hold>,
     check: Option<Check>,
+    marks: Option<FileMarks>,
+    /// Open in a backend that keeps no marks.
+    unmarked: bool,
     /// From here on the app writes to none of the files.
     removed: SystemTime,
     seen: Option<Arc<std::sync::OnceLock<SeenFiles>>>,
@@ -1419,6 +1438,9 @@ impl Removal {
 
 // Gaps past this are treated as sleep/resume and not counted as active time.
 const MAX_TICK_GAP_SECS: u64 = 10;
+
+/// A crash loses the pieces of at most this many ticks (about a second each).
+const SAVE_PIECES_TICKS: u64 = 10;
 
 impl<B: Backend> Engine<B> {
     pub fn new(backend: B, store: Store, caps: EngineCaps) -> Self {
@@ -1648,6 +1670,19 @@ impl<B: Backend> Engine<B> {
         job.checking = false;
         job.stats.size_bytes = size;
         job.stats.downloaded_bytes = if job.finished_on_load { size } else { here };
+    }
+
+    fn restore_marks(&mut self, id: &str, mut marks: Option<FileMarks>) {
+        if let Some(marks) = &mut marks {
+            let torrent = self.torrent_of(id).unwrap_or_default();
+            let files = crate::reattach::torrent_files(&torrent).map_or(Vec::new(), |(_, f)| f);
+            let progress = &self.jobs[id].disk.progress;
+            marks.not_done(|i| {
+                let had = progress.get(i).copied().unwrap_or(0);
+                files.get(i).is_some_and(|f| had < f.len)
+            });
+        }
+        self.backend.set_file_marks(id, marks);
     }
 
     fn file_check(&self, id: &str) -> Option<Check> {
@@ -2647,6 +2682,7 @@ impl<B: Backend> Engine<B> {
             protected: job.disk.protected.clone(),
             kept_seen: job.disk.kept_seen.clone(),
             unhandled: job.unhandled,
+            marks: self.backend.file_marks(id),
             // What the backend has now wins over what was loaded: a v2
             // magnet's piece layers arrive after its metadata.
             metadata: raw
@@ -3272,6 +3308,11 @@ impl<B: Backend> Engine<B> {
             // Hard fail: the torrent may still be live in the backend, and
             // dropping our record would orphan it beyond our control.
             self.backend.remove_torrent(&handle)?;
+            // Closing the files can have changed their times.
+            if let Some(data) = &mut data {
+                let marks = self.backend.file_marks(id);
+                data.marks = marks.filter(|m| m.is_for(&data.dir()));
+            }
         }
         // From here the backend copy is gone, so cleanup failures must never
         // strand the job: drop our record and report the problem instead.
@@ -3283,6 +3324,7 @@ impl<B: Backend> Engine<B> {
             problem = Some(e.into());
         }
         self.jobs.remove(id);
+        self.backend.set_file_marks(id, None);
         self.removed_ids.push(id.to_owned());
         self.completions_sent.remove(id);
         self.limits.remove(id);
@@ -3467,7 +3509,11 @@ impl<B: Backend> Engine<B> {
             let files = files.map(|list| list.into_iter().map(|f| f.0).collect());
             (content_dir(&base, &job.folder).into(), files)
         });
+        let dir = std::path::PathBuf::from(content_dir(&base, &folder));
+        let marks = self.backend.file_marks(id).filter(|m| m.is_for(&dir));
         DataDelete {
+            marks,
+            unmarked: job.handle.is_some() && !self.backend.marks_files(),
             base,
             folder,
             flat,
@@ -3519,7 +3565,7 @@ impl DataDelete {
             }
         };
         let entries = self.entries.as_deref();
-        let files = entries.map(|entries| self.candidates(entries));
+        let files = entries.map(|entries| self.candidates(entries, seen));
         Self::delete_data_files(&self.base, &self.folder, files.as_ref(), seen)
     }
 
@@ -3564,10 +3610,45 @@ impl DataDelete {
         }
     }
 
+    /// The files of `doubtful` that the piece hashes do not prove to be the
+    /// torrent's, whole. Reads them, so only what fits no mark is asked for.
+    fn strangers(&self, doubtful: HashSet<usize>, seen: &SeenFiles) -> HashSet<usize> {
+        use crate::verification::{verify_torrent, FileOutcome, PieceOutcome};
+        let report = match verify_torrent(&self.torrent, &self.dir(), Some(&doubtful)) {
+            Ok(report) => report,
+            Err(e) => {
+                log::warn!("engine: cannot check files before deleting them: {e}");
+                return doubtful;
+            }
+        };
+        let piece_len = u64::from(report.piece_length);
+        let mut proven = HashSet::new();
+        for file in &report.files {
+            let (start, end) = (file.offset, file.offset + file.len);
+            // Pieces shared with an unticked file that is gone prove nothing.
+            let mut pieces = report.pieces.iter().filter(|p| {
+                let from = u64::from(p.index) * piece_len;
+                from < end && from + piece_len > start
+            });
+            let longer = |stamp: &Stamp| stamp.len > file.len;
+            if file.outcome == FileOutcome::Ok
+                && pieces.any(|p| p.outcome == PieceOutcome::Verified)
+                && !seen.get(&file.path).is_none_or(longer)
+            {
+                proven.insert(file.index);
+            }
+        }
+        &doubtful - &proven
+    }
+
     /// The job's files that no other job also claims, and why some were held
     /// back. A flat job shares its folder, so an unticked name there may be the
     /// user's own file.
-    fn candidates(&self, entries: &[(String, bool)]) -> (Vec<String>, Option<&'static str>) {
+    fn candidates(
+        &self,
+        entries: &[(String, bool)],
+        seen: &SeenFiles,
+    ) -> (Vec<String>, Option<&'static str>) {
         // Padding is never written: a file of that name is someone else's.
         let padding = crate::relocation::padding_indexes(&self.torrent);
         let mut claims: HashSet<std::path::PathBuf> = HashSet::new();
@@ -3586,7 +3667,7 @@ impl DataDelete {
         let root = std::path::PathBuf::from(content_dir(&self.base, &self.folder));
         let mut held_back = None;
         let why_kept = self.why_kept();
-        let files = entries
+        let files: Vec<(usize, &String)> = entries
             .iter()
             .enumerate()
             .filter(|(i, (_, ticked))| !padding.contains(i) && (!self.flat || *ticked))
@@ -3604,8 +3685,32 @@ impl DataDelete {
                 }
                 !claims.contains(&canon)
             })
-            .map(|(_, (name, _))| name.clone())
+            .map(|(i, (name, _))| (i, name))
             .collect();
+        // An empty file holds nothing; one that was not seen or lies behind a
+        // link is not deleted anyway.
+        let in_doubt = |(i, name): &&(usize, &String)| {
+            seen.get(*name).is_some_and(|stamp| {
+                stamp.len > 0
+                    && !self.unmarked
+                    && !Self::linked(&root, name.as_ref())
+                    && !self.marks.as_ref().is_some_and(|m| m.fits(*i, stamp))
+            })
+        };
+        let doubtful: HashSet<usize> = files.iter().filter(in_doubt).map(|f| f.0).collect();
+        let strangers = match doubtful.is_empty() {
+            true => doubtful,
+            false => self.strangers(doubtful, seen),
+        };
+        let files = files.into_iter().filter(|(i, name)| {
+            let ours = !strangers.contains(i);
+            if !ours {
+                log::warn!("engine: kept {name}: not the file that was downloaded");
+                held_back = Some("that are not the ones that were downloaded");
+            }
+            ours
+        });
+        let files = files.map(|(_, name)| name.clone()).collect();
         (files, held_back)
     }
 
@@ -3917,6 +4022,9 @@ impl<B: Backend> Engine<B> {
             let Some(job) = self.jobs.get(&id) else {
                 continue;
             };
+            if let Some(handle) = &job.handle {
+                self.backend.save_pieces(handle);
+            }
             if let Err(e) = self.save_job_resume(&id, job) {
                 if first_err.is_none() {
                     first_err = Some(e);
@@ -4054,6 +4162,7 @@ impl<B: Backend> Engine<B> {
                 },
             );
             self.restore_stats(&restored);
+            self.restore_marks(&restored, file.marks.clone());
             self.submit_check(&restored);
             if self.may_start(&id)
                 && (self.forced.contains(&id)
@@ -4153,6 +4262,17 @@ impl<B: Backend> Engine<B> {
                     self.submit_check(&id);
                 }
                 self.save_new_progress(&id);
+            }
+        }
+        if self.ticks.is_multiple_of(SAVE_PIECES_TICKS) {
+            let active = |job: &&JobEntry<B::Handle>| job.state == JobState::Active;
+            for handle in self
+                .jobs
+                .values()
+                .filter(active)
+                .filter_map(|j| j.handle.as_ref())
+            {
+                self.backend.save_pieces(handle);
             }
         }
         for id in self.order.clone() {

@@ -18,13 +18,10 @@ Open items that are wanted but not built yet. Shipped work and past plans are su
 - Hybrid torrents list their `.pad` padding files among the files.
 - A hybrid already added from its `.torrent` or `btih` link is not recognised as a duplicate when added again from a `btmh`-only magnet.
 - BitTorrent v2 has not been tried in the running app or against other clients' swarms.
-- Quitting can lose up to 16 MB of progress per unfinished torrent, which is then downloaded again: rqbit saves its list of finished pieces only every 16 MB. Older than round 3.
 - Locate looks up the folder of every other torrent with no time limit, so a drive that is offline holds up Locate and Download again.
 - Changing a feed's address does not update shows that are limited to that feed.
 - A removed torrent that is brought back gets its tags again, but not its speed group.
 - An episode of a batch that has its own earlier, removed download can stay listed as "Removed before it finished".
-- A file of the same size that is put in place of a torrent's own file before Delete data is confirmed is deleted with it.
-- Links that wait for the Add window are saved as plain text, also with the app lock on, and lose their chosen folder, ticks and speed group at a restart.
 - With a fixed listen port that another program holds, uTP can be off without a message.
 - `--screenshots` does not include the Add window or the Backup and Restore buttons.
 
@@ -47,5 +44,4 @@ Open items that are wanted but not built yet. Shipped work and past plans are su
 ## Suggested order
 
 1. Try the round 3 build with real data.
-2. Fix the progress lost at quit.
-3. Design tidy library (PT-03).
+2. Design tidy library (PT-03).

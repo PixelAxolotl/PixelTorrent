@@ -1,7 +1,9 @@
 use crate::engine::{AddSpec, Backend, EngineError, Snapshot, TorrentStats as EngineStats};
+use crate::file_marks::{FileMarks, LiveMarks, MarkedStorageFactory};
 use crate::geoip::GeoIp;
 use crate::guarded_storage::{Differing, Expect, FileId, GuardedStorageFactory, Refused};
 use crate::net::{NatPmpHandle, ProxyPlan};
+use librqbit::storage::filesystem::FilesystemStorageFactory;
 use librqbit::storage::StorageFactoryExt;
 use std::collections::{HashMap, HashSet};
 use std::path::{Path, PathBuf};
@@ -282,6 +284,8 @@ pub struct PeerSession {
     utp_problem: Option<String>,
     /// What the guarded storage of each torrent saw since its last start.
     differing: Arc<Mutex<HashMap<String, Differing>>>,
+    /// Which files each torrent of the list wrote to or took over.
+    marks: Arc<Mutex<HashMap<String, Arc<LiveMarks>>>>,
     natpmp: Arc<Mutex<Option<NatPmpHandle>>>,
     /// `false` while the VPN is down: magnet links are not looked up.
     gate: Arc<AtomicBool>,
@@ -394,6 +398,32 @@ pub fn udp_free(rt: &tokio::runtime::Runtime, port: u16, ipv4_only: bool) -> boo
     librqbit_dualstack_sockets::UdpSocket::bind_udp((ip, port).into(), Default::default()).is_ok()
 }
 
+fn piece_list(fastresume_dir: &Path, infohash: &str) -> PathBuf {
+    fastresume_dir.join(format!("{infohash}.bitv"))
+}
+
+/// Bring librqbit's saved piece list up to date, in the format it has. Only an
+/// existing list, and in place: librqbit made it after the first check and
+/// keeps it open. An open torrent only gains pieces, so a write that is cut
+/// off or crosses one of librqbit's leaves no piece in it that is not there.
+/// Not synced, so that the list cannot reach the disk long before the data.
+fn write_pieces(path: &Path, have: impl FnOnce() -> Option<Vec<bool>>) -> std::io::Result<()> {
+    use std::io::Write;
+    let saved = match std::fs::read(path) {
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => return Ok(()),
+        saved => saved?,
+    };
+    // Looked at after the file, so it is not older.
+    let Some(have) = have() else { return Ok(()) };
+    let byte = |bits: &[bool]| (0..8).fold(0, |b, i| b << 1 | u8::from(bits.get(i) == Some(&true)));
+    let now: Vec<u8> = have.chunks(8).map(byte).collect();
+    if now == saved || now.len() != saved.len() {
+        return Ok(());
+    }
+    let mut file = std::fs::OpenOptions::new().write(true).open(path)?;
+    file.write_all(&now)
+}
+
 fn is_dht_trouble(e: &anyhow::Error) -> bool {
     let what = e.to_string();
     what.starts_with("error initializing") && what.ends_with("DHT")
@@ -401,7 +431,8 @@ fn is_dht_trouble(e: &anyhow::Error) -> bool {
 
 #[derive(Default)]
 struct PreparedTargets {
-    files: Vec<PathBuf>,
+    /// With their index in the torrent.
+    files: Vec<(usize, PathBuf)>,
     dirs: Vec<PathBuf>,
 }
 
@@ -426,7 +457,7 @@ fn create_dir_chain(dir: &Path, created: &mut Vec<PathBuf>) -> std::io::Result<(
 /// files stay so a later adopt can resume; other processes' files are never
 /// touched.
 fn rollback_targets(targets: &PreparedTargets) {
-    for path in &targets.files {
+    for (_, path) in &targets.files {
         if let Ok(meta) = std::fs::symlink_metadata(path) {
             if meta.is_file() && meta.len() == 0 {
                 let _ = std::fs::remove_file(path);
@@ -467,7 +498,7 @@ fn prepare_targets(
             .create_new(true)
             .open(&full)
         {
-            Ok(_) => prepared.files.push(full),
+            Ok(_) => prepared.files.push((i, full)),
             Err(e) if e.kind() == std::io::ErrorKind::AlreadyExists => {}
             Err(e) => {
                 rollback_targets(&prepared);
@@ -686,6 +717,7 @@ impl PeerSession {
             dht_problem: None,
             utp_problem: None,
             differing: Arc::default(),
+            marks: Arc::default(),
             natpmp: Arc::new(Mutex::new(None)),
             gate: Arc::new(AtomicBool::new(true)),
         }
@@ -784,19 +816,27 @@ impl PeerSession {
             None => prepare_targets(&root, &torrent_bytes, only_files.as_deref())
                 .map_err(|e| EngineError::Backend(format!("add {infohash}: {e}")))?,
         };
-        let (output_folder, storage_factory) = match guarded {
+        let marks = self.marks_for(infohash, &root);
+        marks.created(&prepared.files);
+        let is_guarded = guarded.is_some();
+        let (output_folder, root, inner) = match guarded {
             Some((root, factory)) => (
                 Some(root.to_string_lossy().into_owned()),
-                Some(factory.boxed()),
+                root.to_path_buf(),
+                factory.boxed(),
             ),
-            None => (output_folder, None),
+            None => (
+                output_folder,
+                root,
+                FilesystemStorageFactory::default().boxed(),
+            ),
         };
-        let guarded = storage_factory.is_some();
+        let storage_factory = MarkedStorageFactory { inner, root, marks };
         let web_seeds = crate::create::read_url_list(&torrent_bytes);
         let add = librqbit::AddTorrent::from_bytes(bytes::Bytes::from(torrent_bytes));
         let opts = librqbit::AddTorrentOptions {
             // Nothing may run before the engine has saved where it is.
-            paused: guarded,
+            paused: is_guarded,
             peer_limit: limit,
             overwrite,
             output_folder,
@@ -809,7 +849,7 @@ impl PeerSession {
             } else {
                 Some(trackers)
             },
-            storage_factory,
+            storage_factory: Some(storage_factory.boxed()),
             ..Default::default()
         };
         // The timeout future is built inside `block` so it runs on the runtime.
@@ -832,7 +872,7 @@ impl PeerSession {
             Ok(Ok(res)) => res,
         };
         // An already managed torrent uses other storage than the one asked for.
-        if guarded && !matches!(resp, librqbit::AddTorrentResponse::Added(..)) {
+        if is_guarded && !matches!(resp, librqbit::AddTorrentResponse::Added(..)) {
             return Err(EngineError::Refused(format!(
                 "{infohash} is already open; try again"
             )));
@@ -869,12 +909,40 @@ impl PeerSession {
             .unwrap_or(id)
     }
 
+    /// The hash librqbit knows a job's torrent by: the reverse of `job_key`.
+    fn own_hash(&self, infohash: &str) -> String {
+        let bytes = match guard(&self.sources).get(infohash) {
+            Some(Source::TorrentBytes { bytes }) => Some(bytes.clone()),
+            _ => None,
+        };
+        bytes
+            .or_else(|| guard(&self.resolved).get(infohash).cloned())
+            .and_then(|bytes| {
+                let meta = librqbit::torrent_from_bytes(&bytes).ok()?;
+                Some(meta.info_hash.as_string())
+            })
+            .unwrap_or_else(|| infohash.to_owned())
+    }
+
     /// The metadata of an open v2 or hybrid torrent as it is now.
     fn live_v2_bytes(&self, infohash: &str) -> Option<Vec<u8>> {
         let id = librqbit::api::TorrentIdOrHash::parse(infohash).ok()?;
         let handle = self.session.get(id)?;
         handle.info_hash_v2()?;
         handle.with_metadata(|md| md.torrent_bytes.to_vec()).ok()
+    }
+
+    /// The marks of a torrent whose files are in `root`; those it has for
+    /// another folder say nothing there.
+    fn marks_for(&self, infohash: &str, root: &Path) -> Arc<LiveMarks> {
+        let mut all = guard(&self.marks);
+        let known = all
+            .get(infohash)
+            .filter(|marks| marks.is_for(root))
+            .cloned();
+        let marks = known.unwrap_or_else(|| Arc::new(LiveMarks::new(root.to_path_buf())));
+        all.insert(infohash.to_owned(), marks.clone());
+        marks
     }
 
     /// A failed or timed-out add must not leave something in the session that
@@ -1004,7 +1072,7 @@ impl Backend for PeerSession {
         let stale = self
             .fastresume_dir
             .as_ref()
-            .map(|dir| dir.join(format!("{infohash}.bitv")));
+            .map(|dir| piece_list(dir, &self.own_hash(infohash)));
         let guarded = GuardedStorageFactory::new(root.to_path_buf(), root_id, plan, stale);
         self.open_guarded(infohash, root, guarded)
     }
@@ -1018,6 +1086,22 @@ impl Backend for PeerSession {
     ) -> Result<Self::Handle, EngineError> {
         let guarded = GuardedStorageFactory::new(root.to_path_buf(), root_id, plan, None);
         self.open_guarded(infohash, root, guarded)
+    }
+
+    fn marks_files(&self) -> bool {
+        true
+    }
+
+    fn file_marks(&self, infohash: &str) -> Option<FileMarks> {
+        guard(&self.marks).get(infohash)?.to_save()
+    }
+
+    fn set_file_marks(&mut self, infohash: &str, marks: Option<FileMarks>) {
+        let mut all = guard(&self.marks);
+        match marks {
+            Some(marks) => all.insert(infohash.to_owned(), LiveMarks::from_saved(marks).into()),
+            None => all.remove(infohash),
+        };
     }
 
     fn differing(&self, infohash: &str) -> Vec<(usize, u64)> {
@@ -1035,7 +1119,19 @@ impl Backend for PeerSession {
             self.block(self.session.pause(h))
                 .map_err(|e| EngineError::Backend(format!("pause: {e:#}")))?;
         }
+        self.save_pieces(handle);
         Ok(())
+    }
+
+    /// librqbit does this only every 16 MB and when the torrent is finished.
+    fn save_pieces(&self, handle: &Self::Handle) {
+        let (Some(h), Some(dir)) = (handle, &self.fastresume_dir) else {
+            return;
+        };
+        let path = piece_list(dir, &h.info_hash().as_string());
+        if let Err(e) = write_pieces(&path, || Some(h.have_pieces_snapshot().ok()?.0)) {
+            log::warn!("cannot save the finished pieces in {}: {e}", path.display());
+        }
     }
 
     fn resume_torrent(&mut self, handle: &Self::Handle) -> Result<(), EngineError> {
@@ -1449,7 +1545,7 @@ mod partial_add_tests {
         let owned = root.join("Show").join("owned.bin");
         std::fs::create_dir_all(root.join("Show")).unwrap();
         let prepared = PreparedTargets {
-            files: vec![owned.clone()],
+            files: vec![(0, owned.clone())],
             dirs: Vec::new(),
         };
         std::fs::write(&owned, b"").unwrap();
@@ -1473,7 +1569,7 @@ mod partial_add_tests {
         create_dir_chain(&dir, &mut dirs).unwrap();
         std::fs::write(&file, b"partial").unwrap();
         let prepared = PreparedTargets {
-            files: vec![file.clone()],
+            files: vec![(0, file.clone())],
             dirs,
         };
         rollback_targets(&prepared);
@@ -1484,7 +1580,7 @@ mod partial_add_tests {
         let mut dirs2 = Vec::new();
         create_dir_chain(&dir2, &mut dirs2).unwrap();
         let prepared2 = PreparedTargets {
-            files: vec![dir2.join("empty.bin")],
+            files: vec![(0, dir2.join("empty.bin"))],
             dirs: dirs2,
         };
         std::fs::write(dir2.join("empty.bin"), b"").unwrap();
@@ -1504,7 +1600,8 @@ mod partial_add_tests {
         let prepared = prepare_targets(&root, &torrent, None).unwrap();
         assert!(root.join("a.txt").exists());
         assert!(root.join("b.txt").exists());
-        assert_eq!(prepared.files, vec![root.join("a.txt"), root.join("b.txt")]);
+        let made = vec![(0, root.join("a.txt")), (1, root.join("b.txt"))];
+        assert_eq!(prepared.files, made);
         std::fs::write(root.join("other-empty.bin"), b"").unwrap();
         std::fs::write(root.join("a.txt"), b"partial").unwrap();
         rollback_targets(&prepared);

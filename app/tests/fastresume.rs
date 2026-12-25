@@ -5,8 +5,12 @@
 use std::path::{Path, PathBuf};
 use std::time::{Duration, Instant};
 
-use pixeltorrent::engine::{AddSpec, Backend};
+use pixeltorrent::engine::{AddOptions, AddSpec, Backend, Engine, EngineCaps};
 use pixeltorrent::peersession::{PeerSession, SessionConfig, Source};
+use pixeltorrent::store::Store;
+
+#[path = "common/disk.rs"]
+mod disk;
 
 struct Fixture {
     base: PathBuf,
@@ -187,4 +191,87 @@ fn deleted_data_file_forces_full_recheck() {
         );
     }
     let _ = std::fs::remove_dir_all(&f.base);
+}
+
+/// Less than the 16 MB after which librqbit saves its list by itself.
+#[test]
+fn an_unfinished_download_keeps_its_pieces() {
+    #[derive(Debug, Clone, Copy, PartialEq)]
+    enum Then {
+        Pause,
+        Quit,
+        Crash,
+    }
+    for then in [Then::Pause, Then::Quit, Then::Crash] {
+        let base = std::env::temp_dir().join(format!(
+            "pixeltorrent-fr-unfinished-{then:?}-{}",
+            std::process::id()
+        ));
+        let _ = std::fs::remove_dir_all(&base);
+        let part: Vec<u8> = (0..3 << 20).map(|i: u32| (i >> 7) as u8).collect();
+        // The web seed does not have the second file.
+        let host = base.join("host");
+        std::fs::create_dir_all(host.join("Show")).unwrap();
+        std::fs::write(host.join("Show/a.bin"), &part).unwrap();
+        let url = format!("http://127.0.0.1:{}/", disk::serve(host));
+        let files = [("a.bin", part.clone()), ("b.bin", part)];
+        let (torrent, hash) = disk::torrent_in_order(&files, Some(&url));
+        let f = Fixture {
+            base: base.clone(),
+            hash: hash.clone(),
+            torrent,
+        };
+
+        let backend = session(&base);
+        backend.set_web_seeds(true);
+        let bytes = f.torrent.clone();
+        backend.remember_source(&hash, Source::TorrentBytes { bytes });
+        let caps = EngineCaps {
+            per_torrent: 50,
+            total: 200,
+            max_active: 5,
+        };
+        let store = Store::open(base.join("store")).unwrap();
+        let mut engine = Engine::new(backend, store, caps);
+        let out = base.join("out").to_string_lossy().into_owned();
+        engine
+            .add_with_options(hash.clone(), "Show".to_owned(), out, AddOptions::default())
+            .unwrap();
+        disk::wait_until("the first file", || {
+            engine.tick_elapsed(1);
+            engine.jobs()[0].downloaded_bytes == 3 << 20
+        });
+        match then {
+            Then::Pause => engine.pause(&hash).unwrap(),
+            Then::Quit => engine.save_all().unwrap(),
+            Then::Crash => (0..10).for_each(|_| engine.tick_elapsed(1)),
+        }
+
+        // What is on disk now is what the next start gets.
+        let saved: u32 = std::fs::read(bitv(&f))
+            .unwrap()
+            .iter()
+            .map(|b| b.count_ones())
+            .sum();
+        assert_eq!(saved, 3 << 6, "{then:?}");
+        let next = Fixture {
+            base: base.join("next"),
+            ..f
+        };
+        std::fs::create_dir_all(next.base.join("out/Show")).unwrap();
+        std::fs::create_dir_all(next.base.join("fastresume")).unwrap();
+        std::fs::copy(
+            base.join("fastresume").join(format!("{hash}.bitv")),
+            bitv(&next),
+        )
+        .unwrap();
+        for name in ["out/Show/a.bin", "out/Show/b.bin"] {
+            std::fs::copy(base.join(name), next.base.join(name)).unwrap();
+        }
+        let (finished, progress, _) = add_and_check(&mut session(&next.base), &next);
+        assert!(!finished);
+        assert_eq!(progress, 3 << 20, "{then:?}");
+        drop(engine);
+        let _ = std::fs::remove_dir_all(&base);
+    }
 }
