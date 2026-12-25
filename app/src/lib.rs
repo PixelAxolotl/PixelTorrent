@@ -1,5 +1,6 @@
 pub mod add_flow;
 pub mod anilist;
+pub mod appearance;
 pub mod applock;
 pub mod automation;
 pub mod autorun;
@@ -33,6 +34,7 @@ pub mod net;
 pub mod organize;
 mod own_files;
 pub mod peersession;
+pub mod power;
 pub mod presence;
 pub mod qbimport;
 pub mod quality_presets;
@@ -51,6 +53,7 @@ pub mod settings_search;
 pub mod stats;
 pub mod store;
 pub mod tags;
+pub mod taskbar;
 pub mod trackers;
 #[cfg(windows)]
 pub mod tray;

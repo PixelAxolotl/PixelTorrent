@@ -32,6 +32,8 @@ pub struct QuietPrefs {
     pub disk_guard: bool,
     /// Free space (MiB) below which downloads are held.
     pub disk_min_mb: u64,
+    /// Hold off the system's idle sleep while something is downloading.
+    pub keep_awake: bool,
     /// Minutes without data after which a download is shown as stalled (0 = never).
     pub stall_minutes: u32,
     /// Un-tick risky file types in the picker and warn when they finish.
@@ -91,6 +93,7 @@ impl Default for QuietPrefs {
             start_with_windows: false,
             disk_guard: true,
             disk_min_mb: 2048,
+            keep_awake: false,
             stall_minutes: 5,
             warn_suspicious: true,
             update_check: false,

@@ -302,7 +302,28 @@ struct FileRow {
     checked: bool,
 }
 
+export struct AccentColors {
+    base: color,
+    hover: color,
+    pressed: color,
+    text-light: color,
+    text-dark: color,
+    selected-light: color,
+    selected-dark: color,
+}
+
 global Theme {
+    // The chosen accent, set by each window; pink by default. The same values
+    // are in appearance.rs.
+    in-out property <AccentColors> accents: {
+        base: #f0829c,
+        hover: #ea6b89,
+        pressed: #e25579,
+        text-light: #9c2a48,
+        text-dark: #f6a5b8,
+        selected-light: #f6dde1,
+        selected-dark: #3a2b35,
+    };
     // Set by each window from the saved preference; light by default.
     in-out property <bool> dark: false;
 
@@ -310,20 +331,20 @@ global Theme {
     out property <color> surface: dark ? #1d2027 : #f4f5f2;
     out property <color> surface-alt: dark ? #191c22 : #eceee9;
     out property <color> surface-hover: dark ? #2a2e38 : #e4e6e0;
-    out property <color> surface-selected: dark ? #3a2b35 : #f6dde1;
+    out property <color> surface-selected: dark ? accents.selected-dark : accents.selected-light;
     out property <color> input-bg: dark ? #252932 : #ffffff;
     out property <color> border: dark ? #323640 : #c9ccc4;
     out property <color> border-subtle: dark ? #2a2e37 : #dadcd5;
     out property <color> text: dark ? #ece9e2 : #17191f;
     out property <color> text-muted: dark ? #9a9fa9 : #50555d;
     out property <color> text-dim: dark ? #8e939d : #5b6068;
-    // Brand pink. Text placed on it is always dark.
-    out property <color> accent: #f0829c;
-    out property <color> accent-hover: #ea6b89;
-    out property <color> accent-pressed: #e25579;
+    // Text placed on the accent is always dark.
+    out property <color> accent: accents.base;
+    out property <color> accent-hover: accents.hover;
+    out property <color> accent-pressed: accents.pressed;
     out property <color> on-accent: #17191f;
-    // Pink-family text that stays readable on the plain surfaces.
-    out property <color> accent-text: dark ? #f6a5b8 : #9c2a48;
+    // Accent-family text that stays readable on the plain surfaces.
+    out property <color> accent-text: dark ? accents.text-dark : accents.text-light;
     out property <color> info: dark ? #43c6d8 : #126f7f;
     out property <color> info-bg: dark ? #17333b : #d5ebee;
     out property <color> success: dark ? #5dbb7e : #266b40;
@@ -1547,6 +1568,7 @@ component FilePickerList inherits VerticalLayout {
 export component AddWindow inherits Window {
     default-font-family: "Zen Kaku Gothic New";
     in-out property <bool> dark-theme <=> Theme.dark;
+    in-out property <AccentColors> accents <=> Theme.accents;
     init => { Palette.color-scheme = root.dark-theme ? ColorScheme.dark : ColorScheme.light; }
     changed dark-theme => { Palette.color-scheme = root.dark-theme ? ColorScheme.dark : ColorScheme.light; }
     title: "Add torrent — PixelTorrent";
@@ -1711,6 +1733,7 @@ export component AddWindow inherits Window {
 export component FilesWindow inherits Window {
     default-font-family: "Zen Kaku Gothic New";
     in-out property <bool> dark-theme <=> Theme.dark;
+    in-out property <AccentColors> accents <=> Theme.accents;
     init => { Palette.color-scheme = root.dark-theme ? ColorScheme.dark : ColorScheme.light; }
     changed dark-theme => { Palette.color-scheme = root.dark-theme ? ColorScheme.dark : ColorScheme.light; }
     title: "Choose files — PixelTorrent";
@@ -2551,6 +2574,7 @@ component CalendarPage inherits Rectangle {
 export component Main inherits Window {
     default-font-family: "Zen Kaku Gothic New";
     in-out property <bool> dark-theme <=> Theme.dark;
+    in-out property <AccentColors> accents <=> Theme.accents;
     init => { Palette.color-scheme = root.dark-theme ? ColorScheme.dark : ColorScheme.light; }
     changed dark-theme => { Palette.color-scheme = root.dark-theme ? ColorScheme.dark : ColorScheme.light; }
     title: "PixelTorrent";
@@ -2866,6 +2890,18 @@ export component Main inherits Window {
     callback dismiss-copied();
     callback add-file();
     callback set-theme(bool);
+    callback set-theme-system();
+    in-out property <bool> theme-system;
+    callback set-accent(string);
+    in-out property <string> accent-key: "pink";
+    // Power
+    in-out property <bool> q-keep-awake;
+    callback set-when-done(string);
+    in-out property <string> when-done: "none";
+    in property <bool> can-hibernate;
+    // Not empty while an after-download action counts down.
+    in-out property <string> countdown-text;
+    callback cancel-countdown();
     // qBittorrent import (Settings > Import)
     in-out property <string> qb-message;
     in-out property <[FeedDetailRow]> qb-counts;
@@ -6961,14 +6997,47 @@ export component Main inherits Window {
                                             alignment: start;
                                             spacing: 8px;
                                             PtButton {
+                                                text: "System";
+                                                selected: root.theme-system;
+                                                clicked => { root.set-theme-system(); }
+                                            }
+                                            PtButton {
                                                 text: "Light";
-                                                selected: !root.dark-theme;
+                                                selected: !root.theme-system && !root.dark-theme;
                                                 clicked => { root.set-theme(false); }
                                             }
                                             PtButton {
                                                 text: "Dark";
-                                                selected: root.dark-theme;
+                                                selected: !root.theme-system && root.dark-theme;
                                                 clicked => { root.set-theme(true); }
+                                            }
+                                        }
+                                        Text {
+                                            text: "Accent color";
+                                            font-size: 12px;
+                                            font-weight: 700;
+                                            color: Theme.text;
+                                            FindMark { key: "accent"; }
+                                        }
+                                        HorizontalLayout {
+                                            alignment: start;
+                                            spacing: 8px;
+                                            for choice in [
+                                                { key: "pink", name: "Pink" },
+                                                { key: "blue", name: "Blue" },
+                                                { key: "green", name: "Green" },
+                                                { key: "orange", name: "Orange" },
+                                                { key: "violet", name: "Violet" },
+                                            ]: PtButton {
+                                                text: choice.name;
+                                                selected: root.accent-key == choice.key;
+                                                clicked => { root.set-accent(choice.key); }
+                                            }
+                                            PtButton {
+                                                text: "Reset";
+                                                variant: "ghost";
+                                                enabled: root.accent-key != "pink";
+                                                clicked => { root.set-accent("pink"); }
                                             }
                                         }
                                     }
@@ -7063,6 +7132,53 @@ export component Main inherits Window {
                                             PtInput {
                                                 text <=> root.q-disk-min-mb;
                                                 horizontal-stretch: 1;
+                                            }
+                                        }
+                                        Text {
+                                            text: "Power";
+                                            font-size: 12px;
+                                            font-weight: 700;
+                                            color: Theme.text;
+                                        }
+                                        PtCheck {
+                                            text: "Keep the computer awake while downloading";
+                                            checked <=> root.q-keep-awake;
+                                            FindMark { key: "keep-awake"; }
+                                        }
+                                        Text {
+                                            text: "When downloads finish (applies at once, and is forgotten when PixelTorrent closes)";
+                                            font-size: 12px;
+                                            color: Theme.text-muted;
+                                            wrap: word-wrap;
+                                            FindMark { key: "when-done"; }
+                                        }
+                                        HorizontalLayout {
+                                            alignment: start;
+                                            spacing: 8px;
+                                            PtButton {
+                                                text: "Do nothing";
+                                                selected: root.when-done == "none";
+                                                clicked => { root.set-when-done("none"); }
+                                            }
+                                            PtButton {
+                                                text: "Quit";
+                                                selected: root.when-done == "quit";
+                                                clicked => { root.set-when-done("quit"); }
+                                            }
+                                            PtButton {
+                                                text: "Sleep";
+                                                selected: root.when-done == "sleep";
+                                                clicked => { root.set-when-done("sleep"); }
+                                            }
+                                            if root.can-hibernate: PtButton {
+                                                text: "Hibernate";
+                                                selected: root.when-done == "hibernate";
+                                                clicked => { root.set-when-done("hibernate"); }
+                                            }
+                                            PtButton {
+                                                text: "Shut down";
+                                                selected: root.when-done == "shutdown";
+                                                clicked => { root.set-when-done("shutdown"); }
                                             }
                                         }
                                         Text {
@@ -8429,6 +8545,33 @@ export component Main inherits Window {
                     horizontal-alignment: center;
                     wrap: word-wrap;
                 }
+            }
+        }
+    }
+
+    // Countdown before an after-download action; also over the lock screen.
+    if root.countdown-text != "": Rectangle {
+        y: 0;
+        width: parent.width;
+        height: countdown-row.preferred-height;
+        background: Theme.warning-bg;
+        TouchArea { }
+        countdown-row := HorizontalLayout {
+            padding: 10px;
+            spacing: 12px;
+            Text {
+                text: root.countdown-text;
+                color: Theme.text;
+                font-size: 13px;
+                font-weight: 700;
+                vertical-alignment: center;
+                horizontal-stretch: 1;
+                wrap: word-wrap;
+            }
+            PtButton {
+                text: "Cancel";
+                variant: "primary";
+                clicked => { root.cancel-countdown(); }
             }
         }
     }

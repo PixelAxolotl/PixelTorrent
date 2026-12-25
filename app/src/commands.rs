@@ -3809,6 +3809,7 @@ pub struct QuietInput {
     pub start_with_windows: bool,
     pub disk_guard: bool,
     pub disk_min_mb: String,
+    pub keep_awake: bool,
     pub stall_minutes: String,
     pub warn_suspicious: bool,
     pub update_check: bool,
@@ -3852,6 +3853,7 @@ pub fn apply_quiet(store: &Store, input: &QuietInput) -> Result<Settings, CmdErr
     q.start_with_windows = input.start_with_windows;
     q.disk_guard = input.disk_guard;
     q.disk_min_mb = disk_min_mb;
+    q.keep_awake = input.keep_awake;
     q.stall_minutes = stall_minutes;
     q.warn_suspicious = input.warn_suspicious;
     q.update_check = input.update_check;

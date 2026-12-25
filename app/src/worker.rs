@@ -75,6 +75,7 @@ struct Worker {
     last_stats_at: Instant,
     quiet: QuietState,
     schedule: ScheduleState,
+    awake: power::KeepAwake,
     /// Reduced mode was on for a while in the last round. True at the start, so
     /// one that ended while the app was closed gets cleared.
     temporary_limits: bool,
@@ -89,6 +90,9 @@ struct Snapshot {
     counts: StatusCounts,
     tray_tip: String,
     all_paused: bool,
+    /// Only Windows has a taskbar button to show it on.
+    #[cfg_attr(not(windows), allow(dead_code))]
+    taskbar: pixeltorrent::taskbar::Progress,
     detail: Option<(DetailView, String)>,
 }
 
@@ -123,6 +127,7 @@ pub fn spawn(window: &Main, shared: &Arc<Shared>, requests: Receiver<WorkerReque
             last_stats_at: Instant::now(),
             quiet: QuietState::default(),
             schedule: ScheduleState::default(),
+            awake: power::KeepAwake::default(),
             temporary_limits: true,
         };
         loop {
@@ -144,6 +149,9 @@ impl Worker {
         let stats = self.advance_engine();
         self.end_temporary_limits(&mut problems);
         self.run_automation(&mut problems);
+        // After the automation: finished files are moved by now.
+        self.watch_power();
+        self.follow_system_theme();
         if self.tick.is_multiple_of(30) {
             save_stats_if_dirty(&self.shared);
         }
@@ -323,6 +331,37 @@ impl Worker {
         )
     }
 
+    /// Keep the computer awake while downloading, and start or stop the
+    /// countdown of the after-download action.
+    fn watch_power(&mut self) {
+        let jobs = lock_engine(&self.shared).jobs();
+        let keep = lock_store(&self.shared)
+            .load_settings()
+            .is_ok_and(|s| s.quiet.keep_awake);
+        self.awake.set(keep && power::downloading(&jobs));
+
+        let (action, state) = {
+            let mut after = lock_after(&self.shared);
+            if after.action == AfterAction::Nothing {
+                return;
+            }
+            (after.action, after.watch.observe(&jobs))
+        };
+        if state == QueueState::Idle {
+            return;
+        }
+        let window = self.window.clone();
+        let shared = self.shared.clone();
+        let _ = slint::invoke_from_event_loop(move || {
+            let Some(w) = window.upgrade() else { return };
+            match state {
+                QueueState::Finished => wiring::system::start_countdown(&w, &shared, action),
+                // A new download: wait for that one too.
+                _ => wiring::system::stop_countdown(&w),
+            }
+        });
+    }
+
     /// Fill the tidy library on a thread of its own, as a copy to another
     /// drive takes long.
     fn run_library(&self, store: Store, problems: &mut Vec<String>) {
@@ -368,6 +407,34 @@ impl Worker {
             if let Some(w) = window.upgrade() {
                 push_caps_to_ui(&w, &settings);
             }
+        });
+    }
+
+    fn follow_system_theme(&mut self) {
+        if !self.tick.is_multiple_of(3) || !view_snapshot(&self.shared).prefs.follow_system_theme {
+            return;
+        }
+        let Some(dark) = pixeltorrent::appearance::system_dark() else {
+            return;
+        };
+        if view_snapshot(&self.shared).prefs.dark_theme == dark {
+            return;
+        }
+        let window = self.window.clone();
+        let shared = self.shared.clone();
+        let _ = slint::invoke_from_event_loop(move || {
+            let Some(w) = window.upgrade() else { return };
+            let prefs = {
+                let mut view = lock_view(&shared);
+                // Light or Dark may have been picked meanwhile.
+                if !view.prefs.follow_system_theme {
+                    return;
+                }
+                view.prefs.dark_theme = dark;
+                view.prefs.clone()
+            };
+            wiring::system::apply_appearance(&w, &shared);
+            persist_prefs(&shared, &w, &prefs);
         });
     }
 
@@ -610,6 +677,7 @@ fn snapshot(shared: &Arc<Shared>) -> Snapshot {
         counts: commands::status_counts(&all_jobs),
         tray_tip: commands::tray_tooltip(&all_jobs),
         all_paused: commands::all_jobs_paused(&all_jobs),
+        taskbar: pixeltorrent::taskbar::progress(&all_jobs),
         detail: selected.and_then(|id| Some((detail_view(&engine, &tags, &id)?, id))),
     }
 }
@@ -633,6 +701,8 @@ fn show_update(w: &Main, shared: &Arc<Shared>, update: Update) {
     }
     if shared.is_locked() {
         lock_tray();
+        #[cfg(windows)]
+        wiring::system::show_taskbar(w, pixeltorrent::taskbar::Progress::Hidden);
         return;
     }
     let (headline, lines) = stats;
@@ -669,6 +739,8 @@ fn show_snapshot(w: &Main, shared: &Arc<Shared>, snapshot: Snapshot) {
     w.set_selected_count(selection.ids.len() as i32);
     w.set_selected_paused(selected_paused);
     update_tray_status(&snapshot.tray_tip, snapshot.all_paused);
+    #[cfg(windows)]
+    wiring::system::show_taskbar(w, snapshot.taskbar);
     let counts = snapshot.counts;
     w.set_count_all(counts.all as i32);
     w.set_count_downloading(counts.downloading as i32);

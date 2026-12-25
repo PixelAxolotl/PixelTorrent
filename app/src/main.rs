@@ -34,6 +34,7 @@ use pixeltorrent::lockcheck::{self, Lock, Tracked};
 use pixeltorrent::logging;
 use pixeltorrent::net;
 use pixeltorrent::peersession::{own_dht_file, ListedFile, PeerSession, SessionConfig, Source};
+use pixeltorrent::power::{self, AfterAction, QueueState, QueueWatch};
 use pixeltorrent::quiet;
 use pixeltorrent::reattach::{self, Action};
 use pixeltorrent::release;
@@ -71,6 +72,34 @@ use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 // `lockcheck`), and never hold any lock across a network fetch or a magnet
 // metadata resolve. Background magnet resolves run on cloned PeerSession
 // handles and report back through the worker's event channel.
+struct AfterDownloads {
+    action: AfterAction,
+    watch: QueueWatch,
+}
+
+impl Default for AfterDownloads {
+    fn default() -> Self {
+        Self {
+            action: AfterAction::Nothing,
+            watch: QueueWatch::default(),
+        }
+    }
+}
+
+impl AfterDownloads {
+    /// Watch the queue afresh from now.
+    fn arm(&mut self, action: AfterAction) {
+        *self = Self {
+            action,
+            ..Default::default()
+        };
+    }
+}
+
+fn lock_after(shared: &Shared) -> std::sync::MutexGuard<'_, AfterDownloads> {
+    shared.after.lock().unwrap_or_else(|e| e.into_inner())
+}
+
 struct Shared {
     engine: Mutex<Engine<PeerSession>>,
     store: Mutex<Store>,
@@ -92,6 +121,8 @@ struct Shared {
     library_thread: Arc<worker::LibraryThread>,
     /// Calendar tab view state; leaf lock.
     calendar: calendar_ui::State,
+    /// What to do when the downloads finish; leaf lock.
+    after: Mutex<AfterDownloads>,
     /// Speed group chosen at add time, by torrent id; applied on the next tick.
     pending_groups: Mutex<automation::GroupQueue>,
     view: Mutex<ViewState>,
@@ -2136,7 +2167,9 @@ fn open_add_window(shared: &Arc<Shared>, item: &AddItem) {
         .unwrap_or_default();
     drop(store);
     let win = AddWindow::new().expect("add window failed");
-    win.set_dark_theme(view_snapshot(shared).prefs.dark_theme);
+    let prefs = view_snapshot(shared).prefs;
+    win.set_dark_theme(prefs.dark_theme);
+    win.set_accents(wiring::system::accent_colors(&prefs.accent));
     win.set_source_summary(summary.into());
     win.set_save_dir(dir.into());
     win.set_content_layout(layout.as_key().into());
@@ -2284,7 +2317,9 @@ fn open_files_window(shared: &Arc<Shared>) {
     }
     hide_files_window(shared);
     let win = FilesWindow::new().expect("files window failed");
-    win.set_dark_theme(view_snapshot(shared).prefs.dark_theme);
+    let prefs = view_snapshot(shared).prefs;
+    win.set_dark_theme(prefs.dark_theme);
+    win.set_accents(wiring::system::accent_colors(&prefs.accent));
     {
         let itself = win.as_weak();
         let shared = shared.clone();
@@ -4431,6 +4466,7 @@ fn push_settings_to_ui(window: &Main, settings: &Settings) {
     window.set_q_autostart(q.start_with_windows);
     window.set_q_disk_guard(q.disk_guard);
     window.set_q_disk_min_mb(q.disk_min_mb.to_string().into());
+    window.set_q_keep_awake(q.keep_awake);
     window.set_q_stall_minutes(q.stall_minutes.to_string().into());
     window.set_q_warn_suspicious(q.warn_suspicious);
     window.set_q_update_check(q.update_check);
@@ -5361,6 +5397,9 @@ fn capture_add_window(
 ) {
     let add = AddWindow::new().expect("add window failed");
     add.set_dark_theme(view_snapshot(shared).prefs.dark_theme);
+    add.set_accents(wiring::system::accent_colors(
+        &view_snapshot(shared).prefs.accent,
+    ));
     add.set_source_summary("Example torrent".into());
     let save_path = lock_store(shared).load_settings().map(|s| s.save_path);
     add.set_save_dir(save_path.unwrap_or_default().into());
@@ -6098,6 +6137,7 @@ fn main() {
             settings.vpn_pause_feeds,
         ),
         vpn_restart: Default::default(),
+        after: Default::default(),
         restart: AtomicBool::new(false),
         restart_minimized: AtomicBool::new(false),
     });
@@ -6114,9 +6154,12 @@ fn main() {
         log::error!("cannot create main window: {e}");
         panic!("slint window failed: {e}");
     });
-    window.set_dark_theme(settings.ui.dark_theme);
-    #[cfg(windows)]
-    tray::set_dark(settings.ui.dark_theme);
+    if settings.ui.follow_system_theme {
+        if let Some(dark) = pixeltorrent::appearance::system_dark() {
+            lock_view(&shared).prefs.dark_theme = dark;
+        }
+    }
+    wiring::system::apply_appearance(&window, &shared);
     push_settings_to_ui(&window, &settings);
     window.set_lock_enabled(initial_lock.enabled);
     window.set_lock_damaged(initial_lock.damaged);
@@ -6171,6 +6214,7 @@ fn main() {
     wiring::feeds::wire(&window, &shared);
     wiring::downloader::wire(&window, &shared);
     wiring::settings::wire(&window, &shared);
+    wiring::system::wire(&window, &shared);
     wiring::magnets::wire(&window, &shared);
 
     worker::spawn(&window, &shared, request_rx);

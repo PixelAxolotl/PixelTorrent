@@ -17,7 +17,7 @@ use windows_sys::Win32::System::Com::CoTaskMemFree;
 use windows_sys::Win32::System::Registry::{
     RegCloseKey, RegCreateKeyExW, RegDeleteTreeW, RegDeleteValueW, RegEnumKeyExW, RegGetValueW,
     RegOpenKeyExW, RegSetValueExW, HKEY, HKEY_CURRENT_USER, KEY_READ, KEY_WRITE, REG_DWORD,
-    REG_OPTION_NON_VOLATILE, REG_SZ, RRF_RT_REG_SZ,
+    REG_OPTION_NON_VOLATILE, REG_SZ, RRF_RT_REG_DWORD, RRF_RT_REG_SZ,
 };
 use windows_sys::Win32::UI::Shell::{FOLDERID_RoamingAppData, SHGetKnownFolderPath};
 
@@ -263,6 +263,27 @@ fn get_string(sub_key: &str, name: &str) -> Option<String> {
     };
     let end = data.iter().position(|unit| *unit == 0)?;
     (code == ERROR_SUCCESS).then(|| String::from_utf16_lossy(&data[..end]))
+}
+
+/// The "choose your app mode" setting of Windows; `None` when not set.
+pub fn apps_use_light_theme() -> Option<bool> {
+    let sub = wide(r"Software\Microsoft\Windows\CurrentVersion\Themes\Personalize");
+    let name = wide("AppsUseLightTheme");
+    let mut value = 0u32;
+    let mut bytes = 4u32;
+    // SAFETY: `value` is the four bytes that `bytes` says.
+    let code = unsafe {
+        RegGetValueW(
+            HKEY_CURRENT_USER,
+            sub.as_ptr(),
+            name.as_ptr(),
+            RRF_RT_REG_DWORD,
+            std::ptr::null_mut(),
+            (&raw mut value).cast(),
+            &mut bytes,
+        )
+    };
+    (code == ERROR_SUCCESS).then_some(value != 0)
 }
 
 /// Whether `path` is really gone, not just on a drive or share that cannot be

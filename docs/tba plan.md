@@ -75,14 +75,14 @@ Keep assignments in the task tracker or agent chat so parallel agents don't all 
 
 - [x] **PT-31 · VPN adapter binding** — Let users select an adapter and define what stops on disconnection and when transfers resume. Confirm traffic coverage and test adapter loss, startup without the adapter and reconnection.
 - [x] **PT-32 · App lock** — Offer an optional PIN or password before revealing downloads. Decide when to relock and what the tray and notifications may reveal while locked.
-- [ ] **PT-33 · Taskbar progress** — Show aggregate download progress on the Windows taskbar and update it for paused, error and idle states.
-- [ ] **PT-34 · After-download actions** — Offer sleep, hibernate, shutdown or quit when the queue finishes. Define how seeding and errors affect completion and provide a cancellable countdown.
+- [x] **PT-33 · Taskbar progress** — Show aggregate download progress on the Windows taskbar and update it for paused, error and idle states.
+- [x] **PT-34 · After-download actions** — Offer sleep, hibernate, shutdown or quit when the queue finishes. Define how seeding and errors affect completion and provide a cancellable countdown.
 - [ ] **PT-35 · Portable mode** — Keep settings and resume data beside the executable when explicitly enabled. Report unwritable locations and leave the existing AppData profile intact.
 - [x] **PT-36 · Clipboard magnet detection** — When enabled, offer to review a newly copied magnet once. Ignore unrelated clipboard content and never add a link without confirmation.
 - [ ] **PT-37 · Notification center** — Keep recent completions, warnings and errors in one place with read and clear actions. Respect notification preferences.
 - [ ] **PT-38 · Metered connections** — Let users choose whether to pause or reduce transfers on metered networks. Restore the previous mode without resuming manually paused jobs.
 - [x] **PT-39 · Start with Windows** — Already available under Settings → Tray and startup. The [Windows registration code](../app/src/winreg.rs) supports starting minimized to the tray.
-- [ ] **PT-40 · Prevent sleep during downloads** — Optionally keep Windows awake while downloads run and release the request when they pause, finish or the app exits.
+- [x] **PT-40 · Prevent sleep during downloads** — Optionally keep Windows awake while downloads run and release the request when they pause, finish or the app exits.
 
 ## Interface improvements
 
@@ -90,8 +90,8 @@ Keep assignments in the task tracker or agent chat so parallel agents don't all 
 - [ ] **PT-42 · Command palette** — Open a searchable list of actions and settings with Ctrl+K. Support keyboard navigation and explain unavailable commands.
 - [ ] **PT-43 · Saved filters** — Save named combinations of status, tags, size and other conditions for quick access from the sidebar.
 - [ ] **PT-44 · Torrent activity timeline** — Show when a torrent was added, checked, paused, resumed, completed and seeded. Keep this distinct from RSS decisions in PT-06.
-- [ ] **PT-45 · System theme** — Add a System appearance option that responds to Windows theme changes while preserving explicit Light and Dark choices.
-- [ ] **PT-46 · Accent colors** — Offer accessible accent choices in both themes, keep pink as the default and provide a reset action.
+- [x] **PT-45 · System theme** — Add a System appearance option that responds to Windows theme changes while preserving explicit Light and Dark choices.
+- [x] **PT-46 · Accent colors** — Offer accessible accent choices in both themes, keep pink as the default and provide a reset action.
 - [ ] **PT-47 · Settings search** — Filter the scrolling Settings page by setting or section name. Jump to a result without losing unsaved edits.
 - [ ] **PT-48 · Column presets** — Save and switch between named torrent table layouts, including visible columns, order and widths. Retain the existing reset behavior.
 

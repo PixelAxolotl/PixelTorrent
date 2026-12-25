@@ -390,12 +390,15 @@ See [1.4 Downloads, Queue, and Speed](#14-downloads-queue-and-speed) for how goa
 
 ### Appearance
 
-Light and Dark buttons. The change saves immediately without pressing Save settings.
+System, Light and Dark buttons and the accent color. The change saves immediately without pressing Save settings.
 
 ### Background
 
 - **Notifications:** tell me when a download finishes or fails, and warn about program files (`.exe`, `.msi`, `.bat` and similar), which are left unticked in the file list.
 - **Tray and startup:** keep running in the tray when the window is closed, and start at login.
+- **Keep the computer awake while downloading** (off by default): holds off idle sleep while something downloads; it does not stop you putting the computer to sleep. Linux needs `systemd-inhibit`.
+- **When downloads finish:** Do nothing (default), Quit, Sleep, Hibernate (not on macOS) or Shut down. It is not saved: choose it again after a restart. It runs when the last download finishes; seeding does not hold it up, and a download that fails does not stop it as long as at least one completed. Pausing or removing what is left cancels nothing but does not trigger it either. A 60-second countdown with Cancel shows first.
+- **Taskbar (Windows):** the taskbar button shows the progress of all running downloads together, red when a download failed and nothing is running, yellow when the unfinished ones are paused.
 - **Disk space:** pause downloads when the drive has less free space than the limit you set.
 - **Stalled downloads:** after how many minutes without data a download is marked stalled.
 - **Blocklist:** use the recommended list and refresh it every so many days.
@@ -578,7 +581,8 @@ This binds torrent traffic (peers, DHT, trackers, web seeds and incoming connect
 
 ### Appearance
 
-- **Light** and **Dark** themes are chosen under Settings > Appearance. The change saves immediately.
+- **System**, **Light** or **Dark** is chosen under Settings > Appearance. System follows the desktop's light or dark setting and changes with it. The change saves immediately.
+- **Accent color:** Pink (the default), Blue, Green, Orange or Violet, with Reset to go back to pink.
 - **Themes** apply to the main window and open in-app dialogs. Native file dialogs keep the system look.
 - Torrent view preferences (compact or expanded rows, chosen sort, visible columns, status filter, default content layout, and theme) are saved with your UI preferences. Name, tag, and feed text filters are session-only.
 

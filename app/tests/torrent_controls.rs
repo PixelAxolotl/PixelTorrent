@@ -456,11 +456,13 @@ fn background_form_is_validated_and_keeps_timestamps() {
         stall_minutes: "10".into(),
         blocklist_update_days: "3".into(),
         minimize_to_tray: true,
+        keep_awake: true,
         offer_copied_magnets: true,
         ..Default::default()
     };
     let saved = commands::apply_quiet(&store, &good).unwrap();
     assert_eq!(saved.quiet.disk_min_mb, 512);
+    assert!(saved.quiet.keep_awake);
     assert_eq!(saved.quiet.stall_secs(), 600);
     assert!(saved.quiet.minimize_to_tray && !saved.quiet.notify_complete);
     assert!(saved.quiet.offer_copied_magnets);

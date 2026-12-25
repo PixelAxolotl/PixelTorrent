@@ -89,17 +89,10 @@ fn wire_settings(window: &Main, shared: &Arc<Shared>) {
             let prefs = {
                 let mut view = lock_view(&shared);
                 view.prefs.dark_theme = dark;
+                view.prefs.follow_system_theme = false;
                 view.prefs.clone()
             };
-            w.set_dark_theme(dark);
-            #[cfg(windows)]
-            tray::set_dark(dark);
-            if let Some(a) = lock_add_window(&shared).clone().and_then(|a| a.upgrade()) {
-                a.set_dark_theme(dark);
-            }
-            if let Some(f) = lock_files_window(&shared).clone().and_then(|f| f.upgrade()) {
-                f.set_dark_theme(dark);
-            }
+            wiring::system::apply_appearance(&w, &shared);
             persist_prefs(&shared, &w, &prefs);
         });
     }
@@ -362,6 +355,7 @@ fn wire_quiet(window: &Main, shared: &Arc<Shared>) {
                 start_with_windows: w.get_q_autostart(),
                 disk_guard: w.get_q_disk_guard(),
                 disk_min_mb: w.get_q_disk_min_mb().to_string(),
+                keep_awake: w.get_q_keep_awake(),
                 stall_minutes: w.get_q_stall_minutes().to_string(),
                 warn_suspicious: w.get_q_warn_suspicious(),
                 update_check: w.get_q_update_check(),
@@ -545,6 +539,7 @@ fn wire_quiet(window: &Main, shared: &Arc<Shared>) {
                     let _ = refresh_quality_presets(&w, &store);
                     lock_view(&shared).prefs = backup_data.settings.ui.clone();
                     *lock_tags(&shared) = backup_data.tags.clone();
+                    wiring::system::apply_appearance(&w, &shared);
                     shared
                         .to_tray
                         .store(backup_data.settings.quiet.minimize_to_tray, Ordering::Relaxed);

@@ -123,6 +123,13 @@ pub struct UiPrefs {
     /// Dark window colours; false is the light theme.
     #[serde(default)]
     pub dark_theme: bool,
+    /// Follow the desktop's light or dark setting; `dark_theme` then holds
+    /// what it last said.
+    #[serde(default)]
+    pub follow_system_theme: bool,
+    /// Accent colour key (`appearance::ACCENTS`); empty is pink.
+    #[serde(default)]
+    pub accent: String,
 }
 
 impl UiPrefs {
@@ -215,6 +222,8 @@ impl Default for UiPrefs {
             save_in_folder: true,
             content_layout: None,
             dark_theme: false,
+            follow_system_theme: false,
+            accent: String::new(),
         }
     }
 }
