@@ -1,0 +1,643 @@
+//! The background worker: once a second it advances the engine, runs the
+//! automation, polls the feeds when they are due, and hands the results to the
+//! window. Locks are taken briefly, in the documented order, never across I/O.
+
+use super::*;
+use std::sync::mpsc::Receiver;
+
+/// Seconds between two tries to fetch the file list of one magnet link.
+const MAGNET_RETRY_SECS: u64 = 15;
+/// Failed tries before a queued magnet link is marked as an error.
+const MAGNET_TRIES: u32 = 8;
+
+/// What the worker's own fetch threads report back.
+enum WorkerEvent {
+    DialogResolved {
+        generation: u64,
+        result: Result<Vec<ListedFile>, String>,
+    },
+    JobResolved {
+        id: String,
+        result: Result<(), String>,
+    },
+    HitFetched {
+        link: String,
+        result: Result<Vec<u8>, String>,
+        layout: ContentLayout,
+    },
+}
+
+/// Metadata prefetch state for one queued job without a backend handle.
+#[derive(Default)]
+struct JobTry {
+    inflight: bool,
+    next_tick: u64,
+    fails: u32,
+}
+
+/// Metadata fetches for the magnet staged in the Add window.
+#[derive(Default)]
+struct DialogTry {
+    /// Generation of the staged magnet last asked about.
+    asked: u64,
+    inflight: bool,
+    next_tick: u64,
+}
+
+/// The speed schedule as last applied.
+#[derive(Default)]
+struct ScheduleState {
+    on: bool,
+    /// Caps last pushed (None while it is idle).
+    applied: Option<(u32, u32)>,
+}
+
+struct Worker {
+    shared: Arc<Shared>,
+    window: slint::Weak<Main>,
+    requests: Receiver<WorkerRequest>,
+    event_tx: Sender<WorkerEvent>,
+    event_rx: Receiver<WorkerEvent>,
+    /// Seconds since the worker started, one per round.
+    tick: u64,
+    dialog: DialogTry,
+    job_tries: HashMap<String, JobTry>,
+    last_stats_at: Instant,
+    quiet: QuietState,
+    schedule: ScheduleState,
+}
+
+/// The torrent list and the selected torrent as the window shows them.
+struct Snapshot {
+    rows: Vec<JobRow>,
+    /// For each row, whether it is paused.
+    paused: Vec<bool>,
+    summary: String,
+    counts: StatusCounts,
+    tray_tip: String,
+    all_paused: bool,
+    detail: Option<(DetailView, String)>,
+}
+
+/// Everything one round hands to the window.
+struct Update {
+    snapshot: Snapshot,
+    stats: StatsLines,
+    /// The file list of the staged magnet arrived, or was given up on.
+    files_ready: bool,
+    /// The manual refresh this round answers, and its result.
+    answers: Option<u64>,
+    refreshed: Option<String>,
+    poll_errors: Vec<String>,
+    problems: Vec<String>,
+}
+
+pub fn spawn(window: &Main, shared: &Arc<Shared>, requests: Receiver<WorkerRequest>) {
+    let window = window.as_weak();
+    let shared = shared.clone();
+    std::thread::spawn(move || {
+        log::info!("worker thread started");
+        let (event_tx, event_rx) = mpsc::channel();
+        let mut worker = Worker {
+            shared,
+            window,
+            requests,
+            event_tx,
+            event_rx,
+            tick: 0,
+            dialog: DialogTry::default(),
+            job_tries: HashMap::new(),
+            last_stats_at: Instant::now(),
+            quiet: QuietState::default(),
+            schedule: ScheduleState::default(),
+        };
+        loop {
+            std::thread::sleep(Duration::from_secs(1));
+            worker.tick += 1;
+            worker.round();
+        }
+    });
+}
+
+impl Worker {
+    fn round(&mut self) {
+        let mut problems: Vec<String> = Vec::new();
+        let (asked_to_poll, answers) = self.take_requests();
+        // Poll once shortly after launch instead of waiting a full interval,
+        // so a new feed or a short session still gets fetched.
+        let poll_now = asked_to_poll || self.tick == 3;
+        let files_ready = self.take_events(&mut problems);
+        let stats = self.advance_engine();
+        self.run_automation(&mut problems);
+        if self.tick.is_multiple_of(30) {
+            save_stats_if_dirty(&self.shared);
+        }
+        quiet_tick(&self.shared, &mut self.quiet, self.tick);
+        restart_for_vpn_when_idle(&self.shared);
+        // Without the VPN nothing is asked for; a manual refresh says so.
+        let vpn_open = self.shared.vpn_gate.load(Ordering::SeqCst);
+        if answers.is_some() && !self.shared.http.is_open() {
+            problems.push("waiting for VPN".to_owned());
+        }
+        let poll_secs = lock_store(&self.shared)
+            .load_settings()
+            .map(|s| s.poll_secs)
+            .unwrap_or(300)
+            .max(1);
+        if self.tick.is_multiple_of(60) {
+            if let Err(e) = lock_engine(&self.shared).save_all() {
+                problems.push(format!("periodic save: {e}"));
+            }
+            refresh_trackers(&self.shared, &mut problems);
+        }
+        self.resolve_staged_magnet();
+        self.resolve_queued_magnets(vpn_open);
+
+        // What is in `problems` from here on belongs to the poll.
+        let before_poll = problems.len();
+        let mut refreshed = None;
+        if (poll_now || self.tick.is_multiple_of(poll_secs)) && self.shared.http.is_open() {
+            refreshed = feed_poll::poll(&self.shared, &mut problems);
+            self.show_poll_result();
+        }
+        for problem in &problems {
+            log_worker_notice(problem);
+        }
+        let poll_errors = problems.split_off(before_poll);
+
+        let update = Update {
+            // Taken last: the network work above can take seconds.
+            snapshot: snapshot(&self.shared),
+            stats,
+            files_ready,
+            answers,
+            refreshed,
+            poll_errors,
+            problems,
+        };
+        let window = self.window.clone();
+        let shared = self.shared.clone();
+        let _ = slint::invoke_from_event_loop(move || {
+            if let Some(w) = window.upgrade() {
+                show_update(&w, &shared, update);
+            }
+        });
+    }
+
+    /// Start what the UI asked for. Returns whether to poll the feeds right
+    /// away, and the manual refresh to answer.
+    fn take_requests(&self) -> (bool, Option<u64>) {
+        let mut poll_now = false;
+        let mut answers = None;
+        while let Ok(request) = self.requests.try_recv() {
+            match request {
+                WorkerRequest::FetchHit { link, layout } => {
+                    let http = self.shared.torrent_http.clone();
+                    let tx = self.event_tx.clone();
+                    std::thread::spawn(move || {
+                        let result = http.fetch_bytes(&link);
+                        let _ = tx.send(WorkerEvent::HitFetched {
+                            link,
+                            result,
+                            layout,
+                        });
+                    });
+                }
+                WorkerRequest::PollFeeds(id) => {
+                    poll_now = true;
+                    answers = id.or(answers);
+                }
+            }
+        }
+        (poll_now, answers)
+    }
+
+    /// Handle finished background fetches. True when the file list of the
+    /// staged magnet is settled.
+    fn take_events(&mut self, problems: &mut Vec<String>) -> bool {
+        let mut files_ready = false;
+        while let Ok(event) = self.event_rx.try_recv() {
+            match event {
+                WorkerEvent::DialogResolved { generation, result } => {
+                    files_ready |= self.dialog_resolved(generation, result, problems);
+                }
+                WorkerEvent::JobResolved { id, result } => self.job_resolved(&id, result),
+                WorkerEvent::HitFetched {
+                    link,
+                    result: Ok(bytes),
+                    layout,
+                } => {
+                    let name = commands::torrent_name_from_url(&link);
+                    let shared = self.shared.clone();
+                    let _ = slint::invoke_from_event_loop(move || {
+                        let source = PendingSource::Torrent { name, bytes };
+                        offer_add(&shared, source, Some(layout));
+                    });
+                }
+                WorkerEvent::HitFetched { result: Err(e), .. } => {
+                    log::error!("worker: hit download failed: {e}");
+                    problems.push(format!("hit download failed: {e}"));
+                }
+            }
+        }
+        files_ready
+    }
+
+    fn dialog_resolved(
+        &mut self,
+        generation: u64,
+        result: Result<Vec<ListedFile>, String>,
+        problems: &mut Vec<String>,
+    ) -> bool {
+        if generation == self.dialog.asked {
+            self.dialog.inflight = false;
+        }
+        // Read before the files lock: store must not be taken while a leaf
+        // lock is held.
+        let warn_risky = lock_store(&self.shared)
+            .load_settings()
+            .map(|s| s.quiet.warn_suspicious)
+            .unwrap_or(true);
+        let mut staged = lock_files(&self.shared);
+        match add_flow::apply_resolved(staged.as_mut(), generation, result, warn_risky) {
+            add_flow::Resolved::Listed => true,
+            add_flow::Resolved::GaveUp(link) => {
+                problems.push(format!(
+                    "could not fetch file list for {link:.60}… — Add will download everything"
+                ));
+                true
+            }
+            add_flow::Resolved::Ignored => false,
+        }
+    }
+
+    fn job_resolved(&mut self, id: &str, result: Result<(), String>) {
+        let Some(entry) = self.job_tries.get_mut(id) else {
+            return;
+        };
+        entry.inflight = false;
+        entry.next_tick = self.tick + MAGNET_RETRY_SECS;
+        let Err(e) = result else {
+            entry.fails = 0;
+            return;
+        };
+        entry.fails += 1;
+        if entry.fails >= MAGNET_TRIES {
+            log::error!("worker: metadata fetch failed for {id}: {e}");
+            lock_engine(&self.shared).mark_error(id, format!("metadata fetch failed: {e}"));
+        }
+    }
+
+    fn advance_engine(&mut self) -> StatsLines {
+        let mut engine = lock_engine(&self.shared);
+        engine.tick();
+        automation_ui::queue_removed(&self.shared, &mut engine);
+        let jobs = engine.jobs();
+        let save_path = lock_store(&self.shared)
+            .load_settings()
+            .map(|s| s.save_path)
+            .unwrap_or_default();
+        let now = Instant::now();
+        let since = now.duration_since(self.last_stats_at).as_millis() as u64;
+        self.last_stats_at = now;
+        update_stats(
+            &self.shared,
+            &jobs,
+            ((since + 500) / 1000).min(30),
+            &save_path,
+        )
+    }
+
+    /// Speed schedule, speed groups, post-completion actions and the watch
+    /// folder. No lock is held here; each helper takes the locks it needs.
+    fn run_automation(&mut self, problems: &mut Vec<String>) {
+        // The UI thread serializes this with form edits so neither overwrites
+        // the other's automation settings.
+        let window = self.window.clone();
+        let ui_shared = self.shared.clone();
+        let _ = slint::invoke_from_event_loop(move || {
+            if let Some(w) = window.upgrade() {
+                automation_ui::apply_pending_groups(&ui_shared, Some(&w));
+            }
+        });
+        let shared = &self.shared;
+        let auto = automation_ui::current(shared);
+        self.schedule.apply(shared, &auto, self.tick);
+        {
+            let mut engine = lock_engine(shared);
+            let running = engine.running_ids();
+            engine.apply_torrent_limits(&auto.group_limits(&running));
+        }
+        let store = lock_store(shared).clone();
+        problems.extend(autorun::handle_completions(&shared.engine, &store, &auto));
+        if shared.library_backfill.swap(false, Ordering::SeqCst) {
+            problems.extend(autorun::backfill_library(&shared.engine, &store));
+        }
+        if auto.watch_enabled && self.tick.is_multiple_of(5) {
+            let dir = PathBuf::from(auto.watch_dir.trim());
+            for outcome in autorun::scan_watch_folder(&shared.engine, &shared.store, &dir) {
+                match (&outcome.added, &outcome.error) {
+                    (Some(_), None) => {
+                        problems.push(format!("watch folder: added {}", outcome.file));
+                    }
+                    (_, Some(e)) => {
+                        problems.push(format!("watch folder: {}: {e}", outcome.file));
+                    }
+                    (None, None) => {}
+                }
+            }
+        }
+    }
+
+    /// Fetch the file list for the magnet in the Add window: at once, then
+    /// every 15 s, up to 8 tries (~2 min); after that Add downloads everything.
+    /// A newly staged magnet is asked about at once, even while the request for
+    /// a cancelled one is still running.
+    fn resolve_staged_magnet(&mut self) {
+        let wanted = match lock_files(&self.shared).as_mut() {
+            Some(state) if state.fetching => match &mut state.kind {
+                FileDialogKind::NewMagnet {
+                    link,
+                    tries,
+                    generation,
+                    ..
+                } if *generation != self.dialog.asked
+                    || (!self.dialog.inflight && self.tick >= self.dialog.next_tick) =>
+                {
+                    *tries += 1;
+                    Some((link.clone(), *generation))
+                }
+                _ => None,
+            },
+            _ => None,
+        };
+        let Some((link, generation)) = wanted else {
+            return;
+        };
+        self.dialog = DialogTry {
+            asked: generation,
+            inflight: true,
+            next_tick: self.tick + MAGNET_RETRY_SECS,
+        };
+        let backend = self.shared.backend.clone();
+        let tx = self.event_tx.clone();
+        std::thread::spawn(move || {
+            let result = backend.resolve_files(&link).map_err(|e| e.to_string());
+            let _ = tx.send(WorkerEvent::DialogResolved { generation, result });
+        });
+    }
+
+    /// Fetch the metadata of queued magnet jobs without a handle off the engine
+    /// lock, so admission can attach from the cached torrent bytes instead of
+    /// waiting on the network.
+    fn resolve_queued_magnets(&mut self, vpn_open: bool) {
+        let queued = if vpn_open {
+            lock_engine(&self.shared).queued_sources()
+        } else {
+            Vec::new()
+        };
+        let queued_ids: HashSet<&str> = queued.iter().map(|(id, _)| id.as_str()).collect();
+        self.job_tries
+            .retain(|id, _| queued_ids.contains(id.as_str()));
+        for (id, bytes) in queued {
+            let entry = self.job_tries.entry(id.clone()).or_default();
+            if entry.inflight || self.tick < entry.next_tick {
+                continue;
+            }
+            let Ok(Source::Magnet { link }) = pixeltorrent::peersession::decode_source(&bytes)
+            else {
+                // Torrent bytes need no prefetch; admission attaches directly.
+                continue;
+            };
+            entry.inflight = true;
+            let backend = self.shared.backend.clone();
+            let tx = self.event_tx.clone();
+            std::thread::spawn(move || {
+                let result = backend
+                    .resolve_files(&link)
+                    .map(|_| ())
+                    .map_err(|e| e.to_string());
+                let _ = tx.send(WorkerEvent::JobResolved { id, result });
+            });
+        }
+    }
+
+    /// Push fresh cached entries and rule matches to the Feeds tab.
+    fn show_poll_result(&self) {
+        let weak = self.window.clone();
+        let shared = self.shared.clone();
+        let _ = slint::invoke_from_event_loop(move || {
+            if shared.is_locked() {
+                return;
+            }
+            let Some(w) = weak.upgrade() else { return };
+            {
+                let engine = lock_engine(&shared);
+                let store = lock_store(&shared);
+                refresh(&w, &shared, &engine, &store);
+            }
+            w.global::<Cal>().invoke_refresh();
+            // The poll may have changed the selected show's missing count
+            // (downloads, failures).
+            let selected = w.get_dl_selected_id();
+            let Some(series_id) = selected.strip_prefix(DL_SERIES_PREFIX) else {
+                return;
+            };
+            spawn_missing_count(weak.clone(), shared.clone(), series_id.to_owned());
+            // An open dialog for that show refreshes too.
+            if w.get_episode_history_open()
+                && w.get_episode_history_series_id().as_str() == series_id
+            {
+                spawn_episode_dialog(weak.clone(), shared.clone(), series_id.to_owned(), false);
+            }
+        });
+    }
+}
+
+impl ScheduleState {
+    fn apply(&mut self, shared: &Arc<Shared>, auto: &Automation, tick: u64) {
+        if !auto.schedule_enabled && !self.on {
+            return;
+        }
+        let settings = lock_store(shared).load_settings();
+        let Ok(settings) = settings else { return };
+        if !auto.schedule_enabled {
+            // Turning the schedule off re-applied the base caps.
+            *self = Self::default();
+            return;
+        }
+        let (weekday, minute) = automation::local_time_now();
+        let caps = automation::effective_caps_at(&settings, auto, weekday, minute);
+        // Re-assert now and then: a manual speed change in between would
+        // otherwise stick.
+        if self.applied != Some(caps) || tick.is_multiple_of(10) {
+            shared.backend.apply_caps(caps.0, caps.1);
+            self.applied = Some(caps);
+        }
+        self.on = true;
+    }
+}
+
+/// Fetch the tracker list when it is due: read the address under the store
+/// lock, fetch with no lock, then save under the store lock.
+fn refresh_trackers(shared: &Arc<Shared>, problems: &mut Vec<String>) {
+    if !shared.http.is_open() {
+        return;
+    }
+    let now = rss::now_unix();
+    let stale = trackers::stale_url(&lock_store(shared), now);
+    let url = match stale {
+        Ok(Some(url)) => url,
+        Ok(None) => return,
+        Err(e) => {
+            problems.push(format!("trackers: {e}"));
+            return;
+        }
+    };
+    let fetched = shared.http.fetch_bytes(&url);
+    let store = lock_store(shared);
+    let saved = fetched.and_then(|raw| {
+        let count = trackers::apply_fetch_if_url(&store, &url, &raw, now)?;
+        Ok(count.map(|count| (count, raw)))
+    });
+    match saved {
+        Ok(Some((count, raw))) => {
+            shared
+                .backend
+                .set_trackers(trackers::parse_tracker_list(&raw));
+            problems.push(format!("trackers: refreshed {count}"));
+        }
+        // The address was changed during the fetch.
+        Ok(None) => {}
+        Err(e) => match trackers::record_failure_if_url(&store, &url, now) {
+            Ok(Some(_)) => problems.push(format!("trackers: {e}")),
+            Ok(None) => {}
+            Err(save) => problems.push(format!("trackers: save: {save}")),
+        },
+    }
+}
+
+fn snapshot(shared: &Arc<Shared>) -> Snapshot {
+    let engine = lock_engine(shared);
+    let all_jobs = engine.jobs();
+    let reduced = lock_store(shared)
+        .load_settings()
+        .is_ok_and(|s| s.speed_reduced);
+    let view = view_snapshot(shared);
+    let filtered = commands::query_jobs(
+        &all_jobs,
+        &view.filter,
+        StatusFilter::from_key(&view.prefs.status_filter),
+        SortField::from_key(&view.prefs.sort_by),
+        view.prefs.sort_desc,
+    );
+    let tags = lock_tags(shared).clone();
+    let filtered = commands::jobs_with_tag(filtered, &tags, &view.tag);
+    // Details for the selected id only: peer snapshots stay bounded.
+    let selected = lock_selected(shared).detail.clone();
+    Snapshot {
+        rows: job_rows(&filtered, &tags, &[]),
+        paused: filtered
+            .iter()
+            .map(|j| j.state == JobState::Paused)
+            .collect(),
+        summary: summary_text(&all_jobs, reduced),
+        counts: commands::status_counts(&all_jobs),
+        tray_tip: commands::tray_tooltip(&all_jobs),
+        all_paused: commands::all_jobs_paused(&all_jobs),
+        detail: selected.and_then(|id| Some((detail_view(&engine, &tags, &id)?, id))),
+    }
+}
+
+/// Draw one round's results. Runs on the UI thread.
+fn show_update(w: &Main, shared: &Arc<Shared>, update: Update) {
+    let Update {
+        snapshot,
+        stats,
+        files_ready,
+        answers,
+        refreshed,
+        mut poll_errors,
+        mut problems,
+    } = update;
+    if shared.is_locked() || !on_screen(w) {
+        let mut held = lock_held(shared);
+        for text in problems.drain(..).chain(poll_errors.drain(..)) {
+            held.hold(text);
+        }
+    }
+    if shared.is_locked() {
+        lock_tray();
+        return;
+    }
+    let (headline, lines) = stats;
+    w.set_stats_headline(stat_rows(headline));
+    w.set_stats_rows(stat_rows(lines));
+    show_snapshot(w, shared, snapshot);
+    if files_ready {
+        show_staged_files(shared);
+        clear_fetch_status(w);
+    }
+    let line =
+        lock_refresh(shared).after_poll(&w.get_status(), answers, refreshed, poll_errors, problems);
+    if let Some(line) = line {
+        w.set_status(line.into());
+    }
+    show_held(w, shared);
+}
+
+fn show_snapshot(w: &Main, shared: &Arc<Shared>, snapshot: Snapshot) {
+    let mut rows = snapshot.rows;
+    // The user may have clicked since the rows were made.
+    let shown: Vec<String> = rows.iter().map(|r| r.id.to_string()).collect();
+    let selection = prune_selection(shared, &shown);
+    for (row, id) in rows.iter_mut().zip(&shown) {
+        row.selected = selection.ids.contains(id);
+    }
+    let mut selected = rows
+        .iter()
+        .zip(&snapshot.paused)
+        .filter(|(r, _)| r.selected);
+    let selected_paused = !selection.ids.is_empty() && selected.all(|(_, paused)| *paused);
+    show_jobs(w, rows);
+    w.set_summary_text(snapshot.summary.into());
+    w.set_selected_count(selection.ids.len() as i32);
+    w.set_selected_paused(selected_paused);
+    update_tray_status(&snapshot.tray_tip, snapshot.all_paused);
+    let counts = snapshot.counts;
+    w.set_count_all(counts.all as i32);
+    w.set_count_downloading(counts.downloading as i32);
+    w.set_count_paused(counts.paused as i32);
+    w.set_count_seeding(counts.seeding as i32);
+    w.set_count_finished(counts.finished as i32);
+    w.set_count_attention(counts.attention as i32);
+    if let Some((view, id)) = snapshot
+        .detail
+        .filter(|(_, id)| selection.detail.as_ref() == Some(id))
+    {
+        show_details(w, &id, view);
+    }
+    sync_details(w, shared, &selection);
+}
+
+/// Put the staged file list into the window it belongs to, if that is open.
+fn show_staged_files(shared: &Arc<Shared>) {
+    let add = lock_add_window(shared).clone().and_then(|w| w.upgrade());
+    let files = lock_files_window(shared).clone().and_then(|w| w.upgrade());
+    let staged = lock_files(shared);
+    let Some(state) = staged.as_ref() else {
+        return;
+    };
+    match state.kind {
+        FileDialogKind::NewFile { .. } | FileDialogKind::NewMagnet { .. } => {
+            if let Some(add) = add {
+                push_files_to_add(&add, state);
+            }
+        }
+        FileDialogKind::Edit { .. } => {
+            if let Some(files) = files {
+                push_files_to_ui(&files, state);
+            }
+        }
+    }
+}
