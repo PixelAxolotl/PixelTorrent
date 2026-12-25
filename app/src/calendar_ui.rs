@@ -70,6 +70,19 @@ struct Inner {
     follow: Option<FollowPlan>,
 }
 
+impl Inner {
+    fn entry(&self, key: &str) -> Option<&CalendarEntry> {
+        self.entries.iter().find(|e| calendar::entry_key(e) == key)
+    }
+
+    /// The panel for the selected card.
+    fn panel(&self) -> Option<calendar::Panel> {
+        let inputs = self.inputs.as_ref()?;
+        let entry = self.entry(self.selected.as_deref()?)?;
+        Some(calendar::panel(inputs, entry, &local_offset_secs))
+    }
+}
+
 /// One drawn snapshot.
 struct Built {
     inputs: Arc<Inputs>,
@@ -371,14 +384,7 @@ fn show_panel(window: &Main, shared: &Arc<Shared>) {
     }
     let panel = {
         let s = state(shared);
-        s.inputs.as_ref().and_then(|inputs| {
-            let key = s.selected.as_deref()?;
-            let entry = s.entries.iter().find(|e| calendar::entry_key(e) == key)?;
-            Some((
-                key.to_owned(),
-                calendar::panel(inputs, entry, &local_offset_secs),
-            ))
-        })
+        s.selected.clone().zip(s.panel())
     };
     let Some((key, p)) = panel else {
         cal.set_panel(0);
@@ -412,11 +418,14 @@ fn show_panel(window: &Main, shared: &Arc<Shared>) {
 /// The panel for the selected card, as the actions need it.
 fn selected_panel(shared: &Arc<Shared>) -> Option<(Arc<Inputs>, calendar::Panel)> {
     let s = state(shared);
-    let inputs = s.inputs.clone()?;
-    let key = s.selected.as_deref()?;
-    let entry = s.entries.iter().find(|e| calendar::entry_key(e) == key)?;
-    let panel = calendar::panel(&inputs, entry, &local_offset_secs);
-    Some((inputs, panel))
+    s.inputs.clone().zip(s.panel())
+}
+
+fn close_panel(window: &Main, shared: &Shared) {
+    let cal = window.global::<crate::Cal>();
+    cal.set_panel(0);
+    cal.set_selected("".into());
+    state(shared).selected = None;
 }
 
 fn show_results(window: &Main, shared: &Arc<Shared>) {
@@ -484,128 +493,175 @@ fn gated_client(proxy: &ProxyPlan, shared: &Arc<Shared>) -> Result<AnilistClient
         .map(|c| c.with_gate(move || open(&vpn) && allowed(&shared)))
 }
 
-fn maybe_fetch(window: &Main, shared: &Arc<Shared>) {
-    let now = rss::now_unix();
-    let job = {
-        let mut s = state(shared);
-        let Some(inputs) = s.inputs.clone() else {
-            return;
-        };
-        if s.fetching || !inputs.watch.anilist_enabled {
-            return;
+/// What one round of requests to AniList is for.
+struct FetchJob {
+    now: u64,
+    proxy: ProxyPlan,
+    inputs: Arc<Inputs>,
+    /// Fetch the season list and the air times of the listed shows.
+    schedule: bool,
+    /// Fetch everything airing between these times, for the "All" view.
+    all_week: Option<(u64, u64)>,
+    /// Show id and address.
+    posters: Vec<(u64, String)>,
+}
+
+#[derive(Default)]
+struct Fetched {
+    /// By the week's start.
+    all_week: Option<(u64, AllWeek)>,
+    bad_posters: Vec<u64>,
+    /// Replaces the message shown; empty clears it.
+    error: Option<String>,
+}
+
+impl Inner {
+    /// What is due now, if anything, marked as being fetched.
+    fn next_fetch(&mut self, now: u64) -> Option<FetchJob> {
+        let inputs = self.inputs.clone()?;
+        if self.fetching || !inputs.watch.anilist_enabled {
+            return None;
         }
-        let refresh_due = s.force
-            || (anilist::needs_refresh(inputs.cache.fetched_at, now, true)
-                && now.saturating_sub(s.last_attempt) >= RETRY_SECS);
+        let due = |fetched_at: u64, attempted: u64| {
+            anilist::needs_refresh(fetched_at, now, true)
+                && now.saturating_sub(attempted) >= RETRY_SECS
+        };
+        let schedule = self.force || due(inputs.cache.fetched_at, self.last_attempt);
         let dir = poster_dir();
         let mut posters = calendar::missing_posters(&dir, &inputs.watch);
         let mut all_week = None;
-        if s.show_all {
-            let (from, to) = calendar::week_bounds(now, s.week_offset, &local_offset_secs);
-            let known = s.all.get(&from).cloned().unwrap_or_default();
-            if anilist::needs_refresh(known.fetched_at, now, true)
-                && now.saturating_sub(known.attempted) >= RETRY_SECS
-            {
-                all_week = Some((from, to));
-            }
+        if self.show_all {
+            let (from, to) = calendar::week_bounds(now, self.week_offset, &local_offset_secs);
+            let (fetched_at, attempted) = self
+                .all
+                .get(&from)
+                .map_or((0, 0), |week| (week.fetched_at, week.attempted));
+            all_week = due(fetched_at, attempted).then_some((from, to));
             posters.extend(calendar::missing_show_posters(&dir, &inputs.all));
         }
         let mut seen = HashSet::new();
-        posters.retain(|(id, _)| !s.bad_posters.contains(id) && seen.insert(*id));
+        posters.retain(|(id, _)| !self.bad_posters.contains(id) && seen.insert(*id));
         posters.truncate(POSTERS_PER_ROUND);
-        if !refresh_due && all_week.is_none() && posters.is_empty() {
-            return;
+        if !schedule && all_week.is_none() && posters.is_empty() {
+            return None;
         }
-        s.fetching = true;
-        if refresh_due {
-            s.force = false;
-            s.last_attempt = now;
+        self.fetching = true;
+        if schedule {
+            self.force = false;
+            self.last_attempt = now;
         }
         if let Some((from, _)) = all_week {
-            s.all.entry(from).or_default().attempted = now;
+            self.all.entry(from).or_default().attempted = now;
         }
-        (s.proxy.clone(), inputs, refresh_due, all_week, posters)
-    };
+        Some(FetchJob {
+            now,
+            proxy: self.proxy.clone(),
+            inputs,
+            schedule,
+            all_week,
+            posters,
+        })
+    }
+}
+
+/// Ask AniList for what is due, off the UI thread, and redraw with it.
+fn maybe_fetch(window: &Main, shared: &Arc<Shared>) {
+    let job = state(shared).next_fetch(rss::now_unix());
+    let Some(job) = job else { return };
     show_status(window, shared);
     let shared = shared.clone();
     std::thread::spawn(move || {
-        let (proxy, inputs, refresh_due, all_week, posters) = job;
-        let mut fetched_all = None;
-        let mut error = None;
-        let mut bad = Vec::new();
-        match gated_client(&proxy, &shared) {
-            Ok(client) => {
-                if refresh_due {
-                    let ids: Vec<u64> = inputs.watch.shows.iter().map(|s| s.anilist_id).collect();
-                    let fetched =
-                        calendar::fetch_schedule(&client, &ids, now, &local_offset_secs, &|| {
-                            allowed(&shared)
-                        });
-                    error = Some(match fetched {
-                        Ok(cache) if allowed(&shared) => {
-                            match lock_store(&shared).save_calendar_cache(&cache) {
-                                Ok(()) => String::new(),
-                                Err(e) => format!("Cannot save the schedule: {e}"),
-                            }
-                        }
-                        Ok(_) => String::new(),
-                        Err(e) => format!("{e}. Showing what was loaded before."),
-                    });
-                }
-                if let Some((from, to)) = all_week.filter(|_| allowed(&shared)) {
-                    match client.airing_all(from, to) {
-                        Ok((shows, airing)) => {
-                            let week = AllWeek {
-                                fetched_at: now,
-                                attempted: now,
-                                shows,
-                                airing,
-                            };
-                            fetched_all = Some((from, week));
-                        }
-                        Err(e) => error = Some(format!("Cannot load every show: {e}")),
-                    }
-                }
-                for (id, url) in posters {
-                    if !allowed(&shared) {
-                        break;
-                    }
-                    let saved = client
-                        .get_image(&url)
-                        .and_then(|bytes| calendar::save_poster(&poster_dir(), id, &bytes));
-                    if let Err(e) = saved {
-                        log::warn!("calendar poster {id}: {e}");
-                        bad.push(id);
-                    }
-                }
-            }
-            Err(e) => {
-                error = Some(e);
-                bad.extend(posters.iter().map(|(id, _)| *id));
-            }
-        }
+        let fetched = fetch(&shared, job);
         let _ = slint::invoke_from_event_loop(move || {
-            {
-                let mut s = state(&shared);
-                s.fetching = false;
-                s.bad_posters.extend(bad);
-                // Not kept if AniList was turned off meanwhile.
-                if let Some((from, week)) = fetched_all.filter(|_| allowed(&shared)) {
-                    s.all.insert(from, week);
-                }
-                if let Some(e) = error {
-                    if !e.is_empty() {
-                        log::warn!("calendar: {e}");
-                    }
-                    s.error = e;
-                }
-            }
+            keep_fetched(&shared, fetched);
             if let Some(w) = main_window(&shared) {
                 show_status(&w, &shared);
             }
             refresh(&shared);
         });
     });
+}
+
+fn fetch(shared: &Arc<Shared>, job: FetchJob) -> Fetched {
+    let mut out = Fetched::default();
+    let client = match gated_client(&job.proxy, shared) {
+        Ok(client) => client,
+        Err(e) => {
+            out.error = Some(e);
+            out.bad_posters = job.posters.iter().map(|(id, _)| *id).collect();
+            return out;
+        }
+    };
+    if job.schedule {
+        out.error = Some(match fetch_schedule(shared, &client, &job) {
+            Ok(()) => String::new(),
+            Err(e) => e,
+        });
+    }
+    if let Some((from, to)) = job.all_week.filter(|_| allowed(shared)) {
+        match client.airing_all(from, to) {
+            Ok((shows, airing)) => {
+                let week = AllWeek {
+                    fetched_at: job.now,
+                    attempted: job.now,
+                    shows,
+                    airing,
+                };
+                out.all_week = Some((from, week));
+            }
+            Err(e) => out.error = Some(format!("Cannot load every show: {e}")),
+        }
+    }
+    for (id, url) in job.posters {
+        if !allowed(shared) {
+            break;
+        }
+        let saved = client
+            .get_image(&url)
+            .and_then(|bytes| calendar::save_poster(&poster_dir(), id, &bytes));
+        if let Err(e) = saved {
+            log::warn!("calendar poster {id}: {e}");
+            out.bad_posters.push(id);
+        }
+    }
+    out
+}
+
+/// Fetch and save the air times of the listed shows.
+fn fetch_schedule(
+    shared: &Arc<Shared>,
+    client: &AnilistClient,
+    job: &FetchJob,
+) -> Result<(), String> {
+    let shows = &job.inputs.watch.shows;
+    let ids: Vec<u64> = shows.iter().map(|s| s.anilist_id).collect();
+    let cache = calendar::fetch_schedule(client, &ids, job.now, &local_offset_secs, &|| {
+        allowed(shared)
+    })
+    .map_err(|e| format!("{e}. Showing what was loaded before."))?;
+    // Not kept if AniList was turned off meanwhile.
+    if !allowed(shared) {
+        return Ok(());
+    }
+    lock_store(shared)
+        .save_calendar_cache(&cache)
+        .map_err(|e| format!("Cannot save the schedule: {e}"))
+}
+
+fn keep_fetched(shared: &Arc<Shared>, fetched: Fetched) {
+    let mut s = state(shared);
+    s.fetching = false;
+    s.bad_posters.extend(fetched.bad_posters);
+    // Not kept if AniList was turned off meanwhile.
+    if let Some((from, week)) = fetched.all_week.filter(|_| allowed(shared)) {
+        s.all.insert(from, week);
+    }
+    if let Some(e) = fetched.error {
+        if !e.is_empty() {
+            log::warn!("calendar: {e}");
+        }
+        s.error = e;
+    }
 }
 
 fn search(shared: &Arc<Shared>, query: String) {
@@ -716,12 +772,7 @@ pub fn wire(window: &Main, shared: &Arc<Shared>) -> slint::Timer {
     on!(on_bookmark, |w, shared, key| {
         let found = {
             let s = state(&shared);
-            s.inputs.clone().zip(
-                s.entries
-                    .iter()
-                    .find(|e| calendar::entry_key(e) == key.as_str())
-                    .cloned(),
-            )
+            s.inputs.clone().zip(s.entry(&key).cloned())
         };
         let Some((inputs, entry)) = found else { return };
         // A newly listed show needs its air times kept.
@@ -775,10 +826,7 @@ pub fn wire(window: &Main, shared: &Arc<Shared>) -> slint::Timer {
         show_panel(&w, &shared);
     });
     on!(on_close, |w, shared| {
-        let cal = w.global::<crate::Cal>();
-        cal.set_panel(0);
-        cal.set_selected("".into());
-        state(&shared).selected = None;
+        close_panel(&w, &shared);
     });
     on!(on_follow, |w, shared, feed_id, release| {
         let Some((inputs, panel)) = selected_panel(&shared) else {
@@ -801,10 +849,7 @@ pub fn wire(window: &Main, shared: &Arc<Shared>) -> slint::Timer {
         let Some((_, panel)) = selected_panel(&shared) else {
             return;
         };
-        let cal = w.global::<crate::Cal>();
-        cal.set_panel(0);
-        cal.set_selected("".into());
-        state(&shared).selected = None;
+        close_panel(&w, &shared);
         change(&w, &shared, |store| {
             calendar::remove_show(store, panel.anilist_id, panel.series_id.as_deref())
         });

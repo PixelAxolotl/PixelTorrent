@@ -8,7 +8,7 @@
 
 use crate::calendar_model::{AiringEpisode, AnilistShow};
 use crate::net::ProxyPlan;
-use crate::rss::HttpBinding;
+use crate::rss::{route, Bind, HttpBinding};
 use serde_json::{json, Value};
 
 pub const ENDPOINT: &str = "https://graphql.anilist.co";
@@ -110,6 +110,11 @@ fn non_empty(v: Option<&Value>) -> Option<String> {
         .map(str::to_owned)
 }
 
+/// The entries of the list `key`; none when it is missing.
+fn list<'a>(v: &'a Value, key: &str) -> impl Iterator<Item = &'a Value> {
+    v.get(key).and_then(Value::as_array).into_iter().flatten()
+}
+
 fn parse_media(m: &Value) -> Option<AnilistShow> {
     let anilist_id = m.get("id")?.as_u64()?;
     let t = m.get("title");
@@ -117,17 +122,11 @@ fn parse_media(m: &Value) -> Option<AnilistShow> {
     let english = non_empty(t.and_then(|t| t.get("english")));
     let native = non_empty(t.and_then(|t| t.get("native")));
     let title = romaji
-        .clone()
         .or_else(|| english.clone())
         .or_else(|| native.clone())?;
     let mut aliases: Vec<String> = Vec::new();
-    let candidates = english.into_iter().chain(native).chain(
-        m.get("synonyms")
-            .and_then(Value::as_array)
-            .into_iter()
-            .flatten()
-            .filter_map(|s| non_empty(Some(s))),
-    );
+    let synonyms = list(m, "synonyms").filter_map(|s| non_empty(Some(s)));
+    let candidates = english.into_iter().chain(native).chain(synonyms);
     for c in candidates {
         let dup =
             c.eq_ignore_ascii_case(&title) || aliases.iter().any(|a| a.eq_ignore_ascii_case(&c));
@@ -136,12 +135,7 @@ fn parse_media(m: &Value) -> Option<AnilistShow> {
         }
     }
     let mut services: Vec<String> = Vec::new();
-    for link in m
-        .get("externalLinks")
-        .and_then(Value::as_array)
-        .into_iter()
-        .flatten()
-    {
+    for link in list(m, "externalLinks") {
         if link.get("type").and_then(Value::as_str) != Some("STREAMING") {
             continue;
         }
@@ -170,11 +164,7 @@ fn parse_media(m: &Value) -> Option<AnilistShow> {
 pub fn parse_shows_page(json: &str) -> Result<(Vec<AnilistShow>, bool), String> {
     let root = parse_root(json)?;
     let page = page_of(&root)?;
-    let shows = page
-        .get("media")
-        .and_then(Value::as_array)
-        .map(|a| a.iter().filter_map(parse_media).collect())
-        .unwrap_or_default();
+    let shows = list(page, "media").filter_map(parse_media).collect();
     Ok((shows, has_next(page)))
 }
 
@@ -186,11 +176,7 @@ pub fn parse_shows(json: &str) -> Result<Vec<AnilistShow>, String> {
 pub fn parse_airing_page(json: &str) -> Result<(Vec<AiringEpisode>, bool), String> {
     let root = parse_root(json)?;
     let page = page_of(&root)?;
-    let mut eps: Vec<AiringEpisode> = page
-        .get("airingSchedules")
-        .and_then(Value::as_array)
-        .into_iter()
-        .flatten()
+    let mut eps: Vec<AiringEpisode> = list(page, "airingSchedules")
         .filter_map(|s| {
             Some(AiringEpisode {
                 anilist_id: s.get("mediaId")?.as_u64()?,
@@ -206,11 +192,7 @@ pub fn parse_airing_page(json: &str) -> Result<(Vec<AiringEpisode>, bool), Strin
 /// Shows named by a `Page { airingSchedules { media } }` response.
 pub fn parse_airing_media(json: &str) -> Result<Vec<AnilistShow>, String> {
     let root = parse_root(json)?;
-    Ok(page_of(&root)?
-        .get("airingSchedules")
-        .and_then(Value::as_array)
-        .into_iter()
-        .flatten()
+    Ok(list(page_of(&root)?, "airingSchedules")
         .filter_map(|s| s.get("media"))
         .filter(|m| m.get("isAdult").and_then(Value::as_bool) != Some(true))
         .filter_map(parse_media)
@@ -279,6 +261,18 @@ fn remote_dns(proxy_url: &str) -> String {
     }
 }
 
+/// The body of `resp`, or None once it passes `limit` bytes.
+async fn read_body(mut resp: reqwest::Response, limit: usize) -> reqwest::Result<Option<Vec<u8>>> {
+    let mut body = Vec::new();
+    while let Some(chunk) = resp.chunk().await? {
+        if body.len() + chunk.len() > limit {
+            return Ok(None);
+        }
+        body.extend_from_slice(&chunk);
+    }
+    Ok(Some(body))
+}
+
 impl AnilistClient {
     /// Build from the app's proxy plan, like feed fetches. A strict plan
     /// without a usable HTTP proxy URL is an error (no direct connection).
@@ -326,7 +320,7 @@ impl AnilistClient {
             .enable_all()
             .build()
             .map_err(|e| e.to_string())?;
-        let mut builder = reqwest::Client::builder()
+        let builder = reqwest::Client::builder()
             .user_agent(concat!("PixelTorrent/", env!("CARGO_PKG_VERSION")))
             // Never follow a redirect away from AniList.
             .redirect(reqwest::redirect::Policy::custom(|attempt| {
@@ -337,25 +331,8 @@ impl AnilistClient {
                 }
             }))
             .timeout(std::time::Duration::from_secs(15));
-        if let Some(url) = proxy_url.map(str::trim).filter(|u| !u.is_empty()) {
-            let proxy = reqwest::Proxy::all(url).map_err(|e| format!("invalid proxy URL: {e}"))?;
-            builder = builder.proxy(proxy);
-        }
-        if let Some(to) = binding {
-            // A proxy from the environment or the OS settings could take the
-            // traffic around the adapter.
-            if proxy_url.is_none_or(|u| u.trim().is_empty()) {
-                builder = builder.no_proxy();
-            }
-            #[cfg(any(target_os = "linux", target_os = "macos"))]
-            {
-                builder = builder.interface(&to.interface);
-            }
-            #[cfg(not(any(target_os = "linux", target_os = "macos")))]
-            {
-                builder = builder.local_address(to.addr);
-            }
-        }
+        let bind = binding.map_or(Bind::None, Bind::Adapter);
+        let builder = route(builder, proxy_url, bind)?;
         let client = builder.build().map_err(|e| e.to_string())?;
         Ok(Self {
             rt,
@@ -372,7 +349,7 @@ impl AnilistClient {
         }
         self.check_gate()?;
         self.rt.block_on(async {
-            let mut resp = self
+            let resp = self
                 .client
                 .get(url)
                 .send()
@@ -381,18 +358,10 @@ impl AnilistClient {
             if !resp.status().is_success() {
                 return Err(format!("poster returned HTTP {}", resp.status().as_u16()));
             }
-            let mut out: Vec<u8> = Vec::new();
-            while let Some(chunk) = resp
-                .chunk()
+            read_body(resp, MAX_IMAGE)
                 .await
                 .map_err(|e| format!("poster request failed: {e}"))?
-            {
-                if out.len() + chunk.len() > MAX_IMAGE {
-                    return Err("poster is too large".to_owned());
-                }
-                out.extend_from_slice(&chunk);
-            }
-            Ok(out)
+                .ok_or_else(|| "poster is too large".to_owned())
         })
     }
 
@@ -405,7 +374,7 @@ impl AnilistClient {
         self.check_gate()?;
         let body = json!({ "query": query, "variables": variables }).to_string();
         self.rt.block_on(async {
-            let mut resp = self
+            let resp = self
                 .client
                 .post(&self.endpoint)
                 .header("Content-Type", "application/json")
@@ -422,18 +391,11 @@ impl AnilistClient {
                     .and_then(|v| v.to_str().ok());
                 return Err(rate_limit_message(ra));
             }
-            let mut out: Vec<u8> = Vec::new();
-            while let Some(chunk) = resp
-                .chunk()
+            let body = read_body(resp, MAX_BODY)
                 .await
                 .map_err(|e| format!("AniList request failed: {e}"))?
-            {
-                if out.len() + chunk.len() > MAX_BODY {
-                    return Err("AniList reply is too large".to_owned());
-                }
-                out.extend_from_slice(&chunk);
-            }
-            let text = String::from_utf8_lossy(&out).into_owned();
+                .ok_or("AniList reply is too large")?;
+            let text = String::from_utf8_lossy(&body).into_owned();
             if !status.is_success() {
                 // AniList puts the reason in a JSON `errors` body.
                 return Err(match parse_root(&text) {

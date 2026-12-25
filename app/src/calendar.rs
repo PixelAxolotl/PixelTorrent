@@ -88,14 +88,15 @@ pub fn feed_name(feed: &Feed) -> String {
     }
 }
 
+fn series_by_id<'a>(series: &'a [Series], id: Option<&str>) -> Option<&'a Series> {
+    let id = id?;
+    series.iter().find(|s| s.id == id)
+}
+
 /// The series a listed show belongs to: the linked one, else a followed
 /// series under the same name (followed from the Following tab).
 pub fn series_of<'a>(show: &WatchedShow, series: &'a [Series]) -> Option<&'a Series> {
-    if let Some(s) = show
-        .series_id
-        .as_deref()
-        .and_then(|id| series.iter().find(|s| s.id == id))
-    {
+    if let Some(s) = series_by_id(series, show.series_id.as_deref()) {
         return Some(s);
     }
     let names: Vec<String> = std::iter::once(&show.title)
@@ -121,29 +122,24 @@ fn day_start(day: i64, tz: &dyn Fn(u64) -> i64) -> u64 {
 /// Sunday-start week `offset` weeks from the current one, as UTC seconds.
 /// Both ends are local midnights, so a week with a clock change is an hour
 /// shorter or longer and weeks never overlap or leave a gap.
-fn bounds(now: u64, offset: i32, tz: &dyn Fn(u64) -> i64) -> (u64, u64) {
+pub fn week_bounds(now: u64, offset: i32, tz: &dyn Fn(u64) -> i64) -> (u64, u64) {
     let today = local_day(now, tz);
     let sunday = today - (today + 4).rem_euclid(7) + 7 * i64::from(offset);
     (day_start(sunday, tz), day_start(sunday + 7, tz))
 }
 
-/// UTC seconds of the start and end of the week `offset` weeks from now.
-pub fn week_bounds(now: u64, offset: i32, tz: &dyn Fn(u64) -> i64) -> (u64, u64) {
-    bounds(now, offset, tz)
-}
-
 /// The week's entries, sorted by air time. With AniList off only the learned
 /// rhythm of followed shows is used.
 pub fn week_entries(inputs: &Inputs, offset: i32, tz: &dyn Fn(u64) -> i64) -> Vec<CalendarEntry> {
-    let (start, end) = bounds(inputs.now, offset, tz);
-    let extra: Vec<WatchedShow> = inputs
-        .all
-        .iter()
-        .filter(|a| listed(inputs, a.anilist_id).is_none())
-        .map(watched_show)
-        .collect();
+    let (start, end) = week_bounds(inputs.now, offset, tz);
+    let mut watched = inputs.watch.shows.clone();
     let mut airing = Vec::new();
     if inputs.watch.anilist_enabled {
+        let unlisted = inputs
+            .all
+            .iter()
+            .filter(|a| listed(inputs, a.anilist_id).is_none());
+        watched.extend(unlisted.map(watched_show));
         airing.extend_from_slice(&inputs.cache.episodes);
         // The week's full schedule also covers a show bookmarked from it that
         // the list's own fetch has not reached yet.
@@ -156,16 +152,9 @@ pub fn week_entries(inputs: &Inputs, offset: i32, tz: &dyn Fn(u64) -> i64) -> Ve
                 .cloned(),
         );
     }
-    let watched: Vec<WatchedShow> = inputs
-        .watch
-        .shows
-        .iter()
-        .chain(extra.iter().filter(|_| inputs.watch.anilist_enabled))
-        .map(|w| WatchedShow {
-            series_id: series_of(w, &inputs.series).map(|s| s.id.clone()),
-            ..w.clone()
-        })
-        .collect();
+    for show in &mut watched {
+        show.series_id = series_of(show, &inputs.series).map(|s| s.id.clone());
+    }
     let names: Vec<String> = inputs.feeds.iter().map(feed_name).collect();
     let feeds: Vec<FeedItems> = inputs
         .feeds
@@ -361,17 +350,19 @@ pub fn week_from(
     tz: &dyn Fn(u64) -> i64,
     entries: &[CalendarEntry],
 ) -> Week {
-    let (start, _) = bounds(inputs.now, offset, tz);
+    let (start, _) = week_bounds(inputs.now, offset, tz);
     // Noon of the first day, so a DST shift cannot move it to the day before.
     let first = local_day(start + DAY / 2, tz);
     let today = local_day(inputs.now, tz);
-    let mut days: Vec<Day> = (0..7)
-        .map(|i| Day {
-            name: WEEKDAYS[i],
-            date: short_date(first + i as i64),
-            today: first + i as i64 == today,
+    let mut days: Vec<Day> = WEEKDAYS
+        .iter()
+        .zip(first..)
+        .map(|(name, day)| Day {
+            name,
+            date: short_date(day),
+            today: day == today,
             cards: Vec::new(),
-            now_index: if first + i as i64 == today { 0 } else { -1 },
+            now_index: if day == today { 0 } else { -1 },
         })
         .collect();
     for e in entries {
@@ -437,15 +428,8 @@ pub struct Panel {
 
 /// The side panel for one entry.
 pub fn panel(inputs: &Inputs, e: &CalendarEntry, tz: &dyn Fn(u64) -> i64) -> Panel {
-    let listed = inputs
-        .watch
-        .shows
-        .iter()
-        .find(|w| e.anilist_id != 0 && w.anilist_id == e.anilist_id);
-    let series = e
-        .series_id
-        .as_deref()
-        .and_then(|id| inputs.series.iter().find(|s| s.id == id));
+    let listed = listed(inputs, e.anilist_id);
+    let series = series_by_id(&inputs.series, e.series_id.as_deref());
     let day = local_day(e.air_unix, tz);
     let mut subtitle = format!(
         "Episode {} · {} {}, {}",
@@ -505,15 +489,8 @@ pub struct FollowPlan {
 /// `feed_id` empty means every feed; `release` is that feed's release title
 /// (empty when there is none).
 pub fn follow_plan(inputs: &Inputs, panel: &Panel, release_title: &str) -> FollowPlan {
-    let listed = inputs
-        .watch
-        .shows
-        .iter()
-        .find(|w| panel.anilist_id != 0 && w.anilist_id == panel.anilist_id);
-    let series = panel
-        .series_id
-        .as_deref()
-        .and_then(|id| inputs.series.iter().find(|s| s.id == id));
+    let listed = listed(inputs, panel.anilist_id);
+    let series = series_by_id(&inputs.series, panel.series_id.as_deref());
     let new_show = listed
         .is_none()
         .then(|| inputs.all.iter().find(|a| a.anilist_id == panel.anilist_id))
@@ -563,11 +540,8 @@ fn plan_for(
 /// episode box. A show that is already followed keeps its starting point, so
 /// switching feeds does not ask for its whole backlog.
 pub fn dialog_start(inputs: &Inputs, plan: &FollowPlan) -> (FollowStart, String) {
-    let series = plan
-        .extra
-        .series_id
-        .as_deref()
-        .and_then(|id| inputs.series.iter().find(|s| s.id == id && s.monitored));
+    let series =
+        series_by_id(&inputs.series, plan.extra.series_id.as_deref()).filter(|s| s.monitored);
     let from = |(season, ep): (u32, u32)| {
         let text = match season {
             0 => ep.to_string(),
@@ -605,15 +579,7 @@ pub fn add_show(store: &Store, show: &AnilistShow) -> Result<(), CmdError> {
         if w.shows.iter().any(|s| s.anilist_id == show.anilist_id) {
             return;
         }
-        w.shows.push(WatchedShow {
-            anilist_id: show.anilist_id,
-            title: show.title.clone(),
-            aliases: show.aliases.clone(),
-            auto_follow: false,
-            series_id: None,
-            service: show.services.first().cloned(),
-            poster_url: show.poster_url.clone(),
-        });
+        w.shows.push(watched_show(show));
     })
 }
 
@@ -804,7 +770,7 @@ pub fn fetch_schedule(
     allowed: &dyn Fn() -> bool,
 ) -> Result<CalendarCache, String> {
     const OFF: &str = "AniList is off";
-    let (this_week, _) = bounds(now, 0, tz);
+    let (this_week, _) = week_bounds(now, 0, tz);
     let from = this_week.saturating_sub(WEEKS_BACK * WEEK);
     let to = this_week + (WEEKS_AHEAD + 1) * WEEK;
     if !allowed() {
@@ -1059,17 +1025,17 @@ mod tests {
     fn weeks_meet_exactly_across_clock_changes() {
         for now in [NOW, NOW - 53 * DAY, NOW - 291 * DAY, NOW - 200 * DAY] {
             for offset in -60..60 {
-                let (start, end) = bounds(now, offset, &pacific);
-                assert_eq!(end, bounds(now, offset + 1, &pacific).0);
+                let (start, end) = week_bounds(now, offset, &pacific);
+                assert_eq!(end, week_bounds(now, offset + 1, &pacific).0);
                 assert_eq!(clock(start, &pacific), "00:00");
                 assert_eq!((local_day(start, &pacific) + 4) % 7, 0);
             }
-            let (start, end) = bounds(now, 0, &pacific);
+            let (start, end) = week_bounds(now, 0, &pacific);
             assert!((start..end).contains(&now));
         }
         // The week of the change is an hour longer (Nov) or shorter (Mar).
         let len = |now| {
-            let (start, end) = bounds(now, 0, &pacific);
+            let (start, end) = week_bounds(now, 0, &pacific);
             end - start
         };
         assert_eq!(len(NOW - 50 * DAY), WEEK + 3600);

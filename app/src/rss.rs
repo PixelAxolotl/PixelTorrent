@@ -114,10 +114,36 @@ impl AppHttp {
     }
 }
 
-enum Bind<'a> {
+pub(crate) enum Bind<'a> {
     None,
     Address(std::net::IpAddr),
     Adapter(&'a HttpBinding),
+}
+
+/// Send what `builder` builds through the proxy, and hold it to `bind`. The one
+/// place that decides this, for every HTTP client of the app.
+pub(crate) fn route(
+    mut builder: reqwest::ClientBuilder,
+    proxy_url: Option<&str>,
+    bind: Bind,
+) -> Result<reqwest::ClientBuilder, String> {
+    if let Some(url) = proxy_url.map(str::trim).filter(|u| !u.is_empty()) {
+        let proxy = reqwest::Proxy::all(url).map_err(|e| format!("invalid proxy URL: {e}"))?;
+        builder = builder.proxy(proxy);
+    }
+    // A proxy from the environment or the OS settings could take the
+    // traffic around the adapter.
+    if matches!(bind, Bind::Adapter(_)) && proxy_url.is_none_or(|u| u.trim().is_empty()) {
+        builder = builder.no_proxy();
+    }
+    Ok(match bind {
+        Bind::None => builder,
+        Bind::Address(addr) => builder.local_address(addr),
+        #[cfg(any(target_os = "linux", target_os = "macos"))]
+        Bind::Adapter(to) => builder.interface(&to.interface),
+        #[cfg(not(any(target_os = "linux", target_os = "macos")))]
+        Bind::Adapter(to) => builder.local_address(to.addr),
+    })
 }
 
 impl RealHttp {
@@ -190,30 +216,14 @@ impl RealHttp {
                 "application/rss+xml, application/atom+xml, application/xml;q=0.9, */*;q=0.8",
             ),
         );
-        let mut builder = reqwest::Client::builder()
+        let builder = reqwest::Client::builder()
             .user_agent("Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/131.0.0.0 Safari/537.36")
             .default_headers(headers)
             // DDoS-Guard (nyaa.si) sets __ddg* challenge cookies on its 403 and
             // expects them back: keep one jar for the app session.
             .cookie_provider(jar)
             .timeout(std::time::Duration::from_secs(15));
-        if let Some(url) = proxy_url.map(str::trim).filter(|u| !u.is_empty()) {
-            let proxy = reqwest::Proxy::all(url).map_err(|e| format!("invalid proxy URL: {e}"))?;
-            builder = builder.proxy(proxy);
-        }
-        // A proxy from the environment or the OS settings could take the
-        // traffic around the adapter.
-        if matches!(bind, Bind::Adapter(_)) && proxy_url.is_none_or(|u| u.trim().is_empty()) {
-            builder = builder.no_proxy();
-        }
-        builder = match bind {
-            Bind::None => builder,
-            Bind::Address(addr) => builder.local_address(addr),
-            #[cfg(any(target_os = "linux", target_os = "macos"))]
-            Bind::Adapter(to) => builder.interface(&to.interface),
-            #[cfg(not(any(target_os = "linux", target_os = "macos")))]
-            Bind::Adapter(to) => builder.local_address(to.addr),
-        };
+        let builder = route(builder, proxy_url, bind)?;
         let client = builder.build().map_err(|e| e.to_string())?;
         Ok(Self {
             rt,
