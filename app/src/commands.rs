@@ -782,6 +782,8 @@ pub fn list_jobs<B: crate::engine::Backend>(engine: &Engine<B>) -> Result<Vec<Jo
 pub enum StatusFilter {
     All,
     Downloading,
+    /// Unfinished and stopped by the user.
+    Paused,
     Seeding,
     Finished,
     Attention,
@@ -791,7 +793,8 @@ impl StatusFilter {
     /// Accepts the current keys and the ones older settings files saved.
     pub fn from_key(key: &str) -> Self {
         match key {
-            "downloading" | "active" | "checking" | "queued" | "paused" => Self::Downloading,
+            "downloading" | "active" | "checking" | "queued" => Self::Downloading,
+            "paused" => Self::Paused,
             "seeding" | "done" => Self::Seeding,
             "finished" => Self::Finished,
             "attention" | "error" => Self::Attention,
@@ -803,6 +806,7 @@ impl StatusFilter {
         match self {
             Self::All => "all",
             Self::Downloading => "downloading",
+            Self::Paused => "paused",
             Self::Seeding => "seeding",
             Self::Finished => "finished",
             Self::Attention => "attention",
@@ -816,6 +820,7 @@ impl StatusFilter {
             JobState::Done => Self::Seeding,
             JobState::Active if job.progress >= 100.0 => Self::Seeding,
             _ if job.is_finished() => Self::Finished,
+            JobState::Paused => Self::Paused,
             _ => Self::Downloading,
         }
     }
@@ -889,6 +894,7 @@ impl SortField {
 pub struct StatusCounts {
     pub all: usize,
     pub downloading: usize,
+    pub paused: usize,
     pub seeding: usize,
     pub finished: usize,
     pub attention: usize,
@@ -913,6 +919,7 @@ pub fn status_counts(jobs: &[Job]) -> StatusCounts {
         match StatusFilter::of(job) {
             StatusFilter::All => {}
             StatusFilter::Downloading => counts.downloading += 1,
+            StatusFilter::Paused => counts.paused += 1,
             StatusFilter::Seeding => counts.seeding += 1,
             StatusFilter::Finished => counts.finished += 1,
             StatusFilter::Attention => counts.attention += 1,

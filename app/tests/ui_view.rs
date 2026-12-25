@@ -110,8 +110,15 @@ fn status_counts_cover_every_state() {
     ];
     let c = status_counts(&jobs);
     assert_eq!(
-        (c.all, c.downloading, c.seeding, c.finished, c.attention),
-        (6, 4, 1, 0, 1)
+        (
+            c.all,
+            c.downloading,
+            c.paused,
+            c.seeding,
+            c.finished,
+            c.attention
+        ),
+        (6, 3, 1, 1, 0, 1)
     );
 }
 
@@ -186,8 +193,10 @@ fn text_filter_combines_with_status_and_numeric_sorts() {
     .into_iter()
     .map(|j| j.id)
     .collect();
-    // A paused, unfinished job still counts as downloading.
-    assert_eq!(active, ["b", "a"]);
+    // A paused, unfinished job has a group of its own.
+    assert_eq!(active, ["a"]);
+    assert_eq!(StatusFilter::of(&jobs[1]), StatusFilter::Paused);
+    assert_eq!(StatusFilter::from_key("paused").as_key(), "paused");
 
     let all_ubuntu: Vec<String> = query_jobs(
         &jobs,
@@ -239,7 +248,7 @@ fn every_job_lands_in_one_sidebar_group() {
     let mut partial = job("b", "Beta", JobState::Paused);
     partial.progress = 40.0;
     assert_eq!(StatusFilter::of(&complete), StatusFilter::Finished);
-    assert_eq!(StatusFilter::of(&partial), StatusFilter::Downloading);
+    assert_eq!(StatusFilter::of(&partial), StatusFilter::Paused);
     assert_eq!(
         StatusFilter::of(&job("c", "Gamma", JobState::Done)),
         StatusFilter::Seeding
@@ -251,7 +260,14 @@ fn every_job_lands_in_one_sidebar_group() {
         StatusFilter::of(&job("d", "Delta", JobState::Error)),
         StatusFilter::Attention
     );
-    for key in ["all", "downloading", "seeding", "finished", "attention"] {
+    for key in [
+        "all",
+        "downloading",
+        "paused",
+        "seeding",
+        "finished",
+        "attention",
+    ] {
         assert_eq!(StatusFilter::from_key(key).as_key(), key);
     }
 }
@@ -392,13 +408,13 @@ fn visible_job_ids_intersect_clicked_status_text_and_tag() {
     let ids = |text: &str, status: StatusFilter, tag: &str| {
         visible_job_ids(&jobs, text, status, &tags, tag)
     };
-    assert_eq!(ids("ubuntu", StatusFilter::Downloading, ""), ["a"]);
-    assert_eq!(ids("iso", StatusFilter::Downloading, "linux"), ["a", "b"]);
+    assert_eq!(ids("ubuntu", StatusFilter::Paused, ""), ["a"]);
+    assert_eq!(ids("iso", StatusFilter::Downloading, "linux"), ["b"]);
     assert_eq!(ids("", StatusFilter::Seeding, "linux"), ["c"]);
     assert!(ids("", StatusFilter::Attention, "linux").is_empty());
     assert!(ids("mint", StatusFilter::Seeding, "").is_empty());
     assert_eq!(ids("", StatusFilter::Attention, "other"), ["d"]);
-    assert_eq!(ids("", StatusFilter::Downloading, ""), ["a", "b", "e"]);
+    assert_eq!(ids("", StatusFilter::Downloading, ""), ["b", "e"]);
 }
 
 #[test]
@@ -554,6 +570,30 @@ fn torrent_list_shows_short_names_and_keeps_unknown_ones() {
             "Kaiju No 8  S01 E01-E12",
         ),
         ("Some.Movie.2023.1080p.BluRay.x264-GRP", "Some Movie 2023"),
+        (
+            "[Beatrice-Raws] Eiga Koe no Katachi [BDRip 1920x1036 x264 FLAC]",
+            "Eiga Koe no Katachi",
+        ),
+        (
+            "[SubsPlease] Akebi-chan no Sailor-fuku (01-12) (1080p) [Batch]",
+            "Akebi-chan no Sailor-fuku  E01-E12",
+        ),
+        (
+            "[SubsPlease] Boku no Kokoro no Yabai Yatsu - 12.5 (1080p) [67210C23].mkv",
+            "Boku no Kokoro no Yabai Yatsu  E12.5",
+        ),
+        (
+            "[SubsPlease] Boku no Kokoro no Yabai Yatsu Movie (1080p) [9A6FA95C].mkv",
+            "Boku no Kokoro no Yabai Yatsu Movie",
+        ),
+        (
+            "[SubsPlease] Horimiya (01-13) (1080p) [Batch]",
+            "Horimiya  E01-E13",
+        ),
+        (
+            "[SubsPlease] Tantei wa Mou, Shindeiru. (01-12) (1080p) [Batch]",
+            "Tantei wa Mou, Shindeiru  E01-E12",
+        ),
     ] {
         assert_eq!(display_name(raw), shown, "{raw}");
     }
@@ -563,6 +603,7 @@ fn torrent_list_shows_short_names_and_keeps_unknown_ones() {
         "Big Buck Bunny",
         "Area 51",
         "My Holiday Photos 2023",
+        "Album Collection (01-12)",
         "3f786850e387550fdab836ed7e6dc881de23001b",
     ] {
         assert_eq!(display_name(raw), raw);

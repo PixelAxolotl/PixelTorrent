@@ -23,7 +23,8 @@ use windows_sys::Win32::UI::WindowsAndMessaging::{
     GetCursorPos, GetMessageW, LoadIconW, RegisterClassW, RegisterWindowMessageW, SendMessageW,
     SetForegroundWindow, TrackPopupMenu, TranslateMessage, IDI_APPLICATION, MF_GRAYED,
     MF_SEPARATOR, MF_STRING, MSG, TPM_RETURNCMD, TPM_RIGHTBUTTON, WM_APP, WM_CLOSE, WM_DESTROY,
-    WM_LBUTTONDBLCLK, WM_LBUTTONDOWN, WM_LBUTTONUP, WM_RBUTTONUP, WM_USER, WNDCLASSW,
+    WM_ENDSESSION, WM_LBUTTONDBLCLK, WM_LBUTTONDOWN, WM_LBUTTONUP, WM_QUERYENDSESSION,
+    WM_RBUTTONUP, WM_USER, WNDCLASSW,
 };
 
 const TRAY_MSG: u32 = WM_APP + 1;
@@ -61,6 +62,7 @@ static TASKBAR_CREATED: AtomicIsize = AtomicIsize::new(0);
 static DOUBLE_CLICK_UP: AtomicBool = AtomicBool::new(false);
 static TOOLTIP: OnceLock<Mutex<String>> = OnceLock::new();
 static CALLBACK: OnceLock<Box<dyn Fn(TrayEvent) + Send + Sync>> = OnceLock::new();
+static SESSION_END: OnceLock<Box<dyn Fn() + Send + Sync>> = OnceLock::new();
 /// Shown toasts that stay clickable.
 const MAX_LIVE_TOASTS: usize = 20;
 /// Shown toasts stay alive so Windows can deliver their Activated event.
@@ -176,6 +178,18 @@ fn emit(event: TrayEvent) {
     }
 }
 
+/// What to save when Windows shuts down, restarts or signs out. It runs on the
+/// tray thread and must finish there: the process can end as soon as it returns.
+pub fn on_session_end(save: impl Fn() + Send + Sync + 'static) {
+    let _ = SESSION_END.set(Box::new(save));
+}
+
+fn session_end() {
+    if let Some(save) = SESSION_END.get() {
+        save();
+    }
+}
+
 unsafe extern "system" fn wndproc(hwnd: HWND, msg: u32, wparam: WPARAM, lparam: LPARAM) -> LRESULT {
     if msg == TRAY_MSG {
         match (lparam as u32) & 0xFFFF {
@@ -250,6 +264,18 @@ unsafe extern "system" fn wndproc(hwnd: HWND, msg: u32, wparam: WPARAM, lparam: 
     if msg == TASKBAR_CREATED.load(Ordering::Relaxed) as u32 && msg != 0 {
         // Explorer restarted: its notification area is empty again.
         add_icon(hwnd);
+        return 0;
+    }
+    // No window is closed at shutdown, so this is the only notice. Saved on the
+    // question too, in case the process ends before this window gets the rest.
+    if msg == WM_QUERYENDSESSION {
+        session_end();
+        return 1;
+    }
+    if msg == WM_ENDSESSION {
+        if wparam != 0 {
+            session_end();
+        }
         return 0;
     }
     if msg == WM_CLOSE {

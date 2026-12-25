@@ -321,6 +321,10 @@ pub fn detail_lines(
             status(crate::commands::StatusFilter::Downloading).to_string(),
         ),
         line(
+            "Paused",
+            status(crate::commands::StatusFilter::Paused).to_string(),
+        ),
+        line(
             "Seeding",
             status(crate::commands::StatusFilter::Seeding).to_string(),
         ),

@@ -1082,26 +1082,95 @@ pub fn episode_label(parsed: &ParsedRelease) -> Option<String> {
 /// the RSS search headings. A name that does not clearly read as a video
 /// release (a disc image, an archive, an unknown pattern) is returned as is.
 pub fn display_name(raw: &str) -> String {
-    let parsed = parse(raw);
-    let tagged = parsed.resolution.is_some() || parsed.source.is_some();
-    // "SnnEnn" and "Snn" speak for themselves. A bare number only counts as
-    // an episode next to a release group or video tags.
-    let episodic = parsed.season.is_some()
-        || (!parsed.episodes.is_empty()
-            && (tagged || parsed.video_codec.is_some() || parsed.group.is_some()));
-    let movie = parsed.episodes.is_empty() && tagged && parsed.year.is_some();
+    // Batch ranges and ".5" specials are read here only: [`parse`] also
+    // drives automatic downloads, which this must not change.
+    let (name, extra) = match take_list_number(raw) {
+        Some((rest, label)) => (rest, Some(label)),
+        None => (raw.to_owned(), None),
+    };
+    // Frame sizes ("1920x1036") are unknown to the parser, and one of them
+    // keeps the whole tag block in the title.
+    let name = name
+        .split(' ')
+        .filter(|word| !is_frame_size(word.trim_matches(['[', ']', '(', ')'])))
+        .collect::<Vec<_>>()
+        .join(" ");
+    let parsed = parse(&name);
     let Some(title) = parsed.title.as_deref() else {
         return raw.to_owned();
     };
-    if episodic {
+    let tagged = parsed.resolution.is_some() || parsed.source.is_some();
+    let release = tagged || parsed.video_codec.is_some() || parsed.group.is_some();
+    if let Some(label) = extra {
+        if release {
+            return match parsed.season {
+                Some(s) => format!("{title}  S{s:02} {label}"),
+                None => format!("{title}  {label}"),
+            };
+        }
+        return raw.to_owned();
+    }
+    // "SnnEnn" and "Snn" speak for themselves. A bare number only counts as
+    // an episode next to a release group or video tags.
+    if parsed.season.is_some() || (!parsed.episodes.is_empty() && release) {
         if let Some(label) = list_episode_label(&parsed) {
             return format!("{title}  {label}");
         }
     }
-    if movie {
+    // A movie: video tags, plus a year or a release group.
+    if parsed.episodes.is_empty() && tagged && (parsed.year.is_some() || parsed.group.is_some()) {
         return title.to_owned();
     }
     raw.to_owned()
+}
+
+fn is_frame_size(word: &str) -> bool {
+    let side = |s: &str| (3..=4).contains(&s.len()) && s.bytes().all(|b| b.is_ascii_digit());
+    word.split_once(['x', 'X'])
+        .is_some_and(|(w, h)| side(w) && side(h))
+}
+
+/// Cut a batch range ("(01-12)") or a special's number ("- 12.5") out of a
+/// name, returning the rest and the episode text.
+fn take_list_number(raw: &str) -> Option<(String, String)> {
+    let digits = |s: &str| (1..=4).contains(&s.len()) && s.bytes().all(|b| b.is_ascii_digit());
+    for (start, open) in raw.match_indices(['(', '[']) {
+        let close = if open == "(" { ')' } else { ']' };
+        let Some(len) = raw[start + 1..].find(close) else {
+            continue;
+        };
+        let end = start + 1 + len;
+        let Some((a, b)) = raw[start + 1..end].split_once(['-', '~']) else {
+            continue;
+        };
+        let (a, b) = (a.trim(), b.trim());
+        if !digits(a) || !digits(b) {
+            continue;
+        }
+        let (Ok(first), Ok(last)) = (a.parse::<u32>(), b.parse::<u32>()) else {
+            continue;
+        };
+        // "(2019-2020)" is a span of years, not of episodes.
+        if first >= last || last >= 1900 {
+            continue;
+        }
+        let rest = format!("{}{}", &raw[..start], &raw[end + 1..]);
+        return Some((rest, format!("E{first:02}-E{last:02}")));
+    }
+    for (start, dash) in raw.match_indices(" - ") {
+        let after = &raw[start + dash.len()..];
+        let token = after.split([' ', '[', '(']).next().unwrap_or_default();
+        let number = strip_extension(token);
+        let Some((whole, part)) = number.split_once('.') else {
+            continue;
+        };
+        if !digits(whole) || part.len() != 1 || !digits(part) {
+            continue;
+        }
+        let rest = format!("{}{}", &raw[..start], &after[number.len()..]);
+        return Some((rest, format!("E{whole:0>2}.{part}")));
+    }
+    None
 }
 
 /// [`episode_label`] with long runs shortened ("S01 E01-E12") and every

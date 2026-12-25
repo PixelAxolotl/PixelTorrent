@@ -36,6 +36,7 @@ use pixeltorrent::rss::{self, AppHttp, NewLink, RealHttp};
 use pixeltorrent::rules::{self, DownloadRule, FacetFilter, SimpleFacets};
 use pixeltorrent::series::{record_episode, FollowStart, JobAction};
 use pixeltorrent::series_poll;
+use pixeltorrent::settings_search;
 use pixeltorrent::stats;
 use pixeltorrent::store::{CachedEntry, ContentLayout, Feed, Settings, Store, UiPrefs};
 use pixeltorrent::tags::Tags;
@@ -56,7 +57,7 @@ use std::rc::Rc;
 use std::sync::atomic::{AtomicBool, AtomicU32, AtomicU64, Ordering};
 use std::sync::mpsc::{self, Sender};
 use std::sync::{Arc, Mutex};
-use std::time::{Duration, SystemTime, UNIX_EPOCH};
+use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 
 // Lock order everywhere: engine, then store, then the leaf state locks
 // (files, add, add_window, files_window, main_window, view, selected,
@@ -373,9 +374,19 @@ fn job_row(job: &Job, tags: &Tags, selected: bool) -> JobRow {
     } else {
         "—".to_owned()
     };
+    // The episode label is drawn on its own, so a long title cannot cut it off.
+    // `display_name` puts two spaces before it; a name it left alone may hold
+    // two spaces of its own.
+    let name = release::display_name(&job.name);
+    let (title, episode) = match name.rsplit_once("  ") {
+        Some((title, episode)) if name != job.name => (title, episode),
+        _ => (name.as_str(), ""),
+    };
     JobRow {
         id: job.id.clone().into(),
-        name: release::display_name(&job.name).into(),
+        title: title.into(),
+        episode: episode.into(),
+        name: name.as_str().into(),
         state: state_text(&job.state).into(),
         is_paused: job.is_user_paused(),
         progress: (job.progress / 100.0).clamp(0.0, 1.0),
@@ -499,6 +510,7 @@ fn apply_view(
 
     window.set_count_all(counts.all as i32);
     window.set_count_downloading(counts.downloading as i32);
+    window.set_count_paused(counts.paused as i32);
     window.set_count_seeding(counts.seeding as i32);
     window.set_count_finished(counts.finished as i32);
     window.set_count_attention(counts.attention as i32);
@@ -4709,13 +4721,84 @@ fn watch_minimized(window: &Main, shared: &Arc<Shared>) -> slint::Timer {
 
 /// Save engine and stats state; shared by every way of leaving the app.
 fn shutdown_save(shared: &Arc<Shared>) {
+    let step = Instant::now();
     save_stats_if_dirty(shared);
-    if let Err(e) = lock_engine(shared).save_all() {
+    log_close_step("saving statistics", step);
+    let step = Instant::now();
+    let mut engine = lock_engine(shared);
+    log_close_step("waiting for the torrent list", step);
+    let step = Instant::now();
+    if let Err(e) = engine.save_all() {
         log::error!("save on close failed: {e}");
     } else {
         log::info!("state saved on close");
     }
+    let count = engine.torrent_count();
+    drop(engine);
+    log_close_step(&format!("saving {count} torrents"), step);
+    let step = Instant::now();
     automation_ui::save_groups_on_exit(shared);
+    log_close_step("saving speed groups", step);
+}
+
+/// So that a slow close shows in the log which part of it was slow.
+fn log_close_step(step: &str, since: Instant) {
+    log::info!("closing: {step} took {} ms", since.elapsed().as_millis());
+}
+
+/// When the user asked to quit, for the total at the end of `main`.
+static CLOSING_SINCE: std::sync::OnceLock<Instant> = std::sync::OnceLock::new();
+
+/// Gone from the screen at once, however long the saving then takes.
+fn hide_windows(shared: &Arc<Shared>) {
+    if let Some(w) = lock_add_window(shared).clone().and_then(|w| w.upgrade()) {
+        let _ = w.hide();
+    }
+    if let Some(w) = lock_files_window(shared).clone().and_then(|w| w.upgrade()) {
+        let _ = w.hide();
+    }
+    if let Some(w) = lock_main(shared).clone().and_then(|w| w.upgrade()) {
+        let _ = w.hide();
+    }
+}
+
+/// The system will not wait for the window to be closed: save now.
+#[cfg(windows)]
+fn save_for_session_end(shared: &Arc<Shared>) {
+    log::info!("Windows is ending the session: saving");
+    let _ = save_waiting(shared);
+    shutdown_save(shared);
+}
+
+/// Ending the process from outside (sign out, shutdown, Ctrl+C) quits as the
+/// menu does. A second signal ends it at once.
+#[cfg(unix)]
+fn quit_on_signals(shared: &Arc<Shared>) {
+    use tokio::signal::unix::{signal, SignalKind};
+    let shared = shared.clone();
+    std::thread::spawn(move || {
+        let watch = async {
+            let mut term = signal(SignalKind::terminate())?;
+            let mut interrupt = signal(SignalKind::interrupt())?;
+            tokio::select! { _ = term.recv() => {}, _ = interrupt.recv() => {} }
+            let shared = shared.clone();
+            let _ = slint::invoke_from_event_loop(move || quit_app(&shared));
+            tokio::select! {
+                _ = term.recv() => std::process::exit(130),
+                _ = interrupt.recv() => std::process::exit(130),
+            }
+            #[allow(unreachable_code)]
+            {
+                std::io::Result::Ok(())
+            }
+        };
+        let runtime = tokio::runtime::Builder::new_current_thread()
+            .enable_all()
+            .build();
+        if let Err(e) = runtime.and_then(|rt| rt.block_on(watch)) {
+            log::warn!("cannot watch for signals to quit: {e}");
+        }
+    });
 }
 
 /// A link opened from now on would be lost with the window.
@@ -4744,7 +4827,11 @@ fn keep_launched(shared: &Arc<Shared>) {
 
 /// Leave for real: save, remove the tray icon, stop the event loop.
 fn quit_app(shared: &Arc<Shared>) {
+    let since = *CLOSING_SINCE.get_or_init(Instant::now);
+    log::info!("closing: started");
     stop_answering(shared);
+    hide_windows(shared);
+    log_close_step("hiding the window", since);
     keep_launched(shared);
     let links = save_waiting(shared);
     shutdown_save(shared);
@@ -4761,6 +4848,7 @@ fn quit_app(shared: &Arc<Shared>) {
     let tray = shared.tray.lock().unwrap_or_else(|e| e.into_inner()).take();
     #[cfg(windows)]
     drop(tray);
+    log_close_step("everything before the event loop ends", since);
     let _ = slint::quit_event_loop();
 }
 
@@ -4893,6 +4981,7 @@ fn lock_window(window: &Main, shared: &Arc<Shared>) {
     window.set_summary_text("".into());
     window.set_count_all(0);
     window.set_count_downloading(0);
+    window.set_count_paused(0);
     window.set_count_seeding(0);
     window.set_count_finished(0);
     window.set_count_attention(0);
@@ -5508,6 +5597,28 @@ fn background_chores(shared: &Arc<Shared>) {
             }
         }
     }
+}
+
+/// The search box on the Settings screen.
+fn wire_settings_search(window: &Main) {
+    let weak = window.as_weak();
+    window.on_search_settings(move |query| {
+        let Some(w) = weak.upgrade() else { return };
+        let desktop = settings_search::Desktop {
+            tray: w.get_tray_available(),
+            registration: w.get_can_register(),
+        };
+        let hits: Vec<SettingsHit> = settings_search::search(&query, desktop)
+            .into_iter()
+            .map(|s| SettingsHit {
+                key: s.key.into(),
+                title: s.title.into(),
+                section_name: settings_search::section_name(s.section).into(),
+                section: s.section,
+            })
+            .collect();
+        w.set_settings_hits(ModelRc::new(VecModel::from(hits)));
+    });
 }
 
 /// Callbacks for the Background settings section, backup/restore, update
@@ -8564,6 +8675,7 @@ fn main() {
 
     wire_qb_import(&window, &shared);
     wire_quiet(&window, &shared);
+    wire_settings_search(&window);
 
     {
         let weak = window.as_weak();
@@ -10635,6 +10747,7 @@ fn main() {
                         w.set_stats_rows(stat_rows(stat_lines.1));
                         w.set_count_all(counts.all as i32);
                         w.set_count_downloading(counts.downloading as i32);
+                        w.set_count_paused(counts.paused as i32);
                         w.set_count_seeding(counts.seeding as i32);
                         w.set_count_finished(counts.finished as i32);
                         w.set_count_attention(counts.attention as i32);
@@ -10743,7 +10856,11 @@ fn main() {
             });
         }
     }) {
-        Ok(t) => *shared.tray.lock().unwrap_or_else(|e| e.into_inner()) = Some(t),
+        Ok(t) => {
+            let shared_at_end = shared.clone();
+            tray::on_session_end(move || save_for_session_end(&shared_at_end));
+            *shared.tray.lock().unwrap_or_else(|e| e.into_inner()) = Some(t);
+        }
         Err(e) => eprintln!("pixeltorrent: tray unavailable: {e}"),
     }
     #[cfg(windows)]
@@ -10832,6 +10949,9 @@ fn main() {
         });
     }
 
+    #[cfg(unix)]
+    quit_on_signals(&shared);
+
     // Started at login: stay in the tray until the user opens us.
     if !(launch.minimized && has_tray) {
         window.show().expect("window failed to open");
@@ -10847,6 +10967,9 @@ fn main() {
             break;
         }
         std::thread::sleep(Duration::from_millis(50));
+    }
+    if let Some(since) = CLOSING_SINCE.get() {
+        log_close_step("the whole close", *since);
     }
     let guard = shared
         .instance

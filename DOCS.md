@@ -56,7 +56,7 @@ The Torrents view is the main library and queue.
 
 - **Add row:** paste a magnet link, or click `Open torrent.` to pick a `.torrent` file. Dropping a `.torrent` file on the window also opens the Add window.
 - **Toolbar:** filter by name, pause or resume the selected torrent, open Files, move the selected job up or down when sorted by Queue, Remove it from the list, Delete its data, or toggle Compact view.
-- **Library sidebar:** All, Downloading, Seeding, Finished, and Needs attention, each with a count.
+- **Library sidebar:** All, Downloading, Paused (unfinished and stopped by you), Seeding, Finished, and Needs attention, each with a count.
 - **Tags sidebar:** lists tags with counts. Click a tag to filter the table by it; click it again to clear the tag filter.
 - **Table:** compact rows show a single summary line. Expanded rows show extra inline information. Sort from the header menu: Queue, Name, Status, Size, Progress, Down, Up, Peers, ETA, Ratio, or Added, ascending or descending. The same menu toggles columns: Status, Progress, Size, Down, Up, Peers, ETA, and Ratio. Name is always shown; Down and Up are shown by default, Size and Peers are hidden by default.
 - **Default order:** Queue sort, with manual Move up / Move down controls available only in that mode. The order is saved.
@@ -573,7 +573,7 @@ This binds torrent traffic (peers, DHT, trackers, web seeds and incoming connect
 Settings > Statistics has a summary card and a table. Lifetime totals survive restarts and removal of individual torrents; session figures reset each launch.
 
 - **Headline tiles:** Downloaded, Uploaded, Seed ratio, Free disk.
-- **Current counts:** Torrents in list, Downloading, Seeding, Finished.
+- **Current counts:** Torrents in list, Downloading, Paused, Seeding, Finished.
 - **Lifetime totals:** Torrents added (lifetime), Torrents completed (lifetime), Data held by listed torrents, Disk total, Disk used, Uptime (lifetime), Launches, Peak download speed, Peak upload speed, Tracking since.
 - **Session totals:** This session downloaded, This session uploaded, This session ratio, Uptime (this session).
 - **Seed ratio:** uploaded divided by downloaded. It is undefined until at least some data has been downloaded. Free disk is measured for the drive holding the default save folder.

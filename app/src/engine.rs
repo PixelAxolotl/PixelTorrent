@@ -3101,23 +3101,30 @@ impl<B: Backend> Engine<B> {
             .jobs
             .get(id)
             .ok_or_else(|| EngineError::UnknownId(id.to_owned()))?;
-        let Some(handle) = job.handle.as_ref() else {
+        // A torrent not opened since the start (paused) has no handle, but its
+        // saved metadata still names the files.
+        let handle = job.handle.as_ref();
+        let Some(files) = self.listed_files_for(id, job) else {
             return Ok(Vec::new());
         };
-        let Some(files) = self.backend.file_list(handle) else {
-            return Ok(Vec::new());
+        let progress = match handle {
+            Some(handle) => self.backend.file_progress(handle),
+            None => job.disk.progress.clone(),
         };
-        let progress = self.backend.file_progress(handle);
+        let complete = handle.is_none() && job.completed_at.is_some();
         let included: Option<HashSet<usize>> = self.pending_only.get(id).cloned().or_else(|| {
             self.backend
-                .current_only(handle)
+                .current_only(handle?)
                 .map(|v| v.into_iter().collect())
         });
         Ok(files
             .into_iter()
             .map(|f| {
                 let have = progress.get(f.index).copied().unwrap_or(0);
-                let p = if f.len == 0 {
+                let ticked = included.as_ref().is_none_or(|s| s.contains(&f.index));
+                let p = if complete && ticked {
+                    1.0
+                } else if f.len == 0 {
                     0.0
                 } else {
                     (have as f32 / f.len as f32).min(1.0)
@@ -3127,10 +3134,7 @@ impl<B: Backend> Engine<B> {
                     name: f.path,
                     size: f.len,
                     progress: p,
-                    included: included
-                        .as_ref()
-                        .map(|s| s.contains(&f.index))
-                        .unwrap_or(true),
+                    included: ticked,
                 }
             })
             .collect())
@@ -4057,6 +4061,10 @@ impl<B: Backend> Engine<B> {
             }
         }
         !rel.as_os_str().is_empty()
+    }
+
+    pub fn torrent_count(&self) -> usize {
+        self.order.len()
     }
 
     pub fn save_all(&mut self) -> Result<(), EngineError> {

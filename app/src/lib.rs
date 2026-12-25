@@ -44,6 +44,7 @@ pub mod screenshot;
 pub mod sealed;
 pub mod series;
 pub mod series_poll;
+pub mod settings_search;
 pub mod stats;
 pub mod store;
 pub mod tags;

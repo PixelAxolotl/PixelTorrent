@@ -129,10 +129,11 @@ fn statistics_counts_use_the_same_groups_as_the_sidebar() {
             .unwrap()
     };
     assert_eq!(value("Downloading"), counts.downloading);
+    assert_eq!(value("Paused"), counts.paused);
     assert_eq!(value("Seeding"), counts.seeding);
     assert_eq!(value("Finished"), counts.finished);
     assert_eq!(
-        counts.downloading + counts.seeding + counts.finished,
+        counts.downloading + counts.paused + counts.seeding + counts.finished,
         jobs.len()
     );
     assert_eq!(value("Seeding"), 2);

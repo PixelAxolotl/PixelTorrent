@@ -259,3 +259,26 @@ fn esc_and_the_lock_close_only_what_is_on_top() {
         assert_eq!(cleared.replace(0), 1, "{name}: Esc works after unlocking");
     }
 }
+
+#[test]
+fn searching_settings_scrolls_to_the_setting_and_esc_clears() {
+    let ui = Ui::new();
+    wire_settings_search(&ui.main);
+    ui.main.set_active_tab(3);
+    ui.settle();
+    ui.main.set_settings_query("vpn".into());
+    ui.settle();
+    assert!(ui.main.get_settings_hits().row_count() >= 2);
+    // Ctrl+F puts the keyboard in the box, Enter picks the first result.
+    ui.screen.dispatch_event(WindowEvent::KeyPressed {
+        text: Key::Control.into(),
+    });
+    ui.key("f");
+    ui.screen.dispatch_event(WindowEvent::KeyReleased {
+        text: Key::Control.into(),
+    });
+    ui.key(SharedString::from(Key::Return));
+    assert_eq!(ui.main.get_settings_section(), 1);
+    ui.key(SharedString::from(Key::Escape));
+    assert_eq!(ui.main.get_settings_query(), "");
+}
