@@ -84,6 +84,10 @@ fn the_episodes_dialog_guard_is_a_checked_leaf_lock() {
         let _store = lock(Lock::Store, &store);
     });
     assert!(text.contains("DialogGuard is held"), "{text}");
-    let main = include_str!("../src/main.rs");
-    assert!(!main.contains("dialog_guard.lock()"), "taken unchecked");
+    for source in [
+        include_str!("../src/main.rs"),
+        include_str!("../src/wiring/downloader.rs"),
+    ] {
+        assert!(!source.contains("dialog_guard.lock()"), "taken unchecked");
+    }
 }

@@ -768,7 +768,10 @@ Two GitHub workflows run on pushes to `main` and on pull requests: `ci.yml` buil
 PixelTorrent/
 ├── app/
 │   ├── src/
-│   │   ├── main.rs            Slint window wiring and callback glue
+│   │   ├── main.rs            Startup, windows and shared UI helpers
+│   │   ├── wiring/            Main window callbacks: torrents, feeds, downloader, settings
+│   │   ├── worker.rs          Background worker: one-second round, automation, trackers
+│   │   ├── feed_poll.rs       One feed poll: fetch, decide, download
 │   │   ├── lib.rs             Library module list
 │   │   ├── commands.rs        User-facing operations and CmdError mapping
 │   │   ├── engine.rs          Job state, queue, caps, layouts, resumes, deletion
@@ -829,8 +832,8 @@ PixelTorrent is one Rust crate (`pixeltorrent`) with a library plus a thin binar
 
 ### Runtime Shape
 
-- **UI thread:** runs the Slint event loop and window callbacks from `main.rs`. Callbacks read inputs, call library functions, and refresh view properties.
-- **Background worker:** owns periodic HTTP work such as feed polling, tracker-list refresh, and magnet metadata prefetch, plus a one-second engine tick. It posts UI updates through `slint::invoke_from_event_loop`.
+- **UI thread:** runs the Slint event loop and window callbacks from `wiring/`. Callbacks read inputs, call library functions, and refresh view properties.
+- **Background worker:** `worker.rs` owns periodic HTTP work such as feed polling (`feed_poll.rs`), tracker-list refresh, and magnet metadata prefetch, plus a one-second engine tick. It posts UI updates through `slint::invoke_from_event_loop`.
 - **Engine:** `engine.rs` manages job state, the waiting queue, concurrency and speed caps, seeding goals, file selection, content layout, resuming, and safe data deletion. It delegates actual torrent transfers to `peersession.rs`.
 - **PeerSession:** owns the librqbit session and backend. It lists torrent files, exposes peer and tracker details, applies caps, and builds session options from settings (listening, DHT, LSD, proxy policy, tracker settings, fastresume).
 - **Store:** `store.rs` owns JSON paths under `%APPDATA%\pixeltorrent`, loading and saving settings, feeds, rules, tags, stats, resumes, and other state.
@@ -867,7 +870,7 @@ PixelTorrent is one Rust crate (`pixeltorrent`) with a library plus a thin binar
 
 These rules come from `AGENTS.md` and reflect how the code is structured:
 
-- **Keep logic out of UI callbacks.** Business logic belongs in the library modules (`engine`, `store`, `commands`, and feature modules). `main.rs` wires Slint properties and callbacks to those functions.
+- **Keep logic out of UI callbacks.** Business logic belongs in the library modules (`engine`, `store`, `commands`, and feature modules). `wiring/` and `main.rs` wire Slint properties and callbacks to those functions.
 - **Typed errors per module.** Modules define typed errors such as `StoreError` and `EngineError`; the command layer converts them to `CmdError { code, message }`. Display implementations carry useful context. Do not use `unwrap()` on user input or I/O in request paths. Reserve `fatal()`/`expect()` for unrecoverable startup failures.
 - **Lock order is engine, then store, then leaf state.** Leaf locks (view, selected, add window, files window, picker state) come after store. Never hold a lock across a network fetch.
 - **The worker thread owns HTTP.** Periodic feed polling, tracker list downloads, and related fetches run off the UI thread. Marshal UI updates with `slint::invoke_from_event_loop`.
@@ -881,7 +884,7 @@ These rules come from `AGENTS.md` and reflect how the code is structured:
 
 ### Persistence and Error Handling Flow
 
-1. UI callback in `main.rs` reads form controls into plain values.
+1. UI callback in `wiring/` reads form controls into plain values.
 2. A `commands.rs` function validates input (paths, proxy URL, speed strings, feeds, tags, rules) using owning-module helpers and returns a typed error on failure.
 3. On success, `commands.rs` updates `engine.rs` and/or `store.rs` inside the allowed lock order, releasing locks before any network work.
 4. `store.rs` writes JSON through a temporary file and rename, keeping `settings.json` and resume `.bak` copies where supported. Corrupt or missing files are surfaced as `StoreError::Corrupt` or recovered from the backup with a startup notice.
@@ -889,11 +892,11 @@ These rules come from `AGENTS.md` and reflect how the code is structured:
 
 ## Extending the App
 
-- **New user action:** add a command in `commands.rs` or the owning feature module, cover validation with an integration test, then call it from a `main.rs` callback. Keep UI labels and logic separate.
+- **New user action:** add a command in `commands.rs` or the owning feature module, cover validation with an integration test, then call it from a callback in `wiring/`. Keep UI labels and logic separate.
 - **New persisted setting:** add a serde field with a default in the right struct in `store.rs`, add migration handling if an older key exists, and test round-trips and legacy files in `settings_full` or `store_roundtrip`. Preserve existing `Store::open` behavior.
 - **New RSS rule filter or parsed badge:** update `release.rs` and/or `rules.rs`, extend the Simple/Advanced mapping in `rules.rs`, add cases to `rss_rules`/`rss_matches`/`parser_fuzz`, and reflect the field in the RSS Downloader preview and Slint form.
 - **New network option:** validate it in `net.rs` or the relevant module, apply it in `peersession.rs` session options, mark in the UI whether it needs a restart, and add tests around option building or validation. Never add network calls while holding engine or store locks.
-- **UI changes:** edit `app/ui/main.slint` and wire new properties/callbacks in `app/src/main.rs`. The build compiles and embeds resources through `build.rs`; do not hand-edit `app/gen/`.
+- **UI changes:** edit `app/ui/main.slint` and wire new properties/callbacks in `app/src/wiring/`. The build compiles and embeds resources through `build.rs`; do not hand-edit `app/gen/`.
 - **Run checks before committing:** `cargo test`, `cargo fmt --check`, and `cargo clippy --all-targets` from `app/`.
 
 ---

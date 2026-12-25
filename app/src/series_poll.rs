@@ -1,6 +1,6 @@
 //! Series matching for the RSS poll worker: pure planning helpers.
 //!
-//! No network, no locks. The worker (`main.rs`) owns fetching bytes and all
+//! No network, no locks. The worker (`feed_poll.rs`) owns fetching bytes and all
 //! engine/store mutation; this module only decides which feed items belong to
 //! which monitored series and which expired holds need downloading.
 

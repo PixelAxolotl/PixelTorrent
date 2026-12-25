@@ -263,7 +263,7 @@ fn esc_and_the_lock_close_only_what_is_on_top() {
 #[test]
 fn searching_settings_scrolls_to_the_setting_and_esc_clears() {
     let ui = Ui::new();
-    wire_settings_search(&ui.main);
+    wiring::settings::wire_settings_search(&ui.main);
     ui.main.set_active_tab(3);
     ui.settle();
     ui.main.set_settings_query("vpn".into());

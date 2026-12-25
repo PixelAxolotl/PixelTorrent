@@ -15,7 +15,9 @@ Desktop torrent/magnet downloader in Rust + Slint. Watches RSS feeds, follows sh
   - `src/store.rs` — on-disk settings/feeds (JSON under `%APPDATA%\pixeltorrent`)
   - `src/rss.rs` — feed fetch, filter matching, seen-key staging
   - `src/commands.rs` — user-facing operations, `CmdError { code, message }`
-  - `src/main.rs` — Slint window wiring only; no business logic beyond glue
+  - `src/main.rs` — startup, windows and shared UI helpers; no business logic beyond glue
+  - `src/wiring/` — main window callbacks, one file per area
+  - `src/worker.rs`, `src/feed_poll.rs` — background worker and feed poll
   - `ui/main.slint` — UI, compiled by `build.rs`
   - `tests/` — integration tests, one file per area
 - `docs/designs/` — product design (`pixeltorrent.md`)
@@ -87,7 +89,7 @@ Product rule: files moved or deleted outside the app never cause a pop-up or an 
 
 ## Standards
 
-- Keep logic in the lib modules and `main.rs` as glue. New behavior gets a command in `commands.rs` (or the owning module), not in a UI callback.
+- Keep logic in the lib modules; `main.rs` and `wiring/` are glue. New behavior gets a command in `commands.rs` (or the owning module), not in a UI callback.
 - Errors: typed enums per module (`StoreError`, `EngineError`), converted to `CmdError { code, message }` at the command layer; Display impls carry context. No `unwrap()` on user input or I/O in request paths. `fatal()`/`expect()` only for unrecoverable startup failures.
 - Lock order is `engine` then `store`; no lock is held across a network fetch (see the comment at the top of `src/main.rs`). Keep it that way.
 - Threads: the worker thread owns HTTP; UI updates go through `slint::invoke_from_event_loop`.
