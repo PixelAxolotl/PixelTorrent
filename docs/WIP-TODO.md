@@ -23,6 +23,8 @@ Real downloads on Windows (2026-12-25) showed a v2 torrent stuck at 98.4% for ab
 
 ## Not tested yet
 
+- Metered networks on a real metered connection (Windows or NetworkManager); tested with a stand-in `busctl`.
+- Portable mode on Windows and from a USB drive.
 - Taskbar progress, keep awake, Sleep, Hibernate, Shut down and the System theme on Windows (they compile in CI; only Quit, its countdown and Cancel were tried, on Linux).
 - On Windows by hand: window look, tray, minimizing, lock on minimize, Start at login and the tidy library.
 - The fixes made after testing (calendar views and bookmarks, the Add window in `--screenshots`, Follow, tidy library, layout and wording) on Windows.

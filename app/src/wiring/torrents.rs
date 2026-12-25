@@ -726,6 +726,7 @@ fn wire_list_view(window: &Main, shared: &Arc<Shared>) {
             let prefs = {
                 let mut view = lock_view(&shared);
                 view.prefs.status_filter = key;
+                view.prefs.active_filter.clear();
                 view.prefs.clone()
             };
             persist_prefs(&shared, &w, &prefs);
@@ -908,7 +909,13 @@ fn wire_list_view(window: &Main, shared: &Arc<Shared>) {
         let shared = shared.clone();
         window.on_tag_filter_changed(move |tag| {
             let Some(w) = weak.upgrade() else { return };
-            lock_view(&shared).tag = tag.to_string();
+            let prefs = {
+                let mut view = lock_view(&shared);
+                view.tag = tag.to_string();
+                view.prefs.active_filter.clear();
+                view.prefs.clone()
+            };
+            persist_prefs(&shared, &w, &prefs);
             recompute_jobs(&w, &shared);
         });
     }

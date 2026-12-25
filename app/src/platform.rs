@@ -7,7 +7,28 @@ fn data_root() -> PathBuf {
     super::desktop::data_root().unwrap_or_else(|e| super::fatal(e.to_string()))
 }
 
+/// The portable folder beside the program when that is switched on, else the
+/// user's usual profile. Settled once per run.
 pub fn data_dir() -> PathBuf {
+    static DIR: std::sync::OnceLock<PathBuf> = std::sync::OnceLock::new();
+    DIR.get_or_init(|| {
+        let normal = normal_data_dir();
+        let Some(program) = pixeltorrent::portable::program_dir() else {
+            return normal;
+        };
+        let now = pixeltorrent::rss::now_unix();
+        pixeltorrent::portable::choose(&program, &normal, now).unwrap_or_else(|e| {
+            super::fatal(format!(
+                "Portable mode is on, but {e}.\n\nMove PixelTorrent to a folder you can write to, \
+                 or delete {} beside it to use the usual profile, which was left as it was.",
+                pixeltorrent::portable::MARKER
+            ))
+        })
+    })
+    .clone()
+}
+
+fn normal_data_dir() -> PathBuf {
     #[cfg(windows)]
     let root = std::env::var_os("APPDATA")
         .map(PathBuf::from)

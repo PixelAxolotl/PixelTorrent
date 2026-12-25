@@ -363,11 +363,21 @@ pub struct SettingsInput {
 
 /// Live caps for the current speed mode: reduced preset when active.
 pub fn effective_caps(settings: &Settings) -> (u32, u32) {
-    if settings.is_reduced() {
+    let caps = if settings.is_reduced() {
         (settings.alt_down_cap_kbps, settings.alt_up_cap_kbps)
     } else {
         (settings.down_cap_kbps, settings.up_cap_kbps)
+    };
+    for_network(settings, caps)
+}
+
+/// `caps`, held to the Reduced limits while a metered network asks for that.
+pub fn for_network(settings: &Settings, caps: (u32, u32)) -> (u32, u32) {
+    if !crate::metered::reducing() {
+        return caps;
     }
+    let reduced = (settings.alt_down_cap_kbps, settings.alt_up_cap_kbps);
+    crate::metered::lower(caps, reduced)
 }
 
 /// Flip the Normal/Reduced speed mode and persist it; a temporary Reduced mode
@@ -537,6 +547,39 @@ pub fn apply_settings<B: crate::engine::Backend>(
         settings.seed_time_mins.saturating_mul(60),
         settings.seed_remove,
     );
+    Ok(settings)
+}
+
+/// The "skip these files" and metered network settings.
+pub struct ExtrasInput {
+    pub skip_samples: bool,
+    pub skip_extras: bool,
+    pub skip_extensions: String,
+    pub metered: crate::metered::Action,
+    /// The Reduced limits as the form shows them, saved after this.
+    pub alt_down_cap: String,
+    pub alt_up_cap: String,
+}
+
+pub fn apply_extras(store: &Store, input: &ExtrasInput) -> Result<Settings, CmdError> {
+    let unlimited = |v: &str| v.trim().parse::<u32>() == Ok(0);
+    if input.metered == crate::metered::Action::Reduce
+        && unlimited(&input.alt_down_cap)
+        && unlimited(&input.alt_up_cap)
+    {
+        return Err(CmdError::new(
+            "no_reduced_limit",
+            "Set a Reduced download or upload limit first: both are 0, which means no limit",
+        ));
+    }
+    let mut settings = store.load_settings().map_err(CmdError::from)?;
+    settings.file_skip = crate::file_presets::FileSkip {
+        samples: input.skip_samples,
+        extras: input.skip_extras,
+        extensions: input.skip_extensions.trim().to_owned(),
+    };
+    settings.metered_action = input.metered.as_key().to_owned();
+    store.save_settings(&settings).map_err(CmdError::from)?;
     Ok(settings)
 }
 
@@ -783,6 +826,7 @@ pub fn resume_job<B: crate::engine::Backend>(
     id: &str,
 ) -> Result<(), CmdError> {
     refuse_missing(engine, id)?;
+    engine.allow_on_metered(id);
     engine.resume(id).map_err(CmdError::from)
 }
 
@@ -1299,6 +1343,7 @@ pub fn toggle_pause_all<B: crate::engine::Backend>(engine: &mut Engine<B>) -> Re
     let jobs = engine.jobs();
     if all_jobs_paused(&jobs) {
         for job in jobs.iter().filter(|j| paused_unfinished(j)) {
+            engine.allow_on_metered(&job.id);
             engine.resume(&job.id).map_err(CmdError::from)?;
         }
     } else {
@@ -1397,6 +1442,11 @@ fn column_visible(prefs: &UiPrefs, key: &str) -> Option<bool> {
         "added" => prefs.show_added,
         _ => return None,
     })
+}
+
+/// Keys of the optional columns, in their default order.
+pub fn column_keys() -> impl Iterator<Item = &'static str> {
+    COLUMN_SPECS.iter().map(|spec| spec.key)
 }
 
 /// Number of optional columns currently visible (NAME is always shown).
@@ -2477,6 +2527,30 @@ pub fn jobs_with_tag(jobs: Vec<Job>, tags: &crate::tags::Tags, tag: &str) -> Vec
     jobs.into_iter()
         .filter(|j| tags.is_assigned(&j.id, tag))
         .collect()
+}
+
+/// The torrent table's rows: status row, text box, sidebar tag and the saved
+/// filter that is switched on, in the chosen order.
+pub fn view_jobs(
+    jobs: &[Job],
+    text_filter: &str,
+    tags: &crate::tags::Tags,
+    tag_filter: &str,
+    prefs: &UiPrefs,
+    now: u64,
+) -> Vec<Job> {
+    let filtered = query_jobs(
+        jobs,
+        text_filter,
+        StatusFilter::from_key(&prefs.status_filter),
+        SortField::from_key(&prefs.sort_by),
+        prefs.sort_desc,
+    );
+    let mut filtered = jobs_with_tag(filtered, tags, tag_filter);
+    if let Some(saved) = crate::presets::active_filter(prefs) {
+        filtered.retain(|j| saved.matches(j, tags, now));
+    }
+    filtered
 }
 
 /// Job ids visible under a clicked status row, current text filter and tag filter.
@@ -3942,6 +4016,7 @@ pub fn force_start_job<B: crate::engine::Backend>(
     id: &str,
 ) -> Result<(), CmdError> {
     refuse_missing(engine, id)?;
+    engine.allow_on_metered(id);
     engine.force_start(id).map_err(CmdError::from)
 }
 

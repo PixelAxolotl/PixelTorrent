@@ -87,6 +87,9 @@ struct Snapshot {
     /// For each row, whether it is paused.
     paused: Vec<bool>,
     summary: String,
+    presets: PresetRows,
+    /// Total download and upload rates of every torrent.
+    speeds: (u64, u64),
     counts: StatusCounts,
     tray_tip: String,
     all_paused: bool,
@@ -185,6 +188,9 @@ impl Worker {
         }
         for problem in &problems {
             log_worker_notice(problem);
+            if !is_info_notice(problem) {
+                extras_ui::record(&self.shared, notices::Kind::Warning, "Problem", problem);
+            }
         }
         let poll_errors = problems.split_off(before_poll);
 
@@ -280,13 +286,16 @@ impl Worker {
         }
         // Read before the files lock: store must not be taken while a leaf
         // lock is held.
-        let warn_risky = lock_store(&self.shared)
-            .load_settings()
-            .map(|s| s.quiet.warn_suspicious)
-            .unwrap_or(true);
+        let settings = lock_store(&self.shared).load_settings().ok();
+        let warn_risky = settings.as_ref().is_none_or(|s| s.quiet.warn_suspicious);
         let mut staged = lock_files(&self.shared);
         match add_flow::apply_resolved(staged.as_mut(), generation, result, warn_risky) {
-            add_flow::Resolved::Listed => true,
+            add_flow::Resolved::Listed => {
+                if let (Some(state), Some(settings)) = (staged.as_mut(), &settings) {
+                    settings.file_skip.untick(&state.files, &mut state.checked);
+                }
+                true
+            }
             add_flow::Resolved::GaveUp(link) => {
                 problems.push(format!(
                     "could not fetch file list for {link:.60}… — Add will download everything"
@@ -673,15 +682,9 @@ fn snapshot(shared: &Arc<Shared>) -> Snapshot {
         .map(|s| reduced_label(&s))
         .unwrap_or_default();
     let view = view_snapshot(shared);
-    let filtered = commands::query_jobs(
-        &all_jobs,
-        &view.filter,
-        StatusFilter::from_key(&view.prefs.status_filter),
-        SortField::from_key(&view.prefs.sort_by),
-        view.prefs.sort_desc,
-    );
     let tags = lock_tags(shared).clone();
-    let filtered = commands::jobs_with_tag(filtered, &tags, &view.tag);
+    let now = rss::now_unix();
+    let filtered = commands::view_jobs(&all_jobs, &view.filter, &tags, &view.tag, &view.prefs, now);
     // Details for the selected id only: peer snapshots stay bounded.
     let selected = lock_selected(shared).detail.clone();
     Snapshot {
@@ -690,6 +693,10 @@ fn snapshot(shared: &Arc<Shared>) -> Snapshot {
             .iter()
             .map(|j| j.state == JobState::Paused)
             .collect(),
+        presets: preset_rows(&all_jobs, &tags, &view.prefs, now),
+        speeds: all_jobs
+            .iter()
+            .fold((0, 0), |(d, u), j| (d + j.down_speed, u + j.up_speed)),
         summary: summary_text(&all_jobs, &mode),
         counts: commands::status_counts(&all_jobs),
         tray_tip: commands::tray_tooltip(&all_jobs),
@@ -710,6 +717,12 @@ fn show_update(w: &Main, shared: &Arc<Shared>, update: Update) {
         mut poll_errors,
         mut problems,
     } = update;
+    // Recorded even while locked, so the graph has no hole.
+    shared.speed.lock().unwrap_or_else(|e| e.into_inner()).push(
+        rss::now_unix(),
+        snapshot.speeds.0,
+        snapshot.speeds.1,
+    );
     if shared.is_locked() || !on_screen(w) {
         let mut held = lock_held(shared);
         for text in problems.drain(..).chain(poll_errors.drain(..)) {
@@ -726,6 +739,9 @@ fn show_update(w: &Main, shared: &Arc<Shared>, update: Update) {
     w.set_stats_headline(stat_rows(headline));
     w.set_stats_rows(stat_rows(lines));
     show_snapshot(w, shared, snapshot);
+    if w.get_graph_open() {
+        wiring::palette_tools::show_graph(w, shared);
+    }
     if files_ready {
         show_staged_files(shared);
         clear_fetch_status(w);
@@ -753,6 +769,7 @@ fn show_snapshot(w: &Main, shared: &Arc<Shared>, snapshot: Snapshot) {
     let selected_paused = !selection.ids.is_empty() && selected.all(|(_, paused)| *paused);
     show_jobs(w, rows);
     w.set_summary_text(snapshot.summary.into());
+    set_preset_rows(w, snapshot.presets);
     w.set_selected_count(selection.ids.len() as i32);
     w.set_selected_paused(selected_paused);
     update_tray_status(&snapshot.tray_tip, snapshot.all_paused);

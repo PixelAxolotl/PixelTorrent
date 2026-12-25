@@ -8,6 +8,7 @@ use pixeltorrent::applock;
 use pixeltorrent::backup;
 mod automation_ui;
 mod calendar_ui;
+mod extras_ui;
 mod feed_poll;
 #[cfg(test)]
 mod window_tests;
@@ -33,8 +34,11 @@ use pixeltorrent::geoip;
 use pixeltorrent::instance;
 use pixeltorrent::lockcheck::{self, Lock, Tracked};
 use pixeltorrent::logging;
+use pixeltorrent::metered;
 use pixeltorrent::net;
+use pixeltorrent::notices;
 use pixeltorrent::peersession::{own_dht_file, ListedFile, PeerSession, SessionConfig, Source};
+use pixeltorrent::portable;
 use pixeltorrent::power::{self, AfterAction, QueueState, QueueWatch};
 use pixeltorrent::quiet;
 use pixeltorrent::reattach::{self, Action};
@@ -136,6 +140,8 @@ struct Shared {
     instance: Mutex<Option<instance::Guard>>,
     /// What launches brought and the UI thread did not get to yet.
     launched: Mutex<Vec<instance::LaunchItem>>,
+    /// The notification center; leaf lock.
+    notices: Mutex<notices::Center>,
     /// Cached tags.json contents; updated on every tag mutation.
     tags: Mutex<Tags>,
     refresh: Mutex<commands::RefreshStatus>,
@@ -175,6 +181,8 @@ struct Shared {
     /// Start again after quitting, and whether without a window.
     restart: AtomicBool,
     restart_minimized: AtomicBool,
+    /// Total transfer rates over time, for the speed graph.
+    speed: Mutex<pixeltorrent::speed_history::SpeedHistory>,
 }
 
 impl Shared {
@@ -284,11 +292,15 @@ fn report_cmd_error_prefixed(window: &Main, context: &str, error: &CmdError) {
     window.set_status(format!("{context}: {}", error.message).into());
 }
 
-fn log_worker_notice(message: &str) {
-    if message.starts_with("trackers: refreshed")
+/// A worker message that says what was done, not what went wrong.
+fn is_info_notice(message: &str) -> bool {
+    message.starts_with("trackers: refreshed")
         || message.starts_with("moved ")
         || message.starts_with("watch folder: added")
-    {
+}
+
+fn log_worker_notice(message: &str) {
+    if is_info_notice(message) {
         log::info!("worker: {message}");
     } else {
         log::warn!("worker: {message}");
@@ -553,6 +565,49 @@ fn prune_selection(shared: &Arc<Shared>, shown_ids: &[String]) -> Selection {
     sel.clone()
 }
 
+/// The sidebar's saved filters and the header menu's column layouts.
+struct PresetRows {
+    filters: Vec<SavedRow>,
+    columns: Vec<PresetRow>,
+}
+
+fn preset_rows(jobs: &[Job], tags: &Tags, prefs: &UiPrefs, now: u64) -> PresetRows {
+    let current = pixeltorrent::presets::current_columns(prefs);
+    PresetRows {
+        filters: prefs
+            .saved_filters
+            .iter()
+            .map(|f| SavedRow {
+                name: f.name.as_str().into(),
+                count: jobs
+                    .iter()
+                    .filter(|j| f.matches(j, tags, now))
+                    .count()
+                    .to_string()
+                    .into(),
+                active: f.name == prefs.active_filter,
+            })
+            .collect(),
+        columns: prefs
+            .column_presets
+            .iter()
+            .map(|p| PresetRow {
+                name: p.name.as_str().into(),
+                active: p.name == current,
+            })
+            .collect(),
+    }
+}
+
+fn set_preset_rows(window: &Main, rows: PresetRows) {
+    if let Some(model) = changed_model(window.get_saved_filters(), rows.filters) {
+        window.set_saved_filters(model);
+    }
+    if let Some(model) = changed_model(window.get_column_presets(), rows.columns) {
+        window.set_column_presets(model);
+    }
+}
+
 /// Filter/sort `jobs` for the table and push every view-dependent property to
 /// the Slint window. Callers hold the engine lock; no store lock is held.
 fn apply_view(
@@ -565,9 +620,9 @@ fn apply_view(
 ) -> Selection {
     let counts: StatusCounts = commands::status_counts(jobs);
     let status = StatusFilter::from_key(&view.prefs.status_filter);
-    let sort = SortField::from_key(&view.prefs.sort_by);
-    let filtered = commands::query_jobs(jobs, &view.filter, status, sort, view.prefs.sort_desc);
-    let filtered = commands::jobs_with_tag(filtered, tags, &view.tag);
+    let now = rss::now_unix();
+    let filtered = commands::view_jobs(jobs, &view.filter, tags, &view.tag, &view.prefs, now);
+    set_preset_rows(window, preset_rows(jobs, tags, &view.prefs, now));
     let shown: Vec<String> = filtered.iter().map(|j| j.id.clone()).collect();
     let selection = prune_selection(shared, &shown);
     show_jobs(window, job_rows(&filtered, tags, &selection.ids));
@@ -4551,6 +4606,7 @@ fn push_settings_to_ui(window: &Main, settings: &Settings) {
     window.set_blocklist_path(settings.blocklist_path.clone().into());
     window.set_geoip_enabled(settings.geoip_enabled);
     window.set_geoip_db_path(settings.geoip_db_path.clone().into());
+    extras_ui::push_settings(window, settings);
     let q = &settings.quiet;
     window.set_q_notify_complete(q.notify_complete);
     window.set_q_notify_errors(q.notify_errors);
@@ -4969,6 +5025,7 @@ fn restart_app(shared: &Arc<Shared>) {
 fn vpn_notice(shared: &Arc<Shared>, text: &str) {
     log::warn!("vpn: {text}");
     post_status(shared, text.to_owned());
+    extras_ui::record(shared, notices::Kind::Warning, "VPN", text);
     let wanted = lock_store(shared)
         .load_settings()
         .is_ok_and(|s| s.quiet.notify_errors);
@@ -5105,6 +5162,8 @@ fn lock_window(window: &Main, shared: &Arc<Shared>) {
         clear(window, "".into());
     }
     calendar_ui::clear(window, shared);
+    window.set_notice_rows(ModelRc::default());
+    window.set_notice_unread(0);
     window.set_copied_title("".into());
     window.set_copied_links("".into());
     window.set_locked(true);
@@ -5126,6 +5185,7 @@ fn unlock_window(window: &Main, shared: &Arc<Shared>) {
     lock_held(shared).hold(window.get_status());
     window.set_status("".into());
     calendar_ui::refresh(shared);
+    extras_ui::show(window, shared);
     refresh_main(shared);
     open_next_add(shared);
     show_held(window, shared);
@@ -5576,6 +5636,7 @@ struct QuietState {
     disk_blocked: bool,
     drives: Vec<disk_forecast::DriveForecast>,
     reserve: u64,
+    metered: extras_ui::MeteredState,
 }
 
 static BACKGROUND_BUSY: AtomicBool = AtomicBool::new(false);
@@ -5609,6 +5670,7 @@ fn quiet_tick(shared: &Arc<Shared>, state: &mut QuietState, tick: u64) {
     }
 
     if tick.is_multiple_of(5) {
+        extras_ui::metered_tick(shared, &mut state.metered);
         update_disk_forecast(shared, state, &prefs, &save_dir);
         let drive = quiet::drive_label(&save_dir);
         let free = quiet::free_bytes(Path::new(&save_dir));
@@ -5618,6 +5680,8 @@ fn quiet_tick(shared: &Arc<Shared>, state: &mut QuietState, tick: u64) {
             lock_engine(shared).set_disk_block(reason.clone());
             match reason {
                 Some(msg) => {
+                    let title = "Downloads paused: low disk space";
+                    extras_ui::record(shared, notices::Kind::Warning, title, &msg);
                     post_status(shared, msg.clone());
                     tray_notify(shared, "Downloads paused: low disk space", &msg, true);
                 }
@@ -5641,8 +5705,29 @@ fn quiet_tick(shared: &Arc<Shared>, state: &mut QuietState, tick: u64) {
             Err(_) => Vec::new(),
         }
     };
-    for n in state.notices.observe(&jobs, &prefs, &risky) {
-        tray_notify(shared, &n.title, &n.body, n.warning);
+    // The notification center keeps everything; the settings choose only
+    // which of these also show on the desktop.
+    let all = quiet::QuietPrefs {
+        notify_complete: true,
+        notify_errors: true,
+        ..prefs.clone()
+    };
+    for n in state.notices.observe(&jobs, &all, &risky) {
+        let failed = n.title == "Download failed";
+        let kind = match (failed, n.warning) {
+            (true, _) => notices::Kind::Error,
+            (false, true) => notices::Kind::Warning,
+            (false, false) => notices::Kind::Done,
+        };
+        extras_ui::record(shared, kind, &n.title, &n.body);
+        let wanted = if failed {
+            prefs.notify_errors
+        } else {
+            prefs.notify_complete
+        };
+        if wanted {
+            tray_notify(shared, &n.title, &n.body, n.warning);
+        }
     }
 
     if tick % 60 == 7 && shared.http.is_open() && !BACKGROUND_BUSY.swap(true, Ordering::SeqCst) {
@@ -5820,7 +5905,15 @@ fn main() {
             .recursive(true)
             .mode(0o700)
             .create(&dir)
-            .and_then(|_| std::fs::set_permissions(&dir, std::fs::Permissions::from_mode(0o700)))
+            .and_then(|_| {
+                let private = std::fs::Permissions::from_mode(0o700);
+                // A portable drive may not keep permissions (FAT, exFAT).
+                let portable = dir.ends_with(portable::DATA_FOLDER);
+                std::fs::set_permissions(&dir, private).or_else(|e| match portable {
+                    true => Ok(()),
+                    false => Err(e),
+                })
+            })
             .unwrap_or_else(|e| fatal(format!("Cannot prepare {}: {e}", dir.display())));
     }
     let log_path = match logging::init(&dir) {
@@ -6093,6 +6186,13 @@ fn main() {
         vpn_gate.store(guard.is_open(), Ordering::SeqCst);
     }
     backend.set_network_gate(vpn_gate.clone());
+    // Known before anything loads, so a metered network gets no traffic first.
+    let metered = match metered::Action::from_key(&settings.metered_action) {
+        metered::Action::Nothing => metered::Action::Nothing,
+        action if metered::is_metered() == Some(true) => action,
+        _ => metered::Action::Nothing,
+    };
+    metered::set_reducing(metered == metered::Action::Reduce);
     // Speed caps are session-live (the session build does not apply them).
     {
         let (down, up) = commands::effective_caps(&settings);
@@ -6115,6 +6215,7 @@ fn main() {
     );
     // Before loading, so nothing starts while the VPN is away.
     engine.set_network_gate(vpn_gate.clone());
+    engine.set_metered_hold(metered == metered::Action::Pause);
     let resume_warnings = match engine.load_resumes() {
         Ok(warnings) => warnings,
         Err(e) => {
@@ -6177,6 +6278,7 @@ fn main() {
     if let Some(notice) = &automation_notice {
         log::warn!("startup notice: {notice}");
     }
+    let initial_notices = store.load_notices();
     let (initial_tags, tags_notice) = match store.load_tags() {
         Ok(tags) => (tags, None),
         Err(e) => (Tags::default(), Some(format!("tags unreadable: {e}"))),
@@ -6212,9 +6314,11 @@ fn main() {
         instance: Mutex::new(None),
         launched: Mutex::new(launch.items.clone()),
         tags: Mutex::new(initial_tags),
+        notices: Mutex::new(initial_notices),
         held: Mutex::default(),
         refresh: Mutex::default(),
         stats: Mutex::new(initial_stats),
+        speed: Mutex::default(),
         dialog_guard: Mutex::new(pixeltorrent::missing::DialogGuard::new()),
         #[cfg(windows)]
         tray: Mutex::new(None),
@@ -6303,6 +6407,9 @@ fn main() {
             held.hold(problem);
         }
     }
+    for problem in &startup_problems {
+        extras_ui::record(&shared, notices::Kind::Warning, "At startup", problem);
+    }
     log::info!(
         "main window ready; startup_problems={}",
         startup_problems.len()
@@ -6314,7 +6421,10 @@ fn main() {
     wiring::settings::wire(&window, &shared);
     wiring::system::wire(&window, &shared);
     wiring::magnets::wire(&window, &shared);
+    extras_ui::wire(&window, &shared);
+    extras_ui::show(&window, &shared);
     wiring::tools::wire(&window, &shared);
+    wiring::palette_tools::wire(&window, &shared);
 
     worker::spawn(&window, &shared, request_rx);
     accept_dropped_torrents(&window, &shared);

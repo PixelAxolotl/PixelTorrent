@@ -110,6 +110,15 @@ pub struct UiPrefs {
     /// Left-to-right order of compact torrent columns, including Name.
     #[serde(default)]
     pub col_order: Vec<String>,
+    /// Named filters listed in the sidebar.
+    #[serde(default)]
+    pub saved_filters: Vec<crate::presets::SavedFilter>,
+    /// Name of the saved filter that is switched on; empty for none.
+    #[serde(default)]
+    pub active_filter: String,
+    /// Named column layouts.
+    #[serde(default)]
+    pub column_presets: Vec<crate::presets::ColumnPreset>,
     /// Default for the add dialog: put files in a folder named after the
     /// torrent (true) or directly in the chosen save path (false).
     /// Superseded by `content_layout`; kept so old settings stay loadable.
@@ -219,6 +228,9 @@ impl Default for UiPrefs {
             show_added: true,
             col_widths: BTreeMap::new(),
             col_order: Vec::new(),
+            saved_filters: Vec::new(),
+            active_filter: String::new(),
+            column_presets: Vec::new(),
             save_in_folder: true,
             content_layout: None,
             dark_theme: false,
@@ -343,6 +355,12 @@ pub struct Settings {
     /// Notifications, tray, disk guard, suspicious-file warning, update check.
     #[serde(default)]
     pub quiet: crate::quiet::QuietPrefs,
+    /// Files that new torrents leave out.
+    #[serde(default)]
+    pub file_skip: crate::file_presets::FileSkip,
+    /// What to do on a metered network: "", "pause" or "reduce".
+    #[serde(default)]
+    pub metered_action: String,
 }
 
 /// A temporary Reduced mode ends within a day; the extra hour is for a clock
@@ -414,6 +432,8 @@ impl Default for Settings {
             geoip_enabled: false,
             geoip_db_path: String::new(),
             quiet: crate::quiet::QuietPrefs::default(),
+            file_skip: Default::default(),
+            metered_action: String::new(),
         }
     }
 }
@@ -848,6 +868,19 @@ impl Store {
     /// those. An empty list removes the file.
     pub fn save_vpn_paused(&self, ids: &[String]) -> Result<(), StoreError> {
         self.save_or_remove("vpn-paused.json", ids)
+    }
+
+    pub fn save_notices(&self, center: &crate::notices::Center) -> Result<(), StoreError> {
+        let bytes = serde_json::to_vec_pretty(center)?;
+        Self::write_atomic(&self.dir.join("notifications.json"), &bytes)
+    }
+
+    /// A missing or damaged list starts empty: it is only a history.
+    pub fn load_notices(&self) -> crate::notices::Center {
+        fs::read(self.dir.join("notifications.json"))
+            .ok()
+            .and_then(|bytes| serde_json::from_slice(&bytes).ok())
+            .unwrap_or_default()
     }
 
     pub fn load_vpn_paused(&self) -> Vec<String> {

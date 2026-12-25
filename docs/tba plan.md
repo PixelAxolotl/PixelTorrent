@@ -52,7 +52,7 @@ Keep assignments in the task tracker or agent chat so parallel agents don't all 
 - [x] **PT-13 · Stalled torrent detection** — Flag active downloads with no progress over a defined interval. Show observable causes when available and clear the flag when progress resumes.
 - [x] **PT-14 · Smart queue** — Optionally let another queued torrent use a stalled download's slot. Respect manual pauses, force starts and queue limits when the stalled torrent recovers.
 - [x] **PT-15 · Batch magnet import** — Accept multiple pasted links, flag invalid entries and duplicates, then let the user review and add the selected items together.
-- [ ] **PT-16 · File selection presets** — Save exclusions for samples, extras or extensions. Preview the selected files once metadata arrives and allow per-torrent overrides.
+- [x] **PT-16 · File selection presets** — Save exclusions for samples, extras or extensions. Preview the selected files once metadata arrives and allow per-torrent overrides.
 - [x] **PT-17 · Torrent priority levels** — Offer Low, Normal, High and Urgent for whole torrents. Preserve manual order within a priority and keep file priorities independent.
 - [x] **PT-18 · Disk space forecast** — Estimate free space per drive after queued and active downloads finish. Count remaining selected bytes and identify torrents whose size is still unknown.
 - [x] **PT-19 · Duplicate torrent handling** — When adding an existing torrent, preview new trackers and offer to merge them without creating a second job or changing private torrent behavior.
@@ -77,23 +77,23 @@ Keep assignments in the task tracker or agent chat so parallel agents don't all 
 - [x] **PT-32 · App lock** — Offer an optional PIN or password before revealing downloads. Decide when to relock and what the tray and notifications may reveal while locked.
 - [x] **PT-33 · Taskbar progress** — Show aggregate download progress on the Windows taskbar and update it for paused, error and idle states.
 - [x] **PT-34 · After-download actions** — Offer sleep, hibernate, shutdown or quit when the queue finishes. Define how seeding and errors affect completion and provide a cancellable countdown.
-- [ ] **PT-35 · Portable mode** — Keep settings and resume data beside the executable when explicitly enabled. Report unwritable locations and leave the existing AppData profile intact.
+- [x] **PT-35 · Portable mode** — Keep settings and resume data beside the executable when explicitly enabled. Report unwritable locations and leave the existing AppData profile intact.
 - [x] **PT-36 · Clipboard magnet detection** — When enabled, offer to review a newly copied magnet once. Ignore unrelated clipboard content and never add a link without confirmation.
-- [ ] **PT-37 · Notification center** — Keep recent completions, warnings and errors in one place with read and clear actions. Respect notification preferences.
-- [ ] **PT-38 · Metered connections** — Let users choose whether to pause or reduce transfers on metered networks. Restore the previous mode without resuming manually paused jobs.
+- [x] **PT-37 · Notification center** — Keep recent completions, warnings and errors in one place with read and clear actions. Respect notification preferences.
+- [x] **PT-38 · Metered connections** — Let users choose whether to pause or reduce transfers on metered networks. Restore the previous mode without resuming manually paused jobs.
 - [x] **PT-39 · Start with Windows** — Already available under Settings → Tray and startup. The [Windows registration code](../app/src/winreg.rs) supports starting minimized to the tray.
 - [x] **PT-40 · Prevent sleep during downloads** — Optionally keep Windows awake while downloads run and release the request when they pause, finish or the app exits.
 
 ## Interface improvements
 
-- [ ] **PT-41 · Live speed graph** — Show upload and download rates over the last minute, hour or day with labeled units and time ranges.
-- [ ] **PT-42 · Command palette** — Open a searchable list of actions and settings with Ctrl+K. Support keyboard navigation and explain unavailable commands.
-- [ ] **PT-43 · Saved filters** — Save named combinations of status, tags, size and other conditions for quick access from the sidebar.
+- [x] **PT-41 · Live speed graph** — Show upload and download rates over the last minute, hour or day with labeled units and time ranges.
+- [x] **PT-42 · Command palette** — Open a searchable list of actions and settings with Ctrl+K. Support keyboard navigation and explain unavailable commands.
+- [x] **PT-43 · Saved filters** — Save named combinations of status, tags, size and other conditions for quick access from the sidebar.
 - [x] **PT-44 · Torrent activity timeline** — Show when a torrent was added, checked, paused, resumed, completed and seeded. Keep this distinct from RSS decisions in PT-06.
 - [x] **PT-45 · System theme** — Add a System appearance option that responds to Windows theme changes while preserving explicit Light and Dark choices.
 - [x] **PT-46 · Accent colors** — Offer accessible accent choices in both themes, keep pink as the default and provide a reset action.
 - [ ] **PT-47 · Settings search** — Filter the scrolling Settings page by setting or section name. Jump to a result without losing unsaved edits.
-- [ ] **PT-48 · Column presets** — Save and switch between named torrent table layouts, including visible columns, order and widths. Retain the existing reset behavior.
+- [x] **PT-48 · Column presets** — Save and switch between named torrent table layouts, including visible columns, order and widths. Retain the existing reset behavior.
 
 ## Outside the current scope
 

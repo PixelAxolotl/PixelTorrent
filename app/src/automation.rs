@@ -459,8 +459,19 @@ pub fn apply_group_choices(
 
 /// Scheduled-speed state for one second: the caps to use given the manual
 /// speed mode, the schedule, and the base caps. Reduced mode, also a temporary
-/// one, always wins; a live schedule window beats the normal caps.
+/// one, always wins; a live schedule window beats the normal caps. A metered
+/// network can lower all of them.
 pub fn effective_caps_at(
+    settings: &crate::store::Settings,
+    auto: &Automation,
+    weekday: u8,
+    minute: u16,
+) -> (u32, u32) {
+    let caps = scheduled_caps(settings, auto, weekday, minute);
+    crate::commands::for_network(settings, caps)
+}
+
+fn scheduled_caps(
     settings: &crate::store::Settings,
     auto: &Automation,
     weekday: u8,

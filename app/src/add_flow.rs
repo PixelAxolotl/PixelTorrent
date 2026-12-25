@@ -490,10 +490,12 @@ fn stage_torrent(
     let store = lockcheck::lock(Lock::Store, store);
     let staged = commands::stage_torrent_bytes(&engine, bytes)?;
     if let StagedAdd::PickFiles { id, files: listed } = &staged {
-        let warn = store
-            .load_settings()
-            .map(|s| s.quiet.warn_suspicious)
-            .unwrap_or(true);
+        let settings = store.load_settings().ok();
+        let warn = settings.as_ref().is_none_or(|s| s.quiet.warn_suspicious);
+        let mut checked = crate::quiet::default_checked(listed, warn);
+        if let Some(settings) = &settings {
+            settings.file_skip.untick(listed, &mut checked);
+        }
         *lockcheck::lock(Lock::Files, files) = Some(FileDialogState {
             kind: FileDialogKind::NewFile {
                 bytes: bytes.to_vec(),
@@ -501,7 +503,7 @@ fn stage_torrent(
                 dir: dest.dir.clone(),
                 paused: dest.paused,
             },
-            checked: crate::quiet::default_checked(listed, warn),
+            checked,
             priority: vec![1; listed.len()],
             files: listed.clone(),
             fetching: false,
@@ -561,6 +563,10 @@ pub fn commit_staged(
         commands::staged_add_options(&state.files, &state.checked, &state.priority, dest.paused);
     opts.layout = dest.layout;
     engine.backend().remember_source(id, source.clone());
+    // A list that was never fetched is not a choice.
+    if !state.files.is_empty() {
+        engine.files_chosen(id);
+    }
     match source {
         Source::TorrentBytes { bytes } => {
             commands::commit_torrent_bytes_with(&mut engine, &bytes, &dest.dir, opts)?

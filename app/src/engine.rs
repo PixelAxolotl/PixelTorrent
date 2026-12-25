@@ -129,12 +129,15 @@ fn stall_reason(stats: &TorrentStats) -> String {
 
 /// Shown on a job the VPN kill switch paused, while the VPN is away.
 pub const VPN_WAITING: &str = "Waiting for VPN";
+/// Shown on a job paused because the network is metered.
+pub const METERED_WAITING: &str = "Waiting for an unmetered network";
 
 impl Job {
-    /// Paused by the VPN kill switch: it comes back by itself, and "Pause"
-    /// still applies (it becomes the user's own pause).
+    /// Paused by the VPN kill switch or for a metered network: it comes back
+    /// by itself, and "Pause" still applies (it becomes the user's own pause).
     pub fn waits_for_vpn(&self) -> bool {
-        self.state == JobState::Paused && self.error.as_deref() == Some(VPN_WAITING)
+        self.state == JobState::Paused
+            && matches!(self.error.as_deref(), Some(VPN_WAITING | METERED_WAITING))
     }
 
     /// Paused and staying so until the user resumes it.
@@ -879,6 +882,9 @@ struct ResumeFile {
     unhandled: Option<bool>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     marks: Option<FileMarks>,
+    /// The "skip these files" settings still have to be applied.
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    skip_files: bool,
     #[serde(default)]
     priority: Priority,
     /// Added from a second copy of this torrent.
@@ -1134,6 +1140,14 @@ pub struct Engine<B: Backend> {
     jobs: HashMap<String, JobEntry<B::Handle>>,
     pending_only: HashMap<String, HashSet<usize>>,
     pending_priorities: HashMap<String, Vec<usize>>,
+    /// Added without a choice of files, and the list is not known yet.
+    unchosen: HashSet<String>,
+    /// The next add of these carries the files the user chose.
+    chosen: HashSet<String>,
+    /// A metered network is in use and the settings say to pause.
+    metered_hold: bool,
+    /// Resumed by the user while `metered_hold` is on.
+    metered_allowed: HashSet<String>,
     order: Vec<String>,
     share_ratio: f32,
     seed_time_secs: u64,
@@ -1536,6 +1550,10 @@ impl<B: Backend> Engine<B> {
             jobs: HashMap::new(),
             pending_only: HashMap::new(),
             pending_priorities: HashMap::new(),
+            unchosen: HashSet::new(),
+            chosen: HashSet::new(),
+            metered_hold: false,
+            metered_allowed: HashSet::new(),
             order: Vec::new(),
             share_ratio: 0.0,
             seed_time_secs: 0,
@@ -1584,12 +1602,14 @@ impl<B: Backend> Engine<B> {
             .order
             .iter()
             .filter(|id| {
-                self.jobs.get(*id).is_some_and(|j| {
-                    matches!(
-                        j.state,
-                        JobState::Active | JobState::Queued | JobState::Done
-                    )
-                })
+                let allowed = self.network_open() && self.metered_allowed.contains(*id);
+                !allowed
+                    && self.jobs.get(*id).is_some_and(|j| {
+                        matches!(
+                            j.state,
+                            JobState::Active | JobState::Queued | JobState::Done
+                        )
+                    })
             })
             .cloned()
             .collect();
@@ -1655,7 +1675,7 @@ impl<B: Backend> Engine<B> {
     /// is still closed. Jobs being moved or held stay on the list. Returns
     /// how many were resumed.
     pub fn resume_after_vpn(&mut self) -> usize {
-        if !self.network_open() {
+        if !self.network_open() || self.metered_hold {
             return 0;
         }
         let mut count = 0;
@@ -1681,6 +1701,52 @@ impl<B: Backend> Engine<B> {
         count
     }
 
+    /// Pause for a metered network, or bring back what that paused. Jobs the
+    /// user paused stay paused.
+    pub fn set_metered_hold(&mut self, hold: bool) {
+        if hold == self.metered_hold {
+            return;
+        }
+        self.metered_hold = hold;
+        self.metered_allowed.clear();
+        if hold {
+            self.pause_for_vpn();
+        } else {
+            self.resume_after_vpn();
+        }
+    }
+
+    pub fn metered_hold(&self) -> bool {
+        self.metered_hold
+    }
+
+    /// The user started this one, so it runs although the network is metered.
+    pub fn allow_on_metered(&mut self, id: &str) {
+        if self.metered_hold {
+            self.metered_allowed.insert(id.to_owned());
+        }
+    }
+
+    /// Whatever started since the hold began (a new add, a finished check).
+    fn keep_metered_hold(&mut self) {
+        if !self.metered_hold {
+            return;
+        }
+        let late = |job: &JobEntry<B::Handle>| {
+            matches!(
+                job.state,
+                JobState::Active | JobState::Queued | JobState::Done
+            )
+        };
+        let waiting = self
+            .jobs
+            .iter()
+            .any(|(id, job)| late(job) && !self.metered_allowed.contains(id));
+        if waiting {
+            self.pause_for_vpn();
+        }
+    }
+
     fn save_vpn_paused(&self) {
         if let Err(e) = self.store.save_vpn_paused(&self.vpn_paused) {
             log::error!("engine: cannot save the jobs paused for the VPN: {e}");
@@ -1698,6 +1764,7 @@ impl<B: Backend> Engine<B> {
     /// The one test for "may be opened by the queue".
     fn may_start(&self, id: &str) -> bool {
         self.network_open()
+            && (!self.metered_hold || self.metered_allowed.contains(id))
             && !self.moving.contains(id)
             && self.jobs.get(id).is_some_and(|j| {
                 j.state == JobState::Queued && j.disk.hold.is_none() && !j.disk.unchecked
@@ -1829,7 +1896,8 @@ impl<B: Backend> Engine<B> {
             return;
         }
         // Kept for later: the gate may be closed (VPN down).
-        if !self.network_gate.load(Ordering::SeqCst) {
+        let metered = self.metered_hold && !self.metered_allowed.contains(id);
+        if !self.network_gate.load(Ordering::SeqCst) || metered {
             return;
         }
         job.disk.start_when_checked = false;
@@ -2094,6 +2162,12 @@ impl<B: Backend> Engine<B> {
         use crate::activity::{record, Kind, Now};
         let at = now_unix();
         let mut changed = Vec::new();
+        // Why the app paused the jobs on its list.
+        let waiting = if self.network_open() && self.metered_hold {
+            METERED_WAITING
+        } else {
+            VPN_WAITING
+        };
         for id in self.order.clone() {
             let vpn = self.vpn_paused.contains(&id);
             let Some(job) = self.jobs.get_mut(&id) else {
@@ -2113,7 +2187,7 @@ impl<B: Backend> Engine<B> {
                     JobState::Active => plain(Kind::Downloading),
                     JobState::Queued => plain(Kind::Queued),
                     JobState::Checking => plain(Kind::Checking),
-                    JobState::Paused if vpn => Some((Kind::Paused, VPN_WAITING.to_owned())),
+                    JobState::Paused if vpn => Some((Kind::Paused, waiting.to_owned())),
                     JobState::Paused => plain(Kind::Paused),
                     JobState::Done => plain(Kind::Seeding),
                     JobState::Missing | JobState::PartlyMissing => plain(Kind::Missing),
@@ -2242,6 +2316,28 @@ impl<B: Backend> Engine<B> {
                 .map_err(|_| EngineError::BadResume(id.to_owned())),
             Err(StoreError::Io(e)) if e.kind() == io::ErrorKind::NotFound => Ok(None),
             Err(e) => Err(EngineError::Store(e)),
+        }
+    }
+
+    /// Leave out what the settings say, once the file list of a torrent that
+    /// nobody chose files for is known.
+    fn apply_file_skip(&mut self, id: &str, files: Option<&[ListedFile]>) {
+        if !self.unchosen.contains(id) {
+            return;
+        }
+        let Ok(settings) = self.store.load_settings() else {
+            return;
+        };
+        if !settings.file_skip.is_active() {
+            self.unchosen.remove(id);
+            return;
+        }
+        let Some(files) = files else {
+            return;
+        };
+        self.unchosen.remove(id);
+        if let Some(only) = settings.file_skip.selection(files) {
+            self.pending_only.entry(id.to_owned()).or_insert(only);
         }
     }
 
@@ -2421,6 +2517,10 @@ impl<B: Backend> Engine<B> {
             if !dir.is_empty() {
                 self.backend.set_output_dir(id, dir);
             }
+        }
+        if self.unchosen.contains(id) {
+            let files = self.incoming_files(id);
+            self.apply_file_skip(id, files.as_deref());
         }
         let spec = {
             let job = self
@@ -2739,6 +2839,12 @@ impl<B: Backend> Engine<B> {
         }
     }
 
+    /// Call before an add whose files the user saw: the selection is theirs, and
+    /// the "skip these files" settings leave it alone.
+    pub fn files_chosen(&mut self, infohash: &str) {
+        self.chosen.insert(infohash.to_owned());
+    }
+
     pub fn add(
         &mut self,
         infohash: String,
@@ -2772,6 +2878,10 @@ impl<B: Backend> Engine<B> {
             self.pending_priorities.insert(infohash.clone(), order);
         }
         let files = self.incoming_files(&infohash);
+        if !self.chosen.remove(&infohash) {
+            self.unchosen.insert(infohash.clone());
+            self.apply_file_skip(&infohash, files.as_deref());
+        }
         let folder = if opts.layout == crate::store::ContentLayout::Original {
             match files.as_ref() {
                 Some(list) if list.len() > 1 => data_folder_name(&name, &infohash),
@@ -3031,6 +3141,7 @@ impl<B: Backend> Engine<B> {
             kept_seen: job.disk.kept_seen.clone(),
             unhandled: job.unhandled,
             marks: self.backend.file_marks(id),
+            skip_files: self.unchosen.contains(id),
             priority: job.priority,
             extra_trackers: job.extra_trackers.clone(),
             activity: job.activity.clone(),
@@ -3411,6 +3522,7 @@ impl<B: Backend> Engine<B> {
             job.finished_on_load = false;
         }
         self.pending_only.insert(id.to_owned(), only);
+        self.unchosen.remove(id);
         if self.jobs[id].handle.is_none() {
             self.restore_stats(id);
         }
@@ -3699,6 +3811,8 @@ impl<B: Backend> Engine<B> {
         self.applied_limits.remove(id);
         self.pending_only.remove(id);
         self.pending_priorities.remove(id);
+        self.unchosen.remove(id);
+        self.metered_allowed.remove(id);
         self.forced.remove(id);
         self.unlist_vpn(id);
         self.order.retain(|other| other != id);
@@ -4493,6 +4607,9 @@ impl<B: Backend> Engine<B> {
             if let Some(order) = &file.file_priorities {
                 self.pending_priorities.insert(id.clone(), order.clone());
             }
+            if file.skip_files {
+                self.unchosen.insert(id.clone());
+            }
             if let Some(l) = file.limits.filter(|l| !l.is_default()) {
                 self.limits.insert(id.clone(), l);
             }
@@ -4653,6 +4770,7 @@ impl<B: Backend> Engine<B> {
                 }
             }
         }
+        self.keep_metered_hold();
         // Jobs that were being moved or held when the VPN came back.
         if self.ticks.is_multiple_of(30) && !self.vpn_paused.is_empty() {
             self.resume_after_vpn();
@@ -5654,10 +5772,15 @@ impl<B: Backend> Engine<B> {
                     (JobState::Checking, job.error.clone())
                 } else if job.state == JobState::Paused
                     && job.error.is_none()
-                    && !self.network_open()
+                    && (!self.network_open() || self.metered_hold)
                     && self.vpn_paused.contains(id)
                 {
-                    (job.state, Some(VPN_WAITING.to_owned()))
+                    let why = if self.network_open() {
+                        METERED_WAITING
+                    } else {
+                        VPN_WAITING
+                    };
+                    (job.state, Some(why.to_owned()))
                 } else {
                     (job.state, job.error.clone())
                 };

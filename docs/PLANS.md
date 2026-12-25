@@ -31,11 +31,13 @@ What was planned, what shipped, and what is still open. The detailed per-slice p
 | 2026-12-25 | Small fixes: Locate no longer held up by an offline drive, shows follow a feed whose address changed, speed group restored by Locate, running batches not listed as removed, message when uTP cannot start | `docs/WIP-TODO.md` for what is left |
 | 2026-12-25 | Stalled download flag (PT-13), disk space forecast per drive (PT-18), Feed health view (PT-25) | `DOCS.md` 1.7, `docs/designs/pixeltorrent.md` |
 | 2026-12-25 | Smart queue (PT-14), torrent priorities (PT-17), trackers from a second copy (PT-19), Activity tab (PT-44) | `docs/designs/pixeltorrent.md` |
+| 2026-12-25 | Speed graph (PT-41), command palette (PT-42), saved filters (PT-43), column layouts (PT-48) | `docs/designs/pixeltorrent.md` |
 | 2026-12-25 | A minimized window stays on the taskbar | `DOCS.md` 1.1 |
 | 2026-12-25 | Calendar bookmarks with Bookmarked and All views; Follow "No preference" means none; the tidy library adds already finished episodes; layout and wording fixes | `DOCS.md` 1.2 and 1.5 |
 | 2026-12-25 | System theme and accent colors, keep awake while downloading, after-download actions, Windows taskbar progress (PT-45, 46, 40, 34, 33) | `DOCS.md` 1.10 and 1.13 |
 | 2026-12-25 | Engine: quiet peers are no longer dropped after 10 seconds (leechers with nothing to ask for yet, seeds that have not unchoked us), and a piece taken over from another peer keeps the blocks that had arrived; resuming just as the file check ends no longer breaks the download | rqbit fork, `tests/e2e_idle_peers.rs`, `tests/e2e_start_race.rs` |
 | 2026-12-25 | Several magnet links at once (PT-15), offering copied magnet links, off by default (PT-36), Reduced mode for a while (PT-20) | `DOCS.md`, `docs/designs/pixeltorrent.md` |
+| 2026-12-25 | Skipping samples, extras and file types (PT-16), portable mode (PT-35), Notices tab (PT-37), metered networks (PT-38), all off until turned on except the Notices tab | `DOCS.md`, `docs/designs/pixeltorrent.md` |
 
 The anime-automation plan's TVDB metadata lookup and per-series caps were not built.
 

@@ -37,6 +37,12 @@ const PROGRAM_LIST: &str = if cfg!(windows) {
 const MAX_LINES: usize = 64;
 const MAX_LINE_BYTES: usize = 8 * 1024;
 
+/// Whether a copy of the app runs on the profile in `dir`.
+pub fn is_running(dir: &Path) -> bool {
+    let file = File::open(dir.join(LOCK_FILE));
+    file.is_ok_and(|f| matches!(f.try_lock(), Err(TryLockError::WouldBlock)))
+}
+
 /// One thing the user asked the app to open.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum LaunchItem {

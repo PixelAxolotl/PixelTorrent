@@ -381,6 +381,53 @@ export struct BatchRow {
     picked: bool,
 }
 
+export struct NoticeRow {
+    id: string,
+    when: string,
+    // 0 finished, 1 warning, 2 error.
+    kind: int,
+    title: string,
+    body: string,
+    unread: bool,
+}
+
+export struct SavedRow {
+    name: string,
+    count: string,
+    active: bool,
+}
+
+export struct PresetRow {
+    name: string,
+    active: bool,
+}
+
+export struct TagChoice {
+    name: string,
+    on: bool,
+}
+
+export struct PaletteRow {
+    id: string,
+    title: string,
+    hint: string,
+    // Why it cannot run; empty when it can.
+    reason: string,
+}
+
+// The speed graph for one range; paths are in a 592 by 200 box.
+export struct SpeedChart {
+    down-path: string,
+    up-path: string,
+    top-label: string,
+    mid-label: string,
+    down-now: string,
+    up-now: string,
+    down-peak: string,
+    up-peak: string,
+    start-label: string,
+}
+
 export struct SettingsHit {
     key: string,
     title: string,
@@ -1211,6 +1258,151 @@ component MenuEntry inherits Rectangle {
     accessible-action-default => { if (root.enabled) { root.clicked(); } }
     accessible-description: !root.enabled ? root.reason : "";
     if !root.enabled && root.reason != "": Tooltip { text: @markdown("\{root.reason}"); }
+}
+
+// A card over a dimmed window; Esc or a click outside closes it.
+component Overlay inherits Rectangle {
+    in property <length> card-width;
+    // False when a text box inside takes the focus itself.
+    in property <bool> grab-focus: true;
+    callback closed();
+    background: black.with-alpha(0.45);
+    TouchArea { clicked => { root.closed(); } }
+    FocusScope {
+        init => { if (root.grab-focus) { self.focus(); } }
+        key-pressed(event) => {
+            if event.text == Key.Escape {
+                root.closed();
+                return accept;
+            }
+            return reject;
+        }
+        Rectangle {
+            width: root.card-width;
+            height: card.preferred-height;
+            background: Theme.surface;
+            border-width: 1px;
+            border-color: Theme.border;
+            border-radius: Theme.radius-lg;
+            // Clicks on the card stay on it.
+            TouchArea { }
+            card := VerticalLayout {
+                padding: 14px;
+                spacing: 10px;
+                @children
+            }
+        }
+    }
+}
+
+component CommandPalette inherits Rectangle {
+    in-out property <string> query;
+    in-out property <int> index;
+    in property <[PaletteRow]> rows;
+    callback search(string);
+    callback chosen(string);
+    callback closed();
+
+    property <length> row-height: 30px;
+    function move(step: int) {
+        if root.rows.length == 0 { return; }
+        root.index = max(0, min(root.rows.length - 1, root.index + step));
+        // Keep the marked row in view.
+        let top = root.index * root.row-height;
+        if top < -list.content-y { list.content-y = -top; }
+        if top + root.row-height > list.visible-height - list.content-y {
+            list.content-y = list.visible-height - top - root.row-height;
+        }
+    }
+    function run(i: int) {
+        if i >= 0 && i < root.rows.length && root.rows[i].reason == "" {
+            root.chosen(root.rows[i].id);
+        }
+    }
+
+    background: black.with-alpha(0.45);
+    TouchArea { clicked => { root.closed(); } }
+    FocusScope {
+        capture-key-pressed(event) => {
+            if event.text == Key.Escape || (event.modifiers.control && event.text == "k") {
+                root.closed();
+                return accept;
+            }
+            if event.text == Key.UpArrow { root.move(-1); return accept; }
+            if event.text == Key.DownArrow { root.move(1); return accept; }
+            if event.text == Key.Return { root.run(root.index); return accept; }
+            return reject;
+        }
+        Rectangle {
+            y: 70px;
+            width: min(520px, parent.width - 32px);
+            height: 40px + 10px * 2 + 8px + max(1, min(10, root.rows.length)) * root.row-height;
+            background: Theme.surface;
+            border-width: 1px;
+            border-color: Theme.border;
+            border-radius: Theme.radius-lg;
+            TouchArea { }
+            VerticalLayout {
+                padding: 10px;
+                spacing: 8px;
+                PtInput {
+                    height: 40px;
+                    placeholder-text: "Search actions and settings…";
+                    input-label: "Command";
+                    text <=> root.query;
+                    edited(q) => {
+                        list.content-y = 0px;
+                        root.search(q);
+                    }
+                    init => { self.focus-input(); }
+                }
+                if root.rows.length == 0: Text {
+                    height: root.row-height;
+                    text: "Nothing matches.";
+                    font-size: 12px;
+                    color: Theme.text-dim;
+                    vertical-alignment: center;
+                    horizontal-alignment: center;
+                }
+                list := ListView {
+                    visible: root.rows.length > 0;
+                    for row[i] in root.rows: Rectangle {
+                        height: root.row-height;
+                        border-radius: 4px;
+                        background: i == root.index ? Theme.surface-selected
+                            : row-ta.has-hover ? Theme.surface-hover : transparent;
+                        HorizontalLayout {
+                            padding-left: 10px;
+                            padding-right: 10px;
+                            spacing: 10px;
+                            Text {
+                                text: row.title;
+                                font-size: 12px;
+                                color: row.reason == "" ? Theme.text : Theme.text-dim;
+                                vertical-alignment: center;
+                                horizontal-stretch: 1;
+                                overflow: elide;
+                            }
+                            Text {
+                                text: row.reason != "" ? row.reason : row.hint;
+                                font-size: 10px;
+                                color: Theme.text-dim;
+                                vertical-alignment: center;
+                            }
+                        }
+                        row-ta := TouchArea {
+                            mouse-cursor: row.reason == "" ? pointer : default;
+                            clicked => { root.run(i); }
+                        }
+                        accessible-role: AccessibleRole.button;
+                        accessible-label: row.title;
+                        accessible-description: row.reason;
+                        accessible-action-default => { root.run(i); }
+                    }
+                }
+            }
+        }
+    }
 }
 
 component EmptyState inherits Rectangle {
@@ -2999,6 +3191,20 @@ export component Main inherits Window {
     in-out property <string> q-stall-minutes: "5";
     in-out property <bool> q-smart-queue: false;
     in-out property <bool> q-warn-suspicious: true;
+    in-out property <bool> x-skip-samples: false;
+    in-out property <bool> x-skip-extras: false;
+    in-out property <string> x-skip-extensions;
+    in-out property <int> x-metered-index: 0;
+    in property <bool> x-metered-supported: true;
+    in-out property <bool> x-portable: false;
+    in-out property <string> x-portable-note;
+    callback save-extras() -> bool;
+    in property <[NoticeRow]> notice-rows;
+    in property <int> notice-unread;
+    callback notice-read(string);
+    callback notices-read-all();
+    callback notices-clear();
+    callback notices-opened();
     in-out property <bool> q-update-check: false;
     in-out property <bool> q-blocklist-auto: false;
     in-out property <string> q-blocklist-days: "7";
@@ -3025,6 +3231,48 @@ export component Main inherits Window {
         root.search-settings(root.settings-query);
     }
     in-out property <int> settings-find-focus;
+
+    // Speed graph panel.
+    in-out property <bool> graph-open: false;
+    in-out property <int> graph-range: 0;
+    in property <SpeedChart> graph;
+    callback graph-changed();
+    // Command palette (Ctrl+K).
+    in-out property <bool> palette-open: false;
+    in-out property <string> palette-query;
+    in-out property <int> palette-index;
+    in property <[PaletteRow]> palette-rows;
+    callback palette-search(string);
+    callback palette-run(string);
+    // Set by the palette to scroll Settings to one setting.
+    in-out property <string> settings-goto-key;
+    in-out property <int> settings-goto-group;
+    // Saved filters and their editor.
+    in property <[SavedRow]> saved-filters;
+    in-out property <bool> filter-editor-open: false;
+    in-out property <string> filter-original;
+    in-out property <string> filter-name;
+    in-out property <string> filter-status;
+    in-out property <[TagChoice]> filter-tags;
+    in-out property <string> filter-part;
+    in-out property <string> filter-min;
+    in-out property <string> filter-max;
+    in-out property <string> filter-days;
+    in-out property <string> filter-error;
+    callback filter-edit(string);
+    callback filter-tag-toggled(int);
+    callback filter-save() -> bool;
+    callback filter-apply(string);
+    callback filter-delete(string);
+    // Named column layouts.
+    in property <[PresetRow]> column-presets;
+    in-out property <bool> columns-name-open: false;
+    in-out property <string> columns-name;
+    in-out property <string> columns-error;
+    callback columns-ask-name();
+    callback columns-save() -> bool;
+    callback columns-apply(string);
+    callback columns-delete(string);
 
     // Torrent table view preferences (persisted on the Rust side)
     in-out property <bool> compact-view: true;
@@ -3104,7 +3352,8 @@ export component Main inherits Window {
     property <length> header-menu-width: 250px;
     // Single source for the header menu height: popup height and the
     // on-screen clamp in header-menu-requested both use this.
-    property <length> header-menu-height: root.compact-view ? 436px : 212px;
+    property <length> header-menu-height: root.compact-view
+        ? 468px + root.column-presets.length * 31px : 212px;
     // Right-click status-row bulk menu.
     in-out property <string> status-menu-key: "";
     property <length> status-menu-x: 0px;
@@ -3132,7 +3381,8 @@ export component Main inherits Window {
         || root.picking-title != "" || root.show-tags-title != ""
         || root.dl-open || root.feed-form-open || root.remove-open
         || root.follow-open || root.location-open || root.episode-history-open || root.qp-open
-        || root.batch-open || root.offer-id != "" || Tools.panel != 0;
+        || root.batch-open || root.offer-id != "" || Tools.panel != 0
+        || root.graph-open || root.palette-open || root.filter-editor-open || root.columns-name-open;
     property <length> priority-menu-x: 0px;
     property <length> priority-menu-y: 0px;
     property <length> copy-menu-x: 0px;
@@ -3143,7 +3393,7 @@ export component Main inherits Window {
     in-out property <string> copy-path: "";
     property <bool> tag-focus-pending: false;
     // 1 = focus and select the torrent filter, 2 = blur it (the filter lives in a child scope).
-    property <int> filter-focus-request: 0;
+    in-out property <int> filter-focus-request: 0;
     property <bool> filter-focused: false;
     // 1 = focus and select the add box (tray "Add link…").
     in-out property <int> add-focus-request: 0;
@@ -3511,6 +3761,12 @@ export component Main inherits Window {
         header-menu.show();
     }
 
+    function open-palette() {
+        root.palette-query = "";
+        root.palette-search("");
+        root.palette-open = true;
+    }
+
     function open-status-menu(key: string, x: length, y: length) {
         root.prepare-status-menu(key);
         root.status-menu-x = min(max(0px, x - root.absolute-position.x), root.width - root.status-menu-width);
@@ -3604,6 +3860,10 @@ export component Main inherits Window {
             root.unfollow-id = "";
             root.picking-title = "";
             root.show-tags-title = "";
+            root.graph-open = false;
+            root.palette-open = false;
+            root.filter-editor-open = false;
+            root.columns-name-open = false;
         } else {
             // The lock screen had the focus; the shortcuts need it back.
             keys.focus();
@@ -3628,6 +3888,13 @@ export component Main inherits Window {
         focus-gained(reason) => { InputFocus.text-focused = false; }
         key-pressed(event) => {
             if root.locked { return reject; }
+            if event.modifiers.control && event.text == "k" {
+                if !root.overlay-open {
+                    root.open-palette();
+                    return accept;
+                }
+                return reject;
+            }
             if event.text == Key.Escape {
                 if Tools.panel != 0 { Tools.panel = 0; return accept; }
                 if root.batch-open { root.batch-cancel(); return accept; }
@@ -3785,6 +4052,17 @@ export component Main inherits Window {
                                 clicked => { root.active-tab = 2; }
                             }
                             NavTab {
+                                label: "Notices";
+                                badge: root.notice-unread > 0 ? "\{root.notice-unread}" : "";
+                                active: root.active-tab == 5;
+                                underline: true;
+                                y: (parent.height - self.height) / 2;
+                                clicked => {
+                                    root.active-tab = 5;
+                                    root.notices-opened();
+                                }
+                            }
+                            NavTab {
                                 label: "Settings";
                                 active: root.active-tab == 3;
                                 underline: true;
@@ -3821,32 +4099,72 @@ export component Main inherits Window {
                         }
                     }
 
-                    // Live transfer summary: click toggles Normal/Reduced,
-                    // right-click opens the preset menu.
-                    if root.summary-text != "": Rectangle {
-                        height: 28px;
-                        border-radius: 14px;
-                        background: Theme.surface;
-                        border-width: 1px;
-                        border-color: root.speed-reduced || root.reduced-until != "" ? Theme.accent : Theme.border;
-                        y: (parent.height - self.height) / 2;
-                        HorizontalLayout {
-                            padding-left: 12px;
-                            padding-right: 12px;
-                            Text {
-                                text: root.summary-text;
-                                font-size: 12px;
-                                color: Theme.text-muted;
-                                vertical-alignment: center;
+                    HorizontalLayout {
+                        spacing: 8px;
+                        alignment: end;
+                        Rectangle {
+                            width: 28px;
+                            height: 28px;
+                            y: (parent.height - self.height) / 2;
+                            border-radius: 14px;
+                            background: graph-ta.has-hover ? Theme.surface-hover : Theme.surface;
+                            border-width: 1px;
+                            border-color: Theme.border;
+                            Path {
+                                x: 7px;
+                                y: 8px;
+                                width: 14px;
+                                height: 12px;
+                                viewbox-width: 14;
+                                viewbox-height: 12;
+                                commands: "M 0 10 L 4 5 L 8 8 L 14 1";
+                                stroke: Theme.text-muted;
+                                stroke-width: 1.5px;
+                                fill: transparent;
                             }
+                            graph-ta := TouchArea {
+                                mouse-cursor: pointer;
+                                clicked => {
+                                    root.graph-open = true;
+                                    root.graph-changed();
+                                }
+                            }
+                            accessible-role: AccessibleRole.button;
+                            accessible-label: "Speed graph";
+                            accessible-action-default => {
+                                root.graph-open = true;
+                                root.graph-changed();
+                            }
+                            Tooltip { text: @markdown("Speed graph"); }
                         }
-                        TouchArea {
-                            mouse-cursor: pointer;
-                            clicked => { root.toggle-speed-mode(); }
-                            pointer-event(event) => {
-                                if event.button == PointerEventButton.right && event.kind == PointerEventKind.up {
-                                    root.prepare-speed-menu();
-                                    speed-menu.show();
+
+                        // Live transfer summary: click toggles Normal/Reduced,
+                        // right-click opens the preset menu.
+                        if root.summary-text != "": Rectangle {
+                            height: 28px;
+                            border-radius: 14px;
+                            background: Theme.surface;
+                            border-width: 1px;
+                            border-color: root.speed-reduced || root.reduced-until != "" ? Theme.accent : Theme.border;
+                            y: (parent.height - self.height) / 2;
+                            HorizontalLayout {
+                                padding-left: 12px;
+                                padding-right: 12px;
+                                Text {
+                                    text: root.summary-text;
+                                    font-size: 12px;
+                                    color: Theme.text-muted;
+                                    vertical-alignment: center;
+                                }
+                            }
+                            TouchArea {
+                                mouse-cursor: pointer;
+                                clicked => { root.toggle-speed-mode(); }
+                                pointer-event(event) => {
+                                    if event.button == PointerEventButton.right && event.kind == PointerEventKind.up {
+                                        root.prepare-speed-menu();
+                                        speed-menu.show();
+                                    }
                                 }
                             }
                         }
@@ -4225,6 +4543,39 @@ export component Main inherits Window {
                                         padding-left: 4px;
                                         padding-top: 4px;
                                         PtButton { text: "Tag rules"; variant: "ghost"; compact: true; clicked => { Tools.open-rules(); } }
+                                    }
+                                    HorizontalLayout {
+                                        padding-left: 8px;
+                                        padding-top: 10px;
+                                        padding-bottom: 3px;
+                                        Text {
+                                            text: "SAVED FILTERS";
+                                            font-size: 9px;
+                                            font-weight: 700;
+                                            letter-spacing: 0.8px;
+                                            color: Theme.text-dim;
+                                        }
+                                    }
+                                    for saved in root.saved-filters: SidebarItem {
+                                        label: saved.name;
+                                        count: saved.count;
+                                        active: saved.active;
+                                        clicked => { root.filter-apply(saved.name); }
+                                        right-clicked(x, y) => { root.filter-edit(saved.name); }
+                                    }
+                                    SidebarItem {
+                                        label: "+ Save a filter";
+                                        clicked => { root.filter-edit(""); }
+                                    }
+                                    if root.saved-filters.length > 0: HorizontalLayout {
+                                        padding-left: 8px;
+                                        padding-right: 6px;
+                                        Text {
+                                            text: "Right-click a filter to change it.";
+                                            font-size: 10px;
+                                            color: Theme.text-dim;
+                                            wrap: word-wrap;
+                                        }
                                     }
                                 }
                             }
@@ -6741,6 +7092,86 @@ export component Main inherits Window {
                     }
                 }
                 // TAB 3: SETTINGS (one scrolling page, side list jumps to a section)
+                if root.active-tab == 5: VerticalLayout {
+                    padding: 16px;
+                    spacing: 12px;
+                    HorizontalLayout {
+                        spacing: 8px;
+                        Text {
+                            text: "Notices";
+                            font-size: 16px;
+                            font-weight: 700;
+                            color: Theme.text;
+                            vertical-alignment: center;
+                            horizontal-stretch: 1;
+                        }
+                        PtButton {
+                            text: "Mark all read";
+                            compact: true;
+                            clicked => { root.notices-read-all(); }
+                        }
+                        PtButton {
+                            text: "Clear";
+                            compact: true;
+                            clicked => { root.notices-clear(); }
+                        }
+                    }
+                    if root.notice-rows.length == 0: VerticalLayout {
+                        alignment: center;
+                        vertical-stretch: 1;
+                        Text {
+                            text: "Nothing here yet. Finished downloads, warnings and errors are listed here.";
+                            font-size: 12px;
+                            color: Theme.text-dim;
+                            horizontal-alignment: center;
+                            wrap: word-wrap;
+                        }
+                    }
+                    if root.notice-rows.length > 0: ListView {
+                        vertical-stretch: 1;
+                        for notice in root.notice-rows: Rectangle {
+                            background: notice.unread ? Theme.surface : transparent;
+                            border-radius: 6px;
+                            HorizontalLayout {
+                                padding: 8px;
+                                spacing: 10px;
+                                Rectangle {
+                                    width: 8px;
+                                    height: 8px;
+                                    y: 5px;
+                                    border-radius: 4px;
+                                    background: !notice.unread ? transparent : notice.kind == 2 ? Theme.danger : notice.kind == 1 ? Theme.warning : Theme.accent;
+                                }
+                                VerticalLayout {
+                                    spacing: 2px;
+                                    horizontal-stretch: 1;
+                                    Text {
+                                        text: notice.title;
+                                        font-size: 12px;
+                                        font-weight: notice.unread ? 700 : 400;
+                                        color: notice.kind == 2 ? Theme.danger : notice.kind == 1 ? Theme.warning : Theme.text;
+                                        overflow: elide;
+                                    }
+                                    Text {
+                                        text: notice.body;
+                                        font-size: 12px;
+                                        color: Theme.text-muted;
+                                        wrap: word-wrap;
+                                    }
+                                }
+                                Text {
+                                    text: notice.when;
+                                    font-size: 11px;
+                                    color: Theme.text-dim;
+                                }
+                            }
+                            TouchArea {
+                                clicked => { root.notice-read(notice.id); }
+                            }
+                        }
+                    }
+                }
+
                 if root.active-tab == 3: HorizontalLayout {
                     spacing: 0px;
 
@@ -6945,6 +7376,16 @@ export component Main inherits Window {
                             changed jump => { self.go(); }
 
                             // Go to the section at once, then to the setting when its mark answers.
+                            // The palette asks from outside; wait for the page to be laid out.
+                            Timer {
+                                interval: 80ms;
+                                running: root.settings-goto-key != "";
+                                triggered => {
+                                    settings-scroll.find(root.settings-goto-key, root.settings-goto-group);
+                                    root.settings-goto-key = "";
+                                }
+                            }
+
                             public function find(key: string, section: int) {
                                 SettingsFind.target = key;
                                 root.settings-jump = section;
@@ -7045,6 +7486,44 @@ export component Main inherits Window {
                                         }
                                         Text {
                                             text: "Others wait in line.";
+                                            font-size: 11px;
+                                            color: Theme.text-dim;
+                                            wrap: word-wrap;
+                                        }
+                                        Text {
+                                            text: "Skip files in new torrents";
+                                            font-size: 12px;
+                                            font-weight: 700;
+                                            color: Theme.text;
+                                        }
+                                        PtCheck {
+                                            text: "Samples";
+                                            checked <=> root.x-skip-samples;
+                                            FindMark { key: "skip-samples"; }
+                                        }
+                                        PtCheck {
+                                            text: "Extras (featurettes, trailers, creditless openings and endings)";
+                                            checked <=> root.x-skip-extras;
+                                            FindMark { key: "skip-extras"; }
+                                        }
+                                        HorizontalLayout {
+                                            spacing: 10px;
+                                            Text {
+                                                text: "Other file types";
+                                                width: 240px;
+                                                font-size: 12px;
+                                                color: Theme.text-muted;
+                                                vertical-alignment: center;
+                                                FindMark { key: "skip-types"; }
+                                            }
+                                            PtInput {
+                                                text <=> root.x-skip-extensions;
+                                                horizontal-stretch: 1;
+                                                tip: "File name endings, for example: nfo, txt, url";
+                                            }
+                                        }
+                                        Text {
+                                            text: "The Add window shows these unticked, so you can still pick them. Torrents added without it skip them by themselves.";
                                             font-size: 11px;
                                             color: Theme.text-dim;
                                             wrap: word-wrap;
@@ -7267,6 +7746,29 @@ export component Main inherits Window {
                                             text: root.reduced-until != "" ? "Reduced mode is on until " + root.reduced-until + "." : root.speed-reduced ? "Reduced mode is on now." : "Reduced mode is off now.";
                                             font-size: 11px;
                                             color: Theme.text-dim;
+                                        }
+                                        HorizontalLayout {
+                                            spacing: 10px;
+                                            Text {
+                                                text: "On a metered network";
+                                                width: 240px;
+                                                font-size: 12px;
+                                                color: Theme.text-muted;
+                                                vertical-alignment: center;
+                                                FindMark { key: "metered"; }
+                                            }
+                                            ComboBox {
+                                                horizontal-stretch: 1;
+                                                enabled: root.x-metered-supported;
+                                                model: ["Do nothing", "Pause torrents", "Use the Reduced limits"];
+                                                current-index <=> root.x-metered-index;
+                                            }
+                                        }
+                                        Text {
+                                            text: root.x-metered-supported ? "Uses what your system says about the connection. Torrents you paused yourself stay paused afterwards." : "This system does not say whether a network is metered.";
+                                            font-size: 11px;
+                                            color: Theme.text-dim;
+                                            wrap: word-wrap;
                                         }
                                     }
                                 }
@@ -7658,6 +8160,29 @@ export component Main inherits Window {
                                                 text: "Restore…";
                                                 clicked => { root.restore-settings(); }
                                             }
+                                        }
+                                        Text {
+                                            text: "Portable mode";
+                                            font-size: 12px;
+                                            font-weight: 700;
+                                            color: Theme.text;
+                                        }
+                                        PtCheck {
+                                            text: "Keep settings and the downloads list in a folder beside the program";
+                                            checked <=> root.x-portable;
+                                            FindMark { key: "portable"; }
+                                        }
+                                        Text {
+                                            text: "Turning it on copies this profile and leaves it as it is. Turning it off goes back to that older profile; what you did in portable mode stays in the folder.";
+                                            font-size: 11px;
+                                            color: Theme.text-dim;
+                                            wrap: word-wrap;
+                                        }
+                                        if root.x-portable-note != "": Text {
+                                            text: root.x-portable-note;
+                                            font-size: 12px;
+                                            color: Theme.text;
+                                            wrap: word-wrap;
                                         }
                                         if root.q-message != "": Text {
                                             text: root.q-message;
@@ -8652,7 +9177,7 @@ export component Main inherits Window {
                                     variant: "primary";
                                     clicked => {
                                         // Saving the main settings refills the Background fields, so that goes last.
-                                        if root.save-quiet() && root.auto-save() {
+                                        if root.save-extras() && root.save-quiet() && root.auto-save() {
                                             root.save-settings();
                                         }
                                     }
@@ -9522,6 +10047,33 @@ export component Main inherits Window {
                         label: "Reset columns";
                         clicked => {
                             root.reset-columns();
+                            header-menu.close();
+                        }
+                    }
+                    for preset in root.column-presets: HorizontalLayout {
+                        spacing: 2px;
+                        MenuEntry {
+                            horizontal-stretch: 1;
+                            label: preset.name;
+                            show-check: true;
+                            checked: preset.active;
+                            clicked => {
+                                root.columns-apply(preset.name);
+                                header-menu.close();
+                            }
+                        }
+                        PtButton {
+                            y: (parent.height - self.height) / 2;
+                            text: "×";
+                            variant: "ghost";
+                            compact: true;
+                            clicked => { root.columns-delete(preset.name); }
+                        }
+                    }
+                    MenuEntry {
+                        label: "Save column layout…";
+                        clicked => {
+                            root.columns-ask-name();
                             header-menu.close();
                         }
                     }
@@ -10981,6 +11533,275 @@ export component Main inherits Window {
                     }
                 }
             }
+        }
+    }
+
+    if !root.locked && root.graph-open: Overlay {
+        card-width: min(620px, parent.width - 32px);
+        closed => {
+            root.graph-open = false;
+            keys.focus();
+        }
+        Text {
+            text: "Speed graph";
+            font-size: 13px;
+            font-weight: 700;
+            color: Theme.text;
+        }
+        ChoiceChips {
+            property <[string]> names: ["Last minute", "Last hour", "Last day"];
+            options: self.names;
+            value: self.names[root.graph-range];
+            changed(v) => {
+                root.graph-range = v == "Last hour" ? 1 : v == "Last day" ? 2 : 0;
+                root.graph-changed();
+            }
+        }
+        HorizontalLayout {
+            spacing: 16px;
+            alignment: start;
+            Text {
+                text: "Download " + root.graph.down-now + " · peak " + root.graph.down-peak;
+                font-size: 12px;
+                color: Theme.info;
+            }
+            Text {
+                text: "Upload " + root.graph.up-now + " · peak " + root.graph.up-peak;
+                font-size: 12px;
+                color: Theme.accent-text;
+            }
+        }
+        Rectangle {
+            height: 220px;
+            background: Theme.surface-alt;
+            border-radius: Theme.radius;
+            for line in [0, 1]: Rectangle {
+                y: 10px + line * 100px;
+                height: 1px;
+                background: Theme.border-subtle;
+            }
+            for label[i] in [root.graph.top-label, root.graph.mid-label]: Text {
+                x: 6px;
+                y: 12px + i * 100px;
+                text: label;
+                font-size: 10px;
+                color: Theme.text-dim;
+            }
+            for series in [
+                { commands: root.graph.down-path, color: Theme.info },
+                { commands: root.graph.up-path, color: Theme.accent },
+            ]: Path {
+                // The same size as the box the paths are made in (speed_history.rs).
+                x: (parent.width - self.width) / 2;
+                y: 10px;
+                width: min(592px, parent.width);
+                height: 200px;
+                viewbox-width: 592;
+                viewbox-height: 200;
+                commands: series.commands;
+                stroke: series.color;
+                stroke-width: 1.5px;
+                fill: transparent;
+            }
+        }
+        HorizontalLayout {
+            alignment: space-between;
+            Text { text: root.graph.start-label; font-size: 10px; color: Theme.text-dim; }
+            Text { text: "now"; font-size: 10px; color: Theme.text-dim; }
+        }
+        Text {
+            text: "Total of all torrents since PixelTorrent started.";
+            font-size: 10px;
+            color: Theme.text-dim;
+        }
+    }
+
+    if !root.locked && root.filter-editor-open: Overlay {
+        card-width: min(520px, parent.width - 32px);
+        grab-focus: false;
+        closed => {
+            root.filter-editor-open = false;
+            keys.focus();
+        }
+        Text {
+            text: root.filter-original == "" ? "Save a filter" : "Change a filter";
+            font-size: 13px;
+            font-weight: 700;
+            color: Theme.text;
+        }
+        PtInput {
+            placeholder-text: "Name";
+            input-label: "Name";
+            text <=> root.filter-name;
+            init => { self.focus-input(); }
+        }
+        FormLabel { text: "Status"; }
+        ChoiceChips {
+            options: ["Any", "Downloading", "Paused", "Seeding", "Finished", "Needs attention"];
+            value: root.filter-status;
+            changed(v) => { root.filter-status = v; }
+        }
+        if root.filter-tags.length > 0: FormLabel { text: "Any of these tags"; }
+        if root.filter-tags.length > 0: ScrollView {
+            height: min(84px, ceil(root.filter-tags.length / 3) * 28px);
+            horizontal-scrollbar-policy: always-off;
+            GridLayout {
+                padding-right: 12px;
+                spacing: 4px;
+                for tag[i] in root.filter-tags: PtCheck {
+                    row: floor(i / 3);
+                    col: mod(i, 3);
+                    text: tag.name;
+                    checked: tag.on;
+                    toggled => { root.filter-tag-toggled(i); }
+                }
+            }
+        }
+        PtInput {
+            placeholder-text: "Name contains…";
+            input-label: "Name contains";
+            text <=> root.filter-part;
+        }
+        HorizontalLayout {
+            spacing: 8px;
+            PtInput {
+                placeholder-text: "At least (GB)";
+                input-label: "Smallest size in GB";
+                text <=> root.filter-min;
+            }
+            PtInput {
+                placeholder-text: "At most (GB)";
+                input-label: "Largest size in GB";
+                text <=> root.filter-max;
+            }
+            PtInput {
+                placeholder-text: "Added in last … days";
+                input-label: "Added in the last days";
+                text <=> root.filter-days;
+            }
+        }
+        if root.filter-error != "": Text {
+            text: root.filter-error;
+            font-size: 12px;
+            color: Theme.danger;
+            wrap: word-wrap;
+        }
+        HorizontalLayout {
+            spacing: 8px;
+            alignment: end;
+            if root.filter-original != "": PtButton {
+                text: "Delete";
+                variant: "danger";
+                compact: true;
+                clicked => {
+                    root.filter-delete(root.filter-original);
+                    root.filter-editor-open = false;
+                    keys.focus();
+                }
+            }
+            PtButton {
+                text: "Cancel";
+                compact: true;
+                clicked => {
+                    root.filter-editor-open = false;
+                    keys.focus();
+                }
+            }
+            PtButton {
+                text: "Save";
+                variant: "primary";
+                compact: true;
+                clicked => {
+                    if root.filter-save() {
+                        root.filter-editor-open = false;
+                        keys.focus();
+                    }
+                }
+            }
+        }
+    }
+
+    if !root.locked && root.columns-name-open: Overlay {
+        card-width: min(360px, parent.width - 32px);
+        grab-focus: false;
+        closed => {
+            root.columns-name-open = false;
+            keys.focus();
+        }
+        Text {
+            text: "Save column layout";
+            font-size: 13px;
+            font-weight: 700;
+            color: Theme.text;
+        }
+        PtInput {
+            placeholder-text: "Name";
+            input-label: "Layout name";
+            text <=> root.columns-name;
+            // After the header menu has closed and given the focus back.
+            property <bool> pending: true;
+            Timer {
+                interval: 60ms;
+                running: parent.pending;
+                triggered => {
+                    parent.pending = false;
+                    parent.focus-input();
+                    parent.select-all();
+                }
+            }
+            accepted => {
+                if root.columns-save() {
+                    root.columns-name-open = false;
+                    keys.focus();
+                }
+            }
+        }
+        Text {
+            text: root.columns-error != "" ? root.columns-error
+                : "Keeps which columns show, their order and widths.";
+            font-size: 11px;
+            color: root.columns-error != "" ? Theme.danger : Theme.text-dim;
+            wrap: word-wrap;
+        }
+        HorizontalLayout {
+            spacing: 8px;
+            alignment: end;
+            PtButton {
+                text: "Cancel";
+                compact: true;
+                clicked => {
+                    root.columns-name-open = false;
+                    keys.focus();
+                }
+            }
+            PtButton {
+                text: "Save";
+                variant: "primary";
+                compact: true;
+                clicked => {
+                    if root.columns-save() {
+                        root.columns-name-open = false;
+                        keys.focus();
+                    }
+                }
+            }
+        }
+    }
+
+    if !root.locked && root.palette-open: CommandPalette {
+        query <=> root.palette-query;
+        index <=> root.palette-index;
+        rows: root.palette-rows;
+        search(q) => { root.palette-search(q); }
+        closed => {
+            root.palette-open = false;
+            keys.focus();
+        }
+        // Focus goes back to the shortcuts first: the entry may then move it.
+        chosen(id) => {
+            root.palette-open = false;
+            keys.focus();
+            root.palette-run(id);
         }
     }
 

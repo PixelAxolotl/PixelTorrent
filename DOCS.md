@@ -387,6 +387,7 @@ The qBittorrent import controls. See [1.11 Importing from qBittorrent](#111-impo
 - **Reduced mode status:** shows whether reduced speed mode is on now or off now.
 - **Download limit in Reduced mode / Upload limit in Reduced mode:** caps for Reduced mode in KiB/s (1024 bytes per second).
 - The speed pill at the top right switches between the two modes.
+- **On a metered network:** `Do nothing` (default), `Pause torrents` or `Use the Reduced limits`. It follows what the system says about the connection (Windows, or NetworkManager on Linux; not available on macOS). Paused torrents come back when the network is no longer metered; ones you paused stay paused. A torrent you resume or force start during the pause runs anyway. Feed checks still run.
 
 ### Seeding
 
@@ -396,8 +397,17 @@ See [1.4 Downloads, Queue, and Speed](#14-downloads-queue-and-speed) for how goa
 
 System, Light and Dark buttons and the accent color. The change saves immediately without pressing Save settings.
 
+### Skipping files
+
+Under Settings > Downloads, `Samples`, `Extras` (featurettes, trailers, creditless openings and endings) and `Other file types` are all off until you turn them on. The Add window shows matching files unticked. Torrents added without it (feeds, followed shows, the watch folder, several links at once) leave them out once their file list is known. A torrent whose files would all be left out keeps them all. Files already chosen for a torrent are never changed.
+
+### Notices
+
+The Notices tab keeps the last 100 finished downloads, warnings and errors, with `Mark all read` and `Clear`. Clicking an entry marks it read. The notification settings below decide what also shows on the desktop; the tab lists everything either way.
+
 ### Background
 
+- **Portable mode:** off by default. Turning it on writes `portable.txt` beside the program; at the next start the profile is copied into `PixelTorrentData` beside it and used from there. The usual profile is not changed. Turning it off goes back to that older profile. If the folder cannot be written, the app says so and does not start.
 - **Notifications:** tell me when a download finishes or fails, and warn about program files (`.exe`, `.msi`, `.bat` and similar), which are left unticked in the file list.
 - **Tray and startup:** keep running in the tray when the window is closed, and start at login.
 - **Keep the computer awake while downloading** (off by default): holds off idle sleep while something downloads; it does not stop you putting the computer to sleep. Linux needs `systemd-inhibit`.

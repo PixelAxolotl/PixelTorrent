@@ -5,6 +5,7 @@
 pub mod downloader;
 pub mod feeds;
 pub mod magnets;
+pub mod palette_tools;
 pub mod settings;
 pub mod system;
 pub mod tools;
