@@ -977,20 +977,15 @@ fn settings_reject_bad_proxy_blocklist_and_geoip() {
         err.message
     );
 
-    let err = save_settings(
+    // An empty path means the built-in database.
+    save_settings(
         &store,
         &Settings {
             geoip_enabled: true,
             ..base.clone()
         },
     )
-    .unwrap_err();
-    assert_eq!(err.code, "bad_settings");
-    assert!(
-        err.message.contains("GeoIP database path"),
-        "{}",
-        err.message
-    );
+    .unwrap();
 
     let err = save_settings(
         &store,

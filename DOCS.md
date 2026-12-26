@@ -511,7 +511,7 @@ The note at the top reads: `You can ignore everything here. The defaults work fo
 | `Blocklist file (optional)` | Empty | Local blocklist file, or an `http(s)://` URL entered in this field when no web address is set. |
 | `Blocklist web address *` | Empty | Remote blocklist URL; when set, it takes precedence over the file field. |
 | `Show which country peers are in *` | Off | Enables GeoIP country labels. Restart required. |
-| `Country database file (.mmdb) *` | Empty | Path to a MaxMind country database. No database is bundled. |
+| `Own database file (.mmdb, optional) *` | Empty | Path to your own MaxMind country database. Empty uses the built-in DB-IP one. |
 
 **When changes take effect**
 
@@ -599,9 +599,10 @@ Because strict proxy mode disables DHT, trackers, LSD, and incoming connections,
 
 ### GeoIP Peer Countries
 
-- Turn on `Show which country peers are in *` and point `Country database file (.mmdb) *` at a MaxMind country database. PixelTorrent supports 24-bit, 28-bit, and 32-bit databases, including IPv4-mapped IPv6 lookups.
-- No `.mmdb` file is bundled, and enabling the feature without a valid database leaves the country column showing `-`.
-- If the database cannot be read, GeoIP is disabled for the session and the status line reports the problem; downloads continue normally.
+- Turn on `Show which country peers are in *`. A DB-IP "IP to Country Lite" database is built into the program, and lookups happen on your computer.
+- To use another database, point `Own database file (.mmdb, optional) *` at a MaxMind country database. PixelTorrent supports 24-bit, 28-bit, and 32-bit databases, including IPv4-mapped IPv6 lookups.
+- If your file cannot be read, the built-in database is used and the status line reports the problem.
+- The built-in data is from [DB-IP](https://db-ip.com) (IP Geolocation by DB-IP), licensed [CC BY 4.0](https://creativecommons.org/licenses/by/4.0/). It is as current as the release; `tools/update-geoip.ps1` replaces it with this month's before a build.
 - Changes require a restart.
 
 ### What PixelTorrent Does Not Include
@@ -693,7 +694,7 @@ JSON files are written through temporary files and renamed into place. Settings 
 | `HTTP proxies cannot carry peer traffic; uncheck "route all traffic" or use a socks5:// proxy` | You entered an HTTP/HTTPS proxy while Route all traffic is checked. Switch to a `socks5://` or `socks5h://` proxy, or uncheck route-all and accept that peer connections will be direct. |
 | DHT and trackers are off even though they are ticked. | Strict proxy mode forces them off along with LSD, the incoming listener, and port mapping. Clear the proxy or route-all setting if that is not what you want. |
 | `blocklist failed (...); all peers blocked` | Blocking is enabled but the file or URL could not be loaded. Fix the path/URL, clear the blocklist setting, or replace the file, then restart. Fail-closed behavior blocks all peer traffic on purpose. |
-| `geoip unavailable` or every peer country shows `-`. | GeoIP is off or the `.mmdb` path is wrong or unreadable. Enable it, point to a valid MaxMind country database, and restart. Downloads continue without GeoIP. |
+| Every peer country shows `-`. | GeoIP is off, or the app has not been restarted since it was turned on. An address the database does not know also shows `-`. |
 | qBittorrent import says no torrents were found. | Close qBittorrent, then use `Choose a folder.` to select the qBittorrent profile folder that contains `BT_backup` (or the `BT_backup` folder itself). The default scan may not match a portable or custom profile location. |
 | Import skips some torrents or flags missing files. | Jobs already in PixelTorrent are skipped. Jobs with missing files are skipped unless you tick `Also import the ones with missing files (the missing parts download again)`. Unreadable qB metadata is listed as Could not be read. |
 | A torrent spends time checking files at startup. | Startup verifies existing data by default. Cached piece data in `fastresume` reduces re-hashing for jobs that were stopped cleanly. Let the check finish before judging speeds. |
@@ -846,7 +847,7 @@ PixelTorrent/
 │   │   ├── trackers.rs        Tracker list fetch, caching, retry schedule
 │   │   ├── net.rs             Proxy URL validation and routing policy
 │   │   ├── blocklist.rs       Blocklist parsing and normalization
-│   │   ├── geoip.rs           MaxMind .mmdb country lookup
+│   │   ├── geoip.rs           .mmdb country lookup, built-in DB-IP data
 │   │   ├── qbimport.rs        qBittorrent BT_backup planning and import
 │   │   ├── library.rs         Library path templates and safe names
 │   │   ├── library_folders.rs Library folder list, kept apart from torrent folders
@@ -920,7 +921,7 @@ PixelTorrent is one Rust crate (`pixeltorrent`) with a library plus a thin binar
 - `series_poll.rs` decides which new episodes are eligible, tries the best release among simultaneous arrivals, and holds lower-priority releases as fallbacks.
 - `net.rs` validates proxy URLs and produces the proxy plan: scheme support, SOCKS peer routing, HTTP-only proxying, and strict mode. `peersession.rs` turns strict mode into disabled DHT/LSD/trackers/listener/port mapping.
 - `blocklist.rs` parses `.p2p`, `.dat`, plain IP/CIDR, and gzip inputs, merges ranges, and writes the normalized file. Failure paths produce the explicit fail-closed deny-all list.
-- `geoip.rs` reads MaxMind country databases without a network lookup. Missing or invalid databases turn GeoIP off without blocking downloads.
+- `geoip.rs` reads `.mmdb` country databases without a network lookup: the built-in DB-IP one, or the user's file. An unreadable file falls back to the built-in one.
 - `qbimport.rs` reads qBittorrent backup `.torrent` plus optional `.fastresume` files, plans the import as a dry run, and reuses existing data directories and layouts. It never modifies qBittorrent files.
 - `organize.rs` puts finished episodes of followed shows into the library folder, with names from `library.rs`. `library_folders.rs` keeps that folder apart from every folder torrents use.
 

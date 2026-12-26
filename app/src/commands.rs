@@ -3369,13 +3369,13 @@ pub fn save_settings(store: &Store, settings: &Settings) -> Result<(), CmdError>
     }
     if settings.geoip_enabled {
         let path = settings.geoip_db_path.trim();
-        if path.is_empty() {
-            return Err(bad_settings("geoip_db_path", "must be non-empty"));
-        }
-        let meta =
-            std::fs::metadata(path).map_err(|_| bad_settings("geoip_db_path", "file not found"))?;
-        if !meta.is_file() {
-            return Err(bad_settings("geoip_db_path", "not a file"));
+        // Empty means the built-in database.
+        if !path.is_empty() {
+            let meta = std::fs::metadata(path)
+                .map_err(|_| bad_settings("geoip_db_path", "file not found"))?;
+            if !meta.is_file() {
+                return Err(bad_settings("geoip_db_path", "not a file"));
+            }
         }
     }
     store.save_settings(settings).map_err(CmdError::from)

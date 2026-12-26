@@ -6404,11 +6404,15 @@ fn main() {
         None
     };
     let geoip = if settings.geoip_enabled {
-        match geoip::GeoIp::open(std::path::Path::new(settings.geoip_db_path.trim())) {
-            Ok(db) => {
-                log::info!("geoip database loaded: {}", settings.geoip_db_path);
-                Some(Arc::new(db))
-            }
+        let (db, file_error) = geoip::GeoIp::load(&settings.geoip_db_path);
+        if let Some(e) = file_error {
+            log::error!("geoip file unavailable: {e}");
+            startup_network_problems.push(format!(
+                "country file unavailable, using the built-in one: {e}"
+            ));
+        }
+        match db {
+            Ok(db) => Some(Arc::new(db)),
             Err(e) => {
                 log::error!("geoip database unavailable: {e}");
                 startup_network_problems.push(format!("geoip unavailable: {e}"));
