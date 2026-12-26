@@ -54,7 +54,7 @@ PixelTorrent has four parts: intake, RSS watch, engine, and view. Intake takes a
 [Settings file] --> [Intake, RSS match, Engine, View]
 ```
 
-Intake: parses `.torrent` files and magnet links into one job record with info-hash, name, and save path. Magnet must start with `magnet:?` (any parameter order, any letter case) and may choose at most 100,000 files (`so=`: the engine expands ranges in memory). The add box also takes a bare info hash or the http(s) address of a `.torrent`, which the worker fetches (`commands::read_add_input`). A file must end in `.torrent`, names stay inside the save path. Rejects bad links with a named error.
+Intake: parses `.torrent` files and magnet links into one job record with info-hash, name, and save path. Magnet must start with `magnet:?` (any parameter order, any letter case) and may choose at most 100,000 files (`so=`: the engine expands ranges in memory). The add box also takes a bare info hash or the http(s) address of a `.torrent`, which the worker fetches (`commands::read_add_input`). A file must end in `.torrent`, names stay inside the save path (`check_inside` in `peersession.rs` also refuses names with a drive letter on Windows). Rejects bad links with a named error.
 
 File selection: `.torrent` files list their files before the job is added, so the
 add dialog offers checkboxes (all on; single-file torrents skip the dialog). Magnets
