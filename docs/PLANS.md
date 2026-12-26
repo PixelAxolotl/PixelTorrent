@@ -47,6 +47,7 @@ What was planned, what shipped, and what is still open. The detailed per-slice p
 | 2026-12-26 | More Add window options: files listed on opening, tags, queue priority, seeding goals, pieces in order, free space | `docs/designs/pixeltorrent.md` |
 | 2026-12-26 | Peer countries work with only the switch: a DB-IP Lite database is built in; an own `.mmdb` file still takes priority | `DOCS.md`, `docs/designs/pixeltorrent.md` |
 | 2026-12-26 | Release preparation: Windows exe without the Visual C++ files, start without IPv6, license notices in the app, full source zip | `DOCS.md` Before a Release, 1.10 |
+| 2026-12-26 | Audit round. Fixes: command injection through a torrent name in the Windows completion command, NAT-PMP asked for UDP instead of TCP, feeds that carry the torrent as an enclosure, `.torrent` files over 1 MiB, magnet links with an absurd file range, per-torrent limits off by 2.4%, active time and totals counted short. Faster: feeds fetched together and off the worker thread, no write without a change. New: web addresses and info hashes in the add box, several `.torrent` files at once, top and bottom of the queue, Save .torrent file, size of the selection, filter by words or info hash | `DOCS.md` 1.2 to 1.5, `docs/designs/pixeltorrent.md` |
 
 The anime-automation plan's TVDB metadata lookup and per-series caps were not built.
 

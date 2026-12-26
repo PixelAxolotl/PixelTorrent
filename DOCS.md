@@ -54,15 +54,15 @@ The top bar has the PixelTorrent logo, five navigation tabs, and a speed pill on
 
 The Torrents view is the main library and queue.
 
-- **Add row:** paste a magnet link, or click `Open torrent.` to pick a `.torrent` file. Dropping a `.torrent` file on the window also opens the Add window.
+- **Add row:** paste a magnet link, the web address of a `.torrent` file or an info hash, or click `Open torrent.` to pick one or more `.torrent` files. Dropping a `.torrent` file on the window also opens the Add window.
 - **Add several:** `Add several…` (or pasting more than one link into the add box) opens a review. Paste one link per line; each is marked as ready, already in your list, repeated or not usable. Untick any you do not want, choose the folder and `Start paused`, then add them together. Every file of each torrent is downloaded; use Files afterwards to change that. At most 500 links at once.
-- **Toolbar:** filter by name, pause or resume the selected torrent, open Files, move the selected job up or down when sorted by Queue, Remove it from the list, Delete its data, or toggle Compact view.
+- **Toolbar:** filter by name (every word must be in it, in any order; eight or more characters of an info hash work too), pause or resume the selected torrent, open Files, move the selected job up or down when sorted by Queue, Remove it from the list, Delete its data, or toggle Compact view. With torrents selected it also shows how many, their size together and what is left to download.
 - **Library sidebar:** All, Downloading, Paused (unfinished and stopped by you), Seeding, Finished, and Needs attention, each with a count.
 - **Tags sidebar:** lists tags with counts. Click a tag to filter the table by it; click it again to clear the tag filter.
 - **Table:** compact rows show a single summary line. Expanded rows show extra inline information. Sort from the header menu: Queue, Name, Status, Size, Progress, Down, Up, Peers, ETA, Ratio, or Added, ascending or descending. The same menu toggles columns: Status, Progress, Size, Down, Up, Peers, ETA, and Ratio. Name is always shown; Down and Up are shown by default, Size and Peers are hidden by default.
 - **Default order:** Queue sort, with manual Move up / Move down controls available only in that mode. The order is saved.
 - **Selecting several:** Ctrl+click toggles a row, Shift+click picks a range, Ctrl+A selects every shown torrent and Esc clears. Pause or Resume, recheck, tags, Remove and Delete data then act on the whole selection and report anything that failed. Single-torrent actions are disabled with a reason, and the details pane is hidden.
-- **Context menu:** right-click a torrent for Open (when a completed video or folder can be opened), Show in folder, Resume or Pause, Force recheck, Set location…, Choose files., Move up, Move down, the tag toggles plus `+ New tag.`, Remove from list, and Delete data.
+- **Context menu:** right-click a torrent for Open (when a completed video or folder can be opened), Show in folder, Resume or Pause, Force recheck, Set location…, Choose files., Priority and queue (also moves the selected torrents to the top or bottom of the queue), Move up, Move down, Copy or save (`Save .torrent file…` keeps a copy of the torrent, also of one added by magnet link), the tag toggles plus `+ New tag.`, Remove from list, and Delete data.
 - **Speed graph:** the button beside the transfer summary shows total download and upload speed over the last minute, hour or day. History starts empty at each launch.
 - **Command palette:** Ctrl+K searches actions, saved filters, column layouts and settings. An action that cannot run stays listed with the reason.
 - **Saved filters:** save a mix of status, tags, part of the name, size range and "added in the last N days" to the sidebar. Right-click one to change it.
@@ -101,7 +101,7 @@ Settings is one long page with a sidebar that jumps to each section. See [1.10 S
 
 You can start an add in four ways:
 
-1. Paste a magnet link into the Torrents add box and press Enter or click Add.
+1. Paste a magnet link, the web address of a `.torrent` file or an info hash into the Torrents add box and press Enter or click Add.
 2. Click `Open torrent.` and choose a `.torrent` file.
 3. Right-click in the add area and choose `Open torrent file.`
 4. Drop a `.torrent` file from File Explorer onto the PixelTorrent window.
@@ -137,7 +137,7 @@ The layout is recorded per job. Delete data uses it to know which files and fold
 
 - **Downloads at the same time** (default 5): additional torrents wait in line.
 - **Connections per torrent** (default 50) and **Connections in total** (default 200) cap peer connections.
-- Waiting jobs run in priority order, then queue order. Sort by Queue to use Move up and Move down in the toolbar or context menu.
+- Waiting jobs run in priority order, then queue order. Sort by Queue to use Move up and Move down in the toolbar or context menu. Top of the queue and Bottom of the queue (row menu, Priority and queue) work in every sort order and for several torrents; each stays among those of its own priority.
 - **Priority** (row menu: Low, Normal, High, Urgent) decides which waiting torrent gets the next free slot. It does not interrupt running downloads and is separate from file priorities.
 - **Smart queue** (off by default; Settings, Background: `Let a waiting torrent use the slot of a stalled one`): a stalled download keeps running but lends its slot to the next one. Paused and force-started torrents are left alone.
 - **Adding a torrent you already have:** no second job is made. If the new copy has other trackers, PixelTorrent asks whether to add them, and never changes a private torrent.
@@ -201,6 +201,8 @@ PixelTorrent starts caching items right after you add a feed; nothing downloads 
 ### Updating and Reading
 
 - Feeds are polled automatically on the interval in Settings > Feeds (default 300 seconds). Worker polling respects this interval; Update all forces a check immediately.
+- Feeds on different sites are fetched at the same time, those of one site one after another.
+- An item can link to its magnet or `.torrent` directly, or to a web page with the torrent as an enclosure.
 - Feeds are also polled shortly after launch, so a new feed is filled without waiting a full interval.
 - Each feed keeps a cache of its newest 3000 entries, so a show followed later can still be backfilled from items the live feed has already dropped, plus a record of read/seen keys.
 - Mark items read updates the read state for cached items so they leave the Unread tab.
@@ -456,7 +458,7 @@ Read-only lifetime and session statistics; see [1.13 Appearance, Statistics, and
 ### Automation
 
 - **Watch folder:** `.torrent` files dropped into it are added with the default folder and layout, then renamed `.added` or `.failed`.
-- **When a download finishes:** move it to another folder (it keeps seeding from there) and run a command. `%N` is the name, `%F` the folder, `%I` the info hash, `%Z` the size.
+- **When a download finishes:** move it to another folder (it keeps seeding from there) and run a command. `%N` is the name, `%F` the folder, `%I` the info hash, `%Z` the size. Each is quoted for you; quotes of your own around one (`"%N"`) do no harm. A command can also read `PT_NAME`, `PT_PATH`, `PT_INFOHASH` and `PT_SIZE`; keep `"%PT_NAME%"` in quotes, as a torrent can have any name.
 - **Tidy library** (off by default): finished episodes of followed shows also appear in a library folder as `Show/Season 01/Show - S01E02.mkv`. The torrent keeps its own files and goes on seeding. On the same drive both names are one file, so editing it in the library changes what is seeded; on another drive it is a copy. The library folder must not be, contain or sit inside a folder torrents use. Turning it on, or choosing another folder, also adds the finished episodes of torrents still in your list. A file holding neighbouring episodes is named like `Show - S01E01-E02.mkv`. `Copy episodes instead of linking them` (off by default) always makes copies. If the library folder is missing when a download finishes, the episodes are added when it is back, unless the torrent has left the list.
 
 ### Schedule
@@ -552,7 +554,7 @@ How the import works:
 ### Incoming Connections and Discovery
 
 - **Incoming connections** are enabled by default. Port 0 picks a random port; setting a fixed port requires a restart.
-- **UPnP** and **NAT-PMP** optionally ask your router to forward the listening port. PixelTorrent includes a NAT-PMP client alongside UPnP support. Both require a restart to change.
+- **UPnP** and **NAT-PMP** optionally ask your router to forward the listening port. PixelTorrent includes a NAT-PMP client alongside UPnP support. NAT-PMP opens the TCP port, and the UDP port too when uTP is on; UPnP opens TCP only. Both require a restart to change.
 - **DHT** and **LSD** are on by default and need a restart to toggle. They let you find peers without a tracker or on the local network.
 - **uTP** is off by default and needs a restart. IPv4-only mode is also off by default. On a system with IPv6 turned off, the app uses IPv4 only by itself.
 

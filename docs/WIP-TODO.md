@@ -7,6 +7,21 @@ Open items that are wanted but not built yet. Shipped work and past plans are su
 - **LEDBAT for uTP**: optional. `librqbit-utp` 0.7 (a crates.io crate, not part of the fork) only has CUBIC, and its controllers cannot be replaced from outside. It needs a fork of that crate, or support upstream. An earlier version was lost with rqbit commit `c949afb`; the plan is on branch `feat/protocol-support`.
 - **Calendar follow-ups**: Sub/Dub labels (AniList has no such data). A later season is read from its AniList name ("2nd Season", "Season 3", "II"); one without such a marker, split into parts, or released with numbers counting on from season 1 is not matched before the show is followed.
 
+## Engine faults to fix in the rqbit fork
+
+Found by reading the fork and open upstream reports (2026-12-26); not reproduced here. Each needs a commit in the fork first.
+
+- `piece_tracker.rs` `into_chunks`: a piece whose last block arrived just before a pause is not queued again (upstream #773), so the torrent stops short of 100% until a recheck.
+- `torrent_state/live/mod.rs` `pause`: the list of finished pieces is not saved, up to 16 MiB is fetched again after a crash (upstream #735).
+- `tracker_comms.rs`: HTTP trackers are asked every `min interval` instead of every `interval` (upstream #730). Private trackers may object.
+- `streaming.rs`: about eight open preview streams that wait for data can hold up every disk write (upstream PR 777).
+- `tracker_comms.rs` and `session.rs`: tracker answers and `.torrent` addresses are read without a size limit (upstream PR 775 and 776). `magnet.rs` expands `so=` ranges without one; the app refuses such links itself.
+- `upnp`: only TCP is mapped, so uTP peers cannot connect in.
+
+## Ideas
+
+- Delete to the recycle bin or trash; a seeding limit by idle time; renaming a tag; a mark on torrents whose trackers all fail; taking a PROPER or REPACK over the first release.
+
 ## Known small issues
 
 - A hybrid added twice by magnet links of its two hashes before either has fetched its metadata is listed twice.
@@ -23,6 +38,7 @@ Real downloads on Windows (2026-12-25) showed a v2 torrent stuck at 98.4% for ab
 
 ## Not tested yet
 
+- The audit round of 2026-12-26: NAT-PMP with a real router (checked against a stand-in and libnatpmp's constants), the completion command and the file dialogs on Windows by hand, UDP reachability for uTP.
 - The backlog features (PT numbers in `docs/tba plan.md`) built on 2026-12-25 have not been tried by hand on Windows. Most were tried on Linux under a virtual display or by tests only. In particular:
   - Stall flag and disk space forecast (the Windows drive and file-size calls).
   - Priorities, tracker question, Activity tab, and the smart queue with really stalled torrents.
