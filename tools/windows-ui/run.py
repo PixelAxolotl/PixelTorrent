@@ -316,7 +316,7 @@ def feed():
         eps.append((n, name, ih, data)); rss()
     episode(1); episode(2)
     app.start()
-    library = ROOT / "Library"; library.mkdir()
+    library = Path.home() / "Shows"; library.mkdir()  # on the drive of the downloads, or they are copied
     app.setting("tidy", "Tidy library")
     app.click("Add finished episodes of followed shows to a library folder")
     r = app.find("Library folder").rectangle()
