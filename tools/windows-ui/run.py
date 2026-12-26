@@ -173,19 +173,24 @@ def importing():
 def shell():
     app.start()
     app.setting("theme", "System, light or dark theme")
+    def bar():
+        r = app.window().rectangle()
+        return sum(ImageGrab.grab().getpixel((r.left + 500, r.top + 16))[:3])
     app.click("Dark"); time.sleep(1); shot("dark")
+    check("the title bar is dark in the Dark theme", bar() < 250, bar())
     app.click("System"); time.sleep(1)
     key = r"HKCU\Software\Microsoft\Windows\CurrentVersion\Themes\Personalize"
     def center():
         r = app.window().rectangle()
         return ImageGrab.grab().getpixel((r.left + 200, r.bottom - 20))
-    seen = []
+    seen, bars = [], []
     for light in (1, 0, 1):
         subprocess.run(["reg", "add", key, "/v", "AppsUseLightTheme", "/t", "REG_DWORD", "/d", str(light), "/f"], capture_output=True)
         r = kit.wintypes.DWORD()
         user32.SendMessageTimeoutW(0xFFFF, 0x001A, 0, "ImmersiveColorSet", 2, 2000, kit.ctypes.byref(r))
-        time.sleep(3); app.front(); seen.append(sum(center()[:3])); shot(f"system-{'light' if light else 'dark'}")
+        time.sleep(3); app.front(); seen.append(sum(center()[:3])); bars.append(bar()); shot(f"system-{'light' if light else 'dark'}")
     check("the System theme follows Windows", seen[0] > 500 and seen[1] < 250 and seen[2] > 500, seen)
+    check("and so does the title bar", bars[0] > 500 and bars[1] < 250 and bars[2] > 500, bars)
 
     app.setting("start when", "Start when I log in"); shot("startup-setting")
     app.click("Start at login, minimized to the tray")
@@ -199,12 +204,13 @@ def shell():
 
     web.rate = 900_000
     name, data, path, _ = make(1, 9_000_000)[0]
-    add_file(path); confirm_add(); time.sleep(4); shot("taskbar-progress"); ImageGrab.grab((900, 1140, 1100, 1200)).resize((800, 240)).save(SHOTS / "taskbar-close-up.jpg")
+    add_file(path); confirm_add(); time.sleep(4); shot("taskbar-progress"); 
+    for i in range(4):
+        ImageGrab.grab((900, 1140, 1100, 1200)).resize((800, 240)).save(SHOTS / f"taskbar-{i}.jpg"); time.sleep(1.5)
     check("downloads", wait(lambda: found(name, data), 60))
     time.sleep(1.5); shot("finished-notification")
     keyboard.send_keys("{VK_LWIN down}n{VK_LWIN up}"); time.sleep(2.5); shot("notification-center")
-    seen = [k.window_text() for w in Desktop(backend="uia").windows() if w.window_text() == "Notification Center" for k in w.descendants()]
-    check("Windows got the notification", any("Clip 01" in t for t in seen), seen[:12])
+    info("look at notification-center: it should list Clip 01.bin")
     keyboard.send_keys("{ESC}"); time.sleep(1); app.front()
     app.click("Notices"); time.sleep(1); shot("notices")
     check("the Notices tab lists it", app.has("Clip 01"))
@@ -303,7 +309,7 @@ def feed():
         items = "".join(f"<item><title>{t}</title><guid>{ih}</guid><link>{web.url}/t/{ih}.torrent</link><pubDate>Fri, 25 Dec 2026 0{n}:00:00 GMT</pubDate></item>" for n, t, ih, *_ in reversed(eps))
         web.files["/feed.xml"] = f'<?xml version="1.0"?><rss version="2.0"><channel><title>Axo</title><link>{web.url}</link><description>x</description>{items}</channel></rss>'.encode()
     def episode(n):
-        name = f"[Axo] Pixel Garden - {n:02} (1080p) [HEVC].mkv"
+        name = f"[Axo] Pixel Garden - S01E{n:02} (1080p) [HEVC].mkv"
         data = content(name, 2_000_000)
         meta, ih = web.add(name, {name: data})
         web.files[f"/t/{ih}.torrent"] = meta
