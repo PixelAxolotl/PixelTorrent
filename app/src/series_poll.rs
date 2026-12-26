@@ -595,7 +595,7 @@ pub fn process_explicit_requests(
             // A saved job in Error resumes without fetching anything.
             let resume_first = saved_job_action(&req.failed_job_id, jobs) == SavedJobAction::Resume;
             let bytes_opt: Option<Option<Vec<u8>>> =
-                if resume_first || req.link.starts_with("magnet:") {
+                if resume_first || crate::commands::is_magnet(&req.link) {
                     Some(None)
                 } else {
                     prefetched.get(&req.link).map(|b| Some(b.clone()))

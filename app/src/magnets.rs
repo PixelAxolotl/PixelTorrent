@@ -11,8 +11,6 @@ pub const MAX_LINKS: usize = 500;
 /// Longer clipboard text is some document, not links.
 const MAX_CLIPBOARD_BYTES: usize = 256 * 1024;
 
-const PREFIX: &str = "magnet:?";
-
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum Verdict {
     Ready,
@@ -86,7 +84,11 @@ impl Review {
 pub fn split_links(text: &str) -> Vec<String> {
     let mut out = Vec::new();
     for line in text.lines() {
-        let mut starts: Vec<usize> = line.match_indices(PREFIX).map(|(at, _)| at).collect();
+        let mut starts: Vec<usize> = line
+            .char_indices()
+            .map(|(at, _)| at)
+            .filter(|at| commands::is_magnet_link(&line[*at..]))
+            .collect();
         if starts.first() != Some(&0) {
             starts.insert(0, 0);
         }
@@ -141,7 +143,7 @@ pub fn review(text: &str, listed: impl Fn(&str) -> bool) -> Review {
 /// nothing but magnet links: a page that mentions one is not an offer.
 fn copied_links(text: &str) -> Vec<(String, String)> {
     let lines = || text.lines().map(str::trim).filter(|l| !l.is_empty());
-    if text.len() > MAX_CLIPBOARD_BYTES || !lines().all(|l| l.starts_with(PREFIX)) {
+    if text.len() > MAX_CLIPBOARD_BYTES || !lines().all(commands::is_magnet_link) {
         return Vec::new();
     }
     split_links(text)

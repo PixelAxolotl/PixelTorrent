@@ -1300,8 +1300,13 @@ impl Store {
     }
 
     fn write_atomic(path: &Path, bytes: &[u8]) -> Result<(), StoreError> {
+        let bak = Self::backup_path(path);
+        // Much is saved again unchanged (the queue order every minute, feeds
+        // on every poll): do not wear the disk for that.
+        if bak.exists() && fs::read(path).is_ok_and(|now| now == bytes) {
+            return Ok(());
+        }
         if path.exists() {
-            let bak = Self::backup_path(path);
             fs::copy(path, &bak).map_err(|e| {
                 log::error!(
                     "store: cannot back up {} to {}: {e}",
@@ -1619,20 +1624,30 @@ impl Store {
         feed_id: &str,
         entries: &[CachedEntry],
     ) -> Result<(), StoreError> {
+        self.save_entry_caches(&[(feed_id.to_owned(), entries.to_vec())])
+    }
+
+    /// [`Self::save_entry_cache`] for several feeds in one write.
+    pub fn save_entry_caches(
+        &self,
+        feeds: &[(String, Vec<CachedEntry>)],
+    ) -> Result<(), StoreError> {
         let mut map = self.load_cache_map()?;
-        let list = map.entry(feed_id.to_owned()).or_default();
-        for e in entries {
-            if let Some(slot) = list.iter_mut().find(|old| old.key == e.key) {
-                if e.time >= slot.time {
-                    *slot = e.clone();
+        for (feed_id, entries) in feeds {
+            let list = map.entry(feed_id.clone()).or_default();
+            for e in entries {
+                if let Some(slot) = list.iter_mut().find(|old| old.key == e.key) {
+                    if e.time >= slot.time {
+                        *slot = e.clone();
+                    }
+                } else {
+                    list.push(e.clone());
                 }
-            } else {
-                list.push(e.clone());
             }
-        }
-        if list.len() > ENTRY_CACHE_CAP {
-            list.sort_by_key(|e| e.time);
-            list.drain(..list.len() - ENTRY_CACHE_CAP);
+            if list.len() > ENTRY_CACHE_CAP {
+                list.sort_by_key(|e| e.time);
+                list.drain(..list.len() - ENTRY_CACHE_CAP);
+            }
         }
         let bytes = serde_json::to_vec_pretty(&map)?;
         Self::write_atomic(&self.cache_path(), &bytes)

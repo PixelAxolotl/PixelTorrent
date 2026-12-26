@@ -247,7 +247,7 @@ fn redact_links(input: &str) -> String {
     let mut out = String::with_capacity(input.len());
     let mut i = 0;
     while i < bytes.len() {
-        if input[i..].starts_with("magnet:?") {
+        if crate::commands::is_magnet_link(&input[i..]) {
             out.push_str("magnet:?<redacted>");
             i = skip_link_tail(bytes, i + "magnet:?".len());
             continue;
@@ -335,6 +335,10 @@ mod tests {
         assert_eq!(
             redact_links("magnet:?xt=urn:btih:abc&tr=https://tracker/passkey"),
             "magnet:?<redacted>"
+        );
+        assert_eq!(
+            redact_links("bad link: MAGNET:?tr=https://tracker/passkey"),
+            "bad link: magnet:?<redacted>"
         );
     }
 

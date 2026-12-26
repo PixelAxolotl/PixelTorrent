@@ -121,3 +121,29 @@ fn picks_corrupt_main_and_backup_is_corrupt() {
         Err(StoreError::Corrupt { .. })
     ));
 }
+
+/// The queue order is saved every minute and the feeds on every poll, mostly
+/// without a change.
+#[test]
+fn saving_the_same_again_leaves_the_file_alone() {
+    let dir = fresh_dir();
+    let store = Store::open(&dir).unwrap();
+    let (file, backup) = (dir.join("queue.json"), dir.join("queue.json.bak"));
+    store.save_queue(&["a".into()]).unwrap();
+    store.save_queue(&["b".into()]).unwrap();
+    let old = std::time::SystemTime::UNIX_EPOCH + std::time::Duration::from_secs(1_000_000_000);
+    let opened = std::fs::File::options().write(true).open(&file).unwrap();
+    opened.set_modified(old).unwrap();
+    drop(opened);
+
+    store.save_queue(&["b".into()]).unwrap();
+    assert_eq!(std::fs::metadata(&file).unwrap().modified().unwrap(), old);
+    assert!(std::fs::read_to_string(&backup).unwrap().contains('a'));
+
+    store.save_queue(&["c".into()]).unwrap();
+    assert_eq!(store.load_queue().unwrap(), ["c"]);
+    // A file without a backup gets one, changed or not.
+    std::fs::remove_file(&backup).unwrap();
+    store.save_queue(&["c".into()]).unwrap();
+    assert!(backup.exists());
+}

@@ -542,3 +542,21 @@ fn completion_notices_are_opt_in_even_for_files_that_saved_the_old_default() {
     assert!(store.load_settings().unwrap().quiet.notify_complete);
     assert!(!QuietPrefs::default().notify_complete);
 }
+
+#[test]
+fn scripts_shortcuts_and_disguised_programs_count_as_risky() {
+    let risky = [
+        "a.js",
+        "b.WSF",
+        "c.jar",
+        "d.cpl",
+        "e.reg",
+        "f.desktop",
+        "g.AppImage",
+        "h.exe.",
+        "i.exe . ",
+    ];
+    assert_eq!(quiet::suspicious_among(risky), risky);
+    let fine = ["a.json", "exe", "b.mkv.", "c.txt", "folder.exe/readme.md"];
+    assert!(quiet::suspicious_among(fine).is_empty());
+}

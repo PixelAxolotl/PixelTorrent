@@ -29,6 +29,23 @@ fn wire_adding(window: &Main, shared: &Arc<Shared>) {
                 magnets::open_review(&w, &shared, &link);
                 return;
             }
+            let link = match commands::read_add_input(&link) {
+                commands::AddInput::Magnet(link) => link,
+                // The worker fetches it and opens the Add window.
+                commands::AddInput::Web(link) => {
+                    let request = WorkerRequest::FetchHit { link, layout: None };
+                    let sent = lock_requests(&shared)
+                        .as_ref()
+                        .is_some_and(|tx| tx.send(request).is_ok());
+                    if sent {
+                        w.set_magnet_link("".into());
+                        w.set_status(commands::FETCHING_TORRENT.into());
+                    } else {
+                        w.set_status("download failed: worker unavailable".into());
+                    }
+                    return;
+                }
+            };
             let source = PendingSource::Magnet(link.clone());
             if offer_trackers(&shared, &w, &source) {
                 w.set_magnet_link("".into());
@@ -137,6 +154,67 @@ fn wire_actions(window: &Main, shared: &Arc<Shared>) {
                              id: &str| {
         commands::move_job_up(engine, id)
     });
+
+    {
+        let weak = window.as_weak();
+        let shared = shared.clone();
+        window.on_move_selection_to_end(move |top| {
+            let Some(w) = weak.upgrade() else { return };
+            let ids = selected_ids(&w);
+            if shared.is_locked() || ids.is_empty() {
+                return;
+            }
+            let mut engine = lock_engine(&shared);
+            let store = lock_store(&shared);
+            match commands::move_jobs_to_end(&mut engine, &ids, top) {
+                Ok(()) => {
+                    refresh(&w, &shared, &engine, &store);
+                    let end = if top { "top" } else { "bottom" };
+                    w.set_status(format!("Moved to the {end} of the queue").into());
+                }
+                Err(e) => report_cmd_error(&w, "command failed", &e),
+            }
+        });
+    }
+
+    {
+        let weak = window.as_weak();
+        let shared = shared.clone();
+        window.on_save_torrent_file(move |id| {
+            let Some(w) = weak.upgrade() else { return };
+            if shared.is_locked() {
+                return;
+            }
+            let made = commands::torrent_file(&*lock_engine(&shared), id.as_ref());
+            let (name, bytes) = match made {
+                Ok(file) => file,
+                Err(e) => return report_cmd_error(&w, "command failed", &e),
+            };
+            let picked = rfd::FileDialog::new()
+                .add_filter("Torrent", &["torrent"])
+                .set_file_name(name)
+                .save_file();
+            let Some(mut path) = picked else { return };
+            // Not every dialog adds the ending to a typed name. One that is
+            // added here may name a file the dialog did not ask about.
+            if !path
+                .extension()
+                .is_some_and(|e| e.eq_ignore_ascii_case("torrent"))
+            {
+                let mut name = path.into_os_string();
+                name.push(".torrent");
+                path = name.into();
+                if path.exists() {
+                    let text = format!("{} exists already", path.display());
+                    return report_error(&w, "could not save the torrent file", text);
+                }
+            }
+            match std::fs::write(&path, bytes) {
+                Ok(()) => w.set_status(format!("Saved {}", path.display()).into()),
+                Err(e) => report_error(&w, "could not save the torrent file", e),
+            }
+        });
+    }
 
     {
         let weak = window.as_weak();

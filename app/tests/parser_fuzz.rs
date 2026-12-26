@@ -199,7 +199,7 @@ fn natpmp_response_parsers_never_panic() {
         let n = rng.below(64);
         let raw = rng.bytes(n);
         let _ = net::parse_external_address_response(&raw);
-        let _ = net::parse_map_response(&raw, rng.next() as u16);
+        let _ = net::parse_map_response(&raw, net::MapProtocol::Tcp, rng.next() as u16);
     }
 }
 

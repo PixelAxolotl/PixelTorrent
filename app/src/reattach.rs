@@ -913,11 +913,11 @@ fn removed_torrent<B: Backend>(
 
 /// Blocks on the network: no lock is held.
 fn fetch_torrent<B: Backend>(backend: &B, id: &str, link: &str) -> Option<Vec<u8>> {
-    if link.starts_with("magnet:") {
+    if crate::commands::is_magnet(link) {
         backend.resolve_files(link).ok()?;
         backend.resolved_torrent_bytes(id)
     } else {
-        RealHttp::for_app().ok()?.fetch_bytes(link).ok()
+        RealHttp::for_app().ok()?.fetch_torrent(link).ok()
     }
 }
 

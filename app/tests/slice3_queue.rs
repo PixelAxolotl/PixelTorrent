@@ -162,3 +162,37 @@ fn order_survives_restart_with_unknown_appended() {
     // Saved order first (aa, cc), unknown bb appends at the end.
     assert_eq!(ids(&fresh), vec!["aa", "cc", "bb"]);
 }
+
+#[test]
+fn moving_to_an_end_keeps_the_order_and_the_other_priorities() {
+    use pixeltorrent::engine::Priority;
+    let dir = fresh_dir();
+    let mut engine = engine_in(&dir, 5);
+    for id in ["aa", "bb", "cc", "dd", "ee"] {
+        engine.add(id.into(), id.to_owned(), String::new()).unwrap();
+    }
+    let chosen = |ids: &[&str]| ids.iter().map(|id| id.to_string()).collect::<Vec<_>>();
+    // The order they were clicked in does not matter.
+    engine.move_to_end(&chosen(&["dd", "bb"]), true).unwrap();
+    assert_eq!(ids(&engine), ["bb", "dd", "aa", "cc", "ee"]);
+    engine.move_to_end(&chosen(&["bb", "aa"]), false).unwrap();
+    assert_eq!(ids(&engine), ["dd", "cc", "ee", "bb", "aa"]);
+
+    engine.set_priority("ee", Priority::High).unwrap();
+    engine.move_to_end(&chosen(&["aa"]), true).unwrap();
+    assert_eq!(ids(&engine), ["ee", "aa", "dd", "cc", "bb"]);
+
+    let before = ids(&engine);
+    assert!(matches!(
+        engine.move_to_end(&chosen(&["aa", "nope"]), false),
+        Err(EngineError::UnknownId(_))
+    ));
+    assert_eq!(ids(&engine), before);
+
+    // "ee" is Normal again: its own place in the queue was left alone.
+    engine.set_priority("ee", Priority::Normal).unwrap();
+    assert_eq!(ids(&engine), ["aa", "dd", "ee", "cc", "bb"]);
+    engine.save_all().unwrap();
+    let saved = Store::open(&dir).unwrap().load_queue().unwrap();
+    assert_eq!(saved, ids(&engine));
+}

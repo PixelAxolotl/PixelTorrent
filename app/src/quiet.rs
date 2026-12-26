@@ -204,12 +204,18 @@ pub fn drive_label(path: &str) -> String {
 
 const RISKY_EXTENSIONS: &[&str] = &[
     "exe", "scr", "bat", "cmd", "com", "pif", "lnk", "msi", "vbs", "vbe", "ps1", "hta",
+    // Script Host, control panel and console files, Java, app packages.
+    "js", "jse", "wsf", "wsh", "cpl", "msc", "reg", "scf", "jar", "msix", "appx",
+    // Linux and macOS.
+    "desktop", "appimage", "command", "pkg",
 ];
 
 /// True for file types that run code when opened. Only the final extension
 /// counts, so `movie.mkv.exe` is flagged and `exe.txt` is not.
 pub fn is_suspicious(path: &str) -> bool {
     let name = path.rsplit(['/', '\\']).next().unwrap_or(path);
+    // Windows drops dots and spaces at the end of a name.
+    let name = name.trim_end_matches(['.', ' ']);
     match name.rsplit_once('.') {
         Some((stem, ext)) if !stem.is_empty() || !ext.is_empty() => {
             let ext = ext.trim().to_ascii_lowercase();

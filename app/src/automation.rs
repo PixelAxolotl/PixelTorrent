@@ -672,23 +672,39 @@ pub struct ScriptVars<'a> {
 /// torrent metadata must never become shell source.
 pub fn expand_script(template: &str, vars: &ScriptVars) -> String {
     #[cfg(unix)]
-    let (name, path, hash) = (r#""$PT_NAME""#, r#""$PT_PATH""#, r#""$PT_INFOHASH""#);
-    #[cfg(windows)]
-    let (name, path, hash) = {
-        let quote = |s: &str| format!("\"{}\"", s.replace('"', ""));
-        (quote(vars.name), quote(vars.path), quote(vars.infohash))
-    };
+    let (name, path, hash) = ("$PT_NAME", "$PT_PATH", "$PT_INFOHASH");
+    #[cfg(not(unix))]
+    let (name, path, hash) = (
+        cmd_argument(vars.name, "PT_NAME"),
+        cmd_argument(vars.path, "PT_PATH"),
+        cmd_argument(vars.infohash, "PT_INFOHASH"),
+    );
+    #[cfg(not(unix))]
+    let (name, path, hash) = (name.as_str(), path.as_str(), hash.as_str());
     let mut out = String::with_capacity(template.len() + 32);
+    // A value inside quotes of the template gets none of its own: they would
+    // end the quotes there and leave the value outside.
+    let mut quoted = false;
+    let add = |out: &mut String, quoted: bool, value: &str| {
+        let quote = if quoted { "" } else { "\"" };
+        out.extend([quote, value, quote]);
+    };
     let mut chars = template.chars();
     while let Some(c) = chars.next() {
         if c != '%' {
             out.push(c);
+            if c == '"' {
+                quoted = !quoted;
+            } else if cfg!(unix) && c == '\\' {
+                // `sh` takes the next character as it is.
+                out.extend(chars.next());
+            }
             continue;
         }
         match chars.next() {
-            Some('N') => out.push_str(&name),
-            Some('F') => out.push_str(&path),
-            Some('I') => out.push_str(&hash),
+            Some('N') => add(&mut out, quoted, name),
+            Some('F') => add(&mut out, quoted, path),
+            Some('I') => add(&mut out, quoted, hash),
             Some('Z') => out.push_str(&vars.size_bytes.to_string()),
             Some('%') => out.push('%'),
             Some(other) => {
@@ -699,6 +715,26 @@ pub fn expand_script(template: &str, vars: &ScriptVars) -> String {
         }
     }
     out
+}
+
+/// `value` without what could end its quotes or the line in `cmd`. A Windows
+/// file name holds none of it, but the name in a torrent can hold anything.
+#[cfg_attr(unix, allow(dead_code))]
+fn cmd_safe(value: &str) -> String {
+    let unsafe_char = |c: char| c == '"' || c.is_control();
+    value.chars().filter(|c| !unsafe_char(*c)).collect()
+}
+
+/// `value` as it can stand between quotes for `cmd`. That expands `%NAME%` there
+/// too, so a value holding a percent sign is passed through `variable` (set by
+/// [`spawn_script`]): what a variable expands to is not expanded again.
+#[cfg_attr(unix, allow(dead_code))]
+fn cmd_argument(value: &str, variable: &str) -> String {
+    if value.contains('%') {
+        format!("%{variable}%")
+    } else {
+        cmd_safe(value)
+    }
 }
 
 /// Run the completion script through the platform shell without a console
@@ -729,9 +765,15 @@ pub fn spawn_script(
     if let Some(dir) = working_dir.filter(|d| d.is_dir()) {
         cmd.current_dir(dir);
     }
-    cmd.env("PT_NAME", vars.name)
-        .env("PT_PATH", vars.path)
-        .env("PT_INFOHASH", vars.infohash)
+    // `cmd` pastes a variable into the line before it reads the line, so there
+    // the values must be harmless as well. `sh` never does that.
+    #[cfg(windows)]
+    let value = cmd_safe;
+    #[cfg(not(windows))]
+    let value = str::to_owned;
+    cmd.env("PT_NAME", value(vars.name))
+        .env("PT_PATH", value(vars.path))
+        .env("PT_INFOHASH", value(vars.infohash))
         .env("PT_SIZE", vars.size_bytes.to_string())
         .stdin(std::process::Stdio::null())
         .stdout(std::process::Stdio::null())
@@ -867,4 +909,19 @@ pub fn describe_window(rule: &ScheduleRule) -> String {
 /// "Down 500 KiB/s · Up unlimited".
 pub fn describe_caps(down_kbps: u32, up_kbps: u32) -> String {
     format!("Down {} · Up {}", fmt_cap(down_kbps), fmt_cap(up_kbps))
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn a_name_stays_inside_its_quotes_on_the_cmd_line() {
+        let argument = |value: &str| cmd_argument(value, "PT_NAME");
+        assert_eq!(argument("Show & more"), "Show & more");
+        assert_eq!(argument("a\" & calc & \"b\r\nc"), "a & calc & bc");
+        // `cmd` would fill in the variable here, and read the result again.
+        assert_eq!(argument("%PT_NAME%\" & calc"), "%PT_NAME%");
+        assert_eq!(cmd_safe("%PT_NAME%\" & calc\n"), "%PT_NAME% & calc");
+    }
 }

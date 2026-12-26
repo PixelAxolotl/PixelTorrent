@@ -308,7 +308,7 @@ fn wire_search(window: &Main, shared: &Arc<Shared>) {
                         .unwrap_or(fallback)
                 }
             };
-            if link.starts_with("magnet:") {
+            if commands::is_magnet(&link) {
                 offer_add(&shared, PendingSource::Magnet(link), Some(layout));
                 return;
             }
@@ -318,10 +318,14 @@ fn wire_search(window: &Main, shared: &Arc<Shared>) {
             }
             // Download off the UI thread: the worker fetches the bytes and
             // opens the add window; nothing is written to a temp file.
-            w.set_status("fetching torrent…".into());
-            let sent = lock_requests(&shared)
-                .as_ref()
-                .is_some_and(|tx| tx.send(WorkerRequest::FetchHit { link, layout }).is_ok());
+            w.set_status(commands::FETCHING_TORRENT.into());
+            let sent = lock_requests(&shared).as_ref().is_some_and(|tx| {
+                tx.send(WorkerRequest::FetchHit {
+                    link,
+                    layout: Some(layout),
+                })
+                .is_ok()
+            });
             if !sent {
                 w.set_status("hit download failed: worker unavailable".into());
             }

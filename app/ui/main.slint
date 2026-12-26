@@ -3677,6 +3677,8 @@ export component Main inherits Window {
     in-out property <int> count-attention: 0;
     in-out property <bool> selected-paused: false;
     in-out property <int> selected-count: 0;
+    // "12.4 GB, 3.1 GB left"
+    in property <string> selected-size;
     property <bool> multi-selection: root.selected-count > 1;
     // App lock: a privacy screen over the whole window.
     in-out property <bool> locked: false;
@@ -3759,6 +3761,7 @@ export component Main inherits Window {
         || root.graph-open || root.palette-open || root.filter-editor-open || root.columns-name-open;
     property <length> priority-menu-x: 0px;
     property <length> priority-menu-y: 0px;
+    property <length> priority-menu-height: 205px;
     property <length> copy-menu-x: 0px;
     property <length> copy-menu-y: 0px;
     in-out property <string> copy-name: "";
@@ -3901,6 +3904,8 @@ export component Main inherits Window {
     callback lock-now();
     callback move-job-up(string);
     callback move-job-down(string);
+    callback move-selection-to-end(/* top */ bool);
+    callback save-torrent-file(string);
     callback open-job(string);
     // Double-click: opens the file of a finished torrent; asks which when it has several.
     callback open-job-smart(string);
@@ -4696,7 +4701,7 @@ export component Main inherits Window {
                             HorizontalLayout {
                                 spacing: 8px;
                                 add-input := PtInput {
-                                    placeholder-text: "Paste a magnet link, or drop a .torrent file here";
+                                    placeholder-text: "Paste a magnet link, web address or info hash, or drop a .torrent file here";
                                     text <=> root.magnet-link;
                                     horizontal-stretch: 1;
                                     changed has-focus => { torrents.add-menu-open = self.has-focus; }
@@ -4840,7 +4845,17 @@ export component Main inherits Window {
                                     reason: "Select a torrent";
                                     clicked => { root.request-remove-selection(true); }
                                 }
-                                Rectangle { horizontal-stretch: 1; background: transparent; }
+                                Text {
+                                    text: root.selected-count == 0 ? ""
+                                        : "\{root.selected-count} selected" + (root.selected-size == "" ? "" : " · " + root.selected-size);
+                                    horizontal-stretch: 1;
+                                    min-width: 0px;
+                                    horizontal-alignment: right;
+                                    vertical-alignment: center;
+                                    overflow: elide;
+                                    font-size: 11px;
+                                    color: Theme.text-dim;
+                                }
                                 PtButton {
                                     text: "Compact view";
                                     compact: true;
@@ -10091,13 +10106,13 @@ export component Main inherits Window {
                     }
                 }
                 MenuEntry {
-                    label: "Priority";
+                    label: "Priority and queue";
                     submenu: true;
                     clicked => {
                         context-menu.close();
                         root.priority-menu-x = root.menu-x + 472px <= root.width
                             ? root.menu-x + 236px : max(0px, root.menu-x - 236px);
-                        root.priority-menu-y = clamp(root.menu-y + 263px + root.menu-held-height, 0px, root.height - 136px);
+                        root.priority-menu-y = clamp(root.menu-y + 263px + root.menu-held-height, 0px, root.height - root.priority-menu-height);
                         root.prepare-job-menu();
                         priority-menu.show();
                     }
@@ -10153,7 +10168,7 @@ export component Main inherits Window {
                     }
                 }
                 MenuEntry {
-                    label: "Copy…";
+                    label: "Copy or save…";
                     enabled: !root.multi-selection;
                     reason: "Select one torrent";
                     clicked => {
@@ -10228,7 +10243,7 @@ export component Main inherits Window {
         x: root.priority-menu-x;
         y: root.priority-menu-y;
         width: 236px;
-        height: 136px;
+        height: root.priority-menu-height;
         close-policy: PopupClosePolicy.close-on-click-outside;
 
         Rectangle {
@@ -10250,6 +10265,30 @@ export component Main inherits Window {
                         priority-menu.close();
                     }
                 }
+                Rectangle {
+                    height: 7px;
+                    background: transparent;
+                    Rectangle {
+                        y: 3px;
+                        height: 1px;
+                        width: parent.width;
+                        background: Theme.border-subtle;
+                    }
+                }
+                MenuEntry {
+                    label: "Top of the queue";
+                    clicked => {
+                        root.move-selection-to-end(true);
+                        priority-menu.close();
+                    }
+                }
+                MenuEntry {
+                    label: "Bottom of the queue";
+                    clicked => {
+                        root.move-selection-to-end(false);
+                        priority-menu.close();
+                    }
+                }
             }
         }
     }
@@ -10259,7 +10298,7 @@ export component Main inherits Window {
         x: root.copy-menu-x;
         y: root.copy-menu-y;
         width: 236px;
-        height: 136px;
+        height: 175px;
         close-policy: PopupClosePolicy.close-on-click-outside;
 
         Rectangle {
@@ -10295,6 +10334,20 @@ export component Main inherits Window {
                     enabled: root.copy-path != "";
                     reason: "Unavailable";
                     clicked => { root.copy-field(root.menu-job-id, "path"); copy-menu.close(); }
+                }
+                Rectangle {
+                    height: 7px;
+                    background: transparent;
+                    Rectangle {
+                        y: 3px;
+                        height: 1px;
+                        width: parent.width;
+                        background: Theme.border-subtle;
+                    }
+                }
+                MenuEntry {
+                    label: "Save .torrent file…";
+                    clicked => { copy-menu.close(); root.save-torrent-file(root.menu-job-id); }
                 }
             }
         }
@@ -10861,7 +10914,7 @@ export component Main inherits Window {
                 HorizontalLayout {
                     spacing: 10px;
                     Text {
-                        text: "Download (KB/s)";
+                        text: "Download (KiB/s)";
                         width: 130px;
                         font-size: 12px;
                         color: Theme.text-muted;
@@ -10876,7 +10929,7 @@ export component Main inherits Window {
                 HorizontalLayout {
                     spacing: 10px;
                     Text {
-                        text: "Upload (KB/s)";
+                        text: "Upload (KiB/s)";
                         width: 130px;
                         font-size: 12px;
                         color: Theme.text-muted;

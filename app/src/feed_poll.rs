@@ -6,6 +6,7 @@
 
 use super::*;
 use pixeltorrent::approvals::{self, Approval, ApprovalState, Approvals};
+use pixeltorrent::commands::is_magnet;
 use pixeltorrent::decision_log::LogEntry;
 use pixeltorrent::decisions::Decisions;
 use pixeltorrent::history::{EpisodeRecord, HistoryNote};
@@ -515,10 +516,6 @@ fn fetch_item<'a>(
             false
         }
     }
-}
-
-fn is_magnet(link: &str) -> bool {
-    link.starts_with("magnet:")
 }
 
 fn history_records(store: &Store) -> Vec<EpisodeRecord> {

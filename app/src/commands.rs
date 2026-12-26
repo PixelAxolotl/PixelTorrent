@@ -122,12 +122,74 @@ fn http_url_ok(s: &str) -> bool {
     matches!(url.scheme(), "http" | "https") && url.host_str().is_some_and(|host| !host.is_empty())
 }
 
-pub fn decode_magnet(link: &str) -> Result<(String, Option<String>), CmdError> {
-    if !link.starts_with("magnet:?xt=") {
-        return Err(bad_magnet("link must start with magnet:?xt="));
+/// Whether `link` is a magnet rather than an address to download from.
+pub fn is_magnet(link: &str) -> bool {
+    let scheme = link.get(.."magnet:".len());
+    scheme.is_some_and(|scheme| scheme.eq_ignore_ascii_case("magnet:"))
+}
+
+/// Whether `text` starts like a usable magnet link. The parameters of one come in any
+/// order, so the hash is not always first.
+pub fn is_magnet_link(text: &str) -> bool {
+    let start = text.get(.."magnet:?".len());
+    start.is_some_and(|start| start.eq_ignore_ascii_case("magnet:?"))
+}
+
+/// Most files a magnet link may choose with `so=`.
+const MAX_MAGNET_FILES: usize = 100_000;
+
+/// Read a magnet link. The engine turns a file range such as `so=0-99999999999`
+/// into a list of every number in it, which takes all memory, so a link with
+/// one is refused before it gets there.
+pub fn parse_magnet(link: &str) -> Result<librqbit::Magnet, String> {
+    let url = url::Url::parse(link).map_err(|e| e.to_string())?;
+    let mut files = 0usize;
+    for (_, value) in url.query_pairs().filter(|(key, _)| key == "so") {
+        for part in value.split(',') {
+            let ends = part.split_once('-').unwrap_or((part, part));
+            if let (Ok(first), Ok(last)) = (ends.0.parse::<usize>(), ends.1.parse::<usize>()) {
+                files = files.saturating_add(last.saturating_sub(first).saturating_add(1));
+            }
+        }
     }
-    let magnet =
-        librqbit::Magnet::parse(link).map_err(|_| bad_magnet("unparseable magnet link"))?;
+    if files > MAX_MAGNET_FILES {
+        return Err("the link chooses too many files".to_owned());
+    }
+    librqbit::Magnet::parse(link).map_err(|e| e.to_string())
+}
+
+/// What was typed or pasted into the add box.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum AddInput {
+    Magnet(String),
+    /// The web address of a .torrent file.
+    Web(String),
+}
+
+/// Read the add box: a magnet link, the address of a .torrent file, or only an
+/// info hash (40 hexadecimal digits, or 32 of base32).
+pub fn read_add_input(text: &str) -> AddInput {
+    let text = text.trim();
+    let hex = text.len() == 40 && text.bytes().all(|b| b.is_ascii_hexdigit());
+    let base32 = text.len() == 32
+        && text
+            .bytes()
+            .all(|b| b.is_ascii_alphabetic() || (b'2'..=b'7').contains(&b));
+    if hex || base32 {
+        AddInput::Magnet(format!("magnet:?xt=urn:btih:{text}"))
+    } else if http_url_ok(text) {
+        AddInput::Web(text.to_owned())
+    } else {
+        AddInput::Magnet(text.to_owned())
+    }
+}
+
+pub fn decode_magnet(link: &str) -> Result<(String, Option<String>), CmdError> {
+    let link = link.trim();
+    if !is_magnet_link(link) {
+        return Err(bad_magnet("link must start with magnet:?"));
+    }
+    let magnet = parse_magnet(link).map_err(|_| bad_magnet("unparseable magnet link"))?;
     match magnet_id(&magnet) {
         Some(id) => Ok((id, magnet.name)),
         None => Err(bad_magnet("magnet has no info hash")),
@@ -259,6 +321,20 @@ pub fn torrent_name_from_url(link: &str) -> String {
         trimmed.chars().take(120).collect()
     }
 }
+
+/// What to call a downloaded .torrent in the Add window: the torrent's own
+/// name, or the file name in its address (often just "download.php").
+pub fn torrent_label(link: &str, bytes: &[u8]) -> String {
+    let meta = librqbit::torrent_from_bytes(bytes).ok();
+    let name = meta.and_then(|meta| Some(meta.info.data.name.as_ref()?.to_string()));
+    match name {
+        Some(name) if !name.trim().is_empty() => name.trim().chars().take(120).collect(),
+        _ => torrent_name_from_url(link),
+    }
+}
+
+/// The status line while a .torrent file is downloaded.
+pub const FETCHING_TORRENT: &str = "fetching torrent…";
 
 /// Checked file indices, high priority first, filename order inside each class.
 /// Priority values: 2 = high, 1 = normal, 0 = low.
@@ -687,7 +763,7 @@ pub fn commit_torrent_bytes<B: crate::engine::Backend>(
 /// hashes and a job is listed under one of them, so what is known of each job's
 /// torrent is asked too.
 pub fn job_of_magnet<B: crate::engine::Backend>(engine: &Engine<B>, link: &str) -> Option<String> {
-    let magnet = librqbit::Magnet::parse(link).ok()?;
+    let magnet = parse_magnet(link).ok()?;
     let v2 = magnet.as_id32().map(|v2| v2.truncate_for_dht());
     let ids: Vec<String> = magnet
         .as_id20()
@@ -1095,6 +1171,17 @@ fn compare_eta(a: Option<u64>, b: Option<u64>, desc: bool) -> std::cmp::Ordering
     }
 }
 
+/// Whether a torrent answers to the text in the filter box: every word is in
+/// its name, in any order, or the text is the start of its info hash.
+fn matches_text(job: &Job, shown: &str, needle: &str) -> bool {
+    let name = job.name.to_lowercase();
+    let mut words = needle.split_whitespace();
+    // Shorter hex text ("bad", "1080") is far more likely part of a name.
+    let hash = needle.trim();
+    words.all(|word| shown.contains(word) || name.contains(word))
+        || (hash.len() >= 8 && job.id.starts_with(hash))
+}
+
 /// Filter and order a job snapshot for the torrent table.
 pub fn query_jobs(
     jobs: &[Job],
@@ -1105,17 +1192,13 @@ pub fn query_jobs(
 ) -> Vec<Job> {
     use std::cmp::Ordering;
     let needle = text_filter.to_lowercase();
-    // The list shows the short name, so it is what sorts; a search matches
-    // that or the full name.
+    // The list shows the short name, so it is what sorts.
     let mut keyed: Vec<(String, Job)> = jobs
         .iter()
         .filter(|j| matches_status(j, status))
         .filter_map(|j| {
             let shown = crate::release::display_name(&j.name).to_lowercase();
-            let hit = needle.is_empty()
-                || shown.contains(&needle)
-                || j.name.to_lowercase().contains(&needle);
-            hit.then(|| (shown, j.clone()))
+            matches_text(j, &shown, &needle).then(|| (shown, j.clone()))
         })
         .collect();
     if sort_by == SortField::Queue {
@@ -1288,6 +1371,21 @@ impl HeldMessages {
     }
 }
 
+/// A size as the torrent list shows it.
+pub fn format_size(bytes: u64) -> String {
+    const GB: u64 = 1_073_741_824;
+    const MB: u64 = 1_048_576;
+    if bytes >= GB {
+        format!("{:.1} GB", bytes as f64 / GB as f64)
+    } else if bytes >= MB {
+        format!("{:.1} MB", bytes as f64 / MB as f64)
+    } else if bytes >= 1024 {
+        format!("{:.0} kB", bytes as f64 / 1024.0)
+    } else {
+        format!("{bytes} B")
+    }
+}
+
 /// Speed text shared by the table and the tray tooltip.
 pub fn format_speed(bytes_per_sec: u64) -> String {
     if bytes_per_sec >= 1_048_576 {
@@ -1314,8 +1412,17 @@ pub fn all_jobs_paused(jobs: &[Job]) -> bool {
     jobs.iter().any(paused_unfinished) && !jobs.iter().any(pause_all_applies)
 }
 
+/// Download and upload rate of all torrents together, in bytes per second. The
+/// ones that only seed count too.
+pub fn total_speeds(jobs: &[Job]) -> (u64, u64) {
+    let live = |j: &&Job| matches!(j.state, JobState::Active | JobState::Done);
+    jobs.iter().filter(live).fold((0, 0), |(down, up), j| {
+        (down + j.down_speed, up + j.up_speed)
+    })
+}
+
 /// Tray tooltip: "Paused" when the unfinished work is paused, otherwise live
-/// totals from active jobs (or just the app name when there are no jobs).
+/// totals of every torrent (or just the app name when there are no jobs).
 pub fn tray_tooltip(jobs: &[Job]) -> String {
     if jobs.is_empty() {
         return "PixelTorrent".to_owned();
@@ -1323,16 +1430,7 @@ pub fn tray_tooltip(jobs: &[Job]) -> String {
     if all_jobs_paused(jobs) {
         return "PixelTorrent — Paused".to_owned();
     }
-    let down: u64 = jobs
-        .iter()
-        .filter(|j| j.state == JobState::Active)
-        .map(|j| j.down_speed)
-        .sum();
-    let up: u64 = jobs
-        .iter()
-        .filter(|j| j.state == JobState::Active)
-        .map(|j| j.up_speed)
-        .sum();
+    let (down, up) = total_speeds(jobs);
     format!(
         "PixelTorrent — ↓ {} · ↑ {}",
         format_speed(down),
@@ -1341,20 +1439,25 @@ pub fn tray_tooltip(jobs: &[Job]) -> String {
 }
 
 /// Tray "Pause all"/"Resume all": pause active and queued jobs, or resume
-/// every paused job when nothing runnable remains.
+/// every paused job when nothing runnable remains. One torrent that refuses
+/// (its files are being moved, say) does not hold up the others; the first
+/// refusal is returned at the end.
 pub fn toggle_pause_all<B: crate::engine::Backend>(engine: &mut Engine<B>) -> Result<(), CmdError> {
     let jobs = engine.jobs();
+    let mut result = Ok(());
     if all_jobs_paused(&jobs) {
         for job in jobs.iter().filter(|j| paused_unfinished(j)) {
             engine.allow_on_metered(&job.id);
-            engine.resume(&job.id).map_err(CmdError::from)?;
+            let resumed = engine.resume(&job.id).map_err(CmdError::from);
+            result = result.and(resumed);
         }
     } else {
         for job in jobs.iter().filter(|j| pause_all_applies(j)) {
-            engine.pause(&job.id).map_err(CmdError::from)?;
+            let paused = engine.pause(&job.id).map_err(CmdError::from);
+            result = result.and(paused);
         }
     }
-    Ok(())
+    result
 }
 
 #[derive(Clone, Copy)]
@@ -2592,6 +2695,54 @@ pub fn move_job_down<B: crate::engine::Backend>(
     id: &str,
 ) -> Result<(), CmdError> {
     engine.move_down(id).map_err(CmdError::from)
+}
+
+/// Put these torrents first in the queue, or last, among those of their own
+/// priority. They keep their order.
+pub fn move_jobs_to_end<B: crate::engine::Backend>(
+    engine: &mut Engine<B>,
+    ids: &[String],
+    top: bool,
+) -> Result<(), CmdError> {
+    engine.move_to_end(ids, top).map_err(CmdError::from)
+}
+
+/// The torrent's metadata as a `.torrent` file, and a name to save it under.
+pub fn torrent_file<B: crate::engine::Backend>(
+    engine: &Engine<B>,
+    id: &str,
+) -> Result<(String, Vec<u8>), CmdError> {
+    let jobs = engine.jobs();
+    let Some(job) = jobs.iter().find(|j| j.id == id) else {
+        return Err(EngineError::UnknownId(id.to_owned()).into());
+    };
+    let bytes = engine.torrent_of(id).ok_or_else(|| {
+        CmdError::new(
+            "not_ready",
+            "This torrent's details have not arrived from its peers yet",
+        )
+    })?;
+    let name = crate::engine::data_folder_name(&job.name, id);
+    Ok((format!("{name}.torrent"), bytes))
+}
+
+/// "12.4 GB, 3.1 GB left": the size of the selected torrents together, for
+/// the bar above the list. Empty while no size is known.
+pub fn selection_size<'a>(chosen: impl Iterator<Item = &'a Job>) -> String {
+    let (mut size, mut here) = (0u64, 0u64);
+    for job in chosen {
+        size += job.size_bytes;
+        here += job.downloaded_bytes.min(job.size_bytes);
+    }
+    if size == 0 {
+        return String::new();
+    }
+    let left = size - here;
+    let total = format_size(size);
+    match left {
+        0 => total,
+        left => format!("{total}, {} left", format_size(left)),
+    }
 }
 
 pub fn set_jobs_priority<B: crate::engine::Backend>(

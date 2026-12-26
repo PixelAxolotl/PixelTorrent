@@ -416,6 +416,17 @@ fn script_expansion() {
         expand_script("copy %F x_%I %Z 100%% %N %q %", &v),
         "copy \"D:\\dl\\My Show\" x_\"abc\" 42 100% \"My Show\" %q %"
     );
+    // Inside quotes of the template a value gets no second pair.
+    #[cfg(unix)]
+    assert_eq!(
+        expand_script(r#"say "Done: %N" %I \"%I\""#, &v),
+        r#"say "Done: $PT_NAME" "$PT_INFOHASH" \""$PT_INFOHASH"\""#
+    );
+    #[cfg(windows)]
+    assert_eq!(
+        expand_script(r#"say "Done: %N" %I"#, &v),
+        r#"say "Done: My Show" "abc""#
+    );
 }
 
 #[test]
@@ -499,4 +510,43 @@ fn day_and_time_text() {
     };
     assert_eq!(describe_window(&rule), "Mon-Fri 22:00-06:00");
     assert_eq!(describe_caps(0, 50), "Down unlimited · Up 50 KiB/s");
+}
+
+/// `cmd` pastes variables into its line before reading it, so a name could
+/// close its quotes and start a program of its own.
+#[cfg(windows)]
+#[test]
+fn a_torrent_name_cannot_run_a_command() {
+    let d = dir("injection");
+    let (bait, seen) = (d.join("bait.txt"), d.join("seen.txt"));
+    let run_with = |placeholder: &str, name: String| {
+        let _ = std::fs::remove_file(&seen);
+        let vars = ScriptVars {
+            name: &name,
+            path: "x",
+            infohash: "abc",
+            size_bytes: 1,
+        };
+        let template = format!("echo {placeholder}> \"{}\"", seen.display());
+        spawn_script(&template, &vars, None).unwrap();
+        for _ in 0..100 {
+            if std::fs::read_to_string(&seen).is_ok_and(|text| text.ends_with('\n')) {
+                break;
+            }
+            std::thread::sleep(std::time::Duration::from_millis(100));
+        }
+        std::thread::sleep(std::time::Duration::from_millis(300));
+        assert!(!bait.exists(), "{name} ran a command");
+        std::fs::read_to_string(&seen).unwrap().trim().to_owned()
+    };
+    let attack = format!("\" & echo x> \"{}\" & rem \"", bait.display());
+    // With quotes in the user's own command too.
+    for placeholder in ["%N", "\"%N\""] {
+        let run = |name: String| run_with(placeholder, name);
+        run(attack.clone());
+        run(format!("%PT_NAME%{attack}"));
+        run(format!("%PT_NAME%\r\n{attack}"));
+        run(format!("Show & echo x> {}", bait.display()));
+        assert_eq!(run("100% Show & more".into()), "\"100% Show & more\"");
+    }
 }
