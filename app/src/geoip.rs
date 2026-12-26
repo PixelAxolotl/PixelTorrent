@@ -1,13 +1,17 @@
-//! Minimal, dependency-free MaxMind DB (.mmdb) reader used for optional peer
-//! country lookup. Supports IPv4 and IPv6 lookups, 24/28/32-bit records, and
+//! Minimal MaxMind DB (.mmdb) reader used for optional peer country lookup,
+//! plus the built-in DB-IP country database. Supports IPv4 and IPv6 lookups, 24/28/32-bit records, and
 //! the pointer/string/map/array/uint types found in country databases.
 //! All reads are bounds-checked and resource-budgeted; malformed databases
 //! fail at open time or return `None` from lookups.
 
 use std::fmt;
+use std::io::Read;
 use std::net::{IpAddr, Ipv6Addr};
 use std::path::Path;
 
+/// DB-IP "IP to Country Lite", gzipped. CC BY 4.0, https://db-ip.com; the
+/// credit is shown in Settings. `tools/update-geoip.ps1` fetches a newer one.
+const BUNDLED_GZ: &[u8] = include_bytes!("../assets/dbip-country-lite.mmdb.gz");
 const METADATA_MARKER: &[u8] = b"\xab\xcd\xefMaxMind.com";
 const METADATA_SCAN: usize = 128 * 1024;
 const MAX_DB_SIZE: usize = 256 * 1024 * 1024;
@@ -364,6 +368,30 @@ fn parse_metadata(bytes: &[u8]) -> Result<Metadata, GeoIpError> {
 }
 
 impl GeoIp {
+    /// The database that ships inside the program.
+    pub fn bundled() -> Result<Self, GeoIpError> {
+        let mut data = Vec::new();
+        flate2::read::GzDecoder::new(BUNDLED_GZ)
+            .take(MAX_DB_SIZE as u64 + 1)
+            .read_to_end(&mut data)
+            .map_err(|e| GeoIpError::Io(e.to_string()))?;
+        Self::from_bytes(data)
+    }
+
+    /// The user's own file when `path` names one, else the built-in database.
+    /// A file that cannot be read also falls back to the built-in one, and
+    /// its error comes back so it can be reported.
+    pub fn load(path: &str) -> (Result<Self, GeoIpError>, Option<GeoIpError>) {
+        let path = path.trim();
+        if path.is_empty() {
+            return (Self::bundled(), None);
+        }
+        match Self::open(Path::new(path)) {
+            Ok(db) => (Ok(db), None),
+            Err(e) => (Self::bundled(), Some(e)),
+        }
+    }
+
     pub fn open(path: &Path) -> Result<Self, GeoIpError> {
         let meta = std::fs::metadata(path).map_err(|e| GeoIpError::Io(e.to_string()))?;
         if !meta.is_file() {

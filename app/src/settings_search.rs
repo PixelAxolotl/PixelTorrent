@@ -125,7 +125,7 @@ pub const SETTINGS: &[Setting] = &[
     entry("blocklist-file", 1, "Blocklist file", "ip filter path"),
     entry("blocklist-url", 1, "Blocklist web address", "ip filter url link"),
     entry("geoip", 1, "Show which country peers are in", "geoip flag location"),
-    entry("geoip-db", 1, "Country database file", "geoip mmdb maxmind"),
+    entry("geoip-db", 1, "Own database file", "geoip mmdb maxmind country db-ip"),
 ];
 
 /// The name of a settings section, as the side list shows it.

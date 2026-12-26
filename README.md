@@ -144,7 +144,7 @@ The details pane sits below the torrent table and has five tabs:
 | My port forwards, proxy, or DHT change did nothing. | Fields marked `*` in Settings > Advanced apply after a restart. Save settings, close PixelTorrent, and open it again. |
 | Speed stays low or ignores my limit. | Check the speed pill for Reduced mode, then right-click it to inspect both presets. A limit of 0 means unlimited. Also check the per-torrent and total connection caps in Advanced. |
 | Import finds no qBittorrent torrents. | Close qBittorrent, then click `Choose a folder.` and point it at the qBittorrent profile folder (the one containing `BT_backup`) or at `BT_backup` itself. |
-| GeoIP country column shows `-` everywhere. | Turn on `Show which country peers are in *` and give PixelTorrent a MaxMind `.mmdb` country database. No GeoIP database is bundled; restart after changing it. |
+| GeoIP country column shows `-` everywhere. | Turn on `Show which country peers are in *` and restart. A country database is built in. |
 
 ---
 
@@ -161,4 +161,4 @@ The details pane sits below the torrent table and has five tabs:
 
 PixelTorrent is free software licensed under the GNU General Public License v3.0 only (`GPL-3.0-only`). See [`LICENSE`](LICENSE) for the full text.
 
-Third-party components keep their own terms. That includes the rqbit fork under `third-party/rqbit` (Apache-2.0), the Rust crates listed in `app/Cargo.toml`, and the bundled fonts under `app/ui/fonts` (their SIL Open Font License texts are included alongside the font files).
+Third-party components keep their own terms. That includes the rqbit fork under `third-party/rqbit` (Apache-2.0), the Rust crates listed in `app/Cargo.toml`, and the bundled fonts under `app/ui/fonts` (their SIL Open Font License texts are included alongside the font files). The built-in peer country database is [IP Geolocation by DB-IP](https://db-ip.com), licensed [CC BY 4.0](https://creativecommons.org/licenses/by/4.0/).
