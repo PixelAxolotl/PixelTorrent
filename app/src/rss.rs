@@ -263,7 +263,8 @@ impl RealHttp {
         self.fetch_with_status(url, max).map_err(|e| e.message)
     }
 
-    fn fetch_with_status(&self, url: &str, max: usize) -> Result<Vec<u8>, FetchError> {
+    /// [`Self::fetch_bytes_limit`], keeping the HTTP status of a failure.
+    pub fn fetch_with_status(&self, url: &str, max: usize) -> Result<Vec<u8>, FetchError> {
         debug_assert!(
             tokio::runtime::Handle::try_current().is_err(),
             "RealHttp::fetch_bytes must not run inside a Tokio runtime"

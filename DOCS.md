@@ -439,7 +439,7 @@ The Notices tab keeps the last 100 finished downloads, warnings and errors, with
 - **Blocklist:** use the recommended list and refresh it every so many days.
 - **Opening links and files:** make PixelTorrent the default for magnet links and `.torrent` files.
 - **Copied links:** `Offer to add magnet links I copy` is off until you turn it on. While on, the app looks at the clipboard once a second (not while locked), and offers to review a newly copied magnet link once per run. Text that is not only magnet links is ignored, and nothing is added without confirming.
-- **Updates:** check GitHub once a day for a newer version. Nothing is installed for you.
+- **Updates:** check GitHub once a day for a newer version (off by default), or press Check now. A newer release shows a notice beside the tabs: click it to open the release page, or close it to hide it until the next release. Nothing is installed for you.
 - **Backup:** save settings, feeds, rules, followed shows, release picks, tags, episode history and quality presets to one file, or restore from it. Torrents, the app lock and the library folder list are not included. The file holds your feed addresses, so keep it private.
 
 ### App Lock

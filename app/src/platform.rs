@@ -168,6 +168,28 @@ pub fn hide_minimized_frame(hwnd: windows_sys::Win32::Foundation::HWND) {
     }
 }
 
+/// Open a web page in the default browser.
+pub fn open_url(url: &str) -> io::Result<()> {
+    if !url.starts_with("https://") {
+        return Err(io::Error::new(
+            io::ErrorKind::InvalidInput,
+            "not an https address",
+        ));
+    }
+    #[cfg(windows)]
+    {
+        Command::new("explorer.exe").arg(url).spawn().map(|_| ())
+    }
+    #[cfg(target_os = "macos")]
+    {
+        launch(Command::new("open").arg(url))
+    }
+    #[cfg(all(unix, not(target_os = "macos")))]
+    {
+        launch(Command::new("xdg-open").arg(url))
+    }
+}
+
 #[cfg(windows)]
 pub fn open(path: &Path, select: bool) -> io::Result<()> {
     use std::os::windows::process::CommandExt;

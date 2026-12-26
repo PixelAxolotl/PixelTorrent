@@ -3427,6 +3427,7 @@ export component Main inherits Window {
     in property <int> feed-problems;
     in property <[DriveRow]> drive-rows;
     in property <string> disk-warning;
+    in property <string> update-notice;
     in-out property <[FeedItemRow]> feed-items;
     in-out property <string> selected-feed-id;
     in-out property <string> selected-feed-entry;
@@ -4085,6 +4086,8 @@ export component Main inherits Window {
     callback backup-settings();
     callback restore-settings();
     callback check-updates();
+    callback open-update();
+    callback dismiss-update();
     callback force-start-job(string);
     callback open-limits(string);
     callback save-limits(string, string, string, string);
@@ -4444,6 +4447,52 @@ export component Main inherits Window {
                                 underline: true;
                                 y: (parent.height - self.height) / 2;
                                 clicked => { root.active-tab = 3; }
+                            }
+                        }
+                    }
+
+                    // A newer release: click opens its page, the cross hides it.
+                    if root.update-notice != "": Rectangle {
+                        height: 28px;
+                        border-radius: 14px;
+                        background: Theme.surface;
+                        border-width: 1px;
+                        border-color: Theme.accent;
+                        y: (parent.height - self.height) / 2;
+                        HorizontalLayout {
+                            padding-left: 12px;
+                            padding-right: 4px;
+                            spacing: 6px;
+                            Rectangle {
+                                horizontal-stretch: 0;
+                                open-ta := TouchArea {
+                                    mouse-cursor: pointer;
+                                    clicked => { root.open-update(); }
+                                }
+                                HorizontalLayout {
+                                    Text {
+                                        text: root.update-notice;
+                                        font-size: 12px;
+                                        color: Theme.text;
+                                        vertical-alignment: center;
+                                    }
+                                }
+                            }
+                            Rectangle {
+                                width: 20px;
+                                height: 20px;
+                                y: (parent.height - self.height) / 2;
+                                border-radius: 10px;
+                                background: close-ta.has-hover ? Theme.surface-hover : transparent;
+                                Text {
+                                    text: "×";
+                                    font-size: 14px;
+                                    color: Theme.text-muted;
+                                }
+                                close-ta := TouchArea {
+                                    mouse-cursor: pointer;
+                                    clicked => { root.dismiss-update(); }
+                                }
                             }
                         }
                     }

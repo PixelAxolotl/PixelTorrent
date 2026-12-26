@@ -45,6 +45,13 @@ pub struct QuietPrefs {
     pub update_check: bool,
     /// Unix time of the last update check.
     pub update_checked_at: u64,
+    /// The newest release the last check found, so its notice is still there
+    /// after a restart. Empty when this build was up to date.
+    pub update_tag: String,
+    /// The release page of `update_tag`.
+    pub update_url: String,
+    /// The release whose notice the user closed.
+    pub update_dismissed: String,
     /// Refresh the blocklist in the background.
     pub blocklist_auto_update: bool,
     /// Days between blocklist refreshes.
@@ -102,6 +109,9 @@ impl Default for QuietPrefs {
             warn_suspicious: true,
             update_check: false,
             update_checked_at: 0,
+            update_tag: String::new(),
+            update_url: String::new(),
+            update_dismissed: String::new(),
             blocklist_auto_update: false,
             blocklist_update_days: 7,
             blocklist_updated_at: 0,
@@ -373,6 +383,10 @@ pub struct ReleaseInfo {
 pub const LATEST_RELEASE_API: &str =
     "https://api.github.com/repos/PixelAxolotl/PixelTorrent/releases/latest";
 
+/// Only pages under this are opened from a release answer.
+const PROJECT_PAGE: &str = "https://github.com/PixelAxolotl/PixelTorrent/";
+const RELEASES_PAGE: &str = "https://github.com/PixelAxolotl/PixelTorrent/releases";
+
 /// Pull the tag and page URL out of a GitHub release JSON document.
 pub fn parse_release(json: &str) -> Option<ReleaseInfo> {
     let v: serde_json::Value = serde_json::from_str(json).ok()?;
@@ -383,8 +397,8 @@ pub fn parse_release(json: &str) -> Option<ReleaseInfo> {
     let url = v
         .get("html_url")
         .and_then(|u| u.as_str())
-        .filter(|u| u.starts_with("https://"))
-        .unwrap_or("https://github.com/PixelAxolotl/PixelTorrent/releases")
+        .filter(|u| u.starts_with(PROJECT_PAGE))
+        .unwrap_or(RELEASES_PAGE)
         .to_owned();
     Some(ReleaseInfo { tag, url })
 }
@@ -406,6 +420,61 @@ pub fn is_newer(current: &str, candidate: &str) -> bool {
     a.resize(n, 0);
     b.resize(n, 0);
     b > a
+}
+
+/// What one look at GitHub found.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum UpdateStatus {
+    /// Nothing has been released yet.
+    NoReleases,
+    UpToDate,
+    Newer(ReleaseInfo),
+}
+
+/// Read the answer of [`LATEST_RELEASE_API`]: the body, or the HTTP status and
+/// message of a failed request. GitHub answers 404 while there is no release.
+pub fn update_status(
+    current: &str,
+    answer: Result<&[u8], (Option<u16>, String)>,
+) -> Result<UpdateStatus, String> {
+    let body = match answer {
+        Ok(body) => body,
+        Err((Some(404), _)) => return Ok(UpdateStatus::NoReleases),
+        Err((_, message)) => return Err(message),
+    };
+    let release = parse_release(&String::from_utf8_lossy(body))
+        .ok_or("the release answer was not understood")?;
+    Ok(if is_newer(current, &release.tag) {
+        UpdateStatus::Newer(release)
+    } else {
+        UpdateStatus::UpToDate
+    })
+}
+
+impl QuietPrefs {
+    /// Remember what a check found. True when it is a release not seen before,
+    /// which is worth a desktop notice.
+    pub fn record_update(&mut self, status: &UpdateStatus) -> bool {
+        let (tag, url) = match status {
+            UpdateStatus::Newer(r) => (r.tag.as_str(), r.url.as_str()),
+            _ => ("", ""),
+        };
+        let is_new = !tag.is_empty() && self.update_tag != tag;
+        self.update_tag = tag.to_owned();
+        self.update_url = url.to_owned();
+        is_new
+    }
+
+    /// The release to show a notice for: newer than this build (it may have
+    /// been installed since the check) and not closed by the user.
+    pub fn pending_update(&self, current: &str) -> Option<ReleaseInfo> {
+        (self.update_tag != self.update_dismissed && is_newer(current, &self.update_tag)).then(
+            || ReleaseInfo {
+                tag: self.update_tag.clone(),
+                url: self.update_url.clone(),
+            },
+        )
+    }
 }
 
 /// True when a periodic task last run at `last` is due again.
@@ -433,6 +502,33 @@ mod tests {
         assert!(is_newer("0.9.0", "0.10.0"));
         assert!(!is_newer("0.2.0", "v0.2"));
         assert!(!is_newer("1.0.0", "garbage"));
+    }
+
+    #[test]
+    fn missing_releases_are_not_an_error() {
+        let failed = |status| update_status("0.1.0", Err((status, "boom".to_owned())));
+        assert_eq!(failed(Some(404)), Ok(UpdateStatus::NoReleases));
+        assert_eq!(failed(Some(500)), Err("boom".to_owned()));
+        assert_eq!(failed(None), Err("boom".to_owned()));
+        assert!(update_status("0.1.0", Ok(b"<html>")).is_err());
+    }
+
+    #[test]
+    fn a_newer_release_is_announced_once_and_can_be_closed() {
+        let body = br#"{"tag_name":"v0.2.0","html_url":"https://example.com/x"}"#;
+        let found = update_status("0.1.0", Ok(body)).unwrap();
+        let mut q = QuietPrefs::default();
+        assert!(q.record_update(&found));
+        assert!(!q.record_update(&found));
+        let shown = q.pending_update("0.1.0").unwrap();
+        assert_eq!(shown.tag, "v0.2.0");
+        // A page outside the project is never opened.
+        assert_eq!(shown.url, RELEASES_PAGE);
+        assert_eq!(q.pending_update("0.2.0"), None);
+        q.update_dismissed = shown.tag;
+        assert_eq!(q.pending_update("0.1.0"), None);
+        assert!(!q.record_update(&UpdateStatus::UpToDate));
+        assert_eq!(q.update_tag, "");
     }
 
     #[test]

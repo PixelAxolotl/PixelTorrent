@@ -4850,6 +4850,7 @@ fn push_settings_to_ui(window: &Main, settings: &Settings) {
     window.set_q_smart_queue(q.smart_queue);
     window.set_q_warn_suspicious(q.warn_suspicious);
     window.set_q_update_check(q.update_check);
+    window.set_update_notice(update_notice(q).into());
     window.set_q_blocklist_auto(q.blocklist_auto_update);
     window.set_q_blocklist_days(q.blocklist_update_days.to_string().into());
     push_caps_to_ui(window, settings);
@@ -5870,7 +5871,6 @@ struct QuietState {
 }
 
 static BACKGROUND_BUSY: AtomicBool = AtomicBool::new(false);
-static UPDATE_ANNOUNCED: AtomicBool = AtomicBool::new(false);
 
 /// One second of quiet-background work: low-disk hold, completion and
 /// failure notices, and (every minute) the slow network chores.
@@ -6051,15 +6051,53 @@ fn update_quiet_prefs(shared: &Arc<Shared>, edit: impl FnOnce(&mut quiet::QuietP
     }
 }
 
-/// Fetch the latest release tag. `Ok(Some)` only when it is newer than this
-/// build.
-fn fetch_newer_release(shared: &Arc<Shared>) -> Result<Option<quiet::ReleaseInfo>, String> {
-    let bytes = shared
+/// Ask GitHub for the latest release, remember the answer and show or clear the
+/// notice. A release seen for the first time also goes to the notice list and
+/// the desktop.
+fn check_for_update(shared: &Arc<Shared>) -> Result<quiet::UpdateStatus, String> {
+    let answer = shared
         .http
-        .fetch_bytes_limit(quiet::LATEST_RELEASE_API, 1024 * 1024)?;
-    let text = String::from_utf8_lossy(&bytes);
-    let release = quiet::parse_release(&text).ok_or("the release answer was not understood")?;
-    Ok(quiet::is_newer(env!("CARGO_PKG_VERSION"), &release.tag).then_some(release))
+        .fetch_with_status(quiet::LATEST_RELEASE_API, 1024 * 1024);
+    let status = quiet::update_status(
+        env!("CARGO_PKG_VERSION"),
+        match &answer {
+            Ok(body) => Ok(body),
+            Err(e) => Err((e.status, e.message.clone())),
+        },
+    )?;
+    let mut is_new = false;
+    update_quiet_prefs(shared, |q| is_new = q.record_update(&status));
+    if let (true, quiet::UpdateStatus::Newer(release)) = (is_new, &status) {
+        let msg = format!("PixelTorrent {} is available: {}", release.tag, release.url);
+        extras_ui::record(shared, notices::Kind::Done, "Update available", &msg);
+        tray_notify(shared, "Update available", &msg, false);
+    }
+    post_update_notice(shared);
+    Ok(status)
+}
+
+/// The text of the header's update notice; empty hides it.
+fn update_notice(q: &quiet::QuietPrefs) -> String {
+    q.pending_update(env!("CARGO_PKG_VERSION"))
+        .map(|r| {
+            let version = r.tag.trim_start_matches(['v', 'V']);
+            format!("Version {version} is available")
+        })
+        .unwrap_or_default()
+}
+
+/// Bring the header notice up to date from any thread.
+fn post_update_notice(shared: &Arc<Shared>) {
+    let Ok(settings) = lock_store(shared).load_settings() else {
+        return;
+    };
+    let text = update_notice(&settings.quiet);
+    let main = lock_main(shared).clone();
+    let _ = slint::invoke_from_event_loop(move || {
+        if let Some(w) = main.and_then(|w| w.upgrade()) {
+            w.set_update_notice(text.into());
+        }
+    });
 }
 
 /// Network chores with no lock held: refresh the blocklist and look for a
@@ -6098,12 +6136,11 @@ fn background_chores(shared: &Arc<Shared>) {
     }
     if q.update_check && quiet::is_due(q.update_checked_at, now, 86_400) {
         update_quiet_prefs(shared, |q| q.update_checked_at = now);
-        if let Ok(Some(release)) = fetch_newer_release(shared) {
-            if !UPDATE_ANNOUNCED.swap(true, Ordering::SeqCst) {
-                let msg = format!("PixelTorrent {} is available: {}", release.tag, release.url);
-                post_status(shared, msg.clone());
-                tray_notify(shared, "Update available", &msg, false);
-            }
+        if let Err(e) = check_for_update(shared) {
+            log::warn!("update check failed: {e}");
+            // Try again in six hours rather than tomorrow.
+            let retry = now - 86_400 + 6 * 3600;
+            update_quiet_prefs(shared, |q| q.update_checked_at = retry);
         }
     }
 }

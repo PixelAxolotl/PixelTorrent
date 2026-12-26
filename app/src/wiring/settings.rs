@@ -560,17 +560,47 @@ fn wire_quiet(window: &Main, shared: &Arc<Shared>) {
     {
         let weak = window.as_weak();
         let shared = shared.clone();
+        window.on_open_update(move || {
+            let Some(w) = weak.upgrade() else { return };
+            let Ok(settings) = lock_store(&shared).load_settings() else {
+                return;
+            };
+            let Some(release) = settings.quiet.pending_update(env!("CARGO_PKG_VERSION")) else {
+                return;
+            };
+            if let Err(e) = platform::open_url(&release.url) {
+                w.set_status(format!("Could not open {}: {e}", release.url).into());
+            }
+        });
+    }
+    {
+        let shared = shared.clone();
+        window.on_dismiss_update(move || {
+            update_quiet_prefs(&shared, |q| q.update_dismissed = q.update_tag.clone());
+            post_update_notice(&shared);
+        });
+    }
+    {
+        let weak = window.as_weak();
+        let shared = shared.clone();
         window.on_check_updates(move || {
             let Some(w) = weak.upgrade() else { return };
             w.set_q_message("Checking…".into());
             let shared = shared.clone();
             std::thread::spawn(move || {
-                let text = match fetch_newer_release(&shared) {
-                    Ok(Some(r)) => format!("PixelTorrent {} is available: {}", r.tag, r.url),
-                    Ok(None) => format!(
-                        "You are up to date (version {}).",
-                        env!("CARGO_PKG_VERSION")
-                    ),
+                // Asking by hand brings back a notice that was closed.
+                update_quiet_prefs(&shared, |q| q.update_dismissed.clear());
+                let version = env!("CARGO_PKG_VERSION");
+                let text = match check_for_update(&shared) {
+                    Ok(quiet::UpdateStatus::Newer(r)) => {
+                        format!("PixelTorrent {} is available: {}", r.tag, r.url)
+                    }
+                    Ok(quiet::UpdateStatus::UpToDate) => {
+                        format!("You are up to date (version {version}).")
+                    }
+                    Ok(quiet::UpdateStatus::NoReleases) => {
+                        format!("No release has been published yet (this is version {version}).")
+                    }
                     Err(e) => format!("Could not check for updates: {e}"),
                 };
                 post_quiet_message(&shared, text);
