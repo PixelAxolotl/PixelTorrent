@@ -148,6 +148,22 @@ fn notices_fire_on_transitions_but_not_on_first_sight() {
 }
 
 #[test]
+fn a_download_that_finishes_before_it_is_first_seen_still_notifies() {
+    let prefs = QuietPrefs {
+        notify_complete: true,
+        ..QuietPrefs::default()
+    };
+    let none = |_: &str| Vec::new();
+    let mut t = NoticeTracker::default();
+    assert!(t.observe(&[], &prefs, &none).is_empty());
+    let mut quick = job("q", JobState::Done, None);
+    quick.added_at = u64::MAX;
+    let out = t.observe(&[quick], &prefs, &none);
+    assert_eq!(out.len(), 1);
+    assert_eq!(out[0].body, "Name q");
+}
+
+#[test]
 fn error_notices_carry_the_message_and_respect_the_switches() {
     let none = |_: &str| Vec::new();
     let mut t = NoticeTracker::default();

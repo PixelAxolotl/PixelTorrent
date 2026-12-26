@@ -3591,6 +3591,9 @@ export component Main inherits Window {
     in-out property <string> preset-alt-up;
     // Settings section in view (0 = Downloads), and the one to scroll to (-1 = none).
     in-out property <int> settings-section: 0;
+    // Where the settings page was scrolled to, for when it is built again
+    // (after unlocking, or coming back from another tab).
+    private property <length> settings-kept-y: 0px;
     in-out property <int> settings-jump: -1;
     // The search box on the Settings screen. 1 = Ctrl+F asks for the keyboard.
     in-out property <string> settings-query;
@@ -7813,7 +7816,21 @@ export component Main inherits Window {
                                 self.jumped-to = -clamp(y - 48px, 0px, max(0px, self.content-height - self.visible-height));
                                 self.content-y = self.jumped-to;
                             }
+                            property <length> restore-y: 0px;
+                            init => { self.restore-y = root.settings-kept-y; }
+                            Timer {
+                                interval: 80ms;
+                                running: settings-scroll.restore-y != 0px;
+                                triggered => {
+                                    if root.settings-goto-key == "" {
+                                        settings-scroll.jumped-to = max(settings-scroll.restore-y, min(0px, settings-scroll.visible-height - settings-scroll.content-height));
+                                        settings-scroll.content-y = settings-scroll.jumped-to;
+                                    }
+                                    settings-scroll.restore-y = 0px;
+                                }
+                            }
                             changed content-y => {
+                                root.settings-kept-y = self.content-y;
                                 // Sections near the end cannot reach the top, so keep the clicked one marked.
                                 if self.content-y != self.jumped-to {
                                     self.jumped-to = 1px;

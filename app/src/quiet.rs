@@ -239,14 +239,17 @@ pub struct Notice {
 }
 
 /// Watches job states between ticks and turns completions and failures into
-/// notices. The first sighting of a job never notifies, so reopening the app
-/// does not announce everything that finished earlier.
+/// notices. The first sighting of a job added before the watch began never
+/// notifies, so reopening the app does not announce everything that finished
+/// earlier.
 #[derive(Debug, Default)]
 pub struct NoticeTracker {
     seen: HashMap<String, JobState>,
     reseeds: Reseeds,
     /// What a torrent had received when its files were missing.
     before: HashMap<String, u64>,
+    /// When the watch began, in Unix seconds.
+    since: Option<u64>,
 }
 
 /// Paused finished jobs, so their next `Done` is not taken for a new completion.
@@ -280,6 +283,11 @@ impl NoticeTracker {
         risky_files: &dyn Fn(&str) -> Vec<String>,
     ) -> Vec<Notice> {
         let mut out = Vec::new();
+        let since = *self.since.get_or_insert_with(|| {
+            std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)
+                .map_or(u64::MAX, |d| d.as_secs())
+        });
         for job in jobs {
             let prev = self.seen.insert(job.id.clone(), job.state);
             let reseed = self.reseeds.observe(job);
@@ -288,6 +296,8 @@ impl NoticeTracker {
             }
             // Files that were already there (an import, Locate) are not news.
             let received = job.fetched_bytes > self.before.get(&job.id).copied().unwrap_or(0);
+            // One added since can finish before it is first seen.
+            let prev = prev.or_else(|| (job.added_at >= since).then_some(JobState::Queued));
             let Some(prev) = prev else { continue };
             if prev == job.state {
                 continue;

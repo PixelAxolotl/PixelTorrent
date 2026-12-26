@@ -255,6 +255,10 @@ fn every_job_lands_in_one_sidebar_group() {
         StatusFilter::of(&job("c", "Gamma", JobState::Done)),
         StatusFilter::Seeding
     );
+    // All there, waiting for the VPN or a free slot: not "Downloading".
+    let mut waiting = job("w", "Waiting", JobState::Queued);
+    waiting.progress = 100.0;
+    assert_eq!(StatusFilter::of(&waiting), StatusFilter::Finished);
     let mut seeding = job("s", "Seeding", JobState::Active);
     seeding.progress = 100.0;
     assert_eq!(StatusFilter::of(&seeding), StatusFilter::Seeding);

@@ -963,6 +963,8 @@ impl StatusFilter {
             JobState::Error | JobState::Missing | JobState::PartlyMissing => Self::Attention,
             JobState::Done => Self::Seeding,
             JobState::Active if job.progress >= 100.0 => Self::Seeding,
+            // All there but waiting its turn, or for the VPN: nothing to download.
+            JobState::Queued if job.progress >= 100.0 => Self::Finished,
             _ if job.is_finished() => Self::Finished,
             JobState::Paused => Self::Paused,
             _ => Self::Downloading,
