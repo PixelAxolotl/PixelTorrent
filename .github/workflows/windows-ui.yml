@@ -1,0 +1,73 @@
+name: Windows UI test
+on:
+  push:
+    branches: [test/windows-ui]
+
+concurrency:
+  group: windows-ui
+  cancel-in-progress: false
+
+permissions:
+  contents: read
+  actions: read
+
+jobs:
+  exe:
+    runs-on: windows-latest
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          submodules: recursive
+      - id: key
+        shell: bash
+        run: echo "key=dist-exe-$(git rev-parse HEAD:app HEAD:third-party/rqbit HEAD:THIRD-PARTY-LICENSES.txt | sha1sum | cut -c1-16)" >> "$GITHUB_OUTPUT"
+      - id: cache
+        uses: actions/cache@v4
+        with:
+          path: out
+          key: ${{ steps.key.outputs.key }}
+      - if: steps.cache.outputs.cache-hit != 'true'
+        uses: dtolnay/rust-toolchain@stable
+      - if: steps.cache.outputs.cache-hit != 'true'
+        shell: bash
+        run: |
+          cargo build --manifest-path app/Cargo.toml --profile dist --locked
+          mkdir -p out && cp app/target/dist/pixeltorrent.exe out/PixelTorrent.exe
+      - shell: bash
+        run: ls -l out && sha256sum out/PixelTorrent.exe
+      - uses: actions/upload-artifact@v4
+        with:
+          name: PixelTorrent-dist
+          path: out/PixelTorrent.exe
+          retention-days: 7
+
+  ui:
+    needs: exe
+    runs-on: windows-latest
+    timeout-minutes: 30
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/download-artifact@v4
+        with:
+          name: PixelTorrent-dist
+          path: exe
+      - uses: actions/setup-python@v5
+        with:
+          python-version: "3.12"
+      - run: pip install -q pywinauto==0.6.9 pillow libtorrent libtorrent-windows-dll
+      - name: Run
+        env:
+          PYTHONUTF8: "1"
+        run: python -u tools/windows-ui/run.py exe/PixelTorrent.exe
+      - name: Screenshots
+        if: always()
+        shell: python
+        run: |
+          import base64, io, tarfile, pathlib
+          b = io.BytesIO()
+          with tarfile.open(fileobj=b, mode="w:gz") as t:
+              for p in sorted(pathlib.Path("shots").glob("*")):
+                  t.add(p, p.name)
+          s = base64.b64encode(b.getvalue()).decode()
+          for i in range(0, len(s), 4000):
+              print("@@SHOT@@" + s[i:i + 4000])
