@@ -1,0 +1,5 @@
+# Build the C runtime into the Windows exe, so it starts on a PC without the
+# Visual C++ redistributable (VCRUNTIME140.dll). It is here and not in app/ so
+# that a build from either folder picks it up. RUSTFLAGS would override it.
+[target.'cfg(all(windows, target_env = "msvc"))']
+rustflags = ["-C", "target-feature=+crt-static"]

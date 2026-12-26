@@ -13,6 +13,8 @@ $profileDir = if ($Dist) { "dist" } else { "release" }
 $profileName = $profileDir
 $builtExe = Join-Path $repoRoot "app\target\$profileDir\pixeltorrent.exe"
 $rootExe = Join-Path $repoRoot "PixelTorrent.exe"
+# Named, because cargo only finds it by itself when run from inside the repository.
+$cargoConfig = Join-Path $repoRoot ".cargo\config.toml"
 
 $cargo = Join-Path $env:USERPROFILE ".cargo\bin\cargo.exe"
 if (-not (Test-Path $cargo)) {
@@ -99,7 +101,7 @@ function Copy-WithRetry {
 
 # Single job avoids exhausting the Windows paging file on smaller machines.
 # Use the lld linker shipped with Rust; it links this binary faster than MSVC link.exe.
-& $cargo build --profile $profileName --manifest-path $manifest -j $Jobs --config "target.x86_64-pc-windows-msvc.linker='rust-lld'"
+& $cargo build --profile $profileName --manifest-path $manifest -j $Jobs --config $cargoConfig --config "target.x86_64-pc-windows-msvc.linker='rust-lld'"
 if ($LASTEXITCODE -ne 0) {
     throw "Build failed with exit code $LASTEXITCODE"
 }

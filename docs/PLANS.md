@@ -46,6 +46,7 @@ What was planned, what shipped, and what is still open. The detailed per-slice p
 | 2026-12-26 | Update notice: a newer GitHub release shows beside the tabs until closed, and is listed under Notices | `DOCS.md` |
 | 2026-12-26 | More Add window options: files listed on opening, tags, queue priority, seeding goals, pieces in order, free space | `docs/designs/pixeltorrent.md` |
 | 2026-12-26 | Peer countries work with only the switch: a DB-IP Lite database is built in; an own `.mmdb` file still takes priority | `DOCS.md`, `docs/designs/pixeltorrent.md` |
+| 2026-12-26 | Release preparation: Windows exe without the Visual C++ files, start without IPv6, license notices in the app, full source zip | `DOCS.md` Before a Release, 1.10 |
 
 The anime-automation plan's TVDB metadata lookup and per-series caps were not built.
 

@@ -440,6 +440,7 @@ The Notices tab keeps the last 100 finished downloads, warnings and errors, with
 - **Opening links and files:** make PixelTorrent the default for magnet links and `.torrent` files.
 - **Copied links:** `Offer to add magnet links I copy` is off until you turn it on. While on, the app looks at the clipboard once a second (not while locked), and offers to review a newly copied magnet link once per run. Text that is not only magnet links is ignored, and nothing is added without confirming.
 - **Updates:** check GitHub once a day for a newer version (off by default), or press Check now. A newer release shows a notice beside the tabs: click it to open the release page, or close it to hide it until the next release. Nothing is installed for you.
+- **Licenses:** `Show licenses…` writes the license of PixelTorrent and of everything built into it to `licenses.txt` in the data folder and opens it.
 - **Backup:** save settings, feeds, rules, followed shows, release picks, tags, episode history and quality presets to one file, or restore from it. Torrents, the app lock and the library folder list are not included. The file holds your feed addresses, so keep it private.
 
 ### App Lock
@@ -553,7 +554,7 @@ How the import works:
 - **Incoming connections** are enabled by default. Port 0 picks a random port; setting a fixed port requires a restart.
 - **UPnP** and **NAT-PMP** optionally ask your router to forward the listening port. PixelTorrent includes a NAT-PMP client alongside UPnP support. Both require a restart to change.
 - **DHT** and **LSD** are on by default and need a restart to toggle. They let you find peers without a tracker or on the local network.
-- **uTP** is off by default and needs a restart. IPv4-only mode is also off by default.
+- **uTP** is off by default and needs a restart. IPv4-only mode is also off by default. On a system with IPv6 turned off, the app uses IPv4 only by itself.
 
 ### Trackers
 
@@ -668,6 +669,7 @@ Everything lives under `%APPDATA%\pixeltorrent`.
 | `notifications.json` | The Notices tab. |
 | `dht.json` | Saved DHT state. |
 | `pixeltorrent.log` | Log file. |
+| `licenses.txt` | License notices, written when you open them from Settings. |
 | `trackers.txt` | Cached downloaded tracker list. |
 | `blocklist.normalized.txt` | Normalized active blocklist from the last successful or fail-closed load. |
 | `downloads\` | Default download folder (only if you keep the default). |
@@ -763,6 +765,14 @@ If needed, call Cargo by full path:
 | `dist` | Shipping build | Inherits release, adds fat LTO and 1 codegen unit; small executable, slower compile. |
 
 Do not turn on LTO or raise opt-level inside `release`. Use `dist` when you want the smallest binary.
+
+`.cargo/config.toml` in the repository root builds the C runtime into the Windows exe, so it runs without the Visual C++ redistributable. Setting `RUSTFLAGS` turns that off; CI checks it.
+
+### Before a Release
+
+1. Run `tools/update-geoip.ps1` to refresh the country database.
+2. Run `python tools/licenses/update-licenses.py` and commit `THIRD-PARTY-LICENSES.txt` if it changed. It needs `cargo install cargo-about --locked --features cli`.
+3. Run `python tools/make-source-zip.py` and attach the zip to the release. The source zip GitHub adds by itself leaves out the rqbit fork.
 
 ### Build Script
 
@@ -970,4 +980,4 @@ Third-party components retain their own licenses and terms:
 - The Rust crates listed in `app/Cargo.toml`, including Slint (`GPL-3.0-only`), librqbit (`Apache-2.0`), tokio, serde, reqwest, rfd, windows-sys, and others.
 - The bundled fonts in `app/ui/fonts` (DotGothic16 and Zen Kaku Gothic New), which ship with their SIL Open Font License files in the same folder.
 
-Keep those license files and notices with redistributed binaries.
+`THIRD-PARTY-LICENSES.txt` lists all of them with their license texts. It is built into the app (Settings > Background > Show licenses), so the exe carries its notices with it.

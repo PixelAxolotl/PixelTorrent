@@ -148,10 +148,24 @@ fn version_info(version: &str) -> Vec<u8> {
     )
 }
 
+/// The notices are half a megabyte of text, a tenth of that packed.
+fn pack_licenses() {
+    use std::io::Write;
+    const NOTICES: &str = "../THIRD-PARTY-LICENSES.txt";
+    println!("cargo:rerun-if-changed={NOTICES}");
+    let text = std::fs::read(NOTICES).expect("THIRD-PARTY-LICENSES.txt missing");
+    let out = PathBuf::from(std::env::var("OUT_DIR").expect("OUT_DIR")).join("licenses.gz");
+    let mut gz = flate2::write::GzEncoder::new(Vec::new(), flate2::Compression::best());
+    gz.write_all(&text).expect("pack licenses");
+    std::fs::write(&out, gz.finish().expect("pack licenses")).expect("write licenses.gz");
+}
+
 fn main() {
     // Fonts and images go inside the exe, so it runs without a ui folder.
     let config = CompilerConfiguration::new().embed_resources(EmbedResourcesKind::EmbedFiles);
     slint_build::compile_with_config("ui/main.slint", config).expect("slint compile failed");
+
+    pack_licenses();
 
     println!("cargo:rerun-if-changed=assets/icon.ico");
     println!("cargo:rerun-if-changed=assets/icon-light.ico");

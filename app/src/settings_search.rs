@@ -86,6 +86,7 @@ pub const SETTINGS: &[Setting] = &[
     entry("updates", 13, "Check for a newer version", "update upgrade github"),
     entry("backup", 13, "Back up or restore", "backup export import save settings"),
     entry("portable", 13, "Portable mode", "usb stick folder beside program data"),
+    entry("licenses", 13, "Licenses and source code", "about license gpl open source credits notices version"),
     entry("app-lock", 14, "App lock", "pin password privacy security"),
     entry("statistics", 8, "Statistics", "totals downloaded uploaded ratio free disk"),
     entry("watch-folder", 9, "Watch folder", "add torrent files automatically"),

@@ -28,6 +28,13 @@ jobs:
           workspaces: app
       - name: Build
         run: cargo build --all-targets --locked
+      - name: Check that the exe needs no Visual C++ files
+        shell: pwsh
+        run: |
+          $exe = [IO.File]::ReadAllBytes("target/debug/pixeltorrent.exe")
+          if ([Text.Encoding]::ASCII.GetString($exe) -match "(?i)(vcruntime|msvcp)140\w*\.dll") {
+            throw "pixeltorrent.exe needs $($Matches[0]), which a clean Windows does not have"
+          }
       - name: Test (offline; live_net tests are #[ignore])
         run: cargo test --locked --no-fail-fast
       # A ready debug build, so trying a branch does not need a local build.

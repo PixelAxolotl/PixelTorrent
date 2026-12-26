@@ -32,6 +32,7 @@ pub mod history;
 pub mod instance;
 pub mod library;
 pub mod library_folders;
+pub mod licenses;
 pub mod lockcheck;
 pub mod logging;
 pub mod magnets;

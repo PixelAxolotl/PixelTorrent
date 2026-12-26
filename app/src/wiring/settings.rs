@@ -559,6 +559,16 @@ fn wire_quiet(window: &Main, shared: &Arc<Shared>) {
     }
     {
         let weak = window.as_weak();
+        window.on_open_licenses(move || {
+            let Some(w) = weak.upgrade() else { return };
+            match pixeltorrent::licenses::write(&data_dir()) {
+                Ok(path) => open_file(&w, &path),
+                Err(e) => report_error(&w, "cannot show the licenses", e),
+            }
+        });
+    }
+    {
+        let weak = window.as_weak();
         let shared = shared.clone();
         window.on_open_update(move || {
             let Some(w) = weak.upgrade() else { return };

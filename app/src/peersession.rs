@@ -399,6 +399,27 @@ pub fn own_dht_file(data_dir: &Path, shared: Option<PathBuf>) -> PathBuf {
     own
 }
 
+/// Whether opening an IPv6 socket failed because the system has no IPv6 (turned
+/// off in the kernel or in Windows), and not for a reason that may pass.
+fn means_no_ipv6(e: &std::io::Error) -> bool {
+    // "Address family not supported by protocol": Linux, macOS, Windows.
+    let unsupported = if cfg!(windows) {
+        10047
+    } else if cfg!(target_os = "macos") {
+        47
+    } else {
+        97
+    };
+    e.raw_os_error() == Some(unsupported) || e.kind() == std::io::ErrorKind::AddrNotAvailable
+}
+
+fn system_has_ipv6() -> bool {
+    match std::net::UdpSocket::bind((std::net::Ipv6Addr::UNSPECIFIED, 0)) {
+        Ok(_) => true,
+        Err(e) => !means_no_ipv6(&e),
+    }
+}
+
 /// Whether uTP can have this port. Asked in the way of librqbit: on Windows a
 /// plain socket does not notice one that is open for IPv4 and IPv6 at once.
 pub fn udp_free(rt: &tokio::runtime::Runtime, port: u16, ipv4_only: bool) -> bool {
@@ -531,8 +552,14 @@ impl PeerSession {
     /// port mapping, proxy isolation, and blocklist.
     pub fn new_with_config(
         default_output_folder: PathBuf,
-        config: SessionConfig,
+        mut config: SessionConfig,
     ) -> Result<Self, String> {
+        // The usual sockets take IPv4 and IPv6 at once, which a system without
+        // IPv6 refuses. The saved setting stays as it is.
+        if !config.ipv4_only && !system_has_ipv6() {
+            log::warn!("this system has no IPv6: using IPv4 only");
+            config.ipv4_only = true;
+        }
         let rt = tokio::runtime::Builder::new_multi_thread()
             .enable_all()
             .build()
@@ -1769,5 +1796,35 @@ mod vpn_option_tests {
         let config = SessionConfig::from_settings(&settings);
         assert_eq!(config.bind_device, None);
         assert!(!config.offline);
+    }
+
+    #[test]
+    fn only_a_missing_ipv6_counts_as_no_ipv6() {
+        use std::io::{Error, ErrorKind};
+        let unsupported = match std::env::consts::OS {
+            "windows" => 10047,
+            "macos" => 47,
+            _ => 97,
+        };
+        assert!(means_no_ipv6(&Error::from_raw_os_error(unsupported)));
+        assert!(means_no_ipv6(&ErrorKind::AddrNotAvailable.into()));
+        assert!(!means_no_ipv6(&ErrorKind::PermissionDenied.into()));
+        assert!(!means_no_ipv6(&ErrorKind::AddrInUse.into()));
+    }
+
+    /// Where there is no IPv6 (as in some containers) this is the real case.
+    #[test]
+    fn a_session_starts_with_the_default_addresses() {
+        let dir = std::env::temp_dir().join(format!("pt-default-ip-{}", std::process::id()));
+        let started = PeerSession::new_with_config(
+            dir.clone(),
+            SessionConfig {
+                dht_enabled: false,
+                lsd_enabled: false,
+                ..Default::default()
+            },
+        );
+        assert!(started.is_ok(), "{:?}", started.err());
+        let _ = std::fs::remove_dir_all(&dir);
     }
 }

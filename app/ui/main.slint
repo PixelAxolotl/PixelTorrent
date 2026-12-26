@@ -4088,6 +4088,7 @@ export component Main inherits Window {
     callback check-updates();
     callback open-update();
     callback dismiss-update();
+    callback open-licenses();
     callback force-start-job(string);
     callback open-limits(string);
     callback save-limits(string, string, string, string);
@@ -8664,6 +8665,26 @@ export component Main inherits Window {
                                             font-size: 12px;
                                             color: Theme.text;
                                             wrap: word-wrap;
+                                        }
+                                        Text {
+                                            text: "Licenses and source code";
+                                            font-size: 12px;
+                                            font-weight: 700;
+                                            color: Theme.text;
+                                        }
+                                        Text {
+                                            text: "PixelTorrent is free software under the GNU GPL, version 3. The source code is at github.com/PixelAxolotl/PixelTorrent.";
+                                            font-size: 11px;
+                                            color: Theme.text-dim;
+                                            wrap: word-wrap;
+                                            FindMark { key: "licenses"; }
+                                        }
+                                        HorizontalLayout {
+                                            alignment: start;
+                                            PtButton {
+                                                text: "Show licenses…";
+                                                clicked => { root.open-licenses(); }
+                                            }
                                         }
                                         if root.q-message != "": Text {
                                             text: root.q-message;

@@ -1,0 +1,32 @@
+"""Packs the full source of the checked-out commit, with the rqbit fork.
+
+The source zip that GitHub adds to a release leaves submodules out, so attach
+this one to each release. Usage: python tools/make-source-zip.py [output.zip]
+"""
+import subprocess
+import sys
+import tomllib
+import zipfile
+from pathlib import Path
+
+ROOT = Path(__file__).resolve().parent.parent
+
+
+def git(*args):
+    return subprocess.run(["git", "-C", str(ROOT), *args], check=True, stdout=subprocess.PIPE).stdout.decode()
+
+
+if git("status", "--porcelain", "--untracked-files=no").strip():
+    sys.exit("There are uncommitted changes, or the submodule is not at its pinned commit.")
+if any(line.startswith("-") for line in git("submodule", "status").splitlines()):
+    sys.exit("Run `git submodule update --init` first.")
+
+version = tomllib.loads((ROOT / "app" / "Cargo.toml").read_text(encoding="utf-8"))["package"]["version"]
+top = f"PixelTorrent-{version}-source"
+out = Path(sys.argv[1]) if len(sys.argv) > 1 else ROOT / "app" / "target" / f"{top}.zip"
+out.parent.mkdir(parents=True, exist_ok=True)
+with zipfile.ZipFile(out, "w", zipfile.ZIP_DEFLATED) as z:
+    for name in git("ls-files", "-z", "--recurse-submodules").split("\0"):
+        if name:
+            z.write(ROOT / name, f"{top}/{name}")
+print(out)

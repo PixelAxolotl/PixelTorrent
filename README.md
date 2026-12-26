@@ -61,6 +61,10 @@ Use `cargo build --release --locked` for normal download speeds. Run `target/rel
 
 Linux stores data in `$XDG_DATA_HOME/pixeltorrent` (default `~/.local/share/pixeltorrent`); macOS uses `~/Library/Application Support/pixeltorrent`. Downloads default to the `downloads` subfolder. On Linux, tray mode needs a StatusNotifier host and `gdbus`. Without one, closing saves and exits, and login startup shows the window.
 
+## The Windows SmartScreen Warning
+
+PixelTorrent is not code-signed, so Windows may say "Windows protected your PC" the first time you open a downloaded copy. That means Microsoft does not know the file yet, not that something was found in it. If you downloaded it from this repository, choose **More info**, then **Run anyway**. You can also [build it yourself](DOCS.md#building-and-running).
+
 ## Quick Start
 
 1. **Launch PixelTorrent.** On Windows, run `PixelTorrent.exe` from the repository root or your build output. Settings and state live under `%APPDATA%\pixeltorrent`, and the default download folder is `%APPDATA%\pixeltorrent\downloads` unless you change it in Settings > Downloads. Closing the window saves your queue, settings, and statistics (or keeps the app in the tray, if you turn that on).
@@ -161,4 +165,4 @@ The details pane sits below the torrent table and has five tabs:
 
 PixelTorrent is free software licensed under the GNU General Public License v3.0 only (`GPL-3.0-only`). See [`LICENSE`](LICENSE) for the full text.
 
-Third-party components keep their own terms. That includes the rqbit fork under `third-party/rqbit` (Apache-2.0), the Rust crates listed in `app/Cargo.toml`, and the bundled fonts under `app/ui/fonts` (their SIL Open Font License texts are included alongside the font files). The built-in peer country database is [IP Geolocation by DB-IP](https://db-ip.com), licensed [CC BY 4.0](https://creativecommons.org/licenses/by/4.0/).
+Third-party components keep their own terms. That includes the rqbit fork under `third-party/rqbit` (Apache-2.0), the Rust crates listed in `app/Cargo.toml`, and the bundled fonts under `app/ui/fonts` (their SIL Open Font License texts are included alongside the font files). The built-in peer country database is [IP Geolocation by DB-IP](https://db-ip.com), licensed [CC BY 4.0](https://creativecommons.org/licenses/by/4.0/). [`THIRD-PARTY-LICENSES.txt`](THIRD-PARTY-LICENSES.txt) lists them all with their license texts; the app shows the same list under Settings > Background > Show licenses.
