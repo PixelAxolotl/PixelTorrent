@@ -49,6 +49,7 @@ fn add_spec(output_dir: &Path) -> AddSpec {
         folder: String::new(),
         only_files: None,
         file_priorities: None,
+        sequential: None,
     }
 }
 

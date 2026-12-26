@@ -381,6 +381,7 @@ fn stage(f: &Fixture) {
         dir: f.base.join("staged").to_string_lossy().into_owned(),
         paused: false,
         layout: ContentLayout::Subfolder,
+        extras: Default::default(),
     };
     let staged = confirm_torrent(&f.engine, &f.store, &f.files, &bytes, &dest).unwrap();
     assert_eq!(staged, Confirmed::PickFiles);
@@ -392,6 +393,7 @@ fn page(dir: &Path) -> Option<AddDestination> {
         dir: dir.to_string_lossy().into_owned(),
         paused: true,
         layout: ContentLayout::Subfolder,
+        extras: Default::default(),
     })
 }
 
@@ -596,6 +598,7 @@ fn several_links_are_added_together_and_a_bad_one_does_not_stop_the_rest() {
         dir: f.base.join("downloads").to_string_lossy().into_owned(),
         paused: true,
         layout: ContentLayout::default(),
+        extras: Default::default(),
     };
     pixeltorrent::add_flow::prepare_folder(&dest).unwrap();
     let links = [link(1), "not a link".to_owned(), link(1), link(2)];
@@ -613,4 +616,68 @@ fn several_links_are_added_together_and_a_bad_one_does_not_stop_the_rest() {
         ..dest
     };
     assert!(pixeltorrent::add_flow::prepare_folder(&no_dir).is_err());
+}
+
+#[test]
+fn a_single_file_torrent_is_listed_on_opening_and_added_with_the_chosen_options() {
+    use pixeltorrent::add_flow::{stage_on_open, AddExtras};
+    use pixeltorrent::engine::{Priority, TorrentLimits};
+
+    let f = fixture("add-options");
+    let file = f.base.join("x.bin");
+    std::fs::write(&file, pattern(100, 3)).unwrap();
+    let bytes = make_torrent(&file);
+    let mut dest = page(&f.base.join("mine")).unwrap();
+
+    assert!(stage_on_open(&f.engine, &f.store, &f.files, &bytes, &dest));
+    let listed = f.files.lock().unwrap().clone().unwrap();
+    assert_eq!((listed.files.len(), listed.checked), (1, vec![true]));
+    assert!(
+        f.engine.lock().unwrap().jobs().is_empty(),
+        "nothing added yet"
+    );
+
+    dest.extras = AddExtras {
+        priority: Priority::High,
+        ratio: "1.5".to_owned(),
+        seed_minutes: " 90 ".to_owned(),
+        sequential: Some(false),
+        ..Default::default()
+    };
+    commit(&f, Some(dest)).unwrap().expect("added");
+
+    let engine = f.engine.lock().unwrap();
+    let id = engine.jobs()[0].id.clone();
+    assert_eq!(engine.priority(&id), Priority::High);
+    let wanted = TorrentLimits {
+        ratio: 1.5,
+        seed_minutes: 90,
+        ..Default::default()
+    };
+    assert_eq!(engine.torrent_limits(&id), wanted);
+    assert_eq!(engine.sequential(&id), Some(false));
+}
+
+#[test]
+fn an_unusable_seeding_goal_adds_nothing_and_keeps_the_list() {
+    let f = fixture("add-bad-goal");
+    stage(&f);
+    let mut dest = page(&f.base.join("mine")).unwrap();
+    dest.extras.ratio = "lots".to_owned();
+
+    let err = commit(&f, Some(dest)).unwrap_err();
+
+    assert_eq!(err, "seeding ratio must be a number from 0 to 1000");
+    assert!(f.engine.lock().unwrap().jobs().is_empty());
+    assert!(f.files.lock().unwrap().is_some());
+}
+
+#[test]
+fn typed_and_ticked_tags_are_merged_once() {
+    let extras = pixeltorrent::add_flow::AddExtras {
+        tags: vec!["Anime".to_owned()],
+        new_tag: " anime, Weekly ,, ".to_owned(),
+        ..Default::default()
+    };
+    assert_eq!(extras.tag_names(), ["Anime", "Weekly"]);
 }

@@ -85,6 +85,7 @@ fn add_and_check(backend: &mut PeerSession, f: &Fixture) -> (bool, u64, u64) {
             folder: "Show".to_owned(),
             only_files: None,
             file_priorities: None,
+            sequential: None,
         },
     );
     backend.set_import_overwrite(&f.hash, true);

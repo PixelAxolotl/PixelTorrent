@@ -2,7 +2,7 @@
 //! window code so tests can run the real locking.
 
 use crate::commands::{self, CmdError, StagedAdd};
-use crate::engine::{AddOptions, Engine};
+use crate::engine::{AddOptions, Engine, Priority, TorrentLimits};
 use crate::instance::LaunchItem;
 use crate::lockcheck::{self, Lock};
 use crate::peersession::{
@@ -207,6 +207,76 @@ pub struct AddDestination {
     pub dir: String,
     pub paused: bool,
     pub layout: ContentLayout,
+    #[serde(default)]
+    pub extras: AddExtras,
+}
+
+/// The optional settings of the Add window, as typed. All default to "leave it".
+#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(default)]
+pub struct AddExtras {
+    pub priority: Priority,
+    pub tags: Vec<String>,
+    /// Name typed for a tag that does not exist yet; several go with commas.
+    pub new_tag: String,
+    /// Stop seeding at this ratio; empty follows the global goal.
+    pub ratio: String,
+    /// Stop seeding after this many minutes; empty follows the global goal.
+    pub seed_minutes: String,
+    /// Download pieces in order; `None` follows the global setting.
+    pub sequential: Option<bool>,
+}
+
+impl AddExtras {
+    /// The ticked tags and the typed ones.
+    pub fn tag_names(&self) -> Vec<String> {
+        let typed = self.new_tag.split(',');
+        let mut names: Vec<String> = Vec::new();
+        for name in self.tags.iter().map(String::as_str).chain(typed) {
+            let name = name.trim();
+            if !name.is_empty() && !names.iter().any(|n| n.eq_ignore_ascii_case(name)) {
+                names.push(name.to_owned());
+            }
+        }
+        names
+    }
+
+    /// This torrent's seeding goals, refused when not a usable number.
+    pub fn limits(&self) -> Result<TorrentLimits, CmdError> {
+        let ratio = match self.ratio.trim() {
+            "" => 0.0,
+            text => text
+                .parse::<f32>()
+                .ok()
+                .filter(|r| (0.0..=1000.0).contains(r))
+                .ok_or_else(|| refused("seeding ratio must be a number from 0 to 1000"))?,
+        };
+        let seed_minutes = match self.seed_minutes.trim() {
+            "" => 0,
+            text => text
+                .parse::<u32>()
+                .ok()
+                .filter(|m| *m <= 525_600)
+                .ok_or_else(|| refused("seeding time must be whole minutes, up to 525600"))?,
+        };
+        Ok(TorrentLimits {
+            ratio,
+            seed_minutes,
+            ..Default::default()
+        })
+    }
+}
+
+impl AddDestination {
+    /// `opts` with everything chosen for this add.
+    fn apply(&self, mut opts: AddOptions) -> Result<AddOptions, CmdError> {
+        opts.paused = self.paused;
+        opts.layout = self.layout;
+        opts.priority = self.extras.priority;
+        opts.limits = self.extras.limits()?;
+        opts.sequential = self.extras.sequential;
+        Ok(opts)
+    }
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
@@ -402,11 +472,7 @@ pub fn add_batch(
         let added = commands::check_magnet_new(&engine, link).and_then(|id| {
             let source = Source::Magnet { link: link.clone() };
             engine.backend().remember_source(&id, source);
-            let opts = AddOptions {
-                paused: dest.paused,
-                layout: dest.layout,
-                ..Default::default()
-            };
+            let opts = dest.apply(AddOptions::default())?;
             commands::add_magnet_with(&mut engine, link, &dest.dir, opts)
         });
         match added {
@@ -443,11 +509,7 @@ pub fn add_single(
         bytes: bytes.to_vec(),
     };
     engine.backend().remember_source(id, source);
-    let opts = AddOptions {
-        paused: dest.paused,
-        layout: dest.layout,
-        ..Default::default()
-    };
+    let opts = dest.apply(AddOptions::default())?;
     commands::commit_torrent_bytes_with(&mut engine, bytes, &dest.dir, opts)?;
     Ok(())
 }
@@ -475,6 +537,41 @@ pub fn confirm_torrent(
             add_single(engine, &id, bytes, dest)?;
             Ok(Confirmed::Added(id))
         }
+    }
+}
+
+/// List a .torrent's files as soon as the Add window opens, one file or many,
+/// so they are seen before anything is added. `false`: it cannot be listed, and
+/// Add says why.
+pub fn stage_on_open(
+    engine: &Mutex<Engine<PeerSession>>,
+    store: &Mutex<Store>,
+    files: &Mutex<Option<FileDialogState>>,
+    bytes: &[u8],
+    dest: &AddDestination,
+) -> bool {
+    match stage_torrent(engine, store, files, bytes, dest) {
+        Ok(StagedAdd::PickFiles { .. }) => true,
+        Ok(StagedAdd::Single { id }) => {
+            let Ok(listed) = crate::peersession::list_files_from_bytes(bytes) else {
+                return false;
+            };
+            *lockcheck::lock(Lock::Files, files) = Some(FileDialogState {
+                kind: FileDialogKind::NewFile {
+                    bytes: bytes.to_vec(),
+                    id,
+                    dir: dest.dir.clone(),
+                    paused: dest.paused,
+                },
+                // The only file is what was asked for.
+                checked: vec![true; listed.len()],
+                priority: vec![1; listed.len()],
+                files: listed,
+                fetching: false,
+            });
+            true
+        }
+        Err(_) => false,
     }
 }
 
@@ -556,12 +653,16 @@ pub fn commit_staged(
         dir: dir.clone(),
         paused,
         layout: commands::default_layout(&store),
+        extras: AddExtras::default(),
     });
     refuse_listed(&engine, id)?;
     prepare_folder(&dest)?;
-    let mut opts =
-        commands::staged_add_options(&state.files, &state.checked, &state.priority, dest.paused);
-    opts.layout = dest.layout;
+    let opts = dest.apply(commands::staged_add_options(
+        &state.files,
+        &state.checked,
+        &state.priority,
+        dest.paused,
+    ))?;
     engine.backend().remember_source(id, source.clone());
     // A list that was never fetched is not a choice.
     if !state.files.is_empty() {

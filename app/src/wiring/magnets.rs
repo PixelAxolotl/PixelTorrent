@@ -152,6 +152,7 @@ fn add_picked(w: &Main, shared: &Arc<Shared>) {
         dir: w.get_batch_dir().into(),
         paused: w.get_batch_paused(),
         layout,
+        extras: Default::default(),
     };
     // Before the review closes, so a folder that cannot be used is corrected there.
     if let Err(e) = add_flow::prepare_folder(&dest) {

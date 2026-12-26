@@ -701,6 +701,7 @@ fn add_options_are_passed_in_add_spec_on_admission() {
                 only_files: Some(HashSet::from([2, 0])),
                 priorities: Some(vec![2, 0, 1]),
                 layout: ContentLayout::Subfolder,
+                ..Default::default()
             },
         )
         .unwrap();
@@ -718,6 +719,7 @@ fn add_options_are_passed_in_add_spec_on_admission() {
                 folder: "MyShow".to_owned(),
                 only_files: Some(vec![0, 2]),
                 file_priorities: Some(vec![2, 0, 1]),
+                sequential: None,
             }
         )]
     );

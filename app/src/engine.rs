@@ -371,16 +371,23 @@ pub struct AddSpec {
     /// Sorted file indices to download; `None` means all files.
     pub only_files: Option<Vec<usize>>,
     pub file_priorities: Option<Vec<usize>>,
+    /// Piece order chosen for this torrent; `None` follows the global setting.
+    pub sequential: Option<bool>,
 }
 
 /// Per-add options. Defaults are "start now, all files, default order".
-#[derive(Debug, Clone, Default, PartialEq, Eq)]
+#[derive(Debug, Clone, Default, PartialEq)]
 pub struct AddOptions {
     pub paused: bool,
     pub only_files: Option<HashSet<usize>>,
     pub priorities: Option<Vec<usize>>,
     /// Where the content lands. `Subfolder` is the historical behavior.
     pub layout: crate::store::ContentLayout,
+    pub priority: Priority,
+    /// This torrent's own limits and seeding goals.
+    pub limits: TorrentLimits,
+    /// Piece order for this torrent; `None` follows the global setting.
+    pub sequential: Option<bool>,
 }
 
 /// Folder for one add inside `output_dir` when the file count is not
@@ -861,6 +868,9 @@ struct ResumeFile {
     /// Per-torrent speed/ratio overrides.
     #[serde(default)]
     limits: Option<TorrentLimits>,
+    /// Per-torrent piece order.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    sequential: Option<bool>,
     /// Force-started jobs ignore the active-download limit.
     #[serde(default)]
     forced: bool,
@@ -1163,6 +1173,8 @@ pub struct Engine<B: Backend> {
     last_tick: Option<Instant>,
     /// Per-torrent overrides; absent means all-global.
     limits: HashMap<String, TorrentLimits>,
+    /// Per-torrent piece order; absent means the global setting.
+    sequential: HashMap<String, bool>,
     /// Jobs started with "force start": they bypass the queue limit and do
     /// not use up one of its slots.
     forced: HashSet<String>,
@@ -1565,6 +1577,7 @@ impl<B: Backend> Engine<B> {
             smart_queue: false,
             last_tick: None,
             limits: HashMap::new(),
+            sequential: HashMap::new(),
             forced: HashSet::new(),
             disk_block: None,
             completions: Vec::new(),
@@ -2094,6 +2107,11 @@ impl<B: Backend> Engine<B> {
         ids
     }
 
+    /// The piece order chosen for this torrent, if any.
+    pub fn sequential(&self, id: &str) -> Option<bool> {
+        self.sequential.get(id).copied()
+    }
+
     pub fn priority(&self, id: &str) -> Priority {
         self.jobs.get(id).map(|j| j.priority).unwrap_or_default()
     }
@@ -2540,6 +2558,7 @@ impl<B: Backend> Engine<B> {
                 folder: job.folder.clone(),
                 only_files,
                 file_priorities: self.pending_priorities.get(id).cloned(),
+                sequential: self.sequential.get(id).copied(),
             }
         };
         self.backend.configure_add(id, &spec);
@@ -2909,6 +2928,12 @@ impl<B: Backend> Engine<B> {
         self.store.forget_by_hand(&infohash);
         // Nothing is kept from an earlier job of the same torrent.
         self.backend.set_extra_trackers(&infohash, &[]);
+        if !opts.limits.is_default() {
+            self.limits.insert(infohash.clone(), opts.limits);
+        }
+        if let Some(sequential) = opts.sequential {
+            self.sequential.insert(infohash.clone(), sequential);
+        }
         self.order.push(infohash.clone());
         let disk = self.new_disk_state();
         self.jobs.insert(
@@ -2927,7 +2952,7 @@ impl<B: Backend> Engine<B> {
                 stats: TorrentStats::default(),
                 checking: false,
                 idle_secs: 0,
-                priority: Priority::Normal,
+                priority: opts.priority,
                 extra_trackers: Vec::new(),
                 activity: Vec::new(),
                 uploaded_total: 0,
@@ -3133,6 +3158,7 @@ impl<B: Backend> Engine<B> {
             only_files,
             file_priorities,
             limits: self.limits.get(id).copied().filter(|l| !l.is_default()),
+            sequential: self.sequential.get(id).copied(),
             forced: job.disk.hold.is_none() && self.forced.contains(id),
             progress: self.progress_of(job),
             hold: job.disk.hold.as_ref().map(|hold| SavedHold {
@@ -3811,6 +3837,7 @@ impl<B: Backend> Engine<B> {
         self.removed_ids.push(id.to_owned());
         self.completions_sent.remove(id);
         self.limits.remove(id);
+        self.sequential.remove(id);
         self.applied_limits.remove(id);
         self.pending_only.remove(id);
         self.pending_priorities.remove(id);
@@ -4615,6 +4642,9 @@ impl<B: Backend> Engine<B> {
             }
             if let Some(l) = file.limits.filter(|l| !l.is_default()) {
                 self.limits.insert(id.clone(), l);
+            }
+            if let Some(sequential) = file.sequential {
+                self.sequential.insert(id.clone(), sequential);
             }
             let paused = file.hold.map_or(file.paused, |h| h.paused);
             let forced = file.hold.map_or(file.forced, |h| h.forced);
@@ -5635,6 +5665,7 @@ impl<B: Backend> Engine<B> {
                 folder: checked.folder.clone(),
                 only_files: old.selected.clone(),
                 file_priorities: priorities.clone(),
+                sequential: self.sequential.get(id).copied(),
             },
         );
         let created = checked.plan.contains(&Expect::Absent);

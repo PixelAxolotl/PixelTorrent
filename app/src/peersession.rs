@@ -782,7 +782,7 @@ impl PeerSession {
             .copied()
             .map(|l| l as usize);
         let spec = guard(&self.pending_specs).remove(infohash);
-        let (output_folder, only_files, file_priorities) = match spec {
+        let (output_folder, only_files, file_priorities, sequential) = match spec {
             Some(spec) => {
                 let base = if spec.output_dir.trim().is_empty() {
                     self.default_output.as_path().to_path_buf()
@@ -799,9 +799,14 @@ impl PeerSession {
                 } else {
                     base.join(&spec.folder).to_string_lossy().into_owned()
                 };
-                (Some(output_folder), spec.only_files, spec.file_priorities)
+                (
+                    Some(output_folder),
+                    spec.only_files,
+                    spec.file_priorities,
+                    spec.sequential,
+                )
             }
-            None => (guard(&self.pending_dirs).remove(infohash), None, None),
+            None => (guard(&self.pending_dirs).remove(infohash), None, None, None),
         };
         // A magnet is only added once its metadata is known: librqbit's
         // add_torrent waits for metadata without a timeout, and that wait
@@ -862,6 +867,7 @@ impl PeerSession {
         let opts = librqbit::AddTorrentOptions {
             // Nothing may run before the engine has saved where it is.
             paused: is_guarded,
+            sequential,
             peer_limit: limit,
             overwrite,
             output_folder,
