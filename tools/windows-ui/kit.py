@@ -96,6 +96,28 @@ class Server:
         return torrent(name, files, f"{self.url}/{name}" if single else f"{self.url}/")
 
 
+def big_screen():
+    """The runner starts at 1024 x 768, smaller than the app's window."""
+    import win32api, win32con
+    modes, i = [], 0
+    while True:
+        try:
+            modes.append(win32api.EnumDisplaySettings(None, i)); i += 1
+        except Exception:
+            break
+    sizes = sorted({(m.PelsWidth, m.PelsHeight) for m in modes})
+    want = next((s for s in ((1600, 1200), (1600, 900), (1440, 900), (1920, 1080), (1280, 1024)) if s in sizes), sizes[-1])
+    m = next(m for m in modes if (m.PelsWidth, m.PelsHeight) == want)
+    m.Fields = win32con.DM_PELSWIDTH | win32con.DM_PELSHEIGHT
+    r = win32api.ChangeDisplaySettings(m, 0)
+    time.sleep(2)
+    info(f"screen {want}: {r}; now {user32.GetSystemMetrics(0)} x {user32.GetSystemMetrics(1)}")
+    # The runner's own console is in the way of screenshots.
+    h = user32.FindWindowW("CASCADIA_HOSTING_WINDOW_CLASS", None)
+    if h:
+        user32.ShowWindow(h, 6)
+
+
 def shot(name):
     n = len(list(SHOTS.glob("*.jpg")))
     ImageGrab.grab(all_screens=True).convert("RGB").save(SHOTS / f"{n:02}-{name}.jpg", quality=65)
@@ -147,7 +169,8 @@ class App:
         if wait_window and not wait(self.main, 40):
             shot("no-window"); raise RuntimeError(f"no window; exit code {self.p.poll()}")
         if wait_window:
-            info(f"window after {time.time() - t:.1f} s"); time.sleep(2)
+            info(f"window after {time.time() - t:.1f} s"); time.sleep(1.5)
+            user32.SetWindowPos(self.main(), 0, 60, 30, 0, 0, 0x0005); self.front(); time.sleep(0.5)
         return self
 
     def attach(self, pid):
@@ -213,9 +236,12 @@ class App:
     def setting(self, query, title):
         """Scrolls to a setting through the search box on the Settings screen."""
         self.front(); self.click("Settings")
-        w = self.window().rectangle()
-        inner = self.find("Settings").rectangle()
-        mouse.click(coords=(w.left + 90, inner.bottom + 45)); time.sleep(0.3)
+        k = self.find("Search settings")
+        if k:
+            self.click("Search settings")
+        else:  # the last search is still in the box
+            r = self.find("Settings").rectangle(); w = self.window().rectangle()
+            mouse.click(coords=(w.left + 90, r.bottom + 45)); time.sleep(0.3)
         self.type(query); time.sleep(0.6)
         self.click(title); time.sleep(0.8)
 

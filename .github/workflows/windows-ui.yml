@@ -59,8 +59,6 @@ jobs:
         with:
           python-version: "3.12"
       - run: pip install -q pywinauto==0.6.9 pillow
-      - run: Set-DisplayResolution -Width 1600 -Height 1000 -Force; Start-Sleep 2
-        continue-on-error: true
       - name: Run
         env:
           PYTHONUTF8: "1"

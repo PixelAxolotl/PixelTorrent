@@ -32,7 +32,7 @@ def found(name, data, root=DOWN):
 
 
 def add_file(path):
-    os.startfile(path)
+    subprocess.run([str(EXE), str(path)], timeout=20)
     assert wait(lambda: app.window("Add"), 20), "no Add window"
     time.sleep(1)
 
@@ -72,9 +72,9 @@ def links():
     if ok:
         app.click("Cancel", title="Add", nth=-1)
     name, data, path, _ = make(1, 3_000_000)[0]
-    add_file(path)
-    shot("torrent-file")
-    check("a .torrent file opens the Add window", app.has(name, "Add"))
+    os.startfile(path)
+    ok = wait(lambda: app.window("Add"), 20); time.sleep(1); shot("torrent-file")
+    check("a .torrent file opens the Add window", ok and app.has(name, "Add"))
     confirm_add()
     check("it downloads and the file is right", wait(lambda: found(name, data), 40))
     time.sleep(2); shot("downloaded")
@@ -189,7 +189,7 @@ def shell():
     app.click("Start at login, minimized to the tray")
     app.setting("tray", "Keep running in the tray")
     app.click("Keep running in the tray when I close the window (use Quit in the tray menu to exit)")
-    app.setting("finishes", "Tell me when a download finishes")
+    app.setting("toast", "Tell me when a download finishes")
     app.click("Tell me when a download finishes")
     app.save_settings(); shot("saved")
     run = reg(r"Software\Microsoft\Windows\CurrentVersion\Run", "PixelTorrent")
@@ -321,9 +321,7 @@ def feed():
 def calendar():
     app.start()
     app.click("Calendar"); time.sleep(1); shot("off")
-    app.click("Turn on AniList" if app.has("Turn on AniList") else "AniList schedule: off"); time.sleep(3)
-    if app.has("Turn on AniList"):
-        app.click("Turn on AniList")
+    app.click("Turn on AniList"); time.sleep(3); shot("turned-on")
     app.click("All") if app.find("All") else None
     time.sleep(15); shot("all")
     card = next((n for n in app.names() if " episode " in n), None)
@@ -339,7 +337,7 @@ def calendar():
 
 name = sys.argv[2]
 try:
-    fresh()
+    fresh(); big_screen()
     globals()[name]()
 except Exception as e:
     traceback.print_exc(); shot("error")
