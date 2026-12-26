@@ -554,7 +554,7 @@ How the import works:
 ### Incoming Connections and Discovery
 
 - **Incoming connections** are enabled by default. Port 0 picks a random port; setting a fixed port requires a restart.
-- **UPnP** and **NAT-PMP** optionally ask your router to forward the listening port. PixelTorrent includes a NAT-PMP client alongside UPnP support. NAT-PMP opens the TCP port, and the UDP port too when uTP is on; UPnP opens TCP only. Both require a restart to change.
+- **UPnP** and **NAT-PMP** optionally ask your router to forward the listening port. PixelTorrent includes a NAT-PMP client alongside UPnP support. Both open the TCP port, and the UDP port too when uTP is on. Both require a restart to change.
 - **DHT** and **LSD** are on by default and need a restart to toggle. They let you find peers without a tracker or on the local network.
 - **uTP** is off by default and needs a restart. IPv4-only mode is also off by default. On a system with IPv6 turned off, the app uses IPv4 only by itself.
 
