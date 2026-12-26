@@ -302,6 +302,7 @@ fn add(session: &mut PeerSession, id: &str, dir: &Path) -> <PeerSession as Backe
             folder: String::new(),
             only_files: None,
             file_priorities: None,
+            sequential: None,
         },
     );
     session.add_torrent(id).unwrap()

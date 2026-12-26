@@ -76,6 +76,7 @@ fn add_spec_applies_folder_selection_and_priorities() {
             folder: "Show".to_owned(),
             only_files: Some(vec![1]),
             file_priorities: Some(vec![1, 0]),
+            sequential: None,
         },
     );
     let handle = backend.add_torrent(&id).unwrap().expect("handle");

@@ -160,6 +160,7 @@ fn torrent_downloads_from_a_web_seed_alone() {
             folder: "Show".to_owned(),
             only_files: None,
             file_priorities: None,
+            sequential: None,
         },
     );
     let handle = backend.add_torrent(&hash).unwrap().expect("handle");

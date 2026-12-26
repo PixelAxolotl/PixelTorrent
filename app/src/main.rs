@@ -17,8 +17,8 @@ mod worker;
 
 use pixeltorrent::activity;
 use pixeltorrent::add_flow::{
-    self, AddChoices, AddDestination, AddItem, AddQueue, FileDialogKind, FileDialogState,
-    PendingSource,
+    self, AddChoices, AddDestination, AddExtras, AddItem, AddQueue, FileDialogKind,
+    FileDialogState, PendingSource,
 };
 use pixeltorrent::automation::{self, Automation};
 use pixeltorrent::autorun;
@@ -1964,15 +1964,72 @@ fn lock_add_window(shared: &Arc<Shared>) -> Tracked<'_, Option<slint::Weak<AddWi
     lockcheck::lock(Lock::AddWindow, &shared.add_window)
 }
 
-/// Remember the speed group picked in the open Add torrent window for `id`.
-fn note_add_group(shared: &Arc<Shared>, id: &str) {
-    let group = lock_add_window(shared)
-        .clone()
-        .and_then(|a| a.upgrade())
-        .map(|a| a.get_speed_group().to_string());
-    if let Some(group) = group {
-        automation_ui::queue_group(shared, id, &group);
+/// Remember the speed group and tags picked in the open Add torrent window for
+/// `id`.
+fn note_add_choices(shared: &Arc<Shared>, id: &str) {
+    let window = lock_add_window(shared).clone().and_then(|a| a.upgrade());
+    let Some(window) = window else {
+        return;
+    };
+    automation_ui::queue_group(shared, id, &window.get_speed_group());
+    let names = add_extras(&window).tag_names();
+    if names.is_empty() {
+        return;
     }
+    let store = lock_store(shared);
+    let ids = [id.to_owned()];
+    let failed = names
+        .iter()
+        .flat_map(|name| commands::set_jobs_tag(&store, &ids, name, true).errors)
+        .next();
+    let saved = store.load_tags().ok();
+    drop(store);
+    if let Some(tags) = saved {
+        *lock_tags(shared) = tags;
+    }
+    if let Some(e) = failed {
+        post_status(shared, format!("added, but not tagged: {}", e.message));
+    }
+}
+
+fn add_extras(win: &AddWindow) -> AddExtras {
+    let picks = win.get_tag_picks();
+    let in_order = win.get_in_order();
+    AddExtras {
+        priority: Priority::ALL
+            .into_iter()
+            .find(|p| p.label() == win.get_priority().as_str())
+            .unwrap_or_default(),
+        tags: picks
+            .iter()
+            .filter(|p| p.on)
+            .map(|p| p.name.to_string())
+            .collect(),
+        new_tag: win.get_new_tag().into(),
+        ratio: win.get_seed_ratio().into(),
+        seed_minutes: win.get_seed_minutes().into(),
+        sequential: (in_order != win.get_in_order_default()).then_some(in_order),
+    }
+}
+
+fn set_tag_picks(win: &AddWindow, names: &[String], on: &[String]) {
+    let picks: Vec<TagPick> = names
+        .iter()
+        .map(|name| TagPick {
+            name: name.into(),
+            on: on.contains(name),
+        })
+        .collect();
+    win.set_tag_picks(ModelRc::new(VecModel::from(picks)));
+}
+
+/// Room left on the drive of the folder typed, which need not exist yet.
+fn show_free_space(win: &AddWindow) {
+    let dir = win.get_save_dir().to_string();
+    let existing = Path::new(&dir).ancestors().find(|p| p.is_dir());
+    let free = existing.and_then(quiet::free_bytes);
+    let text = free.map(|b| format!("{} free on this drive", fmt_size(b)));
+    win.set_free_space(text.unwrap_or_default().into());
 }
 
 fn clear_fetch_status(window: &Main) {
@@ -2118,6 +2175,7 @@ fn add_destination(win: &AddWindow) -> AddDestination {
         dir: win.get_save_dir().to_string(),
         paused: win.get_paused(),
         layout: ContentLayout::from_key(&win.get_content_layout()),
+        extras: add_extras(win),
     }
 }
 
@@ -2142,6 +2200,20 @@ fn restore_choices(shared: &Arc<Shared>, w: &Main, choices: Option<AddChoices>) 
     win.set_save_dir(choices.dest.dir.into());
     win.set_paused(choices.dest.paused);
     win.set_content_layout(choices.dest.layout.as_key().into());
+    let extras = choices.dest.extras;
+    win.set_priority(extras.priority.label().into());
+    let names: Vec<String> = win
+        .get_tag_picks()
+        .iter()
+        .map(|p| p.name.to_string())
+        .collect();
+    set_tag_picks(&win, &names, &extras.tags);
+    win.set_new_tag(extras.new_tag.into());
+    win.set_seed_ratio(extras.ratio.into());
+    win.set_seed_minutes(extras.seed_minutes.into());
+    if let Some(in_order) = extras.sequential {
+        win.set_in_order(in_order);
+    }
     // The group can be gone since: these choices also come from an earlier run.
     let group = slint::SharedString::from(choices.group);
     if automation_ui::group_choices(shared).contains(&group) {
@@ -2228,7 +2300,7 @@ fn confirm_torrent_bytes(shared: &Arc<Shared>, w: &Main, bytes: Vec<u8>, dest: A
             refresh_main(shared);
         }
         Ok(add_flow::Confirmed::Added(id)) => {
-            note_add_group(shared, &id);
+            note_add_choices(shared, &id);
             let engine = lock_engine(shared);
             let store = lock_store(shared);
             finish_add(w, &store, &dest.dir);
@@ -2298,7 +2370,7 @@ fn commit_new_files(shared: &Arc<Shared>) {
     match add_flow::commit_staged(&shared.engine, &shared.store, &shared.files, page) {
         Ok(Some(dir)) => {
             if let Some(id) = &staged_id {
-                note_add_group(shared, id);
+                note_add_choices(shared, id);
             }
             finish_add(&w, &lock_store(shared), &dir);
             hide_add_window(shared);
@@ -2327,17 +2399,11 @@ fn open_add_window(shared: &Arc<Shared>, item: &AddItem) {
         PendingSource::Torrent { name, .. } => commands::add_summary(name, true),
     };
     let store = lock_store(shared);
-    let (dir, layout, start_paused) = store
-        .load_settings()
-        .map(|s| {
-            (
-                commands::dialog_start_dir(&s),
-                item.layout.unwrap_or_else(|| s.ui.layout()),
-                s.start_paused,
-            )
-        })
-        .unwrap_or_default();
+    let settings = store.load_settings().unwrap_or_default();
     drop(store);
+    let dir = commands::dialog_start_dir(&settings);
+    let layout = item.layout.unwrap_or_else(|| settings.ui.layout());
+    let start_paused = settings.start_paused;
     let win = AddWindow::new().expect("add window failed");
     let prefs = view_snapshot(shared).prefs;
     win.set_dark_theme(prefs.dark_theme);
@@ -2349,8 +2415,44 @@ fn open_add_window(shared: &Arc<Shared>, item: &AddItem) {
     win.set_group_choices(ModelRc::new(VecModel::from(automation_ui::group_choices(
         shared,
     ))));
+    let tag_names = lock_tags(shared).names.clone();
+    set_tag_picks(&win, &tag_names, &[]);
+    win.set_ratio_default(if settings.share_ratio > 0.0 {
+        format!("Global: {}", settings.share_ratio).into()
+    } else {
+        "No limit".into()
+    });
+    win.set_minutes_default(if settings.seed_time_mins > 0 {
+        format!("Global: {}", settings.seed_time_mins).into()
+    } else {
+        "No limit".into()
+    });
+    let in_order = automation_ui::current(shared).sequential;
+    win.set_in_order_default(in_order);
+    win.set_in_order(in_order);
+    show_free_space(&win);
     win.set_files_visible(false);
     win.set_files_fetching(false);
+    {
+        let itself = win.as_weak();
+        win.on_dir_changed(move || {
+            if let Some(w) = itself.upgrade() {
+                show_free_space(&w);
+            }
+        });
+    }
+    {
+        let itself = win.as_weak();
+        win.on_toggle_tag(move |index| {
+            let Some(w) = itself.upgrade() else { return };
+            let picks = w.get_tag_picks();
+            let row = index as usize;
+            if let Some(mut pick) = picks.row_data(row) {
+                pick.on = !pick.on;
+                picks.set_row_data(row, pick);
+            }
+        });
+    }
     {
         let itself = win.as_weak();
         win.on_browse(move || {
@@ -2445,6 +2547,11 @@ fn open_add_window(shared: &Arc<Shared>, item: &AddItem) {
         let shared = shared.clone();
         win.on_confirm(move || {
             let Some(w) = itself.upgrade() else { return };
+            if let Err(e) = add_extras(&w).limits() {
+                w.set_error_text(e.message.into());
+                return;
+            }
+            w.set_error_text("".into());
             let staged = matches!(
                 lock_files(&shared).as_ref(),
                 Some(state) if matches!(
@@ -2463,8 +2570,33 @@ fn open_add_window(shared: &Arc<Shared>, item: &AddItem) {
             confirm_add(&shared, item.source, dest);
         });
     }
+    stage_on_open(shared, &win, &item.source);
     win.show().expect("add window show failed");
     *lock_add_window(shared) = Some(win.as_weak());
+}
+
+/// A .torrent shows its files right away. A magnet's list is asked for
+/// elsewhere, as it has to be fetched first.
+fn stage_on_open(shared: &Arc<Shared>, win: &AddWindow, source: &PendingSource) {
+    // The "Choose files" window of a listed torrent keeps its state there too.
+    if lock_files(shared).is_some() {
+        return;
+    }
+    let bytes = match source {
+        PendingSource::Magnet(_) => return,
+        PendingSource::File(path) => match std::fs::read(path) {
+            Ok(bytes) => bytes,
+            Err(_) => return,
+        },
+        PendingSource::Torrent { bytes, .. } => bytes.clone(),
+    };
+    let dest = add_destination(win);
+    let (engine, store, files) = (&shared.engine, &shared.store, &shared.files);
+    if add_flow::stage_on_open(engine, store, files, &bytes, &dest) {
+        if let Some(state) = lock_files(shared).as_ref() {
+            push_files_to_add(win, state);
+        }
+    }
 }
 
 fn hide_files_window(shared: &Arc<Shared>) {

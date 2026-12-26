@@ -81,6 +81,7 @@ impl World {
             folder: "Show".into(),
             only_files: None,
             file_priorities: None,
+            sequential: None,
         };
         session.configure_add(&self.hash, &spec);
         let handle = session.add_torrent(&self.hash).unwrap().unwrap();

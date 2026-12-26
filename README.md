@@ -66,7 +66,7 @@ Linux stores data in `$XDG_DATA_HOME/pixeltorrent` (default `~/.local/share/pixe
 1. **Launch PixelTorrent.** On Windows, run `PixelTorrent.exe` from the repository root or your build output. Settings and state live under `%APPDATA%\pixeltorrent`, and the default download folder is `%APPDATA%\pixeltorrent\downloads` unless you change it in Settings > Downloads. Closing the window saves your queue, settings, and statistics (or keeps the app in the tray, if you turn that on).
 
 2. **Add your first download.** On the Torrents tab, paste a magnet link into the box at the top and press Enter or click Add. To use a `.torrent` file, click `Open torrent.`, or drop the file from your file manager onto the window.
-   - In the Add window, choose the download folder and content layout.
+   - In the Add window, choose the download folder, content layout and files, and optionally tags, priority and seeding goals.
    - Tick Start paused if you want to review it before it runs.
    - Expand the file list to untick files or click priorities to cycle H (high), N (normal), and L (low).
    - Click Add torrent. For a magnet, the file list fills in once peers return metadata; you can also choose files later with the Files button.

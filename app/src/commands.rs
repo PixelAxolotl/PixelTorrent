@@ -307,6 +307,7 @@ pub fn staged_add_options(
         // Placeholder: the Add dialog always overwrites this with the
         // chosen layout before committing.
         layout: ContentLayout::Subfolder,
+        ..Default::default()
     }
 }
 

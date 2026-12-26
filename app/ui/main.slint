@@ -302,6 +302,11 @@ struct MissingEpisodeRow {
     releases: [MissingReleaseRow],
 }
 
+export struct TagPick {
+    name: string,
+    on: bool,
+}
+
 struct FileRow {
     index: int,
     path: string,
@@ -1765,6 +1770,13 @@ component FilePickerList inherits VerticalLayout {
     }
 }
 
+component AddLabel inherits Text {
+    width: 150px;
+    font-size: 12px;
+    color: Theme.text-muted;
+    vertical-alignment: center;
+}
+
 export component AddWindow inherits Window {
     default-font-family: "Zen Kaku Gothic New";
     in-out property <bool> dark-theme <=> Theme.dark;
@@ -1773,8 +1785,8 @@ export component AddWindow inherits Window {
     changed dark-theme => { Palette.color-scheme = root.dark-theme ? ColorScheme.dark : ColorScheme.light; }
     title: "Add torrent — PixelTorrent";
     icon: root.dark-theme ? @image-url("../assets/icon.png") : @image-url("../assets/icon-light.png");
-    preferred-width: 600px;
-    preferred-height: 580px;
+    preferred-width: 640px;
+    preferred-height: 700px;
     background: Theme.bg;
 
     in-out property <string> source-summary;
@@ -1783,12 +1795,27 @@ export component AddWindow inherits Window {
     in-out property <string> content-layout: "subfolder";
     in-out property <[string]> group-choices;
     in-out property <string> speed-group: "None";
+    in property <string> free-space;
+    in-out property <[TagPick]> tag-picks;
+    in-out property <string> new-tag;
+    in-out property <string> priority: "Normal";
+    in-out property <string> seed-ratio;
+    in-out property <string> seed-minutes;
+    in property <string> ratio-default;
+    in property <string> minutes-default;
+    in-out property <bool> in-order;
+    // The global setting: only a different choice is kept for the torrent.
+    in-out property <bool> in-order-default;
+    in property <string> error-text;
     in-out property <[FileRow]> files;
     in-out property <bool> files-visible;
     in-out property <bool> files-fetching;
     in-out property <string> files-selected-size;
 
     callback browse();
+    callback dir-changed();
+    callback toggle-tag(int);
+    changed save-dir => { root.dir-changed(); }
     callback confirm();
     callback cancel();
     callback toggle-file(int);
@@ -1841,7 +1868,7 @@ export component AddWindow inherits Window {
                     spacing: 8px;
                     Text {
                         text: "Content layout";
-                        width: 190px;
+                        width: 150px;
                         font-size: 12px;
                         color: Theme.text-muted;
                         vertical-alignment: center;
@@ -1855,41 +1882,106 @@ export component AddWindow inherits Window {
                         }
                     }
                 }
-                Text {
+                // The file list needs the room once it is there.
+                if !root.files-visible: Text {
                     text: "Original keeps the torrent's own folders; subfolder wraps content in a folder named after the torrent.";
                     font-size: 11px;
                     color: Theme.text-dim;
                     wrap: word-wrap;
                 }
+                if root.free-space != "": Text {
+                    text: root.free-space;
+                    font-size: 11px;
+                    color: Theme.text-dim;
+                }
+            }
+
+            SectionCard {
+                title: "OPTIONS";
+                HorizontalLayout {
+                    spacing: 8px;
+                    AddLabel { text: "Tags"; }
+                    if root.tag-picks.length > 0: Flickable {
+                        width: min(picks.preferred-width, 250px);
+                        horizontal-stretch: 0;
+                        height: 28px;
+                        content-width: max(self.width, picks.preferred-width);
+                        picks := HorizontalLayout {
+                            spacing: 4px;
+                            alignment: start;
+                            for pick[i] in root.tag-picks: PtButton {
+                                text: pick.name;
+                                compact: true;
+                                selected: pick.on;
+                                clicked => { root.toggle-tag(i); }
+                            }
+                        }
+                    }
+                    PtInput {
+                        text <=> root.new-tag;
+                        placeholder-text: "New tag…";
+                        input-label: "New tags, separated by commas";
+                        horizontal-stretch: 1;
+                    }
+                }
+                HorizontalLayout {
+                    spacing: 8px;
+                    AddLabel { text: "Queue priority"; }
+                    ChoiceChips {
+                        options: ["Low", "Normal", "High", "Urgent"];
+                        value: root.priority;
+                        changed(v) => { root.priority = v; }
+                    }
+                }
                 if root.group-choices.length > 1: HorizontalLayout {
                     spacing: 8px;
-                    Text {
-                        text: "Speed group";
-                        font-size: 12px;
-                        color: Theme.text-muted;
-                        vertical-alignment: center;
-                    }
+                    AddLabel { text: "Speed group"; }
                     ChoiceChips {
                         options: root.group-choices;
                         value: root.speed-group;
                         changed(v) => { root.speed-group = v; }
                     }
                 }
-                // The file list needs the room once it is there.
-                if root.group-choices.length > 1 && !root.files-visible: Text {
-                    text: "Downloads in a group share that group's speed cap. Groups are made in Settings, Schedule.";
-                    font-size: 11px;
-                    color: Theme.text-dim;
-                    wrap: word-wrap;
+                HorizontalLayout {
+                    spacing: 8px;
+                    AddLabel { text: "Stop seeding at ratio"; }
+                    PtInput {
+                        text <=> root.seed-ratio;
+                        placeholder-text: root.ratio-default;
+                        input-label: "Stop seeding at ratio";
+                        horizontal-stretch: 1;
+                    }
+                    Text {
+                        text: "or after minutes";
+                        font-size: 12px;
+                        color: Theme.text-muted;
+                        vertical-alignment: center;
+                    }
+                    PtInput {
+                        text <=> root.seed-minutes;
+                        placeholder-text: root.minutes-default;
+                        input-label: "Stop seeding after minutes";
+                        horizontal-stretch: 1;
+                    }
                 }
-                PtCheck {
-                    text: "Start paused";
-                    checked <=> root.paused;
+                HorizontalLayout {
+                    spacing: 24px;
+                    alignment: start;
+                    PtCheck {
+                        text: "Start paused";
+                        checked <=> root.paused;
+                    }
+                    PtCheck {
+                        text: "Download pieces in order";
+                        tip: "For watching while it downloads";
+                        checked <=> root.in-order;
+                    }
                 }
             }
 
             if root.files-visible: VerticalLayout {
                 vertical-stretch: 1;
+                min-height: 150px;
                 spacing: 6px;
                 Text {
                     text: "FILES (H = high, N = normal, L = low priority)";
@@ -1916,6 +2008,13 @@ export component AddWindow inherits Window {
             HorizontalLayout {
                 alignment: end;
                 spacing: 8px;
+                if root.error-text != "": Text {
+                    text: root.error-text;
+                    font-size: 12px;
+                    color: Theme.danger;
+                    vertical-alignment: center;
+                    wrap: word-wrap;
+                }
                 PtButton {
                     text: "Cancel";
                     clicked => { root.cancel(); }
