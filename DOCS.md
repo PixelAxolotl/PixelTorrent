@@ -961,12 +961,12 @@ These rules come from `AGENTS.md` and reflect how the code is structured:
 
 # Part 4 - License
 
-PixelTorrent currently has no `LICENSE` file and declares no license in `app/Cargo.toml`. The published source is not accompanied by an open-source license grant at this time; contact the maintainers before redistributing it or incorporating it into another project.
+PixelTorrent is free software licensed under the GNU General Public License v3.0 only (`GPL-3.0-only`). The full text is in `LICENSE` at the repository root; `app/Cargo.toml` declares the same license.
 
 Third-party components retain their own licenses and terms:
 
-- The rqbit fork in `third-party/rqbit` (a git submodule pointing at `https://github.com/PixelAxolotl/rqbit.git`).
-- The Rust crates listed in `app/Cargo.toml`, including Slint, librqbit, tokio, serde, reqwest, rfd, windows-sys, and others.
+- The rqbit fork in `third-party/rqbit` (a git submodule pointing at `https://github.com/PixelAxolotl/rqbit.git`), licensed under Apache-2.0.
+- The Rust crates listed in `app/Cargo.toml`, including Slint (`GPL-3.0-only`), librqbit (`Apache-2.0`), tokio, serde, reqwest, rfd, windows-sys, and others.
 - The bundled fonts in `app/ui/fonts` (DotGothic16 and Zen Kaku Gothic New), which ship with their SIL Open Font License files in the same folder.
 
-Review those projects' license files before redistributing binaries that include them.
+Keep those license files and notices with redistributed binaries.

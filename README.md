@@ -159,6 +159,6 @@ The details pane sits below the torrent table and has five tabs:
 
 ## License
 
-PixelTorrent does not currently include a license file, and no open-source license is declared in `app/Cargo.toml`. The source is published as-is for now; ask the maintainers before redistributing it or using it in another project.
+PixelTorrent is free software licensed under the GNU General Public License v3.0 only (`GPL-3.0-only`). See [`LICENSE`](LICENSE) for the full text.
 
-Third-party components keep their own terms. That includes the rqbit fork under `third-party/rqbit`, the Rust crates listed in `app/Cargo.toml`, and the bundled fonts under `app/ui/fonts` (their SIL Open Font License texts are included alongside the font files).
+Third-party components keep their own terms. That includes the rqbit fork under `third-party/rqbit` (Apache-2.0), the Rust crates listed in `app/Cargo.toml`, and the bundled fonts under `app/ui/fonts` (their SIL Open Font License texts are included alongside the font files).
