@@ -152,9 +152,25 @@ pub fn is_padding_path(path: &str) -> bool {
     )
 }
 
+/// Refuse a torrent with a file that would land outside its folder. The engine
+/// refuses slashes and `..` in names, but on Windows a name such as `C:x.exe`
+/// is a path on that drive, and joining it to a folder drops the folder.
+fn check_inside(mut files: impl Iterator<Item = PathBuf>) -> Result<(), String> {
+    use std::path::Component;
+    let leaves = |path: &PathBuf| {
+        path.components()
+            .any(|c| !matches!(c, Component::Normal(_) | Component::CurDir))
+    };
+    match files.find(leaves) {
+        Some(path) => Err(format!("the file name {path:?} leads out of the folder")),
+        None => Ok(()),
+    }
+}
+
 pub fn list_files_from_bytes(bytes: &[u8]) -> Result<Vec<ListedFile>, String> {
     let meta = librqbit::torrent_from_bytes(bytes).map_err(|e| e.to_string())?;
     let info = meta.info.data.validate().map_err(|e| e.to_string())?;
+    check_inside(info.iter_file_details().map(|fd| fd.filename.to_pathbuf()))?;
     Ok(info
         .iter_file_details()
         .enumerate()
@@ -514,6 +530,11 @@ fn prepare_targets(
 ) -> Result<PreparedTargets, String> {
     let meta = librqbit::torrent_from_bytes(bytes).map_err(|e| e.to_string())?;
     let validated = meta.info.data.validate().map_err(|e| e.to_string())?;
+    check_inside(
+        validated
+            .iter_file_details()
+            .map(|fd| fd.filename.to_pathbuf()),
+    )?;
     let mut prepared = PreparedTargets::default();
     for (i, fd) in validated.iter_file_details().enumerate() {
         if fd.attrs().padding || only_files.is_some_and(|only| !only.contains(&i)) {
@@ -1692,6 +1713,49 @@ mod partial_add_tests {
         assert!(!root.join("b.txt").exists());
         assert!(root.join("other-empty.bin").exists());
         assert_eq!(std::fs::read(&existing).unwrap(), b"abc");
+    }
+}
+
+#[cfg(test)]
+mod path_tests {
+    use super::*;
+
+    /// On Windows a name with a drive letter is a path of its own.
+    #[test]
+    fn a_file_name_cannot_lead_out_of_the_folder() {
+        let root = std::env::temp_dir().join(format!("pt-inside-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&root);
+        let drive = std::env::temp_dir().to_string_lossy()[..2].to_owned();
+        let drive = if cfg!(windows) {
+            drive
+        } else {
+            "C:".to_owned()
+        };
+        let name = format!("{drive}pt-outside-{}", std::process::id());
+        let mut bytes = format!(
+            "d4:infod5:filesld6:lengthi1e4:pathl5:a.txteed6:lengthi1e4:pathl3:sub{}:{name}eee\
+             4:name1:x12:piece lengthi16384e6:pieces20:",
+            name.len()
+        )
+        .into_bytes();
+        bytes.extend([b'a'; 20]);
+        bytes.extend(b"ee");
+        // Not among the chosen files, but it could be ticked later.
+        for only in [None, Some(&[0][..])] {
+            let prepared = prepare_targets(&root, &bytes, only);
+            if cfg!(windows) {
+                assert!(prepared.is_err_and(|e| e.contains("leads out")));
+                assert!(list_files_from_bytes(&bytes).is_err());
+                assert!(!Path::new(&name).exists() && !root.exists());
+            } else {
+                let made = prepared.unwrap().files;
+                assert!(made.iter().all(|(_, path)| path.starts_with(&root)));
+            }
+        }
+        let _ = std::fs::remove_dir_all(&root);
+        assert!(check_inside([PathBuf::from("a/../../b")].into_iter()).is_err());
+        assert!(check_inside([PathBuf::from("/b")].into_iter()).is_err());
+        assert!(check_inside([PathBuf::from("a/b")].into_iter()).is_ok());
     }
 }
 

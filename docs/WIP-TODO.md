@@ -17,9 +17,11 @@ Found by reading the fork and open upstream reports (2026-12-26); not reproduced
 - `streaming.rs`: about eight open preview streams that wait for data can hold up every disk write (upstream PR 777).
 - `tracker_comms.rs` and `session.rs`: tracker answers and `.torrent` addresses are read without a size limit (upstream PR 775 and 776). `magnet.rs` expands `so=` ranges without one; the app refuses such links itself.
 - `upnp`: only TCP is mapped, so uTP peers cannot connect in.
+- `session.rs`: data already on disk is announced to trackers as downloaded (upstream #793), which can hurt the ratio of imported torrents on a private tracker.
 
 ## Ideas
 
+- An "Ask trackers again now" button; no table refresh while the window is hidden.
 - Delete to the recycle bin or trash; a seeding limit by idle time; renaming a tag; a mark on torrents whose trackers all fail; taking a PROPER or REPACK over the first release.
 
 ## Known small issues
