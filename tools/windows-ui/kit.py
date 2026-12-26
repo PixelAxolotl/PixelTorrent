@@ -86,6 +86,7 @@ class Server:
 
         self.http = http.server.ThreadingHTTPServer(("127.0.0.1", 0), H)
         self.http.daemon_threads = True
+        self.http.handle_error = lambda *a: None  # the app hangs up when it closes
         self.url = f"http://127.0.0.1:{self.http.server_port}"
         threading.Thread(target=self.http.serve_forever, daemon=True).start()
 
@@ -141,6 +142,13 @@ def wait(what, seconds=30, step=0.3):
             return got
         time.sleep(step)
     return None
+
+
+def press(x, y, button="left"):
+    """A click at a person's speed; an instant one is sometimes missed."""
+    mouse.move((x, y)); time.sleep(0.15)
+    mouse.press(button, (x, y)); time.sleep(0.08)
+    mouse.release(button, (x, y)); time.sleep(0.6)
 
 
 def windows_of(pid, visible=True):
@@ -220,12 +228,12 @@ class App:
     def click(self, name, title=None, exact=True, seconds=8, right=False, nth=0):
         k = wait(lambda: self.find(name, title, exact, nth), seconds)
         if not k:
-            shot("missing"); raise RuntimeError(f"cannot find {name!r}; there is {[n for n in self.names(title) if n][:90]}")
+            shot("missing"); raise RuntimeError(f"cannot find {name!r}; there is {[n for n in self.names(title) if n][14:60]}")
         r = k.rectangle(); x, y = (r.left + r.right) // 2, (r.top + r.bottom) // 2
         # The box of a tick is left of its long label.
         if r.width() > 400:
             x = r.left + 10
-        mouse.click(button="right" if right else "left", coords=(x, y)); time.sleep(0.6)
+        press(x, y, "right" if right else "left")
 
     def type(self, text, clear=True):
         if clear:
@@ -241,7 +249,7 @@ class App:
             self.click("Search settings")
         else:  # the last search is still in the box
             r = self.find("Settings").rectangle(); w = self.window().rectangle()
-            mouse.click(coords=(w.left + 90, r.bottom + 45)); time.sleep(0.3)
+            press(w.left + 90, r.bottom + 45)
         self.type(query); time.sleep(0.6)
         self.click(title); time.sleep(0.8)
 

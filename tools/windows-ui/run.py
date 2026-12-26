@@ -340,8 +340,8 @@ try:
     fresh(); big_screen()
     globals()[name]()
 except Exception as e:
-    traceback.print_exc(); shot("error")
-    check(f"{name} ran to the end", False, e)
+    print("".join(traceback.format_exc().splitlines(True)[-6:])[:600]); shot("error")
+    check(f"{name} ran to the end", False, str(e)[:80])
 finally:
     print("---- log\n" + log_tail(2500))
     app.kill()
