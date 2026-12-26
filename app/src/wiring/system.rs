@@ -4,6 +4,10 @@ use crate::*;
 use pixeltorrent::appearance;
 use pixeltorrent::power::{AfterAction, COUNTDOWN_SECS};
 
+/// The theme the next window opens with.
+#[cfg(windows)]
+static DARK: AtomicBool = AtomicBool::new(false);
+
 thread_local! {
     static COUNTDOWN: slint::Timer = slint::Timer::default();
 }
@@ -119,6 +123,28 @@ fn run_action(shared: &Arc<Shared>, action: AfterAction) {
     });
 }
 
+/// Title bars in the app's theme. By itself a title bar follows Windows, also
+/// when the app is set to the other theme. Call before the first window.
+#[cfg(windows)]
+pub fn own_title_bars() {
+    use slint::winit_030::winit::window::Theme;
+    let selected = slint::BackendSelector::new()
+        .with_winit_window_attributes_hook(|attributes| {
+            let dark = DARK.load(Ordering::Relaxed);
+            attributes.with_theme(Some(if dark { Theme::Dark } else { Theme::Light }))
+        })
+        .select();
+    if let Err(e) = selected {
+        log::warn!("title bars follow Windows: {e}");
+    }
+}
+
+#[cfg(windows)]
+fn set_title_bar(window: &slint::Window, dark: bool) {
+    use slint::winit_030::winit::window::Theme;
+    window.with_winit_window(|w| w.set_theme(Some(if dark { Theme::Dark } else { Theme::Light })));
+}
+
 /// Theme and accent on every open window and the tray icon.
 pub fn apply_appearance(window: &Main, shared: &Arc<Shared>) {
     let prefs = view_snapshot(shared).prefs;
@@ -127,13 +153,21 @@ pub fn apply_appearance(window: &Main, shared: &Arc<Shared>) {
     window.set_accent_key(appearance::accent(&prefs.accent).key.into());
     window.set_accents(accent_colors(&prefs.accent));
     #[cfg(windows)]
-    tray::set_dark(prefs.dark_theme);
+    {
+        DARK.store(prefs.dark_theme, Ordering::Relaxed);
+        set_title_bar(window.window(), prefs.dark_theme);
+        tray::set_dark(prefs.dark_theme);
+    }
     if let Some(a) = lock_add_window(shared).clone().and_then(|a| a.upgrade()) {
         a.set_dark_theme(prefs.dark_theme);
+        #[cfg(windows)]
+        set_title_bar(a.window(), prefs.dark_theme);
         a.set_accents(accent_colors(&prefs.accent));
     }
     if let Some(f) = lock_files_window(shared).clone().and_then(|f| f.upgrade()) {
         f.set_dark_theme(prefs.dark_theme);
+        #[cfg(windows)]
+        set_title_bar(f.window(), prefs.dark_theme);
         f.set_accents(accent_colors(&prefs.accent));
     }
 }
