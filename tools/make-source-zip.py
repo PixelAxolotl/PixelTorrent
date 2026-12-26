@@ -12,8 +12,21 @@ from pathlib import Path
 ROOT = Path(__file__).resolve().parent.parent
 
 
-def git(*args):
-    return subprocess.run(["git", "-C", str(ROOT), *args], check=True, stdout=subprocess.PIPE).stdout.decode()
+def git(*args, folder=ROOT):
+    return subprocess.run(["git", "-C", str(folder), *args], check=True, stdout=subprocess.PIPE).stdout.decode()
+
+
+def files(folder=""):
+    """Tracked files below `folder`, going into submodules."""
+    for entry in git("ls-files", "-z", "--stage", folder=ROOT / folder).split("\0"):
+        if not entry:
+            continue
+        info, name = entry.split("\t", 1)
+        path = f"{folder}/{name}" if folder else name
+        if info.startswith("160000"):
+            yield from files(path)
+        else:
+            yield path
 
 
 if git("status", "--porcelain", "--untracked-files=no").strip():
@@ -25,8 +38,8 @@ version = tomllib.loads((ROOT / "app" / "Cargo.toml").read_text(encoding="utf-8"
 top = f"PixelTorrent-{version}-source"
 out = Path(sys.argv[1]) if len(sys.argv) > 1 else ROOT / "app" / "target" / f"{top}.zip"
 out.parent.mkdir(parents=True, exist_ok=True)
+names = list(files())
 with zipfile.ZipFile(out, "w", zipfile.ZIP_DEFLATED) as z:
-    for name in git("ls-files", "-z", "--recurse-submodules").split("\0"):
-        if name:
-            z.write(ROOT / name, f"{top}/{name}")
+    for name in names:
+        z.write(ROOT / name, f"{top}/{name}")
 print(out)
