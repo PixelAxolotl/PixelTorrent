@@ -24,8 +24,30 @@ enum WorkerEvent {
     HitFetched {
         link: String,
         result: Result<Vec<u8>, String>,
-        layout: ContentLayout,
+        layout: Option<ContentLayout>,
     },
+    Polled(PollResult),
+}
+
+/// What one poll of the feeds came to.
+#[derive(Default)]
+struct PollResult {
+    /// The manual refresh it answers.
+    answers: Option<u64>,
+    refreshed: Option<String>,
+    problems: Vec<String>,
+}
+
+/// The feed poll, which runs on a thread of its own: slow feeds must not hold
+/// up the torrent list. One at a time.
+#[derive(Default)]
+struct PollThread {
+    running: bool,
+    /// Asked for, and not started yet.
+    wanted: bool,
+    answers: Option<u64>,
+    /// Finished, and not shown yet.
+    done: Option<PollResult>,
 }
 
 /// What the thread that fills the tidy library shares with the worker.
@@ -72,10 +94,11 @@ struct Worker {
     tick: u64,
     dialog: DialogTry,
     job_tries: HashMap<String, JobTry>,
-    last_stats_at: Instant,
+    last_stats_at: Option<Instant>,
     quiet: QuietState,
     schedule: ScheduleState,
     awake: power::KeepAwake,
+    poll: PollThread,
     /// Reduced mode was on for a while in the last round. True at the start, so
     /// one that ended while the app was closed gets cleared.
     temporary_limits: bool,
@@ -84,8 +107,8 @@ struct Worker {
 /// The torrent list and the selected torrent as the window shows them.
 struct Snapshot {
     rows: Vec<JobRow>,
-    /// For each row, whether it is paused.
-    paused: Vec<bool>,
+    /// The torrent of each row.
+    jobs: Vec<Job>,
     summary: String,
     presets: PresetRows,
     /// Total download and upload rates of every torrent.
@@ -127,10 +150,11 @@ pub fn spawn(window: &Main, shared: &Arc<Shared>, requests: Receiver<WorkerReque
             tick: 0,
             dialog: DialogTry::default(),
             job_tries: HashMap::new(),
-            last_stats_at: Instant::now(),
+            last_stats_at: Some(Instant::now()),
             quiet: QuietState::default(),
             schedule: ScheduleState::default(),
             awake: power::KeepAwake::default(),
+            poll: PollThread::default(),
             temporary_limits: true,
         };
         loop {
@@ -144,10 +168,7 @@ pub fn spawn(window: &Main, shared: &Arc<Shared>, requests: Receiver<WorkerReque
 impl Worker {
     fn round(&mut self) {
         let mut problems: Vec<String> = Vec::new();
-        let (asked_to_poll, answers) = self.take_requests();
-        // Poll once shortly after launch instead of waiting a full interval,
-        // so a new feed or a short session still gets fetched.
-        let poll_now = asked_to_poll || self.tick == 3;
+        self.take_requests();
         let files_ready = self.take_events(&mut problems);
         let stats = self.advance_engine();
         self.end_temporary_limits(&mut problems);
@@ -159,12 +180,11 @@ impl Worker {
             save_stats_if_dirty(&self.shared);
         }
         quiet_tick(&self.shared, &mut self.quiet, self.tick);
-        restart_for_vpn_when_idle(&self.shared);
-        // Without the VPN nothing is asked for; a manual refresh says so.
-        let vpn_open = self.shared.vpn_gate.load(Ordering::SeqCst);
-        if answers.is_some() && !self.shared.http.is_open() {
-            problems.push("waiting for VPN".to_owned());
+        // A restart in the middle of a poll could lose what it found.
+        if !self.poll.running {
+            restart_for_vpn_when_idle(&self.shared);
         }
+        let vpn_open = self.shared.vpn_gate.load(Ordering::SeqCst);
         let poll_secs = lock_store(&self.shared)
             .load_settings()
             .map(|s| s.poll_secs)
@@ -179,32 +199,25 @@ impl Worker {
         self.resolve_staged_magnet();
         self.resolve_queued_magnets(vpn_open);
 
-        // What is in `problems` from here on belongs to the poll.
-        let before_poll = problems.len();
-        let mut refreshed = None;
-        if (poll_now || self.tick.is_multiple_of(poll_secs)) && self.shared.http.is_open() {
-            refreshed = feed_poll::poll(&self.shared, &mut problems);
-            self.show_poll_result();
-        }
-        for problem in &problems {
+        self.poll_feeds(poll_secs, &mut problems);
+        let polled = self.poll.done.take().unwrap_or_default();
+        for problem in problems.iter().chain(&polled.problems) {
             log_worker_notice(problem);
             if !is_info_notice(problem) {
                 extras_ui::record(&self.shared, notices::Kind::Warning, "Problem", problem);
             }
         }
-        let poll_errors = problems.split_off(before_poll);
-
         let update = Update {
-            // Taken last: the network work above can take seconds.
+            // Taken last: the work above can take seconds.
             snapshot: {
                 apply_tag_rules(&self.shared);
                 snapshot(&self.shared)
             },
             stats,
             files_ready,
-            answers,
-            refreshed,
-            poll_errors,
+            answers: polled.answers,
+            refreshed: polled.refreshed,
+            poll_errors: polled.problems,
             problems,
         };
         let window = self.window.clone();
@@ -216,18 +229,51 @@ impl Worker {
         });
     }
 
-    /// Start what the UI asked for. Returns whether to poll the feeds right
-    /// away, and the manual refresh to answer.
-    fn take_requests(&self) -> (bool, Option<u64>) {
-        let mut poll_now = false;
-        let mut answers = None;
+    /// Start a poll of the feeds when one is due or asked for.
+    fn poll_feeds(&mut self, poll_secs: u64, problems: &mut Vec<String>) {
+        // Once shortly after launch instead of waiting a full interval, so a
+        // new feed or a short session still gets fetched.
+        let due = self.tick == 3 || self.tick.is_multiple_of(poll_secs);
+        if self.poll.running {
+            return;
+        }
+        if !std::mem::take(&mut self.poll.wanted) && !due {
+            return;
+        }
+        let answers = self.poll.answers.take();
+        // Without the VPN nothing is asked for; a manual refresh says so.
+        if !self.shared.http.is_open() {
+            if answers.is_some() {
+                problems.push("waiting for VPN".to_owned());
+                self.poll.done.get_or_insert_default().answers = answers;
+            }
+            return;
+        }
+        self.poll.running = true;
+        let shared = self.shared.clone();
+        let window = self.window.clone();
+        let tx = self.event_tx.clone();
+        std::thread::spawn(move || {
+            let mut problems = Vec::new();
+            let refreshed = feed_poll::poll(&shared, &mut problems);
+            show_poll_result(&window, &shared);
+            let _ = tx.send(WorkerEvent::Polled(PollResult {
+                answers,
+                refreshed,
+                problems,
+            }));
+        });
+    }
+
+    /// Start what the UI asked for.
+    fn take_requests(&mut self) {
         while let Ok(request) = self.requests.try_recv() {
             match request {
                 WorkerRequest::FetchHit { link, layout } => {
                     let http = self.shared.torrent_http.clone();
                     let tx = self.event_tx.clone();
                     std::thread::spawn(move || {
-                        let result = http.fetch_bytes(&link);
+                        let result = http.fetch_torrent(&link).map_err(|e| e.message);
                         let _ = tx.send(WorkerEvent::HitFetched {
                             link,
                             result,
@@ -236,12 +282,11 @@ impl Worker {
                     });
                 }
                 WorkerRequest::PollFeeds(id) => {
-                    poll_now = true;
-                    answers = id.or(answers);
+                    self.poll.wanted = true;
+                    self.poll.answers = id.or(self.poll.answers);
                 }
             }
         }
-        (poll_now, answers)
     }
 
     /// Handle finished background fetches. True when the file list of the
@@ -259,16 +304,26 @@ impl Worker {
                     result: Ok(bytes),
                     layout,
                 } => {
-                    let name = commands::torrent_name_from_url(&link);
+                    let name = commands::torrent_label(&link, &bytes);
+                    let window = self.window.clone();
                     let shared = self.shared.clone();
                     let _ = slint::invoke_from_event_loop(move || {
+                        if let Some(w) = window.upgrade() {
+                            if w.get_status() == commands::FETCHING_TORRENT {
+                                w.set_status("".into());
+                            }
+                        }
                         let source = PendingSource::Torrent { name, bytes };
-                        offer_add(&shared, source, Some(layout));
+                        offer_add(&shared, source, layout);
                     });
                 }
                 WorkerEvent::HitFetched { result: Err(e), .. } => {
-                    log::error!("worker: hit download failed: {e}");
-                    problems.push(format!("hit download failed: {e}"));
+                    log::error!("worker: torrent download failed: {e}");
+                    problems.push(format!("could not download the torrent file: {e}"));
+                }
+                WorkerEvent::Polled(result) => {
+                    self.poll.running = false;
+                    self.poll.done = Some(result);
                 }
             }
         }
@@ -332,15 +387,8 @@ impl Worker {
             .load_settings()
             .map(|s| s.save_path)
             .unwrap_or_default();
-        let now = Instant::now();
-        let since = now.duration_since(self.last_stats_at).as_millis() as u64;
-        self.last_stats_at = now;
-        update_stats(
-            &self.shared,
-            &jobs,
-            ((since + 500) / 1000).min(30),
-            &save_path,
-        )
+        let since = pixeltorrent::engine::whole_secs_since(&mut self.last_stats_at, Instant::now());
+        update_stats(&self.shared, &jobs, since.min(30), &save_path)
     }
 
     /// Keep the computer awake while downloading, and start or stop the
@@ -564,37 +612,35 @@ impl Worker {
             });
         }
     }
+}
 
-    /// Push fresh cached entries and rule matches to the Feeds tab.
-    fn show_poll_result(&self) {
-        let weak = self.window.clone();
-        let shared = self.shared.clone();
-        let _ = slint::invoke_from_event_loop(move || {
-            if shared.is_locked() {
-                return;
-            }
-            let Some(w) = weak.upgrade() else { return };
-            {
-                let engine = lock_engine(&shared);
-                let store = lock_store(&shared);
-                refresh(&w, &shared, &engine, &store);
-            }
-            w.global::<Cal>().invoke_refresh();
-            // The poll may have changed the selected show's missing count
-            // (downloads, failures).
-            let selected = w.get_dl_selected_id();
-            let Some(series_id) = selected.strip_prefix(DL_SERIES_PREFIX) else {
-                return;
-            };
-            spawn_missing_count(weak.clone(), shared.clone(), series_id.to_owned());
-            // An open dialog for that show refreshes too.
-            if w.get_episode_history_open()
-                && w.get_episode_history_series_id().as_str() == series_id
-            {
-                spawn_episode_dialog(weak.clone(), shared.clone(), series_id.to_owned(), false);
-            }
-        });
-    }
+/// Push fresh cached entries and rule matches to the Feeds tab.
+fn show_poll_result(window: &slint::Weak<Main>, shared: &Arc<Shared>) {
+    let weak = window.clone();
+    let shared = shared.clone();
+    let _ = slint::invoke_from_event_loop(move || {
+        if shared.is_locked() {
+            return;
+        }
+        let Some(w) = weak.upgrade() else { return };
+        {
+            let engine = lock_engine(&shared);
+            let store = lock_store(&shared);
+            refresh(&w, &shared, &engine, &store);
+        }
+        w.global::<Cal>().invoke_refresh();
+        // The poll may have changed the selected show's missing count
+        // (downloads, failures).
+        let selected = w.get_dl_selected_id();
+        let Some(series_id) = selected.strip_prefix(DL_SERIES_PREFIX) else {
+            return;
+        };
+        spawn_missing_count(weak.clone(), shared.clone(), series_id.to_owned());
+        // An open dialog for that show refreshes too.
+        if w.get_episode_history_open() && w.get_episode_history_series_id().as_str() == series_id {
+            spawn_episode_dialog(weak.clone(), shared.clone(), series_id.to_owned(), false);
+        }
+    });
 }
 
 impl ScheduleState {
@@ -689,20 +735,15 @@ fn snapshot(shared: &Arc<Shared>) -> Snapshot {
     let selected = lock_selected(shared).detail.clone();
     Snapshot {
         rows: job_rows(&filtered, &tags, &[]),
-        paused: filtered
-            .iter()
-            .map(|j| j.state == JobState::Paused)
-            .collect(),
         presets: preset_rows(&all_jobs, &tags, &view.prefs, now),
-        speeds: all_jobs
-            .iter()
-            .fold((0, 0), |(d, u), j| (d + j.down_speed, u + j.up_speed)),
+        speeds: commands::total_speeds(&all_jobs),
         summary: summary_text(&all_jobs, &mode),
         counts: commands::status_counts(&all_jobs),
         tray_tip: commands::tray_tooltip(&all_jobs),
         all_paused: commands::all_jobs_paused(&all_jobs),
         taskbar: pixeltorrent::taskbar::progress(&all_jobs),
         detail: selected.and_then(|id| Some((detail_view(&engine, &tags, &id)?, id))),
+        jobs: filtered,
     }
 }
 
@@ -762,11 +803,11 @@ fn show_snapshot(w: &Main, shared: &Arc<Shared>, snapshot: Snapshot) {
     for (row, id) in rows.iter_mut().zip(&shown) {
         row.selected = selection.ids.contains(id);
     }
-    let mut selected = rows
-        .iter()
-        .zip(&snapshot.paused)
-        .filter(|(r, _)| r.selected);
-    let selected_paused = !selection.ids.is_empty() && selected.all(|(_, paused)| *paused);
+    let jobs = snapshot.jobs.iter();
+    let selected: Vec<&Job> = jobs.filter(|j| selection.ids.contains(&j.id)).collect();
+    let selected_paused =
+        !selected.is_empty() && selected.iter().all(|j| j.state == JobState::Paused);
+    w.set_selected_size(commands::selection_size(selected.into_iter()).into());
     show_jobs(w, rows);
     w.set_summary_text(snapshot.summary.into());
     set_preset_rows(w, snapshot.presets);

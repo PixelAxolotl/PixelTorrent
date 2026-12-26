@@ -325,7 +325,8 @@ fn tray_tooltip_tracks_empty_paused_and_live_speeds() {
         job("e", "Error", JobState::Error),
     ];
     assert!(!all_jobs_paused(&finished));
-    assert_eq!(tray_tooltip(&finished), "PixelTorrent — ↓ 0 B/s · ↑ 0 B/s");
+    // A finished torrent seeds; one with an error transfers nothing.
+    assert_eq!(tray_tooltip(&finished), "PixelTorrent — ↓ 10 B/s · ↑ 2 B/s");
 
     let mut a = job("a", "Active", JobState::Active);
     a.down_speed = 1_048_576;
@@ -631,4 +632,54 @@ fn torrent_list_sorts_and_searches_by_the_short_name() {
     assert_eq!(ids(""), ["z", "a"]);
     assert_eq!(ids("alpha show  e02"), ["z"]);
     assert_eq!(ids("[ace]"), ["a"]);
+}
+
+#[test]
+fn uploads_of_seeding_torrents_count_in_the_totals() {
+    let mut seeding = job("s", "Seeding", JobState::Done);
+    (seeding.down_speed, seeding.up_speed) = (0, 5000);
+    let mut paused = job("p", "Paused", JobState::Paused);
+    paused.up_speed = 9_999_999;
+    let jobs = [job("a", "Active", JobState::Active), seeding, paused];
+    assert_eq!(pixeltorrent::commands::total_speeds(&jobs), (10, 5002));
+    assert_eq!(tray_tooltip(&jobs), "PixelTorrent — ↓ 10 B/s · ↑ 5 kB/s");
+}
+
+#[test]
+fn the_filter_finds_words_in_any_order_and_the_info_hash() {
+    let hash = "0123456789abcdef0123456789abcdef01234567";
+    let jobs = [
+        job(hash, "Ubuntu.24.04.Desktop", JobState::Active),
+        job("ff", "Ubuntu.24.04.Server", JobState::Active),
+    ];
+    let found = |text: &str| -> usize {
+        query_jobs(&jobs, text, StatusFilter::All, SortField::Queue, false).len()
+    };
+    assert_eq!(found(""), 2);
+    assert_eq!(found("ubuntu"), 2);
+    assert_eq!(found(" desktop  UBUNTU "), 1);
+    assert_eq!(found("desktop server"), 0);
+    assert_eq!(found("0123456789AB"), 1);
+    assert_eq!(found(hash), 1);
+    // Too short to mean a hash.
+    assert_eq!(found("01234"), 0);
+}
+
+#[test]
+fn the_size_of_a_selection_says_what_is_left() {
+    use pixeltorrent::commands::selection_size;
+    let sized = |size: u64, here: u64| Job {
+        size_bytes: size,
+        downloaded_bytes: here,
+        ..job("a", "A", JobState::Active)
+    };
+    const GIB: u64 = 1 << 30;
+    let text = |jobs: &[Job]| selection_size(jobs.iter());
+    assert_eq!(text(&[]), "");
+    // A magnet link whose size is not known yet.
+    assert_eq!(text(&[sized(0, 0)]), "");
+    let whole = text(&[sized(2 * GIB, 2 * GIB)]);
+    assert!(!whole.contains("left") && whole.starts_with('2'), "{whole}");
+    let part = text(&[sized(2 * GIB, 2 * GIB), sized(2 * GIB, GIB)]);
+    assert!(part.starts_with('4') && part.ends_with(" left"), "{part}");
 }

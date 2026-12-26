@@ -153,3 +153,23 @@ fn disk_space_reports_for_an_existing_and_a_missing_folder() {
     assert!(total > 0 && free <= total);
     assert!(stats::disk_space(&tmp.join("pt-no-such-dir").join("x")).is_some());
 }
+
+/// A round takes a little over a second. Whole seconds alone would lose the
+/// rest every time.
+#[test]
+fn seconds_between_rounds_add_up() {
+    use pixeltorrent::engine::whole_secs_since;
+    use std::time::{Duration, Instant};
+    let start = Instant::now();
+    let mut last = None;
+    assert_eq!(whole_secs_since(&mut last, start), 0);
+    let counted: u64 = (1..=100)
+        .map(|round| whole_secs_since(&mut last, start + Duration::from_millis(1090 * round)))
+        .sum();
+    assert_eq!(counted, 109);
+    assert_eq!(
+        whole_secs_since(&mut last, start),
+        0,
+        "a clock never goes back"
+    );
+}

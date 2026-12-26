@@ -202,9 +202,10 @@ struct ViewState {
 }
 
 enum WorkerRequest {
+    /// Download a .torrent file and offer to add it.
     FetchHit {
         link: String,
-        layout: ContentLayout,
+        layout: Option<ContentLayout>,
     },
     /// The manual refresh to answer, if the user asked.
     PollFeeds(Option<u64>),
@@ -308,17 +309,7 @@ fn log_worker_notice(message: &str) {
 }
 
 fn fmt_size(bytes: u64) -> String {
-    const GB: u64 = 1_073_741_824;
-    const MB: u64 = 1_048_576;
-    if bytes >= GB {
-        format!("{:.1} GB", bytes as f64 / GB as f64)
-    } else if bytes >= MB {
-        format!("{:.1} MB", bytes as f64 / MB as f64)
-    } else if bytes >= 1024 {
-        format!("{:.0} kB", bytes as f64 / 1024.0)
-    } else {
-        format!("{bytes} B")
-    }
+    commands::format_size(bytes)
 }
 
 fn fmt_speed(bytes_per_sec: u64) -> String {
@@ -452,16 +443,7 @@ fn job_row(job: &Job, tags: &Tags, selected: bool) -> JobRow {
 
 /// `mode` is `reduced_label`.
 fn summary_text(jobs: &[Job], mode: &str) -> String {
-    let down: u64 = jobs
-        .iter()
-        .filter(|j| j.state == JobState::Active)
-        .map(|j| j.down_speed)
-        .sum();
-    let up: u64 = jobs
-        .iter()
-        .filter(|j| j.state == JobState::Active)
-        .map(|j| j.up_speed)
-        .sum();
+    let (down, up) = commands::total_speeds(jobs);
     let active = jobs.iter().filter(|j| j.state == JobState::Active).count();
     let base = format!(
         "↓ {} · ↑ {} · {} active",
@@ -627,6 +609,8 @@ fn apply_view(
     let selection = prune_selection(shared, &shown);
     show_jobs(window, job_rows(&filtered, tags, &selection.ids));
     window.set_selected_count(selection.ids.len() as i32);
+    let chosen = filtered.iter().filter(|j| selection.ids.contains(&j.id));
+    window.set_selected_size(commands::selection_size(chosen).into());
     set_tag_filter_rows(window, jobs, tags, &view.tag);
     window.set_summary_text(summary_text(jobs, mode).into());
 
@@ -1223,7 +1207,7 @@ fn persist_prefs(shared: &Arc<Shared>, window: &Main, prefs: &UiPrefs) {
 }
 
 fn remember_magnet(engine: &mut Engine<PeerSession>, link: &str) -> Result<String, String> {
-    let magnet = librqbit::Magnet::parse(link).map_err(|e| e.to_string())?;
+    let magnet = commands::parse_magnet(link)?;
     let id = commands::magnet_id(&magnet).ok_or_else(|| "magnet has no info hash".to_owned())?;
     engine.backend().remember_source(
         &id,
@@ -5481,7 +5465,8 @@ fn change_lock(
     });
 }
 
-/// Pick a .torrent file and open the Add window (no locks held across the dialog).
+/// Pick .torrent files and open the Add window for each in turn (no locks held
+/// across the dialog).
 fn pick_and_open_add_file(shared: &Arc<Shared>) {
     if shared.is_locked() {
         show_main_window(shared);
@@ -5489,10 +5474,11 @@ fn pick_and_open_add_file(shared: &Arc<Shared>) {
     }
     let picked = rfd::FileDialog::new()
         .add_filter("Torrent", &["torrent"])
-        .pick_file();
-    let Some(path) = picked else { return };
-    let path = path.to_string_lossy().into_owned();
-    offer_add(shared, PendingSource::File(path), None);
+        .pick_files();
+    for path in picked.unwrap_or_default() {
+        let path = path.to_string_lossy().into_owned();
+        offer_add(shared, PendingSource::File(path), None);
+    }
 }
 
 /// Show the torrents tab and focus the magnet-link box.

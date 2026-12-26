@@ -7,6 +7,11 @@ use std::sync::Arc;
 
 pub trait Http {
     fn fetch(&self, url: &str) -> Result<String, String>;
+
+    /// Fetch several addresses; the answers are in the same order.
+    fn fetch_many(&self, urls: &[&str]) -> Vec<Result<String, String>> {
+        urls.iter().map(|url| self.fetch(url)).collect()
+    }
 }
 
 pub struct RealHttp {
@@ -16,7 +21,13 @@ pub struct RealHttp {
     gate: Arc<AtomicBool>,
 }
 
-const MAX_BODY: usize = 1_048_576;
+/// Most bytes of a feed or tracker list.
+const MAX_BODY: usize = 8 * 1024 * 1024;
+/// Most bytes of a .torrent file. One of a large collection has several MiB of
+/// piece hashes.
+const MAX_TORRENT: usize = 32 * 1024 * 1024;
+/// Servers asked for feeds at the same time.
+const FEED_HOSTS_AT_ONCE: usize = 8;
 
 /// Message for a failed feed fetch. A 403 means the host refused the
 /// request (bot protection): say so with the URL instead of a bare status.
@@ -245,7 +256,7 @@ impl RealHttp {
 
     /// Fetch one .torrent, keeping the HTTP status of a failure.
     pub fn fetch_torrent(&self, url: &str) -> Result<Vec<u8>, FetchError> {
-        self.fetch_with_status(url, MAX_BODY)
+        self.fetch_with_status(url, MAX_TORRENT)
     }
 
     /// [`Self::fetch_torrent`] for background loops: `None` when the gate is
@@ -269,51 +280,115 @@ impl RealHttp {
             tokio::runtime::Handle::try_current().is_err(),
             "RealHttp::fetch_bytes must not run inside a Tokio runtime"
         );
+        self.rt.block_on(self.getter().get(url, max))
+    }
+
+    fn getter(&self) -> Getter {
+        Getter {
+            client: self.client.clone(),
+            gate: self.gate.clone(),
+        }
+    }
+}
+
+/// What one request needs, so that several can run at once.
+#[derive(Clone)]
+struct Getter {
+    client: reqwest::Client,
+    gate: Arc<AtomicBool>,
+}
+
+impl Getter {
+    async fn get(&self, url: &str, max: usize) -> Result<Vec<u8>, FetchError> {
         if !self.gate.load(Ordering::SeqCst) {
             return Err(FetchError::other(WAITING_FOR_VPN));
         }
-        self.rt.block_on(async {
-            // The first response may carry the challenge cookie, so a 403 is
-            // retried once with the jar before reporting the refusal.
-            let mut first_403 = true;
-            loop {
-                let mut resp = self
-                    .client
-                    .get(url)
-                    .send()
-                    .await
-                    .map_err(FetchError::other)?;
-                if resp.status().as_u16() == 403 && first_403 {
-                    first_403 = false;
-                    continue;
-                }
-                if let Err(e) = resp.error_for_status_ref() {
-                    let status = e.status().map(|s| s.as_u16());
-                    let message = fetch_error_message(url, status, &e.to_string());
-                    return Err(FetchError { status, message });
-                }
-                if let Some(len) = resp.content_length() {
-                    if len > max as u64 {
-                        return Err(FetchError::other(format!("download exceeds {max} bytes")));
-                    }
-                }
-                let mut out = Vec::new();
-                while let Some(chunk) = resp.chunk().await.map_err(FetchError::other)? {
-                    if out.len() + chunk.len() > max {
-                        return Err(FetchError::other(format!("download exceeds {max} bytes")));
-                    }
-                    out.extend_from_slice(&chunk);
-                }
-                return Ok(out);
+        // The first response may carry the challenge cookie, so a 403 is
+        // retried once with the jar before reporting the refusal.
+        let mut first_403 = true;
+        loop {
+            let mut resp = self
+                .client
+                .get(url)
+                .send()
+                .await
+                .map_err(FetchError::other)?;
+            if resp.status().as_u16() == 403 && first_403 {
+                first_403 = false;
+                continue;
             }
-        })
+            if let Err(e) = resp.error_for_status_ref() {
+                let status = e.status().map(|s| s.as_u16());
+                let message = fetch_error_message(url, status, &e.to_string());
+                return Err(FetchError { status, message });
+            }
+            if let Some(len) = resp.content_length() {
+                if len > max as u64 {
+                    return Err(FetchError::other(format!("download exceeds {max} bytes")));
+                }
+            }
+            let mut out = Vec::new();
+            while let Some(chunk) = resp.chunk().await.map_err(FetchError::other)? {
+                if out.len() + chunk.len() > max {
+                    return Err(FetchError::other(format!("download exceeds {max} bytes")));
+                }
+                out.extend_from_slice(&chunk);
+            }
+            return Ok(out);
+        }
     }
+
+    async fn text(&self, url: &str) -> Result<String, String> {
+        let bytes = self.get(url, MAX_BODY).await.map_err(|e| e.message)?;
+        String::from_utf8(bytes).map_err(|e| e.to_string())
+    }
+}
+
+/// The server an address belongs to.
+fn host_of(url: &str) -> String {
+    url::Url::parse(url)
+        .ok()
+        .and_then(|url| url.host_str().map(str::to_owned))
+        .unwrap_or_default()
 }
 
 impl Http for RealHttp {
     fn fetch(&self, url: &str) -> Result<String, String> {
-        let bytes = self.fetch_bytes(url)?;
-        String::from_utf8(bytes).map_err(|e| e.to_string())
+        self.rt.block_on(self.getter().text(url))
+    }
+
+    /// Different servers are asked at the same time, so a slow one does not hold
+    /// up the others. The feeds of one server still go one after another: many
+    /// at once would look like an attack to it.
+    fn fetch_many(&self, urls: &[&str]) -> Vec<Result<String, String>> {
+        let mut hosts: HashMap<String, Vec<(usize, String)>> = HashMap::new();
+        for (at, url) in urls.iter().enumerate() {
+            let list = hosts.entry(host_of(url)).or_default();
+            list.push((at, (*url).to_owned()));
+        }
+        let mut answers: Vec<Result<String, String>> =
+            vec![Err("the feed was not fetched".to_owned()); urls.len()];
+        self.rt.block_on(async {
+            let slots = Arc::new(tokio::sync::Semaphore::new(FEED_HOSTS_AT_ONCE));
+            let mut running = tokio::task::JoinSet::new();
+            for list in hosts.into_values() {
+                let (getter, slots) = (self.getter(), slots.clone());
+                running.spawn(async move {
+                    let _slot = slots.acquire_owned().await;
+                    let mut fetched = Vec::new();
+                    for (at, url) in list {
+                        fetched.push((at, getter.text(&url).await));
+                    }
+                    fetched
+                });
+            }
+            while let Some(done) = running.join_next().await {
+                for (at, answer) in done.unwrap_or_default() {
+                    answers[at] = answer;
+                }
+            }
+        });
+        answers
     }
 }
 
@@ -338,13 +413,34 @@ fn entry_time(entry: &feed_rs::model::Entry) -> Option<u64> {
 }
 
 fn supported_link(link: &str) -> bool {
-    if link.starts_with("magnet:?xt=") {
+    if crate::commands::is_magnet_link(link) {
         return true;
     }
     let lower = link.to_lowercase();
     let path = lower.split(['?', '#']).next().unwrap_or("");
     (link.starts_with("http://") || link.starts_with("https://"))
         && (path.ends_with(".torrent") || path.ends_with("/torrent"))
+}
+
+/// The magnet or .torrent address of a feed item. Many feeds link to a web page
+/// and carry the torrent as an enclosure.
+fn entry_link(entry: &feed_rs::model::Entry) -> Option<String> {
+    let is_torrent = |kind: &str| kind.eq_ignore_ascii_case("application/x-bittorrent");
+    let web = |url: &str| url.starts_with("http://") || url.starts_with("https://");
+    let links = entry.links.iter().find(|link| {
+        let typed = link.media_type.as_deref().is_some_and(is_torrent);
+        supported_link(&link.href) || (typed && web(&link.href))
+    });
+    if let Some(link) = links {
+        return Some(link.href.clone());
+    }
+    let mut enclosures = entry.media.iter().flat_map(|media| &media.content);
+    enclosures.find_map(|file| {
+        let url = file.url.as_ref()?.as_str();
+        let typed = file.content_type.as_ref();
+        let typed = typed.is_some_and(|kind| is_torrent(&kind.essence().to_string()));
+        (supported_link(url) || (typed && web(url))).then(|| url.to_owned())
+    })
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -642,20 +738,19 @@ pub struct FetchedFeed {
 }
 
 fn poll_one<H: Http>(feed: &Feed, http: &H, now: u64) -> Result<FetchedFeed, String> {
-    poll_one_with_rules(feed, &[], &[], http, now)
+    read_feed(feed, &[], &[], http.fetch(&feed.url)?, now)
 }
 
-/// Rule-aware poll of one feed: when at least one enabled rule applies to
+/// Read one fetched feed, rule-aware: when at least one enabled rule applies to
 /// the feed, items match against those rules; otherwise the feed's own
 /// fields decide (legacy path, so rule-less feeds keep working).
-fn poll_one_with_rules<H: Http>(
+fn read_feed(
     feed: &Feed,
     rules: &[crate::rules::DownloadRule],
     series: &[crate::series::Series],
-    http: &H,
+    xml: String,
     now: u64,
 ) -> Result<FetchedFeed, String> {
-    let xml = http.fetch(&feed.url)?;
     let parsed = feed_rs::parser::parse(xml.as_bytes()).map_err(|e| format!("parse: {e}"))?;
     // Invalid episode spec fails closed AND surfaces via the feed error
     // channel, so a typo never silently matches nothing forever.
@@ -679,12 +774,9 @@ fn poll_one_with_rules<H: Http>(
         || crate::release::has_smart_rule(feed);
     for entry in &parsed.entries {
         let title = entry.title.clone().map(|t| t.content).unwrap_or_default();
-        let Some(link) = entry.links.first().map(|l| l.href.clone()) else {
+        let Some(link) = entry_link(entry) else {
             continue;
         };
-        if !supported_link(&link) {
-            continue;
-        }
         let key = if entry.id.is_empty() {
             link.clone()
         } else {
@@ -749,6 +841,13 @@ pub fn commit_feed(
     let Some(mut current) = list.into_iter().find(|f| f.id == feed_id) else {
         return Ok(false);
     };
+    stage(&mut current, seen, keys);
+    store.add_feed(&current)?;
+    Ok(true)
+}
+
+/// Note what a poll saw in a feed.
+fn stage(current: &mut Feed, seen: Option<u64>, keys: &[String]) {
     current.last_seen = seen;
     for key in keys {
         if !current.seen.iter().any(|s| s == key) {
@@ -758,8 +857,6 @@ pub fn commit_feed(
     if current.seen.len() > 500 {
         current.seen.drain(..current.seen.len() - 500);
     }
-    store.add_feed(&current)?;
-    Ok(true)
 }
 
 pub fn unstage_key(store: &Store, feed_id: &str, key: &str) -> Result<(), StoreError> {
@@ -790,7 +887,7 @@ pub fn fetch_all_with_rules<H: Http>(
     fetch_all_following(http, feeds, rules, &[], now)
 }
 
-/// Like [etch_all_with_rules], also staging items owned by followed shows.
+/// Like [`fetch_all_with_rules`], also staging items owned by followed shows.
 pub fn fetch_all_following<H: Http>(
     http: &H,
     feeds: &[Feed],
@@ -798,10 +895,38 @@ pub fn fetch_all_following<H: Http>(
     series: &[crate::series::Series],
     now: u64,
 ) -> Vec<Result<FetchedFeed, String>> {
-    feeds
-        .iter()
-        .map(|feed| poll_one_with_rules(feed, rules, series, http, now))
+    let urls: Vec<&str> = feeds.iter().map(|feed| feed.url.as_str()).collect();
+    let fetched = feeds.iter().zip(http.fetch_many(&urls));
+    fetched
+        .map(|(feed, xml)| read_feed(feed, rules, series, xml?, now))
         .collect()
+}
+
+/// Save what was seen in each of `polled`. Feeds removed during the poll are
+/// taken out of the list.
+fn commit_polled(store: &Store, polled: &mut Vec<(String, FetchedFeed)>) -> Result<(), StoreError> {
+    if polled.is_empty() {
+        return Ok(());
+    }
+    let mut feeds = store.load_feeds()?;
+    polled.retain(|(id, fetched)| {
+        let Some(current) = feeds.iter_mut().find(|f| &f.id == id) else {
+            return false;
+        };
+        let keys: Vec<String> = fetched.fresh.iter().map(|item| item.key.clone()).collect();
+        stage(current, fetched.seen, &keys);
+        true
+    });
+    store.save_feeds(&feeds)
+}
+
+fn cached(item: &NewLink) -> crate::store::CachedEntry {
+    crate::store::CachedEntry {
+        title: item.title.clone(),
+        link: item.link.clone(),
+        time: item.time,
+        key: item.key.clone(),
+    }
 }
 
 /// Store phase of a poll: commit seen keys and the search cache for the
@@ -815,6 +940,7 @@ pub fn commit_results(
 ) -> CandidateSet {
     let mut links = Vec::new();
     let mut errors = Vec::new();
+    let mut polled = Vec::new();
     let known: HashMap<String, Vec<crate::store::CachedEntry>> = store
         .load_all_entry_caches()
         .unwrap_or_default()
@@ -848,34 +974,28 @@ pub fn commit_results(
                 .failed(now, &feed.url, e),
         }
         match result {
-            Ok(fetched) => {
-                let keys: Vec<String> = fetched.fresh.iter().map(|item| item.key.clone()).collect();
-                match commit_feed(store, &feed.id, fetched.seen, &keys) {
-                    Ok(true) => {
-                        let entries: Vec<crate::store::CachedEntry> = fetched
-                            .all
-                            .iter()
-                            .map(|item| crate::store::CachedEntry {
-                                title: item.title.clone(),
-                                link: item.link.clone(),
-                                time: item.time,
-                                key: item.key.clone(),
-                            })
-                            .collect();
-                        if let Err(e) = store.save_entry_cache(&feed.id, &entries) {
-                            // Cache never fails a poll: record it, items still process.
-                            errors.push((feed.id.clone(), format!("cache: {e}")));
-                        }
-                        if !fetched.baselining {
-                            links.extend(fetched.fresh);
-                        }
-                    }
-                    Ok(false) => {}
-                    Err(e) => errors.push((feed.id.clone(), format!("save: {e}"))),
-                }
-            }
+            Ok(fetched) => polled.push((feed.id.clone(), fetched)),
             Err(e) => errors.push((feed.id.clone(), e)),
         }
+    }
+    // One write for all feeds. Nothing is offered unless it is saved as seen,
+    // or it would come again with every poll.
+    match commit_polled(store, &mut polled) {
+        Ok(()) => {
+            let caches: Vec<(String, Vec<crate::store::CachedEntry>)> = polled
+                .iter()
+                .map(|(id, fetched)| (id.clone(), fetched.all.iter().map(cached).collect()))
+                .collect();
+            if let Err(e) = store.save_entry_caches(&caches) {
+                // Cache never fails a poll: record it, items still process.
+                let failed = polled.iter().map(|(id, _)| id.clone());
+                errors.extend(failed.map(|id| (id, format!("cache: {e}"))));
+            }
+            for (_, fetched) in polled.into_iter().filter(|(_, f)| !f.baselining) {
+                links.extend(fetched.fresh);
+            }
+        }
+        Err(e) => errors.extend(polled.into_iter().map(|(id, _)| (id, format!("save: {e}")))),
     }
     // Only shown to the user, so a failure to save it does not fail the poll.
     if let Err(e) = store.save_feed_health(&health) {

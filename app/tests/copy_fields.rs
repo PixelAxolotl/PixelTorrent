@@ -197,3 +197,33 @@ fn copy_fields_missing_job_is_not_found() {
     let err = copy_fields(&engine, HASH).unwrap_err();
     assert_eq!(err.code, "not_found");
 }
+
+#[test]
+fn a_torrent_file_can_be_saved_once_its_metadata_is_known() {
+    use pixeltorrent::commands::torrent_file;
+    let mut engine = setup();
+    let bytes = vec![1, 2, 3];
+    let magnet = format!("magnet:?xt=urn:btih:{HASH}");
+    engine.backend_mut().sources.insert(
+        HASH.to_owned(),
+        encode_source(&Source::Magnet { link: magnet }),
+    );
+    engine
+        .add(
+            HASH.to_owned(),
+            "Show: 1/2?".to_owned(),
+            "D:\\DL".to_owned(),
+        )
+        .unwrap();
+    assert_eq!(torrent_file(&engine, HASH).unwrap_err().code, "not_ready");
+    assert!(torrent_file(&engine, "nope").is_err());
+
+    engine.backend_mut().sources.insert(
+        HASH.to_owned(),
+        encode_source(&Source::TorrentBytes {
+            bytes: bytes.clone(),
+        }),
+    );
+    let saved = torrent_file(&engine, HASH).unwrap();
+    assert_eq!(saved, ("Show_ 1_2_.torrent".to_owned(), bytes));
+}

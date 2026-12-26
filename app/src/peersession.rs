@@ -223,7 +223,7 @@ pub fn tracker_protocol(url: &str) -> String {
 
 /// Trackers remembered in a magnet link (`tr=` params, decoded by parse).
 pub fn magnet_trackers(link: &str) -> Vec<String> {
-    librqbit::Magnet::parse(link)
+    crate::commands::parse_magnet(link)
         .map(|m| m.trackers)
         .unwrap_or_default()
 }
@@ -627,20 +627,10 @@ impl PeerSession {
         backend.fastresume_dir = config.fastresume_dir;
         backend.set_tracker_add_options(config.disable_trackers, config.tracker_interval_secs);
         if config.natpmp && !strict {
-            let port = backend.session.announce_port();
-            match port {
-                Some(port) if port != 0 => {
-                    *guard(&backend.natpmp) = Some(NatPmpHandle::start(port));
-                }
-                Some(_) => {
-                    let handle = NatPmpHandle::start(0);
-                    *guard(&backend.natpmp) = Some(handle);
-                }
-                None => {
-                    let handle = NatPmpHandle::start(0);
-                    *guard(&backend.natpmp) = Some(handle);
-                }
-            }
+            // Port 0 only reports that there is nothing to map.
+            let port = backend.session.announce_port().unwrap_or(0);
+            let utp = config.utp_enabled && backend.utp_problem.is_none();
+            *guard(&backend.natpmp) = Some(NatPmpHandle::start(port, utp));
         }
         Ok(backend)
     }
@@ -1253,8 +1243,8 @@ impl Backend for PeerSession {
             return false;
         };
         let limits = live.ratelimits();
-        limits.set_download_bps(NonZeroU32::new(down_kbps.saturating_mul(1000)));
-        limits.set_upload_bps(NonZeroU32::new(up_kbps.saturating_mul(1000)));
+        limits.set_download_bps(NonZeroU32::new(down_kbps.saturating_mul(1024)));
+        limits.set_upload_bps(NonZeroU32::new(up_kbps.saturating_mul(1024)));
         true
     }
 
@@ -1523,13 +1513,13 @@ impl Backend for PeerSession {
             .session
             .ratelimits
             .get_download_bps()
-            .map(|n| n.get() / 1000)
+            .map(|n| n.get() / 1024)
             .unwrap_or(0);
         let up = self
             .session
             .ratelimits
             .get_upload_bps()
-            .map(|n| n.get() / 1000)
+            .map(|n| n.get() / 1024)
             .unwrap_or(0);
         (down, up)
     }
@@ -1569,6 +1559,8 @@ impl Backend for PeerSession {
         if !self.gate.load(Ordering::SeqCst) {
             return Err(EngineError::NetworkDown);
         }
+        let asked = crate::commands::parse_magnet(link)
+            .map_err(|e| EngineError::Backend(format!("resolve magnet: {e}")))?;
         let opts = librqbit::AddTorrentOptions {
             list_only: true,
             ..Default::default()
@@ -1591,9 +1583,7 @@ impl Backend for PeerSession {
             librqbit::AddTorrentResponse::ListOnly(list) => {
                 // Also under the id the link's job has, which differs for a
                 // hybrid torrent named by its `btmh` hash alone.
-                let asked = librqbit::Magnet::parse(link)
-                    .ok()
-                    .and_then(|m| crate::commands::magnet_id(&m));
+                let asked = crate::commands::magnet_id(&asked);
                 let mut resolved = guard(&self.resolved);
                 if let Some(asked) = asked {
                     resolved.insert(asked, list.torrent_bytes.to_vec());

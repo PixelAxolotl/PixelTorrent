@@ -134,6 +134,8 @@ fn run_entry(w: &Main, id: &str) {
         "open-files" => w.invoke_open_files(selected),
         "move-up" => w.invoke_move_job_up(selected),
         "move-down" => w.invoke_move_job_down(selected),
+        "move-top" | "move-bottom" => w.invoke_move_selection_to_end(id == "move-top"),
+        "save-torrent" => w.invoke_save_torrent_file(selected),
         "remove" | "delete-data" => {
             w.set_active_tab(0);
             w.invoke_request_remove_selection(id == "delete-data");

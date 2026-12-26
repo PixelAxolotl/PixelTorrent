@@ -170,7 +170,7 @@ fn live_natpmp_and_gateway_probe() {
     // gateway may refuse or ignore NAT-PMP; either way the task must report a
     // result (a mapping or an error) once the first exchange finishes, and
     // stop cleanly.
-    let mut handle = net::NatPmpHandle::start(6881);
+    let mut handle = net::NatPmpHandle::start(6881, true);
     let deadline = std::time::Instant::now() + std::time::Duration::from_secs(12);
     let mut status = handle.status();
     while status.last_error.is_none() && status.mapped_port.is_none() {

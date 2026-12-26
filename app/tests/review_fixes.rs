@@ -2,7 +2,7 @@
 mod temp;
 use pixeltorrent::commands::{
     add_summary, apply_settings, percent_decode, priority_order, save_settings, staged_add_options,
-    torrent_name_from_url, SettingsInput,
+    torrent_label, torrent_name_from_url, SettingsInput,
 };
 use pixeltorrent::engine::{
     data_folder_name, AddOptions, Backend, Engine, EngineCaps, EngineError, PeerRow, TorrentStats,
@@ -66,6 +66,14 @@ fn torrent_name_from_url_takes_last_segment() {
     );
     assert_eq!(torrent_name_from_url("https://x.test/"), "download.torrent");
     assert_eq!(torrent_name_from_url("https://x.test/%4"), "%4");
+}
+
+#[test]
+fn a_downloaded_torrent_is_called_by_its_own_name() {
+    let link = "https://x.test/get.php?id=5";
+    let bytes = b"d4:infod6:lengthi1e4:name7:My Show12:piece lengthi16384e6:pieces20:aaaaaaaaaaaaaaaaaaaaee";
+    assert_eq!(torrent_label(link, bytes), "My Show");
+    assert_eq!(torrent_label(link, b"<html>"), "get.php");
 }
 
 #[test]

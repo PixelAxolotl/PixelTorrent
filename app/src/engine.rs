@@ -1550,6 +1550,16 @@ impl Removal {
     }
 }
 
+/// Whole seconds since `last`, which moves on by just those: the rest counts
+/// next time. Rounds take a little over a second, so dropping it would lose
+/// time all along. Starts `last` at `now`.
+pub fn whole_secs_since(last: &mut Option<Instant>, now: Instant) -> u64 {
+    let from = *last.get_or_insert(now);
+    let secs = now.saturating_duration_since(from).as_secs();
+    *last = Some(from + std::time::Duration::from_secs(secs));
+    secs
+}
+
 // Gaps past this are treated as sleep/resume and not counted as active time.
 const MAX_TICK_GAP_SECS: u64 = 10;
 
@@ -3490,6 +3500,31 @@ impl<B: Backend> Engine<B> {
         self.move_job(id, 1)
     }
 
+    /// Move `ids` before every other job of their priority, or behind them.
+    /// Jobs of other priorities keep their places, and so does the order
+    /// among `ids`.
+    pub fn move_to_end(&mut self, ids: &[String], top: bool) -> Result<(), EngineError> {
+        if let Some(unknown) = ids.iter().find(|id| !self.order.contains(id)) {
+            return Err(EngineError::UnknownId(unknown.clone()));
+        }
+        for priority in Priority::ALL {
+            let places: Vec<usize> = (0..self.order.len())
+                .filter(|at| self.priority(&self.order[*at]) == priority)
+                .collect();
+            let all = places.iter().map(|at| self.order[*at].clone());
+            let (moved, others): (Vec<String>, Vec<String>) = all.partition(|id| ids.contains(id));
+            let (first, last) = if top {
+                (moved, others)
+            } else {
+                (others, moved)
+            };
+            for (at, id) in places.into_iter().zip(first.into_iter().chain(last)) {
+                self.order[at] = id;
+            }
+        }
+        Ok(())
+    }
+
     pub fn file_list(&self, id: &str) -> Result<Option<Vec<ListedFile>>, EngineError> {
         let job = self
             .jobs
@@ -4780,12 +4815,7 @@ impl<B: Backend> Engine<B> {
     /// Advance accounting by the measured wall time since the last tick.
     /// Callers tick roughly once per second.
     pub fn tick(&mut self) {
-        let now = Instant::now();
-        let elapsed = self
-            .last_tick
-            .map(|t| now.duration_since(t).as_secs())
-            .unwrap_or(0);
-        self.last_tick = Some(now);
+        let elapsed = whole_secs_since(&mut self.last_tick, Instant::now());
         self.tick_elapsed(elapsed);
     }
 

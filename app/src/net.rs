@@ -134,8 +134,13 @@ pub fn proxy_plan(proxy_url: &str, route_all: bool) -> Result<ProxyPlan, String>
 // ---------------------------------------------------------------------------
 
 pub const NATPMP_PORT: u16 = 5351;
-/// IANA protocol number for TCP in a NAT-PMP map request.
-pub const PROTO_TCP: u16 = 6;
+/// What to map, as the opcode of the request (RFC 6886 3.3).
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum MapProtocol {
+    Udp = 1,
+    Tcp = 2,
+}
+
 pub const DEFAULT_LIFETIME_SECS: u32 = 3600;
 const REQUEST_ATTEMPTS: usize = 3;
 const RESPONSE_TIMEOUT: Duration = Duration::from_millis(1000);
@@ -189,17 +194,16 @@ pub fn parse_external_address_response(buf: &[u8]) -> Result<(u32, Ipv4Addr), Na
     Ok((epoch, ip))
 }
 
-/// Map request: `[0, 1, protocol:u16, internal_port:u16, external_port:u16,
-/// lifetime:u32]`. A lifetime of 0 deletes the mapping.
+/// Map request: `[0, opcode, reserved:u16, internal_port:u16,
+/// external_port:u16, lifetime:u32]`. A lifetime of 0 deletes the mapping.
 pub fn map_request(
-    protocol: u16,
+    protocol: MapProtocol,
     internal_port: u16,
     external_port: u16,
     lifetime: u32,
 ) -> [u8; 12] {
     let mut out = [0u8; 12];
-    out[1] = 1;
-    out[2..4].copy_from_slice(&protocol.to_be_bytes());
+    out[1] = protocol as u8;
     out[4..6].copy_from_slice(&internal_port.to_be_bytes());
     out[6..8].copy_from_slice(&external_port.to_be_bytes());
     out[8..12].copy_from_slice(&lifetime.to_be_bytes());
@@ -207,15 +211,16 @@ pub fn map_request(
 }
 
 /// Parse a map response:
-/// `[0, 129, result:u16, epoch:u32, internal:u16, external:u16, lifetime:u32]`.
+/// `[0, 128 + opcode, result:u16, epoch:u32, internal:u16, external:u16, lifetime:u32]`.
 pub fn parse_map_response(
     buf: &[u8],
+    protocol: MapProtocol,
     expected_internal_port: u16,
 ) -> Result<(u32, u16, u32), NatPmpError> {
     if buf.len() < 16 {
         return Err(NatPmpError::Invalid("short map response".to_owned()));
     }
-    if buf[0] != 0 || buf[1] != 129 {
+    if buf[0] != 0 || buf[1] != 128 + protocol as u8 {
         return Err(NatPmpError::Invalid(format!(
             "unexpected header {:02x} {:02x}",
             buf[0], buf[1]
@@ -402,7 +407,9 @@ pub struct NatPmpHandle {
 }
 
 impl NatPmpHandle {
-    pub fn start(port: u16) -> Self {
+    /// Map TCP `port`, and UDP as well when `udp` (uTP listens on the same
+    /// number).
+    pub fn start(port: u16, udp: bool) -> Self {
         let shared = Arc::new(Shared {
             stop: AtomicBool::new(false),
             status: Mutex::new(NatPmpStatus::default()),
@@ -414,7 +421,7 @@ impl NatPmpHandle {
             let task_shared = shared.clone();
             std::thread::Builder::new()
                 .name("natpmp".to_owned())
-                .spawn(move || run_natpmp(port, &task_shared))
+                .spawn(move || run_natpmp(port, udp, &task_shared))
                 .ok()
         };
         Self { shared, thread }
@@ -478,11 +485,24 @@ fn exchange<T>(
     Err(last)
 }
 
-fn run_natpmp(port: u16, shared: &Shared) {
+/// Ask the gateway for one mapping: the external port and lifetime it gave.
+fn map_port(
+    socket: &UdpSocket,
+    protocol: MapProtocol,
+    port: u16,
+    stop: &AtomicBool,
+) -> Result<(u16, u32), NatPmpError> {
+    let request = map_request(protocol, port, port, DEFAULT_LIFETIME_SECS);
+    let parse = |b: &[u8]| parse_map_response(b, protocol, port);
+    let (_epoch, external_port, lifetime) = exchange(socket, &request, parse, stop)?;
+    Ok((external_port, lifetime))
+}
+
+fn run_natpmp(port: u16, udp: bool, shared: &Shared) {
     let stop = &shared.stop;
     let mut gateway: Option<Ipv4Addr> = None;
     let mut socket: Option<UdpSocket> = None;
-    let mut mapped: Option<(Ipv4Addr, u16)> = None;
+    let mut mapped: Option<Ipv4Addr> = None;
 
     while !stop.load(Ordering::SeqCst) {
         let attempt = (|| -> Result<Duration, String> {
@@ -512,11 +532,16 @@ fn run_natpmp(port: u16, shared: &Shared) {
                 stop,
             )
             .map_err(|e| e.to_string())?;
-            let req = map_request(PROTO_TCP, port, port, DEFAULT_LIFETIME_SECS);
-            let (_epoch, external_port, lifetime) =
-                exchange(sock, &req, |b| parse_map_response(b, port), stop)
-                    .map_err(|e| e.to_string())?;
-            mapped = Some((gw, external_port));
+            let (external_port, mut lifetime) =
+                map_port(sock, MapProtocol::Tcp, port, stop).map_err(|e| e.to_string())?;
+            mapped = Some(gw);
+            // Peers still reach the TCP port when the router refuses this one.
+            if udp {
+                match map_port(sock, MapProtocol::Udp, port, stop) {
+                    Ok((_, udp_lifetime)) => lifetime = lifetime.min(udp_lifetime),
+                    Err(e) => log::warn!("nat-pmp: UDP port {port} is not mapped: {e}"),
+                }
+            }
             shared.set_status(NatPmpStatus {
                 gateway: Some(gw),
                 external_ip: Some(external_ip),
@@ -539,11 +564,14 @@ fn run_natpmp(port: u16, shared: &Shared) {
     }
 
     // Best-effort delete so the router does not keep a stale mapping.
-    if let Some((gw, external_port)) = mapped {
+    if let Some(gw) = mapped {
         if let Ok(sock) = UdpSocket::bind((Ipv4Addr::UNSPECIFIED, 0)) {
             if sock.connect(SocketAddr::from((gw, NATPMP_PORT))).is_ok() {
-                let req = map_request(PROTO_TCP, port, external_port, 0);
-                let _ = sock.send(&req);
+                // RFC 6886 3.4: a delete names no external port.
+                let _ = sock.send(&map_request(MapProtocol::Tcp, port, 0, 0));
+                if udp {
+                    let _ = sock.send(&map_request(MapProtocol::Udp, port, 0, 0));
+                }
             }
         }
     }
@@ -598,10 +626,14 @@ mod tests {
     #[test]
     fn natpmp_request_encoding() {
         assert_eq!(external_address_request(), [0, 0]);
-        let req = map_request(PROTO_TCP, 6881, 6881, 3600);
-        assert_eq!(req, [0, 1, 0, 6, 0x1a, 0xe1, 0x1a, 0xe1, 0, 0, 0x0e, 0x10]);
-        let del = map_request(PROTO_TCP, 6881, 6881, 0);
-        assert_eq!(&del[8..12], &[0, 0, 0, 0]);
+        // RFC 6886 3.3: the opcode is 2 for TCP and 1 for UDP, and the next
+        // two bytes are reserved.
+        let req = map_request(MapProtocol::Tcp, 6881, 6881, 3600);
+        assert_eq!(req, [0, 2, 0, 0, 0x1a, 0xe1, 0x1a, 0xe1, 0, 0, 0x0e, 0x10]);
+        let req = map_request(MapProtocol::Udp, 6881, 6881, 3600);
+        assert_eq!(req, [0, 1, 0, 0, 0x1a, 0xe1, 0x1a, 0xe1, 0, 0, 0x0e, 0x10]);
+        let del = map_request(MapProtocol::Tcp, 6881, 0, 0);
+        assert_eq!(del, [0, 2, 0, 0, 0x1a, 0xe1, 0, 0, 0, 0, 0, 0]);
     }
 
     #[test]
@@ -622,15 +654,21 @@ mod tests {
         assert!(parse_external_address_response(&ext[..11]).is_err());
 
         let mut map = [0u8; 16];
-        map[1] = 129;
+        map[1] = 130;
         map[4..8].copy_from_slice(&7u32.to_be_bytes());
         map[8..10].copy_from_slice(&6881u16.to_be_bytes());
         map[10..12].copy_from_slice(&40000u16.to_be_bytes());
         map[12..16].copy_from_slice(&1800u32.to_be_bytes());
-        assert_eq!(parse_map_response(&map, 6881).unwrap(), (7, 40000, 1800));
-        assert!(parse_map_response(&map, 6882).is_err());
+        let tcp = MapProtocol::Tcp;
+        assert_eq!(
+            parse_map_response(&map, tcp, 6881).unwrap(),
+            (7, 40000, 1800)
+        );
+        assert!(parse_map_response(&map, tcp, 6882).is_err());
+        // The answer to the UDP request is not the answer to the TCP one.
+        assert!(parse_map_response(&map, MapProtocol::Udp, 6881).is_err());
         map[1] = 128;
-        assert!(parse_map_response(&map, 6881).is_err());
+        assert!(parse_map_response(&map, tcp, 6881).is_err());
     }
 
     #[cfg(target_os = "linux")]
@@ -664,5 +702,39 @@ default            192.168.1.1        UGScg          en0
             parse_netstat_default(table),
             Some(Ipv4Addr::new(192, 168, 1, 1))
         );
+    }
+
+    /// A gateway that answers like the RFC says, and notes what it was asked.
+    #[test]
+    fn natpmp_asks_a_gateway_for_tcp_and_udp() {
+        let gateway = UdpSocket::bind("127.0.0.1:0").unwrap();
+        gateway
+            .set_read_timeout(Some(Duration::from_secs(5)))
+            .unwrap();
+        let socket = UdpSocket::bind("127.0.0.1:0").unwrap();
+        socket.connect(gateway.local_addr().unwrap()).unwrap();
+        socket.set_read_timeout(Some(RESPONSE_TIMEOUT)).unwrap();
+        let asked = std::thread::spawn(move || {
+            let mut opcodes = Vec::new();
+            for _ in 0..2 {
+                let mut buf = [0u8; 64];
+                let (n, from) = gateway.recv_from(&mut buf).unwrap();
+                assert_eq!(n, 12);
+                opcodes.push(buf[1]);
+                let mut answer = [0u8; 16];
+                answer[1] = 128 + buf[1];
+                answer[8..10].copy_from_slice(&buf[4..6]);
+                answer[10..12].copy_from_slice(&40000u16.to_be_bytes());
+                answer[12..16].copy_from_slice(&buf[8..12]);
+                gateway.send_to(&answer, from).unwrap();
+            }
+            opcodes
+        });
+        let stop = AtomicBool::new(false);
+        for protocol in [MapProtocol::Tcp, MapProtocol::Udp] {
+            let mapped = map_port(&socket, protocol, 6881, &stop).unwrap();
+            assert_eq!(mapped, (40000, DEFAULT_LIFETIME_SECS));
+        }
+        assert_eq!(asked.join().unwrap(), [2, 1]);
     }
 }
