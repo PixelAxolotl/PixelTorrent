@@ -6623,6 +6623,8 @@ fn main() {
         shared.backend.set_encryption(auto.encryption);
         shared.backend.set_web_seeds(auto.web_seeds);
     }
+    #[cfg(windows)]
+    wiring::system::own_title_bars();
     let window = Main::new().unwrap_or_else(|e| {
         log::error!("cannot create main window: {e}");
         panic!("slint window failed: {e}");
