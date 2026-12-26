@@ -1,5 +1,6 @@
 """Uses the real app on Windows like a person would: `run.py PixelTorrent.exe SCENARIO`."""
 import hashlib, json, os, shutil, subprocess, sys, time, traceback, winreg
+from PIL import ImageGrab
 from pywinauto import Desktop, keyboard, mouse
 import kit
 from kit import *
@@ -28,7 +29,7 @@ def digest(path):
 def found(name, data, root=DOWN):
     """The finished file, wherever under `root` the layout put it."""
     want = hashlib.sha256(data).hexdigest()
-    return next((p for p in root.rglob(name) if p.is_file() and p.stat().st_size == len(data) and digest(p) == want), None)
+    return next((p for p in root.rglob("*") if p.name == name and p.is_file() and p.stat().st_size == len(data) and digest(p) == want), None)
 
 
 def add_file(path):
@@ -159,8 +160,9 @@ def importing():
     jobs = lambda: [json.loads(p.read_text(encoding="utf-8")) for p in (DATA / "resumes").glob("*.json")]
     check("eleven torrents are in the list", wait(lambda: len(jobs()) == 11, 20), len(jobs()))
     app.click("Torrents"); time.sleep(5); shot("list")
-    app.click("Seeding"); time.sleep(2); shot("seeding")
-    print([n for n in app.names() if n][:80])
+    app.click("Paused", nth=0); time.sleep(1); app.click("Show", exact=False, nth=0); app.click("Resume", exact=False)
+    app.click("All"); time.sleep(6); shot("paused-one-resumed")
+    check("the paused one is complete once resumed", app.names().count("100.0%") == 11, app.names().count("100.0%"))
     check("no file was changed", all(digest(p) == h for p, h in want.items()))
     check("no file was even rewritten", all(p.stat().st_mtime_ns == s for p, s in stamps.items()))
     check("closes", app.close() is not None)
@@ -190,16 +192,20 @@ def shell():
     app.setting("tray", "Keep running in the tray")
     app.click("Keep running in the tray when I close the window (use Quit in the tray menu to exit)")
     app.setting("toast", "Tell me when a download finishes")
-    app.click("Tell me when a download finishes")
+    app.click("Tell me when a download finishes", nth=-1)
     app.save_settings(); shot("saved")
     run = reg(r"Software\Microsoft\Windows\CurrentVersion\Run", "PixelTorrent")
     check("Start at login is registered", run and str(EXE) in run and "--minimized" in run, run)
 
     web.rate = 900_000
     name, data, path, _ = make(1, 9_000_000)[0]
-    add_file(path); confirm_add(); time.sleep(4); shot("taskbar-progress")
+    add_file(path); confirm_add(); time.sleep(4); shot("taskbar-progress"); ImageGrab.grab((900, 1140, 1100, 1200)).resize((800, 240)).save(SHOTS / "taskbar-close-up.jpg")
     check("downloads", wait(lambda: found(name, data), 60))
-    time.sleep(2); shot("finished-notification")
+    time.sleep(1.5); shot("finished-notification")
+    keyboard.send_keys("{VK_LWIN down}n{VK_LWIN up}"); time.sleep(2.5); shot("notification-center")
+    seen = [k.window_text() for w in Desktop(backend="uia").windows() if w.window_text() == "Notification Center" for k in w.descendants()]
+    check("Windows got the notification", any("Clip 01" in t for t in seen), seen[:12])
+    keyboard.send_keys("{ESC}"); time.sleep(1); app.front()
     app.click("Notices"); time.sleep(1); shot("notices")
     check("the Notices tab lists it", app.has("Clip 01"))
 
@@ -304,6 +310,11 @@ def feed():
         eps.append((n, name, ih, data)); rss()
     episode(1); episode(2)
     app.start()
+    library = ROOT / "Library"; library.mkdir()
+    app.setting("tidy", "Tidy library")
+    app.click("Add finished episodes of followed shows to a library folder")
+    r = app.find("Library folder").rectangle()
+    kit.press(r.right + 250, (r.top + r.bottom) // 2); app.type(str(library)); app.save_settings(); shot("tidy-on")
     app.click("Following"); app.click("Add a feed", exact=False); time.sleep(1); shot("add-feed")
     app.click("https://example.com/rss.xml"); app.type(web.url + "/feed.xml", clear=False)
     app.click("Add feed"); time.sleep(4); shot("feed-added")
@@ -316,6 +327,10 @@ def feed():
     app.click("Update all")
     check("a new episode downloads by itself", wait(lambda: found(eps[2][1], eps[2][3]), 60))
     app.click("Torrents"); time.sleep(2); shot("episodes")
+    tidy = library / "Pixel Garden" / "Season 01"
+    ok = wait(lambda: all(found(f"Pixel Garden - S01E0{n}.mkv", d, tidy) for n, _, _, d in eps), 15)
+    check("the tidy library has all three", ok, [str(p.relative_to(library)) for p in library.rglob("*") if p.is_file()])
+    check("linked, so they use no extra space", ok and all(p.stat().st_nlink == 2 for p in tidy.iterdir()))
 
 
 def calendar():

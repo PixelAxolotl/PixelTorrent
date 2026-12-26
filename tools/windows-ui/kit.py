@@ -120,6 +120,9 @@ def big_screen():
 
 
 def shot(name):
+    h = user32.FindWindowW(None, "System Properties")  # the runner's own note about its paging file
+    if h:
+        user32.PostMessageW(h, 0x0010, 0, 0); time.sleep(0.5)
     n = len(list(SHOTS.glob("*.jpg")))
     ImageGrab.grab(all_screens=True).convert("RGB").save(SHOTS / f"{n:02}-{name}.jpg", quality=65)
 
@@ -207,7 +210,7 @@ class App:
         hits = []
         for k in w.descendants():
             t = k.window_text()
-            if t == name or (not exact and name in t):
+            if (t == name or (not exact and name in t)) and "Menu" not in k.element_info.control_type:
                 r = k.rectangle()
                 if r.width() > 0 and r.height() > 0:
                     hits.append(k)
