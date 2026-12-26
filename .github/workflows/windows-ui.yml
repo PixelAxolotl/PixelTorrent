@@ -44,7 +44,11 @@ jobs:
   ui:
     needs: exe
     runs-on: windows-latest
-    timeout-minutes: 30
+    timeout-minutes: 15
+    strategy:
+      fail-fast: false
+      matrix:
+        scenario: [links, closing, importing, shell, lock, portable, feed, calendar]
     steps:
       - uses: actions/checkout@v4
       - uses: actions/download-artifact@v4
@@ -54,11 +58,13 @@ jobs:
       - uses: actions/setup-python@v5
         with:
           python-version: "3.12"
-      - run: pip install -q pywinauto==0.6.9 pillow libtorrent libtorrent-windows-dll
+      - run: pip install -q pywinauto==0.6.9 pillow
+      - run: Set-DisplayResolution -Width 1600 -Height 1000 -Force; Start-Sleep 2
+        continue-on-error: true
       - name: Run
         env:
           PYTHONUTF8: "1"
-        run: python -u tools/windows-ui/run.py exe/PixelTorrent.exe
+        run: python -u tools/windows-ui/run.py exe/PixelTorrent.exe ${{ matrix.scenario }}
       - name: Screenshots
         if: always()
         shell: python
