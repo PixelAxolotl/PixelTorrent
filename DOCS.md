@@ -775,6 +775,7 @@ Do not turn on LTO or raise opt-level inside `release`. Use `dist` when you want
 1. Run `tools/update-geoip.ps1` to refresh the country database.
 2. Run `python tools/licenses/update-licenses.py` and commit `THIRD-PARTY-LICENSES.txt` if it changed. It needs `cargo install cargo-about --locked --features cli`.
 3. Run `python tools/make-source-zip.py` and attach the zip to the release. The source zip GitHub adds by itself leaves out the rqbit fork.
+4. Start the **Windows UI test** workflow on GitHub (Actions tab, **Run workflow**). It builds the `dist` exe on Windows and clicks through the real app: links, closing, qBittorrent import, tray, app lock, portable mode, feeds and calendar. Look at its screenshots too. The steps are in `tools/windows-ui/run.py`. It changes settings of the Windows user it runs as, so do not run it on your own PC.
 
 ### Build Script
 
