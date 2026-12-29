@@ -169,10 +169,11 @@ impl Tags {
     }
 
     pub fn is_assigned(&self, job_id: &str, tag: &str) -> bool {
-        let tag = tag.to_lowercase();
-        self.by_job
-            .get(job_id)
-            .is_some_and(|list| list.iter().any(|n| n.to_lowercase() == tag))
+        let tag: String = tag.chars().flat_map(char::to_lowercase).collect();
+        self.by_job.get(job_id).is_some_and(|list| {
+            list.iter()
+                .any(|n| n.chars().flat_map(char::to_lowercase).eq(tag.chars()))
+        })
     }
 
     /// Remove a tag from a job; returns whether it was assigned.

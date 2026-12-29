@@ -1173,8 +1173,7 @@ fn compare_eta(a: Option<u64>, b: Option<u64>, desc: bool) -> std::cmp::Ordering
 
 /// Whether a torrent answers to the text in the filter box: every word is in
 /// its name, in any order, or the text is the start of its info hash.
-fn matches_text(job: &Job, shown: &str, needle: &str) -> bool {
-    let name = job.name.to_lowercase();
+fn matches_text(job: &Job, name: &str, shown: &str, needle: &str) -> bool {
     let mut words = needle.split_whitespace();
     // Shorter hex text ("bad", "1080") is far more likely part of a name.
     let hash = needle.trim();
@@ -1192,22 +1191,25 @@ pub fn query_jobs(
 ) -> Vec<Job> {
     use std::cmp::Ordering;
     let needle = text_filter.to_lowercase();
-    // The list shows the short name, so it is what sorts.
-    let mut keyed: Vec<(String, Job)> = jobs
+    // The list shows the short name, so it is what sorts. Both lowercase
+    // names are made once per job, not once per comparison.
+    let mut keyed: Vec<(String, String, Job)> = jobs
         .iter()
         .filter(|j| matches_status(j, status))
         .filter_map(|j| {
             let shown = crate::release::display_name(&j.name).to_lowercase();
-            matches_text(j, &shown, &needle).then(|| (shown, j.clone()))
+            let name = j.name.to_lowercase();
+            (needle.is_empty() || matches_text(j, &name, &shown, &needle))
+                .then(|| (shown, name, j.clone()))
         })
         .collect();
     if sort_by == SortField::Queue {
         if desc {
             keyed.reverse();
         }
-        return keyed.into_iter().map(|(_, j)| j).collect();
+        return keyed.into_iter().map(|(_, _, j)| j).collect();
     }
-    keyed.sort_by(|(shown_a, a), (shown_b, b)| {
+    keyed.sort_by(|(shown_a, name_a, a), (shown_b, name_b, b)| {
         let primary = match sort_by {
             SortField::Queue => Ordering::Equal,
             SortField::Name => shown_a.cmp(shown_b),
@@ -1228,10 +1230,10 @@ pub fn query_jobs(
         };
         oriented
             .then_with(|| shown_a.cmp(shown_b))
-            .then_with(|| a.name.to_lowercase().cmp(&b.name.to_lowercase()))
+            .then_with(|| name_a.cmp(name_b))
             .then_with(|| a.id.cmp(&b.id))
     });
-    keyed.into_iter().map(|(_, j)| j).collect()
+    keyed.into_iter().map(|(_, _, j)| j).collect()
 }
 
 /// Persist UI preferences without touching the rest of the settings.

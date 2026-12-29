@@ -3,7 +3,7 @@
 //! module turns the live job snapshots into monotonic deltas so the totals
 //! also include torrents that were removed later.
 
-use std::collections::HashMap;
+use std::collections::{HashMap, HashSet};
 use std::path::Path;
 
 use serde::{Deserialize, Serialize};
@@ -109,11 +109,11 @@ impl StatsTracker {
         self.session_secs += elapsed_secs;
         let baseline = !self.baselined;
         self.baselined = true;
-        let mut live_ids: Vec<&str> = Vec::with_capacity(jobs.len());
+        let mut live_ids: HashSet<&str> = HashSet::with_capacity(jobs.len());
         let mut down_speed = 0;
         let mut up_speed = 0;
         for job in jobs {
-            live_ids.push(job.id.as_str());
+            live_ids.insert(job.id.as_str());
             down_speed += job.down_speed;
             up_speed += job.up_speed;
             let now = Seen {
@@ -167,7 +167,7 @@ impl StatsTracker {
             };
             self.seen.insert(job.id.clone(), Seen { network, ..now });
         }
-        self.seen.retain(|id, _| live_ids.contains(&id.as_str()));
+        self.seen.retain(|id, _| live_ids.contains(id.as_str()));
         self.stats.peak_down_speed = self.stats.peak_down_speed.max(down_speed);
         self.stats.peak_up_speed = self.stats.peak_up_speed.max(up_speed);
         self.dirty = true;

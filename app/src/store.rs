@@ -546,8 +546,12 @@ fn feed_id(url: &str) -> String {
     format!("{hash:016x}")
 }
 
+/// The bytes of a settings file and what they parse to.
+type ParsedSettings = (Vec<u8>, Settings);
+
 /// Handle to the on-disk data files. Clones refer to the same files, so open
 /// one store and clone it for every owner instead of opening it twice.
+
 #[derive(Clone)]
 pub struct Store {
     dir: PathBuf,
@@ -555,6 +559,9 @@ pub struct Store {
     history_lock: Arc<Mutex<()>>,
     quality_lock: Arc<Mutex<()>>,
     restore_notice: Option<String>,
+    /// The settings as last parsed, with the bytes they came from. The worker
+    /// asks several times a second, and parsing is what costs.
+    settings_cache: Arc<Mutex<Option<ParsedSettings>>>,
 }
 
 /// Written before a restore changes the first file and removed after the last:
@@ -819,6 +826,7 @@ impl Store {
             history_lock: Arc::new(Mutex::new(())),
             quality_lock: Arc::new(Mutex::new(())),
             restore_notice: None,
+            settings_cache: Arc::default(),
         };
         store.restore_notice = if store.restore_left_path().exists() {
             store.recover_left()?
@@ -1435,8 +1443,26 @@ impl Store {
     /// is corrupt. The second value carries a notice for the user when the
     /// backup was used. Only `Corrupt` is returned when both copies fail.
     pub fn load_settings_recover(&self) -> Result<(Settings, Option<String>), StoreError> {
-        let (settings, restored) =
-            Self::load_json_backup(&self.settings_path(), Settings::default())?;
+        let path = self.settings_path();
+        // The file is still read each time, so an outside change is seen.
+        if let Ok(raw) = fs::read(&path) {
+            let mut cache = self
+                .settings_cache
+                .lock()
+                .unwrap_or_else(|e| e.into_inner());
+            if let Some((was, settings)) = cache.as_ref() {
+                if *was == raw {
+                    return Ok((settings.clone(), None));
+                }
+            }
+            if let Ok(mut settings) = serde_json::from_slice::<Settings>(&raw) {
+                settings.quiet.apply_opt_in();
+                *cache = Some((raw, settings.clone()));
+                return Ok((settings, None));
+            }
+        }
+        // Missing or corrupt: the path with the backup.
+        let (settings, restored) = Self::load_json_backup(&path, Settings::default())?;
         let notice = restored.then(|| "settings.json was corrupt; restored from backup".to_owned());
         let mut settings = settings;
         settings.quiet.apply_opt_in();
@@ -1676,6 +1702,12 @@ impl Store {
             })?;
         }
         Self::write_synced(&path, data)
+    }
+
+    /// Whether the saved resume already holds exactly `data`.
+    pub fn resume_is(&self, infohash: &str, data: &[u8]) -> bool {
+        check_infohash(infohash).is_ok()
+            && fs::read(self.resume_path(infohash)).is_ok_and(|old| old == data)
     }
 
     /// Load a resume. When the main file is corrupt (for example an empty

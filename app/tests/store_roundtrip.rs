@@ -275,3 +275,19 @@ fn old_settings_without_tracker_fields_load_with_defaults() {
     );
     assert_eq!(loaded.trackers_updated_at, 0);
 }
+
+#[test]
+fn settings_changed_on_disk_are_read_again() {
+    let dir = fresh_dir();
+    let store = Store::open(&dir).unwrap();
+    let mut settings = Settings {
+        poll_secs: 111,
+        ..Settings::default()
+    };
+    store.save_settings(&settings).unwrap();
+    assert_eq!(store.load_settings().unwrap().poll_secs, 111);
+    settings.poll_secs = 222;
+    let raw = serde_json::to_vec_pretty(&settings).unwrap();
+    std::fs::write(dir.join("settings.json"), raw).unwrap();
+    assert_eq!(store.load_settings().unwrap().poll_secs, 222);
+}

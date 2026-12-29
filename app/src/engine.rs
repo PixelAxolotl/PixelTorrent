@@ -1960,7 +1960,8 @@ impl<B: Backend> Engine<B> {
         if done.is_empty() {
             return;
         }
-        done.sort_by_key(|(check, _)| self.order.iter().position(|id| *id == check.id));
+        let places: HashMap<&str, usize> = self.order.iter().map(String::as_str).zip(0..).collect();
+        done.sort_by_key(|(check, _)| places.get(check.id.as_str()).copied());
         let busy = self.busy.lock().unwrap_or_else(|e| e.into_inner()).clone();
         for (check, found) in done {
             let id = check.id.as_str();
@@ -2768,9 +2769,6 @@ impl<B: Backend> Engine<B> {
     }
 
     fn admit(&mut self) {
-        // Jobs whose metadata is not ready stay queued and are skipped for
-        // the rest of this pass so other queued jobs can still start.
-        let mut waiting: HashSet<String> = HashSet::new();
         // Forced jobs bypass both the queue limit and the disk guard: the
         // user asked for them explicitly.
         let forced: Vec<String> = self
@@ -2796,26 +2794,24 @@ impl<B: Backend> Engine<B> {
             self.rebalance();
             return;
         }
-        while self.active_count() < self.caps.max_active as usize {
-            let next = self.ranked().into_iter().find(|id| {
-                !waiting.contains(id) && !self.forced.contains(id) && self.may_start(id)
-            });
-            match next {
-                Some(id) => match self.admit_one(&id, None) {
-                    Ok(()) => {}
-                    Err(EngineError::NotReady(_)) => {
-                        waiting.insert(id);
+        // Admitting does not change the ranking, so one pass serves all slots.
+        for id in self.ranked() {
+            if self.active_count() >= self.caps.max_active as usize {
+                break;
+            }
+            if self.forced.contains(&id) || !self.may_start(&id) {
+                continue;
+            }
+            match self.admit_one(&id, None) {
+                Ok(()) | Err(EngineError::NotReady(_)) => {}
+                Err(_) if self.is_held(&id) => {}
+                Err(e) => {
+                    log::error!("engine: cannot admit job {id}: {e}");
+                    if let Some(job) = self.jobs.get_mut(&id) {
+                        job.state = JobState::Error;
+                        job.error = Some(e.to_string());
                     }
-                    Err(_) if self.is_held(&id) => {}
-                    Err(e) => {
-                        log::error!("engine: cannot admit job {id}: {e}");
-                        if let Some(job) = self.jobs.get_mut(&id) {
-                            job.state = JobState::Error;
-                            job.error = Some(e.to_string());
-                        }
-                    }
-                },
-                None => break,
+                }
             }
         }
         self.rebalance();
@@ -3102,7 +3098,7 @@ impl<B: Backend> Engine<B> {
             return Ok(());
         };
         let bytes = serde_json::to_vec_pretty(&file)?;
-        if self.store.load_resume(id).is_ok_and(|old| old == bytes) {
+        if self.store.resume_is(id, &bytes) {
             return Ok(());
         }
         self.store.save_resume(id, &bytes)?;
@@ -5800,6 +5796,7 @@ impl<B: Backend> Engine<B> {
 
     /// In the order the queue serves them.
     pub fn jobs(&self) -> Vec<Job> {
+        let checking_files = self.busy.lock().unwrap_or_else(|e| e.into_inner()).clone();
         self.ranked()
             .iter()
             .filter_map(|id| {
@@ -5828,7 +5825,7 @@ impl<B: Backend> Engine<B> {
                     } else {
                         None
                     };
-                let busy = self.busy.lock().unwrap_or_else(|e| e.into_inner()).as_ref() == Some(id);
+                let busy = checking_files.as_ref() == Some(id);
                 let (state, error) = if busy {
                     (JobState::Checking, Some("Checking files".to_owned()))
                 } else if let Some(hold) = &job.disk.hold {

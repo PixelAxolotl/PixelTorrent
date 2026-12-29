@@ -1,6 +1,7 @@
 //! Named filters for the torrent list and named layouts of its columns. Both
 //! live in the view preferences, so backups carry them.
 
+use std::cell::OnceCell;
 use std::collections::BTreeMap;
 use std::fmt;
 
@@ -73,12 +74,41 @@ fn clean_name(raw: &str) -> Result<String, PresetError> {
     Ok(name.to_owned())
 }
 
+/// How many of `jobs` each filter matches, reading each name once.
+pub fn match_counts(filters: &[SavedFilter], jobs: &[Job], tags: &Tags, now: u64) -> Vec<usize> {
+    let needles: Vec<String> = filters.iter().map(SavedFilter::needle).collect();
+    let mut counts = vec![0; filters.len()];
+    for job in jobs {
+        let names = OnceCell::new();
+        for ((filter, needle), count) in filters.iter().zip(&needles).zip(&mut counts) {
+            *count += usize::from(filter.matches_prepared(job, tags, now, needle, &names));
+        }
+    }
+    counts
+}
+
 fn same_name(a: &str, b: &str) -> bool {
     a.to_lowercase() == b.to_lowercase()
 }
 
 impl SavedFilter {
     pub fn matches(&self, job: &Job, tags: &Tags, now: u64) -> bool {
+        self.matches_prepared(job, tags, now, &self.needle(), &OnceCell::new())
+    }
+
+    fn needle(&self) -> String {
+        self.text.trim().to_lowercase()
+    }
+
+    /// `names` is filled on first use and can be shared between filters.
+    fn matches_prepared(
+        &self,
+        job: &Job,
+        tags: &Tags,
+        now: u64,
+        needle: &str,
+        names: &OnceCell<(String, String)>,
+    ) -> bool {
         const MIB: u64 = 1 << 20;
         let status = StatusFilter::from_key(&self.status);
         if status != StatusFilter::All && StatusFilter::of(job) != status {
@@ -87,14 +117,14 @@ impl SavedFilter {
         if !self.tags.is_empty() && !self.tags.iter().any(|t| tags.is_assigned(&job.id, t)) {
             return false;
         }
-        let needle = self.text.trim().to_lowercase();
-        if !needle.is_empty()
-            && !job.name.to_lowercase().contains(&needle)
-            && !crate::release::display_name(&job.name)
-                .to_lowercase()
-                .contains(&needle)
-        {
-            return false;
+        if !needle.is_empty() {
+            let (name, shown) = names.get_or_init(|| {
+                let shown = crate::release::display_name(&job.name);
+                (job.name.to_lowercase(), shown.to_lowercase())
+            });
+            if !name.contains(needle) && !shown.contains(needle) {
+                return false;
+            }
         }
         // A size that is not known yet cannot satisfy a size condition.
         if (self.min_mb > 0 || self.max_mb > 0) && job.size_bytes == 0 {

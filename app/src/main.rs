@@ -500,8 +500,9 @@ fn show_jobs(window: &Main, rows: Vec<JobRow>) {
 
 /// Job rows; `selected` marks rows in the current selection.
 fn job_rows(jobs: &[Job], tags: &Tags, selection: &[String]) -> Vec<JobRow> {
+    let selection: HashSet<&str> = selection.iter().map(String::as_str).collect();
     jobs.iter()
-        .map(|j| job_row(j, tags, selection.contains(&j.id)))
+        .map(|j| job_row(j, tags, selection.contains(j.id.as_str())))
         .collect()
 }
 
@@ -559,14 +560,15 @@ fn preset_rows(jobs: &[Job], tags: &Tags, prefs: &UiPrefs, now: u64) -> PresetRo
         filters: prefs
             .saved_filters
             .iter()
-            .map(|f| SavedRow {
+            .zip(pixeltorrent::presets::match_counts(
+                &prefs.saved_filters,
+                jobs,
+                tags,
+                now,
+            ))
+            .map(|(f, count)| SavedRow {
                 name: f.name.as_str().into(),
-                count: jobs
-                    .iter()
-                    .filter(|j| f.matches(j, tags, now))
-                    .count()
-                    .to_string()
-                    .into(),
+                count: count.to_string().into(),
                 active: f.name == prefs.active_filter,
             })
             .collect(),
@@ -707,7 +709,9 @@ fn set_tag_filter_rows(window: &Main, jobs: &[Job], tags: &Tags, active: &str) {
                 .into(),
         })
         .collect();
-    window.set_tag_counts(ModelRc::new(Rc::new(VecModel::from(rows))));
+    if let Some(model) = changed_model(window.get_tag_counts(), rows) {
+        window.set_tag_counts(model);
+    }
     window.set_tag_filter(active.into());
 }
 

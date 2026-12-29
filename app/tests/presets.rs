@@ -6,8 +6,8 @@ mod temp;
 use pixeltorrent::commands::{save_ui_prefs, view_jobs, visible_columns};
 use pixeltorrent::engine::{Job, JobState};
 use pixeltorrent::presets::{
-    active_filter, apply_columns, current_columns, delete_columns, delete_filter, save_columns,
-    save_filter, PresetError, SavedFilter,
+    active_filter, apply_columns, current_columns, delete_columns, delete_filter, match_counts,
+    save_columns, save_filter, PresetError, SavedFilter,
 };
 use pixeltorrent::store::{Store, UiPrefs};
 use pixeltorrent::tags::Tags;
@@ -204,4 +204,35 @@ fn filters_and_layouts_survive_a_restart_and_old_settings_load() {
 
     let old: UiPrefs = serde_json::from_str("{}").unwrap();
     assert!(old.saved_filters.is_empty() && old.column_presets.is_empty());
+}
+
+#[test]
+fn match_counts_agrees_with_matching_one_by_one() {
+    let jobs = [
+        job("a", "Some.Show.S01E01.1080p.WEB.x264-GRP", JobState::Active),
+        job("b", "Other Film 2020", JobState::Done),
+    ];
+    let mut tags = Tags::default();
+    tags.assign("a", "Anime").unwrap();
+    let filters = [
+        SavedFilter {
+            text: "some show".to_owned(),
+            ..named("text")
+        },
+        SavedFilter {
+            tags: vec!["anime".to_owned()],
+            ..named("tag")
+        },
+        SavedFilter {
+            status: "finished".to_owned(),
+            text: "film".to_owned(),
+            ..named("both")
+        },
+    ];
+    let one_by_one: Vec<usize> = filters
+        .iter()
+        .map(|f| jobs.iter().filter(|j| f.matches(j, &tags, NOW)).count())
+        .collect();
+    assert_eq!(match_counts(&filters, &jobs, &tags, NOW), one_by_one);
+    assert_eq!(one_by_one, [1, 1, 1]);
 }

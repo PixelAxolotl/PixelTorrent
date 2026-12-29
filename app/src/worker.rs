@@ -4,6 +4,7 @@
 
 use super::*;
 use pixeltorrent::library_folders::LibraryFolders;
+use std::collections::HashSet;
 use std::sync::mpsc::Receiver;
 
 /// Seconds between two tries to fetch the file list of one magnet link.
@@ -379,14 +380,14 @@ impl Worker {
     }
 
     fn advance_engine(&mut self) -> StatsLines {
-        let mut engine = lock_engine(&self.shared);
-        engine.tick();
-        automation_ui::queue_removed(&self.shared, &mut engine);
-        let jobs = engine.jobs();
         let save_path = lock_store(&self.shared)
             .load_settings()
             .map(|s| s.save_path)
             .unwrap_or_default();
+        let mut engine = lock_engine(&self.shared);
+        engine.tick();
+        automation_ui::queue_removed(&self.shared, &mut engine);
+        let jobs = engine.jobs();
         let since = pixeltorrent::engine::whole_secs_since(&mut self.last_stats_at, Instant::now());
         update_stats(&self.shared, &jobs, since.min(30), &save_path)
     }
@@ -721,12 +722,13 @@ fn apply_tag_rules(shared: &Arc<Shared>) {
 }
 
 fn snapshot(shared: &Arc<Shared>) -> Snapshot {
-    let engine = lock_engine(shared);
-    let all_jobs = engine.jobs();
+    // Read from disk before the engine is locked.
     let mode = lock_store(shared)
         .load_settings()
         .map(|s| reduced_label(&s))
         .unwrap_or_default();
+    let engine = lock_engine(shared);
+    let all_jobs = engine.jobs();
     let view = view_snapshot(shared);
     let tags = lock_tags(shared).clone();
     let now = rss::now_unix();
@@ -800,11 +802,12 @@ fn show_snapshot(w: &Main, shared: &Arc<Shared>, snapshot: Snapshot) {
     // The user may have clicked since the rows were made.
     let shown: Vec<String> = rows.iter().map(|r| r.id.to_string()).collect();
     let selection = prune_selection(shared, &shown);
+    let chosen: HashSet<&str> = selection.ids.iter().map(String::as_str).collect();
     for (row, id) in rows.iter_mut().zip(&shown) {
-        row.selected = selection.ids.contains(id);
+        row.selected = chosen.contains(id.as_str());
     }
     let jobs = snapshot.jobs.iter();
-    let selected: Vec<&Job> = jobs.filter(|j| selection.ids.contains(&j.id)).collect();
+    let selected: Vec<&Job> = jobs.filter(|j| chosen.contains(j.id.as_str())).collect();
     let selected_paused = commands::all_user_paused(selected.iter().map(|j| Some(*j)));
     w.set_selected_size(commands::selection_size(selected.into_iter()).into());
     show_jobs(w, rows);
