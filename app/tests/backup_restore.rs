@@ -477,3 +477,45 @@ fn one_click_blocklist_command_saves_valid_settings() {
         blocklist::RECOMMENDED_URL
     );
 }
+
+#[test]
+fn deny_all_fallback_is_never_reused_as_the_downloaded_list() {
+    let dir = fresh_dir();
+    let out = dir.join("blocklist.normalized.txt");
+    let day = Duration::from_secs(86_400);
+
+    // First run with the network down: fail closed, but leave the cache empty.
+    let denied = blocklist::write_deny_all(&out).unwrap();
+    assert_ne!(denied, out);
+    assert!(!out.exists());
+    assert!(blocklist::load_file(&denied)
+        .unwrap()
+        .contains("8.8.8.8".parse().unwrap()));
+
+    // A cache that an older build filled with deny-all is downloaded again,
+    // however young it is.
+    blocklist::write_normalized(&out, &blocklist::deny_all()).unwrap();
+    let (path, how) = blocklist::prepare_with_cache(
+        "https://x/list",
+        &out,
+        &fetcher(true),
+        day,
+        SystemTime::now(),
+    )
+    .unwrap();
+    assert_eq!(how, CacheUse::Fresh);
+    assert!(!blocklist::load_file(&path)
+        .unwrap()
+        .contains("8.8.8.8".parse().unwrap()));
+
+    // And it is no fallback when the download fails.
+    blocklist::write_normalized(&out, &blocklist::deny_all()).unwrap();
+    assert!(blocklist::prepare_with_cache(
+        "https://x/list",
+        &out,
+        &fetcher(false),
+        day,
+        SystemTime::now()
+    )
+    .is_err());
+}

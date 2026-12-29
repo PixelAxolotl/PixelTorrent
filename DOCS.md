@@ -597,7 +597,7 @@ Because strict proxy mode disables DHT, trackers, LSD, and incoming connections,
 
 - `Block addresses from a blocklist *` is the only switch. Turning it on requires a source: `Blocklist web address` or a local `Blocklist file (optional)` path. If a web address is filled in, it wins; otherwise the path is used. The path field can itself hold an `http://` or `https://` address. Saving with the switch on and both fields empty is rejected.
 - At startup, the selected source is fetched or read and normalized into `%APPDATA%\pixeltorrent\blocklist.normalized.txt`. Supported inputs include PeerGuardian `.p2p`, eMule `.dat`, plain IP and CIDR lists (IPv4 and IPv6), and gzip-compressed versions.
-- **Fail closed:** if blocking is on and the selected source cannot be fetched or parsed, or contains no usable ranges, PixelTorrent writes a deny-all list for the session and reports `blocklist failed (...); all peers blocked`. Fix or clear the blocklist source and restart.
+- **Fail closed:** if blocking is on and the selected source cannot be fetched or parsed, or contains no usable ranges, PixelTorrent writes a deny-all list (`blocklist.deny-all.txt`, never over the saved download) for the session and reports `blocklist failed (...); all peers blocked`. Fix or clear the blocklist source and restart.
 - Changing blocklist settings requires a restart to take effect. Saved blocklist fields have no effect while the switch is off; older settings that only kept a blocklist URL are not auto-enabled.
 
 ### GeoIP Peer Countries
@@ -673,7 +673,7 @@ Everything lives under `%APPDATA%\pixeltorrent`.
 | `pixeltorrent.log` | Log file. |
 | `licenses.txt` | License notices, written when you open them from Settings. |
 | `trackers.txt` | Cached downloaded tracker list. |
-| `blocklist.normalized.txt` | Normalized active blocklist from the last successful or fail-closed load. |
+| `blocklist.normalized.txt` | Normalized blocklist from the last successful load. |
 | `downloads\` | Default download folder (only if you keep the default). |
 
 JSON files are written through temporary files and renamed into place. Settings and resume files keep a one-generation `.bak` that startup can fall back to if the main file is corrupt. Close the app before copying or editing these files.

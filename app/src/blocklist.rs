@@ -304,6 +304,15 @@ pub fn deny_all() -> Blocklist {
     }
 }
 
+/// Write the fail-closed list for this session and return its path. It goes
+/// next to `out_path`, never into it: that file is the saved copy of the last
+/// good list and is reused on later starts.
+pub fn write_deny_all(out_path: &Path) -> Result<PathBuf, BlocklistError> {
+    let path = out_path.with_file_name("blocklist.deny-all.txt");
+    write_normalized(&path, &deny_all())?;
+    Ok(path)
+}
+
 pub fn load_file(path: &Path) -> Result<Blocklist, BlocklistError> {
     let meta = std::fs::metadata(path).map_err(|e| BlocklistError::Io(e.to_string()))?;
     if !meta.is_file() {
@@ -430,7 +439,14 @@ pub fn prepare_with_cache(
 ) -> Result<(PathBuf, CacheUse), String> {
     let saved = std::fs::metadata(out_path)
         .ok()
-        .filter(|m| m.is_file() && m.len() > 0);
+        .filter(|m| m.is_file() && m.len() > 0)
+        // Older builds saved the fail-closed list here; it is not a download.
+        .filter(|_| {
+            !load_file(out_path).is_ok_and(|l| {
+                let all = deny_all();
+                l.v4 == all.v4 && l.v6 == all.v6
+            })
+        });
     if let Some(meta) = &saved {
         let age = meta
             .modified()

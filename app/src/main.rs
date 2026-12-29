@@ -2015,10 +2015,23 @@ fn set_tag_picks(win: &AddWindow, names: &[String], on: &[String]) {
 /// Room left on the drive of the folder typed, which need not exist yet.
 fn show_free_space(win: &AddWindow) {
     let dir = win.get_save_dir().to_string();
-    let existing = Path::new(&dir).ancestors().find(|p| p.is_dir());
-    let free = existing.and_then(quiet::free_bytes);
-    let text = free.map(|b| format!("{} free on this drive", fmt_size(b)));
-    win.set_free_space(text.unwrap_or_default().into());
+    let weak = win.as_weak();
+    // Probing a slow or offline network drive must not freeze the dialog.
+    std::thread::spawn(move || {
+        let path = std::path::PathBuf::from(&dir);
+        let existing = path.ancestors().find(|p| p.is_dir());
+        let free = existing.and_then(quiet::free_bytes);
+        let text = free
+            .map(|b| format!("{} free on this drive", fmt_size(b)))
+            .unwrap_or_default();
+        let _ = slint::invoke_from_event_loop(move || {
+            if let Some(win) = weak.upgrade() {
+                if win.get_save_dir().as_str() == dir.as_str() {
+                    win.set_free_space(text.into());
+                }
+            }
+        });
+    });
 }
 
 fn clear_fetch_status(window: &Main) {
@@ -2139,7 +2152,7 @@ fn open_add_item(
     item.source.check()?;
     let AddItem {
         source: PendingSource::Magnet(link),
-        layout: None,
+        ..
     } = item
     else {
         open_add_window(shared, item);
@@ -2151,11 +2164,8 @@ fn open_add_item(
     if restore_choices(shared, w, choices) {
         return Ok(());
     }
-    let engine = lock_engine(shared);
     let store = lock_store(shared);
-    if stage_magnet(shared, w, &store, &id, link) {
-        refresh(w, shared, &engine, &store);
-    }
+    stage_magnet(shared, w, &store, &id, link);
     Ok(())
 }
 
@@ -2264,10 +2274,7 @@ fn confirm_add(shared: &Arc<Shared>, pending: PendingSource, dest: AddDestinatio
                     return;
                 }
             };
-            if !stage_magnet(shared, &w, &store, &id, &link) {
-                return;
-            }
-            refresh(&w, shared, &engine, &store);
+            stage_magnet(shared, &w, &store, &id, &link);
         }
     }
 }
@@ -2347,7 +2354,7 @@ fn commit_new_files(shared: &Arc<Shared>) {
     };
     // Folder, "Start paused" and layout are read from the page as it is now.
     let add = lock_add_window(shared).clone().and_then(|a| a.upgrade());
-    let page = add.map(|a| add_destination(&a));
+    let page = add.as_ref().map(add_destination);
     let staged_id = lock_files(shared)
         .as_ref()
         .and_then(|state| match &state.kind {
@@ -2366,7 +2373,12 @@ fn commit_new_files(shared: &Arc<Shared>) {
             close_add(shared);
         }
         Ok(None) => return,
-        Err(e) => report_cmd_error(&w, "command failed", &e),
+        Err(e) => {
+            if let Some(a) = &add {
+                a.set_error_text(e.message.clone().into());
+            }
+            report_cmd_error(&w, "command failed", &e);
+        }
     }
     refresh_main(shared);
 }
@@ -6385,10 +6397,10 @@ fn main() {
                 // every peer instead of letting traffic through.
                 log::error!("blocklist failed, denying all peers: {e}");
                 startup_network_problems.push(format!("blocklist failed ({e}); all peers blocked"));
-                if let Err(we) = blocklist::write_normalized(&out, &blocklist::deny_all()) {
-                    fatal(format!("cannot write fail-closed blocklist: {we}"));
+                match blocklist::write_deny_all(&out) {
+                    Ok(denied) => Some(denied),
+                    Err(we) => fatal(format!("cannot write fail-closed blocklist: {we}")),
                 }
-                Some(out)
             }
         }
     } else {
