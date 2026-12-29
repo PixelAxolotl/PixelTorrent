@@ -224,8 +224,8 @@ fn match_counts_agrees_with_matching_one_by_one() {
             ..named("tag")
         },
         SavedFilter {
-            status: "finished".to_owned(),
-            text: "film".to_owned(),
+            status: "downloading".to_owned(),
+            text: "show".to_owned(),
             ..named("both")
         },
     ];

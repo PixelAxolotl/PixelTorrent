@@ -106,12 +106,19 @@ struct Worker {
 }
 
 /// The torrent list and the selected torrent as the window shows them.
-struct Snapshot {
+/// What only an open window shows.
+struct ListView {
     rows: Vec<JobRow>,
     /// The torrent of each row.
     jobs: Vec<Job>,
-    summary: String,
     presets: PresetRows,
+    detail: Option<(DetailView, String)>,
+}
+
+struct Snapshot {
+    /// `None` while the window is hidden or minimized.
+    list: Option<ListView>,
+    summary: String,
     /// Total download and upload rates of every torrent.
     speeds: (u64, u64),
     counts: StatusCounts,
@@ -120,7 +127,6 @@ struct Snapshot {
     /// Only Windows has a taskbar button to show it on.
     #[cfg_attr(not(windows), allow(dead_code))]
     taskbar: pixeltorrent::taskbar::Progress,
-    detail: Option<(DetailView, String)>,
 }
 
 /// Everything one round hands to the window.
@@ -729,23 +735,29 @@ fn snapshot(shared: &Arc<Shared>) -> Snapshot {
         .unwrap_or_default();
     let engine = lock_engine(shared);
     let all_jobs = engine.jobs();
-    let view = view_snapshot(shared);
-    let tags = lock_tags(shared).clone();
-    let now = rss::now_unix();
-    let filtered = commands::view_jobs(&all_jobs, &view.filter, &tags, &view.tag, &view.prefs, now);
-    // Details for the selected id only: peer snapshots stay bounded.
-    let selected = lock_selected(shared).detail.clone();
+    let list = (!shared.list_hidden.load(Ordering::SeqCst)).then(|| {
+        let view = view_snapshot(shared);
+        let tags = lock_tags(shared).clone();
+        let now = rss::now_unix();
+        let filtered =
+            commands::view_jobs(&all_jobs, &view.filter, &tags, &view.tag, &view.prefs, now);
+        // Details for the selected id only: peer snapshots stay bounded.
+        let selected = lock_selected(shared).detail.clone();
+        ListView {
+            rows: job_rows(&filtered, &tags, &[]),
+            presets: preset_rows(&all_jobs, &tags, &view.prefs, now),
+            detail: selected.and_then(|id| Some((detail_view(&engine, &tags, &id)?, id))),
+            jobs: filtered,
+        }
+    });
     Snapshot {
-        rows: job_rows(&filtered, &tags, &[]),
-        presets: preset_rows(&all_jobs, &tags, &view.prefs, now),
+        list,
         speeds: commands::total_speeds(&all_jobs),
         summary: summary_text(&all_jobs, &mode),
         counts: commands::status_counts(&all_jobs),
         tray_tip: commands::tray_tooltip(&all_jobs),
         all_paused: commands::all_jobs_paused(&all_jobs),
         taskbar: pixeltorrent::taskbar::progress(&all_jobs),
-        detail: selected.and_then(|id| Some((detail_view(&engine, &tags, &id)?, id))),
-        jobs: filtered,
     }
 }
 
@@ -766,7 +778,9 @@ fn show_update(w: &Main, shared: &Arc<Shared>, update: Update) {
         snapshot.speeds.0,
         snapshot.speeds.1,
     );
-    if shared.is_locked() || !on_screen(w) {
+    let hidden = shared.is_locked() || !on_screen(w);
+    shared.list_hidden.store(hidden, Ordering::SeqCst);
+    if hidden {
         let mut held = lock_held(shared);
         for text in problems.drain(..).chain(poll_errors.drain(..)) {
             held.hold(text);
@@ -798,23 +812,7 @@ fn show_update(w: &Main, shared: &Arc<Shared>, update: Update) {
 }
 
 fn show_snapshot(w: &Main, shared: &Arc<Shared>, snapshot: Snapshot) {
-    let mut rows = snapshot.rows;
-    // The user may have clicked since the rows were made.
-    let shown: Vec<String> = rows.iter().map(|r| r.id.to_string()).collect();
-    let selection = prune_selection(shared, &shown);
-    let chosen: HashSet<&str> = selection.ids.iter().map(String::as_str).collect();
-    for (row, id) in rows.iter_mut().zip(&shown) {
-        row.selected = chosen.contains(id.as_str());
-    }
-    let jobs = snapshot.jobs.iter();
-    let selected: Vec<&Job> = jobs.filter(|j| chosen.contains(j.id.as_str())).collect();
-    let selected_paused = commands::all_user_paused(selected.iter().map(|j| Some(*j)));
-    w.set_selected_size(commands::selection_size(selected.into_iter()).into());
-    show_jobs(w, rows);
     w.set_summary_text(snapshot.summary.into());
-    set_preset_rows(w, snapshot.presets);
-    w.set_selected_count(selection.ids.len() as i32);
-    w.set_selected_paused(selected_paused);
     update_tray_status(&snapshot.tray_tip, snapshot.all_paused);
     #[cfg(windows)]
     wiring::system::show_taskbar(w, snapshot.taskbar);
@@ -825,7 +823,36 @@ fn show_snapshot(w: &Main, shared: &Arc<Shared>, snapshot: Snapshot) {
     w.set_count_seeding(counts.seeding as i32);
     w.set_count_finished(counts.finished as i32);
     w.set_count_attention(counts.attention as i32);
-    if let Some((view, id)) = snapshot
+    match snapshot.list {
+        Some(list) => show_list(w, shared, list),
+        // Just restored: these rows are old, so make them now.
+        None if on_screen(w) => {
+            let engine = lock_engine(shared);
+            let store = lock_store(shared);
+            refresh(w, shared, &engine, &store);
+        }
+        None => {}
+    }
+}
+
+fn show_list(w: &Main, shared: &Arc<Shared>, list: ListView) {
+    let mut rows = list.rows;
+    // The user may have clicked since the rows were made.
+    let shown: Vec<String> = rows.iter().map(|r| r.id.to_string()).collect();
+    let selection = prune_selection(shared, &shown);
+    let chosen: HashSet<&str> = selection.ids.iter().map(String::as_str).collect();
+    for (row, id) in rows.iter_mut().zip(&shown) {
+        row.selected = chosen.contains(id.as_str());
+    }
+    let jobs = list.jobs.iter();
+    let selected: Vec<&Job> = jobs.filter(|j| chosen.contains(j.id.as_str())).collect();
+    let selected_paused = commands::all_user_paused(selected.iter().map(|j| Some(*j)));
+    w.set_selected_size(commands::selection_size(selected.into_iter()).into());
+    show_jobs(w, rows);
+    set_preset_rows(w, list.presets);
+    w.set_selected_count(selection.ids.len() as i32);
+    w.set_selected_paused(selected_paused);
+    if let Some((view, id)) = list
         .detail
         .filter(|(_, id)| selection.detail.as_ref() == Some(id))
     {

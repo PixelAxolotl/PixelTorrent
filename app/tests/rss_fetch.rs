@@ -184,3 +184,18 @@ fn a_torrent_file_may_be_larger_than_a_mebibyte() {
         "a feed is not that large: {refused}"
     );
 }
+
+#[test]
+fn torrent_files_of_different_hosts_are_fetched_together() {
+    let delay = Duration::from_millis(500);
+    let (port, _) = server(delay, b"torrent".to_vec());
+    let a = format!("http://127.0.0.1:{port}/a.torrent");
+    let b = format!("http://localhost:{port}/b.torrent");
+    let http = RealHttp::with_proxy(None).unwrap();
+    let start = std::time::Instant::now();
+    let files = http.fetch_torrents(&[&a, &b]);
+    assert!(start.elapsed() < delay * 2, "{:?}", start.elapsed());
+    for url in [&a, &b] {
+        assert_eq!(files[url].as_deref().unwrap(), b"torrent", "{url}");
+    }
+}

@@ -183,6 +183,8 @@ struct Shared {
     restart_minimized: AtomicBool,
     /// Total transfer rates over time, for the speed graph.
     speed: Mutex<pixeltorrent::speed_history::SpeedHistory>,
+    /// The list is not on screen, so the worker need not make its rows.
+    list_hidden: AtomicBool,
 }
 
 impl Shared {
@@ -6579,6 +6581,7 @@ fn main() {
         refresh: Mutex::default(),
         stats: Mutex::new(initial_stats),
         speed: Mutex::default(),
+        list_hidden: AtomicBool::default(),
         dialog_guard: Mutex::new(pixeltorrent::missing::DialogGuard::new()),
         #[cfg(windows)]
         tray: Mutex::new(None),

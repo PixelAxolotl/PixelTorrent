@@ -283,6 +283,55 @@ impl RealHttp {
         self.rt.block_on(self.getter().get(url, max))
     }
 
+    /// Run `fetch` for every address: hosts side by side, the addresses of one
+    /// host one after another. `None` where a task died.
+    fn per_host<T, F, Fut>(&self, urls: &[&str], fetch: F) -> Vec<Option<T>>
+    where
+        T: Send + 'static,
+        F: Fn(Getter, String) -> Fut + Copy + Send + 'static,
+        Fut: std::future::Future<Output = T> + Send,
+    {
+        let mut hosts: HashMap<String, Vec<(usize, String)>> = HashMap::new();
+        for (at, url) in urls.iter().enumerate() {
+            let list = hosts.entry(host_of(url)).or_default();
+            list.push((at, (*url).to_owned()));
+        }
+        let mut answers: Vec<Option<T>> = urls.iter().map(|_| None).collect();
+        self.rt.block_on(async {
+            let slots = Arc::new(tokio::sync::Semaphore::new(FEED_HOSTS_AT_ONCE));
+            let mut running = tokio::task::JoinSet::new();
+            for list in hosts.into_values() {
+                let (getter, slots) = (self.getter(), slots.clone());
+                running.spawn(async move {
+                    let _slot = slots.acquire_owned().await;
+                    let mut fetched = Vec::new();
+                    for (at, url) in list {
+                        fetched.push((at, fetch(getter.clone(), url).await));
+                    }
+                    fetched
+                });
+            }
+            while let Some(done) = running.join_next().await {
+                for (at, answer) in done.unwrap_or_default() {
+                    answers[at] = Some(answer);
+                }
+            }
+        });
+        answers
+    }
+
+    /// [`Self::fetch_torrent_unless_gated`] for many .torrent files at once.
+    /// An address with no entry was not asked.
+    pub fn fetch_torrents(&self, urls: &[&str]) -> HashMap<String, Result<Vec<u8>, FetchError>> {
+        let answers = self.per_host(urls, |getter, url| async move {
+            getter.get(&url, MAX_TORRENT).await
+        });
+        urls.iter()
+            .zip(answers)
+            .filter_map(|(url, answer)| Some(((*url).to_owned(), answer?)))
+            .collect()
+    }
+
     fn getter(&self) -> Getter {
         Getter {
             client: self.client.clone(),
@@ -361,34 +410,10 @@ impl Http for RealHttp {
     /// up the others. The feeds of one server still go one after another: many
     /// at once would look like an attack to it.
     fn fetch_many(&self, urls: &[&str]) -> Vec<Result<String, String>> {
-        let mut hosts: HashMap<String, Vec<(usize, String)>> = HashMap::new();
-        for (at, url) in urls.iter().enumerate() {
-            let list = hosts.entry(host_of(url)).or_default();
-            list.push((at, (*url).to_owned()));
-        }
-        let mut answers: Vec<Result<String, String>> =
-            vec![Err("the feed was not fetched".to_owned()); urls.len()];
-        self.rt.block_on(async {
-            let slots = Arc::new(tokio::sync::Semaphore::new(FEED_HOSTS_AT_ONCE));
-            let mut running = tokio::task::JoinSet::new();
-            for list in hosts.into_values() {
-                let (getter, slots) = (self.getter(), slots.clone());
-                running.spawn(async move {
-                    let _slot = slots.acquire_owned().await;
-                    let mut fetched = Vec::new();
-                    for (at, url) in list {
-                        fetched.push((at, getter.text(&url).await));
-                    }
-                    fetched
-                });
-            }
-            while let Some(done) = running.join_next().await {
-                for (at, answer) in done.unwrap_or_default() {
-                    answers[at] = answer;
-                }
-            }
-        });
-        answers
+        self.per_host(urls, |getter, url| async move { getter.text(&url).await })
+            .into_iter()
+            .map(|answer| answer.unwrap_or_else(|| Err("the feed was not fetched".to_owned())))
+            .collect()
     }
 }
 

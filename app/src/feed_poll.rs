@@ -11,11 +11,13 @@ use pixeltorrent::decision_log::LogEntry;
 use pixeltorrent::decisions::Decisions;
 use pixeltorrent::history::{EpisodeRecord, HistoryNote};
 use pixeltorrent::missing::{self, EpisodeCoverage, JobSnap, SavedJobAction};
+use pixeltorrent::rss::FetchError;
 use pixeltorrent::rules::Unmatched;
 use pixeltorrent::series::{CandidateMatch, EpisodeState, ExplicitRequest, ExplicitState, Series};
 use pixeltorrent::series_poll::{AddedJob, HoldPlan, SeriesPlan, UnownedAction};
 use pixeltorrent::store::EpisodeHistoryEntry;
 use pixeltorrent::{catch_up, show_download};
+use std::collections::BTreeSet;
 
 /// Feed id and item key.
 type ItemKey = (String, String);
@@ -420,17 +422,49 @@ fn fetch_torrents<'a>(
         approved_failed: HashMap::new(),
         any_approved: false,
     };
-    fetch_approved(shared, &mut fetched);
     let (due, turns) = catch_up::split(&intake.series, feeds, &intake.pending, report.now);
+    // Everything certain to be wanted is fetched up front, hosts side by side.
+    // Catch-up releases are not: whether one is needed depends on the last.
+    let approved = lock_store(shared).load_approvals().unwrap_or_default();
+    let explicit = explicit_links(shared, &intake.series);
+    let wanted: BTreeSet<&str> = approved
+        .approved()
+        .map(|item| item.link.as_str())
+        .chain(due.iter().map(|item| item.link.as_str()))
+        .chain(expired_holds.iter().map(|hold| hold.link.as_str()))
+        .chain(explicit.iter().map(String::as_str))
+        .filter(|link| !is_magnet(link))
+        .collect();
+    let mut files = Prefetched {
+        shared,
+        files: shared
+            .torrent_http
+            .fetch_torrents(&wanted.into_iter().collect::<Vec<_>>()),
+    };
+    for item in approved.approved() {
+        fetched.any_approved = true;
+        if is_magnet(&item.link) {
+            continue;
+        }
+        match files.take(&item.link) {
+            None => {}
+            Some(Ok(bytes)) => {
+                fetched.approved.insert(item.link.clone(), bytes);
+            }
+            Some(Err(e)) => {
+                fetched.approved_failed.insert(item.link.clone(), e.message);
+            }
+        }
+    }
     for item in due {
-        fetch_item(shared, item, &mut fetched, report);
+        fetch_item(&mut files, item, &mut fetched, report);
     }
     for show in turns {
-        let later = show.run(|item| fetch_item(shared, item, &mut fetched, report));
+        let later = show.run(|item| fetch_item(&mut files, item, &mut fetched, report));
         fetched.paced.extend(later);
     }
     for hold in expired_holds.iter().filter(|h| !is_magnet(&h.link)) {
-        match shared.torrent_http.fetch_torrent_unless_gated(&hold.link) {
+        match files.take(&hold.link) {
             None => {}
             Some(Ok(bytes)) => {
                 fetched.holds.insert(hold.link.clone(), bytes);
@@ -438,8 +472,8 @@ fn fetch_torrents<'a>(
             Some(Err(e)) => report.problems.push(format!("series hold: {}", e.message)),
         }
     }
-    for link in explicit_links(shared, &intake.series) {
-        match shared.torrent_http.fetch_torrent_unless_gated(&link) {
+    for link in explicit {
+        match files.take(&link) {
             // Neither fetched nor failed: the request waits.
             None => {}
             Some(Ok(bytes)) => {
@@ -464,30 +498,26 @@ fn fetch_torrents<'a>(
     fetched
 }
 
-/// The .torrent files of releases the user approved. An unreadable inbox is
-/// reported by the locked phase.
-fn fetch_approved(shared: &Arc<Shared>, fetched: &mut Fetched) {
-    let inbox = lock_store(shared).load_approvals().unwrap_or_default();
-    for item in inbox.approved() {
-        fetched.any_approved = true;
-        if is_magnet(&item.link) {
-            continue;
-        }
-        match shared.torrent_http.fetch_torrent_unless_gated(&item.link) {
-            None => {}
-            Some(Ok(bytes)) => {
-                fetched.approved.insert(item.link.clone(), bytes);
-            }
-            Some(Err(e)) => {
-                fetched.approved_failed.insert(item.link.clone(), e.message);
-            }
+/// The .torrent files fetched ahead, and a way to get one that was not.
+struct Prefetched<'s> {
+    shared: &'s Arc<Shared>,
+    files: HashMap<String, Result<Vec<u8>, FetchError>>,
+}
+
+impl Prefetched<'_> {
+    /// `None` when the VPN is away: not a failed attempt.
+    fn take(&mut self, link: &str) -> Option<Result<Vec<u8>, FetchError>> {
+        match self.files.remove(link) {
+            Some(Err(e)) if e.message == rss::WAITING_FOR_VPN => None,
+            Some(answer) => Some(answer),
+            None => self.shared.torrent_http.fetch_torrent_unless_gated(link),
         }
     }
 }
 
 /// Fetch one release's .torrent file. False when there is nothing to add.
 fn fetch_item<'a>(
-    shared: &Arc<Shared>,
+    files: &mut Prefetched,
     item: &'a NewLink,
     fetched: &mut Fetched<'a>,
     report: &mut Report,
@@ -496,7 +526,7 @@ fn fetch_item<'a>(
         fetched.ready.push((item, None));
         return true;
     }
-    match shared.torrent_http.fetch_torrent_unless_gated(&item.link) {
+    match files.take(&item.link) {
         None => {
             fetched.gated.push(item);
             report.unstage(item);
