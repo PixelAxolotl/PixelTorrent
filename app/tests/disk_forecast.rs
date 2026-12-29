@@ -101,3 +101,15 @@ fn a_folder_not_made_yet_is_on_the_drive_of_its_parent() {
     assert_eq!(here.key, below.key);
     assert!(here.free > 0 && !here.label.is_empty());
 }
+
+#[cfg(windows)]
+#[test]
+fn folders_on_one_unread_drive_share_a_row() {
+    let needs = [
+        need("one", r"E:\films", Remaining::Bytes(GB)),
+        need("two", r"e:\shows", Remaining::Bytes(GB)),
+    ];
+    let rows = forecast(&needs, Path::new("/a"), &mut drives);
+    assert_eq!(rows.len(), 2);
+    assert_eq!((rows[1].label.as_str(), rows[1].needed), ("E:", 2 * GB));
+}

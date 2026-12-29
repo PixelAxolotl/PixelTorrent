@@ -560,3 +560,27 @@ fn scripts_shortcuts_and_disguised_programs_count_as_risky() {
     let fine = ["a.json", "exe", "b.mkv.", "c.txt", "folder.exe/readme.md"];
     assert!(quiet::suspicious_among(fine).is_empty());
 }
+
+#[test]
+fn small_sizes_are_not_shown_as_zero() {
+    assert_eq!(quiet::fmt_bytes(0), "0 B");
+    assert_eq!(quiet::fmt_bytes(200_000), "195 kB");
+    assert_eq!(quiet::fmt_bytes(5 * 1024 * 1024), "5 MB");
+    assert_eq!(quiet::fmt_bytes(3 << 30), "3.0 GB");
+}
+
+/// A copy that crashed leaves its port file, and another program may have the
+/// port by now: it must not be sent the token and the links.
+#[test]
+fn a_port_file_left_by_a_crash_is_not_contacted() {
+    let dir = fresh_dir();
+    let other = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+    other.set_nonblocking(true).unwrap();
+    let port = other.local_addr().unwrap().port().to_string();
+    std::fs::write(dir.join("instance.port"), port).unwrap();
+    std::fs::write(dir.join("instance.token"), "old").unwrap();
+    let link = ["magnet:?xt=urn:btih:abc".to_owned()];
+    let claim = instance::claim(&dir, &link).unwrap();
+    assert!(matches!(claim, Claim::Primary(_)));
+    assert!(other.accept().is_err(), "the other program was contacted");
+}

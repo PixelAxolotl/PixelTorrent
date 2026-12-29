@@ -583,3 +583,27 @@ fn other_fetch_errors_pass_through() {
     let msg = fetch_error_message("https://example.com/feed", None, "connection reset");
     assert_eq!(msg, "connection reset");
 }
+
+#[test]
+fn a_release_the_feed_still_serves_is_never_forgotten() {
+    let dir = fresh_dir();
+    let store = Store::open(&dir).unwrap();
+    let url = "https://example.com/rss";
+    let id = feed_with_baseline(&store, url, "show", OLD);
+    let link = |n: usize| format!("magnet:?xt=urn:btih:{n:040x}");
+    let served: String = (0..600).map(|n| item("Show", &link(n))).collect();
+    let http = FakeHttp {
+        pages: HashMap::from([(url.to_owned(), channel(&served))]),
+        ..Default::default()
+    };
+    let mut added = Vec::new();
+    poll_feeds(&store, &http, NOW, &mut ok_sink(&mut added)).unwrap();
+    assert_eq!(added.len(), 600);
+    poll_feeds(&store, &http, NOW, &mut ok_sink(&mut added)).unwrap();
+    assert_eq!(added.len(), 600, "nothing comes again");
+    // What the feed no longer serves is trimmed to the cap.
+    commit_feed(&store, &id, Some(NOW), &["extra".to_owned()]).unwrap();
+    let seen = &store.load_feeds().unwrap()[0].seen;
+    assert_eq!(seen.len(), 500);
+    assert_eq!(seen.last().map(String::as_str), Some("extra"));
+}

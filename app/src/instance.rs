@@ -187,6 +187,12 @@ pub fn claim(data_dir: &Path, args: &[String]) -> io::Result<Claim> {
     // Another copy may be starting and not listen yet, or be closing.
     let until = Instant::now() + CLOSE_WAIT + Duration::from_secs(5);
     let lock = loop {
+        // A free lock means no copy runs. A port file left by one that
+        // crashed is not to be trusted: the port may be another program's now.
+        let locked = try_lock();
+        if let Ok(file) = locked {
+            break Some(file);
+        }
         let answer = match forward(data_dir, args) {
             Ok(()) => return Ok(Claim::Forwarded),
             Err(e) => e.kind(),
@@ -194,7 +200,7 @@ pub fn claim(data_dir: &Path, args: &[String]) -> io::Result<Claim> {
         // One that took the message but is slow gets to it later: sending
         // again would open it twice.
         let slow = matches!(answer, ErrorKind::TimedOut | ErrorKind::WouldBlock);
-        match try_lock() {
+        match locked {
             Ok(file) => break Some(file),
             Err(TryLockError::WouldBlock) => {}
             Err(TryLockError::Error(_)) if slow || answer == ErrorKind::ResourceBusy => {}
@@ -225,6 +231,8 @@ pub fn claim(data_dir: &Path, args: &[String]) -> io::Result<Claim> {
 }
 
 fn listen(data_dir: &Path) -> io::Result<Listener> {
+    // Gone before anything slow: a second launch must not use a stale one.
+    let _ = std::fs::remove_file(data_dir.join(PORT_FILE));
     let listener = TcpListener::bind((Ipv4Addr::LOCALHOST, 0))?;
     let port = listener.local_addr()?.port();
     let token = random_token();

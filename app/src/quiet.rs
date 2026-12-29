@@ -127,8 +127,12 @@ pub fn fmt_bytes(bytes: u64) -> String {
     let b = bytes as f64;
     if b >= GIB {
         format!("{:.1} GB", b / GIB)
-    } else {
+    } else if b >= MIB {
         format!("{:.0} MB", b / MIB)
+    } else if bytes >= 1024 {
+        format!("{:.0} kB", b / 1024.0)
+    } else {
+        format!("{bytes} B")
     }
 }
 

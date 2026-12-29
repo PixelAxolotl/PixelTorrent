@@ -5,7 +5,7 @@
 //! `forecast` runs without any lock.
 
 use std::collections::HashMap;
-use std::path::{Path, PathBuf};
+use std::path::{Component, Path, PathBuf};
 
 /// One unfinished download.
 #[derive(Debug, Clone)]
@@ -122,8 +122,21 @@ pub fn forecast(
     let mut by_key: HashMap<String, usize> = HashMap::new();
     let mut row_of = |rows: &mut Vec<DriveForecast>, dir: &Path| {
         let volume = probe(dir);
-        let shown = dir.display().to_string();
-        let key = volume.as_ref().map_or(shown.clone(), |v| v.key.clone());
+        // Folders on one unreadable drive still share a row.
+        let shown = match &volume {
+            Some(_) => String::new(),
+            None => drive_name(dir),
+        };
+        let key = volume.as_ref().map_or_else(
+            || {
+                if cfg!(windows) {
+                    shown.to_lowercase()
+                } else {
+                    shown.clone()
+                }
+            },
+            |v| v.key.clone(),
+        );
         *by_key.entry(key).or_insert_with(|| {
             rows.push(DriveForecast {
                 label: volume.as_ref().map_or(shown, |v| v.label.clone()),
@@ -143,6 +156,15 @@ pub fn forecast(
         }
     }
     rows
+}
+
+/// The drive or share a Windows path is on. Elsewhere a path does not say,
+/// so it is the folder itself.
+fn drive_name(dir: &Path) -> String {
+    match dir.components().next() {
+        Some(Component::Prefix(prefix)) => prefix.as_os_str().to_string_lossy().into_owned(),
+        _ => dir.display().to_string(),
+    }
 }
 
 /// `path`, or the nearest folder above it that exists.

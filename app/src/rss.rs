@@ -761,6 +761,7 @@ fn read_feed(
     }
     let needle = feed.filter.trim().to_lowercase();
     let baselining = feed.last_seen.is_none() && feed.seen.is_empty();
+    let known: HashSet<&str> = feed.seen.iter().map(String::as_str).collect();
     let mut seen = feed.last_seen;
     let mut fresh = Vec::new();
     let mut all = Vec::new();
@@ -800,7 +801,7 @@ fn read_feed(
         {
             continue;
         }
-        if feed.seen.iter().any(|s| s == &key) {
+        if known.contains(key.as_str()) {
             continue;
         }
         if let Some(t) = entry_time(entry).map(|t| t.min(now)) {
@@ -841,22 +842,32 @@ pub fn commit_feed(
     let Some(mut current) = list.into_iter().find(|f| f.id == feed_id) else {
         return Ok(false);
     };
-    stage(&mut current, seen, keys);
+    stage(&mut current, seen, keys, &HashSet::new());
     store.add_feed(&current)?;
     Ok(true)
 }
 
-/// Note what a poll saw in a feed.
-fn stage(current: &mut Feed, seen: Option<u64>, keys: &[String]) {
+/// Seen keys kept per feed.
+const MAX_SEEN: usize = 500;
+
+/// Note what a poll saw in a feed. `listed` holds the keys the feed still
+/// serves: those are never forgotten, or their releases would count as new
+/// again. So a feed with more than [`MAX_SEEN`] items keeps them all.
+fn stage(current: &mut Feed, seen: Option<u64>, keys: &[String], listed: &HashSet<&str>) {
     current.last_seen = seen;
-    for key in keys {
-        if !current.seen.iter().any(|s| s == key) {
-            current.seen.push(key.clone());
-        }
-    }
-    if current.seen.len() > 500 {
-        current.seen.drain(..current.seen.len() - 500);
-    }
+    let mut known: HashSet<&str> = current.seen.iter().map(String::as_str).collect();
+    let added: Vec<String> = keys
+        .iter()
+        .filter(|key| known.insert(key.as_str()))
+        .cloned()
+        .collect();
+    current.seen.extend(added);
+    let mut excess = current.seen.len().saturating_sub(MAX_SEEN);
+    current.seen.retain(|key| {
+        let forget = excess > 0 && !listed.contains(key.as_str());
+        excess -= usize::from(forget);
+        !forget
+    });
 }
 
 pub fn unstage_key(store: &Store, feed_id: &str, key: &str) -> Result<(), StoreError> {
@@ -914,7 +925,8 @@ fn commit_polled(store: &Store, polled: &mut Vec<(String, FetchedFeed)>) -> Resu
             return false;
         };
         let keys: Vec<String> = fetched.fresh.iter().map(|item| item.key.clone()).collect();
-        stage(current, fetched.seen, &keys);
+        let listed: HashSet<&str> = fetched.all.iter().map(|item| item.key.as_str()).collect();
+        stage(current, fetched.seen, &keys, &listed);
         true
     });
     store.save_feeds(&feeds)

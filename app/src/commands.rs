@@ -1401,6 +1401,13 @@ fn paused_unfinished(job: &Job) -> bool {
     job.is_user_paused() && !job.is_finished()
 }
 
+/// Whether the selection shows as paused: something is selected and the user
+/// paused all of it. What the VPN or a metered network holds does not count.
+pub fn all_user_paused<'a>(chosen: impl IntoIterator<Item = Option<&'a Job>>) -> bool {
+    let mut chosen = chosen.into_iter().peekable();
+    chosen.peek().is_some() && chosen.all(|job| job.is_some_and(Job::is_user_paused))
+}
+
 /// What "Pause all" pauses: running work, and what the VPN paused (which
 /// would otherwise start again by itself).
 fn pause_all_applies(job: &Job) -> bool {

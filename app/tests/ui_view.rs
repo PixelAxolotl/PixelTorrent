@@ -683,3 +683,16 @@ fn the_size_of_a_selection_says_what_is_left() {
     let part = text(&[sized(2 * GIB, 2 * GIB), sized(2 * GIB, GIB)]);
     assert!(part.starts_with('4') && part.ends_with(" left"), "{part}");
 }
+
+#[test]
+fn a_selection_the_vpn_holds_does_not_show_as_paused() {
+    use pixeltorrent::commands::all_user_paused;
+    let paused = job("a", "a", JobState::Paused);
+    let mut held = job("b", "b", JobState::Paused);
+    held.error = Some(pixeltorrent::engine::VPN_WAITING.to_owned());
+    assert!(all_user_paused([Some(&paused)]));
+    assert!(!all_user_paused([Some(&held)]));
+    assert!(!all_user_paused([Some(&paused), Some(&held)]));
+    assert!(!all_user_paused([Some(&paused), None]));
+    assert!(!all_user_paused(Vec::<Option<&Job>>::new()));
+}

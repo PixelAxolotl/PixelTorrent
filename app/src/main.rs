@@ -666,13 +666,12 @@ fn apply_view(
         commands::all_jobs_paused(jobs),
     );
 
-    let selected_paused = !selection.ids.is_empty()
-        && selection.ids.iter().all(|id| {
-            jobs.iter()
-                .find(|j| &j.id == id)
-                .is_some_and(|j| j.is_user_paused())
-        });
-    window.set_selected_paused(selected_paused);
+    window.set_selected_paused(commands::all_user_paused(
+        selection
+            .ids
+            .iter()
+            .map(|id| jobs.iter().find(|j| &j.id == id)),
+    ));
     selection
 }
 

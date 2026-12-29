@@ -805,8 +805,7 @@ fn show_snapshot(w: &Main, shared: &Arc<Shared>, snapshot: Snapshot) {
     }
     let jobs = snapshot.jobs.iter();
     let selected: Vec<&Job> = jobs.filter(|j| selection.ids.contains(&j.id)).collect();
-    let selected_paused =
-        !selected.is_empty() && selected.iter().all(|j| j.state == JobState::Paused);
+    let selected_paused = commands::all_user_paused(selected.iter().map(|j| Some(*j)));
     w.set_selected_size(commands::selection_size(selected.into_iter()).into());
     show_jobs(w, rows);
     w.set_summary_text(snapshot.summary.into());
