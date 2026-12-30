@@ -561,8 +561,22 @@ fn wire_quiet(window: &Main, shared: &Arc<Shared>) {
         let weak = window.as_weak();
         window.on_open_licenses(move || {
             let Some(w) = weak.upgrade() else { return };
-            match pixeltorrent::licenses::write(&data_dir()) {
-                Ok(path) => open_file(&w, &path),
+            match pixeltorrent::licenses::text() {
+                Ok(text) => {
+                    // Empty lines get a space so the list keeps them as blank rows.
+                    let lines: Vec<slint::SharedString> = text
+                        .lines()
+                        .map(|l| {
+                            if l.trim().is_empty() {
+                                " ".into()
+                            } else {
+                                l.into()
+                            }
+                        })
+                        .collect();
+                    w.set_licenses_lines(ModelRc::new(VecModel::from(lines)));
+                    w.set_licenses_open(true);
+                }
                 Err(e) => report_error(&w, "cannot show the licenses", e),
             }
         });

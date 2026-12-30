@@ -3690,6 +3690,10 @@ export component Main inherits Window {
     in-out property <string> lock-confirm: "";
     in-out property <string> unlock-pin: "";
     in-out property <bool> unlock-busy: false;
+    // Licenses and third-party notices, shown inside the app.
+    in-out property <bool> licenses-open: false;
+    in property <[string]> licenses-lines;
+
     // Shared removal dialog.
     in-out property <bool> remove-open: false;
     in-out property <string> remove-title: "";
@@ -3758,7 +3762,7 @@ export component Main inherits Window {
         || root.dl-open || root.feed-form-open || root.remove-open
         || root.follow-open || root.location-open || root.episode-history-open || root.qp-open
         || root.batch-open || root.offer-id != "" || Tools.panel != 0
-        || root.graph-open || root.palette-open || root.filter-editor-open || root.columns-name-open;
+        || root.licenses-open || root.graph-open || root.palette-open || root.filter-editor-open || root.columns-name-open;
     property <length> priority-menu-x: 0px;
     property <length> priority-menu-y: 0px;
     property <length> priority-menu-height: 205px;
@@ -4239,6 +4243,7 @@ export component Main inherits Window {
             root.follow-open = false;
             root.episode-history-open = false;
             root.qp-open = false;
+            root.licenses-open = false;
             root.dl-open = false;
             root.feed-form-open = false;
             root.open-pick-title = "";
@@ -12359,6 +12364,48 @@ export component Main inherits Window {
                         root.columns-name-open = false;
                         keys.focus();
                     }
+                }
+            }
+        }
+    }
+
+    if !root.locked && root.licenses-open: Overlay {
+        card-width: min(720px, parent.width - 32px);
+        closed => {
+            root.licenses-open = false;
+            keys.focus();
+        }
+        Text {
+            text: "Licenses and source code";
+            font-size: 13px;
+            font-weight: 700;
+            color: Theme.text;
+        }
+        Text {
+            text: "PixelTorrent is free software under the GNU GPL, version 3. What is built into it is listed below.";
+            font-size: 11px;
+            color: Theme.text-dim;
+            wrap: word-wrap;
+        }
+        ListView {
+            height: min(460px, max(160px, root.height - 220px));
+            for line in root.licenses-lines: Text {
+                accessible-role: AccessibleRole.text;
+                text: line;
+                font-size: 11px;
+                color: Theme.text;
+                wrap: word-wrap;
+            }
+        }
+        HorizontalLayout {
+            alignment: end;
+            PtButton {
+                text: "Close";
+                variant: "primary";
+                compact: true;
+                clicked => {
+                    root.licenses-open = false;
+                    keys.focus();
                 }
             }
         }
