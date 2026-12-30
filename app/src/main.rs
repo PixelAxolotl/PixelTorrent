@@ -352,8 +352,10 @@ fn job_row(job: &Job, tags: &Tags, selected: bool) -> JobRow {
     if job.size_bytes > 0 {
         parts.push(fmt_size(job.size_bytes));
     }
-    if job.state == JobState::Active {
-        parts.push(format!("↓ {}", fmt_speed(job.down_speed)));
+    if job.is_live() {
+        if job.state == JobState::Active {
+            parts.push(format!("↓ {}", fmt_speed(job.down_speed)));
+        }
         parts.push(format!("↑ {}", fmt_speed(job.up_speed)));
         parts.push(format!("{} peers", job.peers));
         if let Some(eta) = job.eta_secs {
@@ -392,12 +394,12 @@ fn job_row(job: &Job, tags: &Tags, selected: bool) -> JobRow {
     } else {
         "—".to_owned()
     };
-    let up_text = if active {
+    let up_text = if job.is_live() {
         fmt_speed(job.up_speed)
     } else {
         "—".to_owned()
     };
-    let peers_text = if active {
+    let peers_text = if job.is_live() {
         job.peers.to_string()
     } else {
         "—".to_owned()
@@ -1551,7 +1553,7 @@ fn detail_view(engine: &Engine<PeerSession>, tags: &Tags, id: &str) -> Option<De
             stalled.reason
         );
     }
-    if j.state == JobState::Active {
+    if j.is_live() {
         general += &format!(
             "\n{} down · {} up · {} peers",
             fmt_speed(j.down_speed),
@@ -6934,5 +6936,35 @@ mod tests {
             .any(|r| r.category == "Resolution" && r.value == "2160p" && r.checked));
         let filter = facet_filter_from_rows(&rebuilt);
         assert_eq!(filter.resolutions, vec!["2160p".to_owned()]);
+    }
+
+    #[test]
+    fn a_seeding_torrent_shows_its_upload() {
+        let job = Job {
+            id: "a".to_owned(),
+            name: "a".to_owned(),
+            size_bytes: 1_000,
+            progress: 100.0,
+            down_speed: 0,
+            up_speed: 2 * 1024 * 1024,
+            peers: 3,
+            eta_secs: None,
+            state: JobState::Done,
+            error: None,
+            uploaded_total: 500,
+            downloaded_bytes: 1_000,
+            fetched_bytes: 0,
+            ratio: 0.5,
+            added_at: 0,
+            stalled: None,
+            priority: Default::default(),
+        };
+        let row = job_row(&job, &Tags::default(), false);
+        assert_eq!(row.up_text.as_str(), fmt_speed(job.up_speed));
+        assert_eq!(row.peers_text.as_str(), "3");
+        assert_eq!(row.down_text.as_str(), "—");
+        assert_eq!(row.eta_text.as_str(), "—");
+        assert!(row.info.contains(&format!("↑ {}", fmt_speed(job.up_speed))));
+        assert!(row.info.contains("3 peers"));
     }
 }

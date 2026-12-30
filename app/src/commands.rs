@@ -1424,10 +1424,11 @@ pub fn all_jobs_paused(jobs: &[Job]) -> bool {
 /// Download and upload rate of all torrents together, in bytes per second. The
 /// ones that only seed count too.
 pub fn total_speeds(jobs: &[Job]) -> (u64, u64) {
-    let live = |j: &&Job| matches!(j.state, JobState::Active | JobState::Done);
-    jobs.iter().filter(live).fold((0, 0), |(down, up), j| {
-        (down + j.down_speed, up + j.up_speed)
-    })
+    jobs.iter()
+        .filter(|j| j.is_live())
+        .fold((0, 0), |(down, up), j| {
+            (down + j.down_speed, up + j.up_speed)
+        })
 }
 
 /// Tray tooltip: "Paused" when the unfinished work is paused, otherwise live
@@ -1705,8 +1706,8 @@ fn column_cell_text(key: &str, job: &Job) -> String {
         "progress" => format!("{:.1}%", job.progress),
         "size" if job.size_bytes > 0 => column_fmt_size(job.size_bytes),
         "down" if active => format_speed(job.down_speed),
-        "up" if active => format_speed(job.up_speed),
-        "peers" if active => job.peers.to_string(),
+        "up" if job.is_live() => format_speed(job.up_speed),
+        "peers" if job.is_live() => job.peers.to_string(),
         "eta" if active => job
             .eta_secs
             .map(column_fmt_eta)

@@ -1109,7 +1109,7 @@ component TorrentCell inherits Rectangle {
         font-size: 11px;
         color: root.field == "progress" ? Theme.text
             : root.field == "down" ? (root.job.state == "active" ? Theme.info : Theme.text-dim)
-            : root.field == "up" ? (root.job.state == "active" ? Theme.success : Theme.text-dim)
+            : root.field == "up" ? (root.job.state == "active" || root.job.state == "done" ? Theme.success : Theme.text-dim)
             : Theme.text-muted;
         horizontal-alignment: right;
         vertical-alignment: center;

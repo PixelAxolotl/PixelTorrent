@@ -158,6 +158,11 @@ impl Job {
         ) || self.waits_for_vpn()
     }
 
+    /// Connected to peers: downloading, or seeding once done.
+    pub fn is_live(&self) -> bool {
+        matches!(self.state, JobState::Active | JobState::Done)
+    }
+
     /// Seeding, or a finished torrent the user (or a seeding goal) paused.
     pub fn is_finished(&self) -> bool {
         self.state == JobState::Done || (self.state == JobState::Paused && self.progress >= 100.0)
