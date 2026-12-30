@@ -1,4 +1,9 @@
+mod common;
+
+use common::{engine_with, fresh_dir, make_torrent, Fake};
+use pixeltorrent::engine::{AddOptions, Engine};
 use pixeltorrent::peersession::{list_files_from_bytes, ListedFile};
+use std::sync::{Arc, Mutex};
 
 fn multi_file_torrent() -> Vec<u8> {
     let mut bytes = b"d8:announce0:4:infod5:filesld6:lengthi10e4:pathl5:a.txteed6:lengthi20e4:pathl5:b.txteee4:name4:mult12:piece lengthi16384e6:pieces20:".to_vec();
@@ -51,4 +56,47 @@ fn only_padding_files_count_as_padding() {
     assert!(!is_padding_path(".pad/notes.txt"));
     assert!(!is_padding_path("Show/.pad/1234"));
     assert!(!is_padding_path(".pad"));
+}
+
+fn ticked(engine: &Engine<Fake>) -> Vec<bool> {
+    let files = engine.file_details("aa").unwrap();
+    files.iter().map(|f| f.included).collect()
+}
+
+/// Added paused to look at the files first, and the app was restarted since.
+#[test]
+fn a_file_of_a_torrent_that_is_not_open_can_be_unticked() {
+    let dir = fresh_dir("picker");
+    let content = dir.join("Show");
+    std::fs::create_dir_all(&content).unwrap();
+    for name in ["a.mkv", "b.mkv", "c.mkv"] {
+        std::fs::write(content.join(name), vec![7; 20_000]).unwrap();
+    }
+    let torrent = Arc::new(Mutex::new(Some(make_torrent(&content))));
+    let start = || {
+        let mut engine = engine_with(
+            &dir.join("data"),
+            Fake::with_torrent(torrent.clone(), Vec::new()),
+            5,
+        );
+        engine.load_resumes().unwrap();
+        engine
+    };
+    let mut engine = start();
+    let paused = AddOptions {
+        paused: true,
+        ..Default::default()
+    };
+    let to = dir.join("dl").to_string_lossy().into_owned();
+    engine
+        .add_with_options("aa".into(), "Show".into(), to, paused)
+        .unwrap();
+    engine.save_all().unwrap();
+
+    let mut engine = start();
+    assert_eq!(ticked(&engine), [true, true, true]);
+    engine.set_file_enabled("aa", 1, false).unwrap();
+    assert_eq!(ticked(&engine), [true, false, true]);
+    assert_eq!(ticked(&start()), [true, false, true], "after a restart");
+    let _ = std::fs::remove_dir_all(&dir);
 }
