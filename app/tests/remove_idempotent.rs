@@ -1,7 +1,7 @@
 mod common;
 
 use pixeltorrent::engine::{Backend, Engine, EngineCaps};
-use pixeltorrent::peersession::{PeerSession, Source};
+use pixeltorrent::peersession::{ListedFile, PeerSession, Source};
 use pixeltorrent::store::Store;
 
 /// Minimal valid single-file torrent: 1 byte named x.txt, one zero piece.
@@ -62,7 +62,19 @@ fn delete_missing_is_noop_and_readd_works() {
 #[test]
 fn a_torrent_added_again_does_not_get_the_old_file_selection() {
     let dir = common::fresh_dir("readd");
-    let mut engine = common::engine_with(&dir, common::Fake::default(), 5);
+    let backend = common::Fake {
+        files: ["a", "b"]
+            .into_iter()
+            .enumerate()
+            .map(|(index, path)| ListedFile {
+                index,
+                path: path.to_owned(),
+                len: 1,
+            })
+            .collect(),
+        ..Default::default()
+    };
+    let mut engine = common::engine_with(&dir, backend, 5);
     engine.add("aa".into(), "x".into(), String::new()).unwrap();
     engine.set_only_files("aa", [0].into()).unwrap();
     engine.set_file_priorities("aa", vec![1, 0]).unwrap();

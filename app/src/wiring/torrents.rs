@@ -282,31 +282,14 @@ fn wire_actions(window: &Main, shared: &Arc<Shared>) {
             let Some(w) = weak.upgrade() else { return };
             let id = id.to_string();
             let engine = lock_engine(&shared);
-            match engine.file_list(&id) {
-                Err(e) => {
-                    let msg: CmdError = e.into();
-                    report_cmd_error(&w, "command failed", &msg);
-                }
+            match add_flow::edit_files(&engine, &id) {
+                Err(e) => report_cmd_error(&w, "command failed", &e),
                 Ok(None) => w.set_status("file list not available yet".into()),
-                Ok(Some(files)) => {
-                    if files.len() <= 1 {
-                        w.set_status("single-file torrent: nothing to choose".into());
-                        return;
-                    }
-                    let checked: Vec<bool> = match engine.selected_files(&id) {
-                        Ok(Some(only)) => (0..files.len()).map(|i| only.contains(&i)).collect(),
-                        _ => vec![true; files.len()],
-                    };
-                    *lock_files(&shared) = Some(FileDialogState {
-                        kind: FileDialogKind::Edit {
-                            generation: engine.generation(&id).unwrap_or_default(),
-                            id,
-                        },
-                        checked,
-                        priority: vec![1; files.len()],
-                        files,
-                        fetching: false,
-                    });
+                Ok(Some(state)) if state.files.len() <= 1 => {
+                    w.set_status("single-file torrent: nothing to choose".into());
+                }
+                Ok(Some(state)) => {
+                    *lock_files(&shared) = Some(state);
                     open_files_window(&shared);
                 }
             }

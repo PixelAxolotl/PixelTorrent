@@ -2,7 +2,7 @@ use crate::disk_forecast::{NeedFile, Remaining, SpaceNeed};
 use crate::file_marks::FileMarks;
 use crate::guarded_storage::{Expect, FileId, Stamp};
 use crate::library_folders::{self, LibraryFolders};
-use crate::peersession::ListedFile;
+use crate::peersession::{is_padding_path, ListedFile};
 use crate::presence::{Check, Checker};
 use crate::store::{Settings, Store, StoreError};
 use serde::{Deserialize, Serialize};
@@ -3573,12 +3573,17 @@ impl<B: Backend> Engine<B> {
     }
 
     pub fn set_only_files(&mut self, id: &str, only: HashSet<usize>) -> Result<(), EngineError> {
-        let handle = self
+        let job = self
             .jobs
             .get(id)
-            .ok_or_else(|| EngineError::UnknownId(id.to_owned()))?
-            .handle
-            .clone();
+            .ok_or_else(|| EngineError::UnknownId(id.to_owned()))?;
+        let handle = job.handle.clone();
+        // Padding alone downloads nothing either.
+        let wanted = |f: &ListedFile| only.contains(&f.index) && !is_padding_path(&f.path);
+        let listed = self.listed_files_for(id, job);
+        if listed.map_or(only.is_empty(), |files| !files.iter().any(wanted)) {
+            return Err(EngineError::Backend("cannot exclude every file".to_owned()));
+        }
         if let Some(handle) = handle {
             self.backend.set_only_files(&handle, &only);
         } else if let Some(job) = self.jobs.get_mut(id) {
@@ -3731,7 +3736,12 @@ impl<B: Backend> Engine<B> {
         index: usize,
         enabled: bool,
     ) -> Result<(), EngineError> {
-        let count = self.file_list(id)?.map(|v| v.len()).unwrap_or(0);
+        let job = self
+            .jobs
+            .get(id)
+            .ok_or_else(|| EngineError::UnknownId(id.to_owned()))?;
+        // Also for a torrent that is not open: its saved metadata has the files.
+        let count = self.listed_files_for(id, job).map_or(0, |v| v.len());
         if index >= count {
             return Err(EngineError::Backend(format!("no file at index {index}")));
         }
@@ -3746,31 +3756,40 @@ impl<B: Backend> Engine<B> {
             set.insert(index);
         } else {
             set.remove(&index);
-            if set.is_empty() {
-                return Err(EngineError::Backend("cannot exclude every file".to_owned()));
-            }
         }
         self.set_only_files(id, set)
     }
 
+    /// The order chosen for the files, first to last.
     pub fn file_priorities(&self, id: &str) -> Result<Option<Vec<usize>>, EngineError> {
         let job = self
             .jobs
             .get(id)
             .ok_or_else(|| EngineError::UnknownId(id.to_owned()))?;
-        Ok(job
-            .handle
-            .as_ref()
-            .and_then(|handle| self.backend.current_priorities(handle)))
+        let pending = self.pending_priorities.get(id).cloned();
+        Ok(pending.or_else(|| {
+            let handle = job.handle.as_ref()?;
+            self.backend.current_priorities(handle)
+        }))
     }
 
-    pub fn set_file_priorities(&mut self, id: &str, order: Vec<usize>) -> Result<(), EngineError> {
-        let handle = self
+    /// Files that `order` leaves out go last, by name: a running torrent only asks
+    /// for files in its order, so one ticked later would never arrive.
+    pub fn set_file_priorities(
+        &mut self,
+        id: &str,
+        mut order: Vec<usize>,
+    ) -> Result<(), EngineError> {
+        let job = self
             .jobs
             .get(id)
-            .ok_or_else(|| EngineError::UnknownId(id.to_owned()))?
-            .handle
-            .clone();
+            .ok_or_else(|| EngineError::UnknownId(id.to_owned()))?;
+        let handle = job.handle.clone();
+        let listed: HashSet<usize> = order.iter().copied().collect();
+        let mut rest = self.listed_files_for(id, job).unwrap_or_default();
+        rest.retain(|file| !listed.contains(&file.index));
+        rest.sort_by(|a, b| a.path.cmp(&b.path));
+        order.extend(rest.iter().map(|file| file.index));
         if let Some(handle) = handle {
             self.backend.set_file_priorities(&handle, &order);
         }

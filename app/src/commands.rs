@@ -358,6 +358,35 @@ pub fn priority_order(
     ids
 }
 
+/// The levels that make `priority_order` give this order again, as only the
+/// order is saved. Within one level files go by name, so a step back in the
+/// names is where the next level starts.
+pub fn priority_levels(
+    files: &[crate::peersession::ListedFile],
+    checked: &[bool],
+    order: &[usize],
+) -> Vec<u8> {
+    let mut levels = vec![1; files.len()];
+    let known = |i: &usize| *i < files.len() && checked.get(*i).copied().unwrap_or(false);
+    let order: Vec<usize> = order.iter().copied().filter(known).collect();
+    let runs: Vec<&[usize]> = order
+        .chunk_by(|a, b| files[*a].path <= files[*b].path)
+        .collect();
+    let of_runs: &[u8] = match runs.as_slice() {
+        // Either a few files were raised or a few were lowered.
+        [first, second] if first.len() <= second.len() => &[2, 1],
+        [_, _] => &[1, 0],
+        [_, _, _] => &[2, 1, 0],
+        _ => &[],
+    };
+    for (run, level) in runs.iter().zip(of_runs) {
+        for i in *run {
+            levels[*i] = *level;
+        }
+    }
+    levels
+}
+
 /// Options for a new add chosen in the file-selection page. Everything
 /// checked means all files; priorities only when one differs from normal.
 pub fn staged_add_options(

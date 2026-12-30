@@ -2,11 +2,12 @@
 //! window code so tests can run the real locking.
 
 use crate::commands::{self, CmdError, StagedAdd};
-use crate::engine::{AddOptions, Engine, Priority, TorrentLimits};
+use crate::engine::{AddOptions, Backend, Engine, Priority, TorrentLimits};
 use crate::instance::LaunchItem;
 use crate::lockcheck::{self, Lock};
 use crate::peersession::{
-    magnet_trackers, torrent_is_private, torrent_trackers, ListedFile, PeerSession, Source,
+    is_padding_path, magnet_trackers, torrent_is_private, torrent_trackers, ListedFile,
+    PeerSession, Source,
 };
 use crate::store::{ContentLayout, Store};
 use serde::{Deserialize, Serialize};
@@ -317,6 +318,58 @@ pub struct FileDialogState {
 
 pub const FETCHING_FILE_LIST: &str = "fetching file list…";
 
+/// The "Choose files" window of a listed torrent, as its files are chosen now.
+/// `None` while its files are not known.
+pub fn edit_files<B: Backend>(
+    engine: &Engine<B>,
+    id: &str,
+) -> Result<Option<FileDialogState>, CmdError> {
+    let details = engine.file_details(id)?;
+    if details.is_empty() {
+        return Ok(None);
+    }
+    let checked: Vec<bool> = details.iter().map(|f| f.included).collect();
+    let files: Vec<ListedFile> = details
+        .into_iter()
+        .map(|f| ListedFile {
+            index: f.index,
+            path: f.name,
+            len: f.size,
+        })
+        .collect();
+    let order = engine.file_priorities(id)?.unwrap_or_default();
+    Ok(Some(FileDialogState {
+        kind: FileDialogKind::Edit {
+            id: id.to_owned(),
+            generation: engine.generation(id).unwrap_or_default(),
+        },
+        priority: commands::priority_levels(&files, &checked, &order),
+        checked,
+        files,
+        fetching: false,
+    }))
+}
+
+/// Save what was chosen in the "Choose files" window.
+pub fn apply_files<B: Backend>(
+    engine: &mut Engine<B>,
+    state: &FileDialogState,
+) -> Result<(), CmdError> {
+    let FileDialogKind::Edit { id, generation } = &state.kind else {
+        return Ok(());
+    };
+    engine.ensure_same(id, *generation)?;
+    refuse_no_files(state)?;
+    let ticked = state.checked.iter().enumerate().filter(|(_, on)| **on);
+    commands::set_only_files(engine, id, ticked.map(|(i, _)| i).collect())?;
+    // Without levels an order is only set to replace an earlier one.
+    if state.priority.iter().any(|p| *p != 1) || engine.file_priorities(id)?.is_some() {
+        let order = commands::priority_order(&state.files, &state.checked, &state.priority);
+        commands::set_file_priorities(engine, id, order)?;
+    }
+    Ok(())
+}
+
 /// Status line after the file list finishes, unless another message replaced it.
 pub fn cleared_fetch_status(current: &str) -> Option<&'static str> {
     (current == FETCHING_FILE_LIST).then_some("")
@@ -485,6 +538,16 @@ pub fn add_batch(
 
 fn refused(message: impl Into<String>) -> CmdError {
     CmdError::new("add", message)
+}
+
+/// Without any file the torrent would sit in the list and never download.
+/// Padding is not shown, so it does not count. A list that is not known is fine.
+fn refuse_no_files(state: &FileDialogState) -> Result<(), CmdError> {
+    let mut files = state.files.iter().zip(&state.checked);
+    if state.files.is_empty() || files.any(|(f, on)| *on && !is_padding_path(&f.path)) {
+        return Ok(());
+    }
+    Err(refused("tick at least one file"))
 }
 
 /// Something else, such as a feed, may have added it since it was staged.
@@ -656,6 +719,7 @@ pub fn commit_staged(
         extras: AddExtras::default(),
     });
     refuse_listed(&engine, id)?;
+    refuse_no_files(state)?;
     prepare_folder(&dest)?;
     let opts = dest.apply(commands::staged_add_options(
         &state.files,
