@@ -76,6 +76,7 @@ fn wire_feeds(window: &Main, shared: &Arc<Shared>) {
             });
             match saved {
                 Ok(new_id) => {
+                    let is_new = new_id.is_some();
                     if let Some(new_id) = new_id {
                         w.set_selected_feed_id(new_id.into());
                         w.set_selected_feed_entry("".into());
@@ -84,6 +85,19 @@ fn wire_feeds(window: &Main, shared: &Arc<Shared>) {
                     w.set_feed_form_open(false);
                     w.set_status("".into());
                     refresh(&w, &shared, &engine, &store);
+                    if is_new {
+                        drop(engine);
+                        drop(store);
+                        let id = lock_refresh(&shared).ask();
+                        let sent = lock_requests(&shared)
+                            .as_ref()
+                            .is_some_and(|tx| tx.send(WorkerRequest::PollFeeds(Some(id))).is_ok());
+                        if sent {
+                            w.set_status(commands::REFRESHING_FEEDS.into());
+                        } else {
+                            w.set_status("feed refresh failed: worker unavailable".into());
+                        }
+                    }
                 }
                 Err(e) => {
                     w.set_feed_form_error(e.message.clone().into());

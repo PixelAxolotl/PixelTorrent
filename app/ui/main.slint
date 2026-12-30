@@ -2020,8 +2020,10 @@ export component AddWindow inherits Window {
                     clicked => { root.cancel(); }
                 }
                 PtButton {
-                    text: "Add torrent";
+                    text: root.files-fetching ? "Fetching…" : "Add torrent";
                     variant: "primary";
+                    enabled: !root.files-fetching;
+                    reason: root.files-fetching ? "Waiting for the file list from peers" : "";
                     clicked => { root.confirm(); }
                 }
             }

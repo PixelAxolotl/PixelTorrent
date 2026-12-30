@@ -470,6 +470,16 @@ fn a_staged_magnet_survives_a_bad_folder() {
     assert_eq!(f.engine.lock().unwrap().jobs()[0].id, id);
 }
 
+#[test]
+fn confirming_before_the_file_list_arrives_is_refused_and_stays_staged() {
+    let f = fixture("add-still-fetching");
+    *f.files.lock().unwrap() = Some(waiting_magnet(next_generation(), 0));
+    let err = commit(&f, page(&f.base.join("x"))).unwrap_err();
+    assert_eq!(err, "still fetching file list…");
+    assert!(f.files.lock().unwrap().is_some());
+    assert!(f.engine.lock().unwrap().jobs().is_empty());
+}
+
 fn waiting_magnet(generation: u64, tries: u8) -> FileDialogState {
     FileDialogState {
         kind: FileDialogKind::NewMagnet {

@@ -507,11 +507,15 @@ struct Prefetched<'s> {
 impl Prefetched<'_> {
     /// `None` when the VPN is away: not a failed attempt.
     fn take(&mut self, link: &str) -> Option<Result<Vec<u8>, FetchError>> {
-        match self.files.remove(link) {
-            Some(Err(e)) if e.message == rss::WAITING_FOR_VPN => None,
-            Some(answer) => Some(answer),
-            None => self.shared.torrent_http.fetch_torrent_unless_gated(link),
+        if let Some(answer) = self.files.get(link) {
+            if matches!(answer, Err(e) if e.message == rss::WAITING_FOR_VPN) {
+                return None;
+            }
+            return Some(answer.clone());
         }
+        let answer = self.shared.torrent_http.fetch_torrent_unless_gated(link)?;
+        self.files.insert(link.to_owned(), answer.clone());
+        Some(answer)
     }
 }
 

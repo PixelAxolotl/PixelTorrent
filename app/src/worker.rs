@@ -100,6 +100,9 @@ struct Worker {
     schedule: ScheduleState,
     awake: power::KeepAwake,
     poll: PollThread,
+    /// Links whose .torrent download is still running, so a second click
+    /// does not fetch and offer the same torrent twice.
+    hit_links: HashSet<String>,
     /// Reduced mode was on for a while in the last round. True at the start, so
     /// one that ended while the app was closed gets cleared.
     temporary_limits: bool,
@@ -162,6 +165,7 @@ pub fn spawn(window: &Main, shared: &Arc<Shared>, requests: Receiver<WorkerReque
             schedule: ScheduleState::default(),
             awake: power::KeepAwake::default(),
             poll: PollThread::default(),
+            hit_links: HashSet::new(),
             temporary_limits: true,
         };
         loop {
@@ -277,6 +281,9 @@ impl Worker {
         while let Ok(request) = self.requests.try_recv() {
             match request {
                 WorkerRequest::FetchHit { link, layout } => {
+                    if !self.hit_links.insert(link.clone()) {
+                        continue;
+                    }
                     let http = self.shared.torrent_http.clone();
                     let tx = self.event_tx.clone();
                     std::thread::spawn(move || {
@@ -311,20 +318,29 @@ impl Worker {
                     result: Ok(bytes),
                     layout,
                 } => {
+                    self.hit_links.remove(&link);
+                    let last = self.hit_links.is_empty();
                     let name = commands::torrent_label(&link, &bytes);
                     let window = self.window.clone();
                     let shared = self.shared.clone();
                     let _ = slint::invoke_from_event_loop(move || {
-                        if let Some(w) = window.upgrade() {
-                            if w.get_status() == commands::FETCHING_TORRENT {
-                                w.set_status("".into());
+                        if last {
+                            if let Some(w) = window.upgrade() {
+                                if w.get_status() == commands::FETCHING_TORRENT {
+                                    w.set_status("".into());
+                                }
                             }
                         }
                         let source = PendingSource::Torrent { name, bytes };
                         offer_add(&shared, source, layout);
                     });
                 }
-                WorkerEvent::HitFetched { result: Err(e), .. } => {
+                WorkerEvent::HitFetched {
+                    link,
+                    result: Err(e),
+                    ..
+                } => {
+                    self.hit_links.remove(&link);
                     log::error!("worker: torrent download failed: {e}");
                     problems.push(format!("could not download the torrent file: {e}"));
                 }

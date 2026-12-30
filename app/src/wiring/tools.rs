@@ -733,6 +733,12 @@ fn wire_opml(window: &Main, shared: &Arc<Shared>, state: &Rc<RefCell<State>>) {
                 Ok(added) => {
                     w.global::<Tools>().set_panel(0);
                     refresh(&w, &shared, &engine, &store);
+                    drop(engine);
+                    drop(store);
+                    // Fetch the new feeds now instead of waiting for the next poll.
+                    let _ = lock_requests(&shared)
+                        .as_ref()
+                        .is_some_and(|tx| tx.send(WorkerRequest::PollFeeds(None)).is_ok());
                     w.set_status(format!("Added {}", commands::feed_count(added)).into());
                 }
                 Err(e) => w.global::<Tools>().set_error(e.message.into()),

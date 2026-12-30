@@ -551,6 +551,12 @@ fn wire_quiet(window: &Main, shared: &Arc<Shared>) {
                     #[cfg(windows)]
                     sync_notice_identity(&data_dir(), &backup_data.settings);
                     refresh(&w, &shared, &engine, &store);
+                    drop(engine);
+                    drop(store);
+                    // Fetch the restored feeds now instead of waiting for the next poll.
+                    let _ = lock_requests(&shared)
+                        .as_ref()
+                        .is_some_and(|tx| tx.send(WorkerRequest::PollFeeds(None)).is_ok());
                     w.set_q_message(summary.to_string().into());
                 }
                 Err(e) => w.set_q_message(format!("Restore failed: {e}").into()),
