@@ -2368,7 +2368,13 @@ fn commit_new_files(shared: &Arc<Shared>) {
             close_add(shared);
         }
         Ok(None) => return,
-        Err(e) => report_cmd_error(&w, "command failed", &e),
+        Err(e) => {
+            // The main window is behind the Add window, which stays open.
+            if let Some(a) = lock_add_window(shared).clone().and_then(|a| a.upgrade()) {
+                a.set_error_text(e.message.clone().into());
+            }
+            report_cmd_error(&w, "command failed", &e);
+        }
     }
     refresh_main(shared);
 }
@@ -2680,50 +2686,23 @@ fn open_files_window(shared: &Arc<Shared>) {
         let shared = shared.clone();
         win.on_files_confirm(move || {
             let Some(w) = itself.upgrade() else { return };
-            let state = lock_files(&shared).take();
-            let Some(state) = state else {
-                let _ = w.hide();
-                return;
+            let applied = {
+                let mut engine = lock_engine(&shared);
+                let state = lock_files(&shared).clone();
+                state.map_or(Ok(()), |s| add_flow::apply_files(&mut engine, &s))
             };
-            let only: HashSet<usize> = state
-                .checked
-                .iter()
-                .enumerate()
-                .filter(|(_, c)| **c)
-                .map(|(i, _)| i)
-                .collect();
-            let only = (only.len() != state.files.len()).then_some(only);
-            let mut engine = lock_engine(&shared);
-            let store = lock_store(&shared);
-            let main = lock_main(&shared).clone().and_then(|m| m.upgrade());
-            // This window only edits existing jobs now; always reapply the
-            // order to clear a stale one.
-            let order = commands::priority_order(&state.files, &state.checked, &state.priority);
-            let FileDialogKind::Edit { id, generation } = state.kind else {
-                let _ = w.hide();
-                *lock_files_window(&shared) = None;
+            // What was ticked stays, to be corrected.
+            if let Err(e) = applied {
+                log::error!("choose files: [{}] {}", e.code, e.message);
+                w.set_error_text(e.message.into());
                 return;
-            };
-            let only = only.map(|o| o.into_iter().collect()).unwrap_or_default();
-            let same = engine.ensure_same(&id, generation).map_err(CmdError::from);
-            if let Err(e) = same.and_then(|()| commands::set_only_files(&mut engine, &id, only)) {
-                if let Some(ref m) = main {
-                    report_cmd_error(m, "command failed", &e);
-                }
-            } else {
-                if let Err(e) = commands::set_file_priorities(&mut engine, &id, order) {
-                    if let Some(ref m) = main {
-                        report_cmd_error(m, "command failed", &e);
-                    }
-                }
-                if let Some(ref m) = main {
-                    m.set_status("".into());
-                }
             }
+            *lock_files(&shared) = None;
             let _ = w.hide();
             *lock_files_window(&shared) = None;
-            drop(engine);
-            drop(store);
+            if let Some(m) = lock_main(&shared).clone().and_then(|m| m.upgrade()) {
+                m.set_status("".into());
+            }
             refresh_main(&shared);
         });
     }
