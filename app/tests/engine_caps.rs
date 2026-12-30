@@ -660,6 +660,18 @@ fn file_selection_unknown_id_errors() {
     ));
 }
 
+/// Nothing would download any more, and the window could not undo it.
+#[test]
+fn a_torrent_cannot_be_left_without_files() {
+    let dir = fresh_dir();
+    let mut engine = engine_in(&dir, caps(50, 200, 5), FakeBackend::default());
+    engine
+        .add("aa".to_owned(), "job".to_owned(), String::new())
+        .unwrap();
+    assert!(engine.set_only_files("aa", HashSet::new()).is_err());
+    assert!(engine.backend().only_calls.is_empty());
+}
+
 #[test]
 fn selected_files_reflects_backend_state() {
     let dir = fresh_dir();

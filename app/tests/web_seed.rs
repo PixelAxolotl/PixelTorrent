@@ -8,8 +8,9 @@ use std::sync::Arc;
 use std::time::{Duration, Instant};
 
 use pixeltorrent::create::{append_url_list, read_url_list};
-use pixeltorrent::engine::{AddSpec, Backend};
+use pixeltorrent::engine::{AddOptions, AddSpec, Backend, Engine, EngineCaps};
 use pixeltorrent::peersession::{PeerSession, SessionConfig, Source};
+use pixeltorrent::store::Store;
 
 #[test]
 fn url_list_reads_a_string_or_a_list() {
@@ -186,5 +187,69 @@ fn torrent_downloads_from_a_web_seed_alone() {
         server.ranges.load(Ordering::Relaxed) > 0,
         "no range requests were made"
     );
+    let _ = std::fs::remove_dir_all(&base);
+}
+
+/// The "Choose files" window saves an order of the ticked files only.
+#[test]
+fn a_file_ticked_again_after_choosing_files_is_downloaded() {
+    let base = std::env::temp_dir().join(format!("pixeltorrent-ws-tick-{}", std::process::id()));
+    let _ = std::fs::remove_dir_all(&base);
+    let show = base.join("host").join("Show");
+    std::fs::create_dir_all(&show).unwrap();
+    let file = |len: u32, step: u32| (0..len).map(|i| (i % step) as u8).collect::<Vec<u8>>();
+    std::fs::write(show.join("a.bin"), file(100_000, 251)).unwrap();
+    std::fs::write(show.join("b.bin"), file(70_001, 13)).unwrap();
+    let server = serve(base.join("host"));
+    let (torrent, hash) = make_torrent(&show, &format!("http://127.0.0.1:{}/", server.port));
+
+    let out = base.join("out");
+    std::fs::create_dir_all(&out).unwrap();
+    let config = SessionConfig {
+        enable_incoming: false,
+        upnp: false,
+        natpmp: false,
+        dht_enabled: false,
+        lsd_enabled: false,
+        disable_trackers: true,
+        ..SessionConfig::default()
+    };
+    let backend = PeerSession::new_with_config(out.clone(), config).unwrap();
+    backend.set_web_seeds(true);
+    backend.remember_source(&hash, Source::TorrentBytes { bytes: torrent });
+    let caps = EngineCaps {
+        per_torrent: 50,
+        total: 200,
+        max_active: 5,
+    };
+    let mut engine = Engine::new(backend, Store::open(base.join("data")).unwrap(), caps);
+    let first_only = AddOptions {
+        only_files: Some([0].into_iter().collect()),
+        ..Default::default()
+    };
+    let to = out.to_string_lossy().into_owned();
+    engine
+        .add_with_options(hash.clone(), "Show".into(), to, first_only)
+        .unwrap();
+    let arrives = |engine: &mut Engine<PeerSession>, index: usize| {
+        let deadline = Instant::now() + Duration::from_secs(20);
+        while Instant::now() < deadline {
+            engine.tick_elapsed(1);
+            let files = engine.file_details(&hash).unwrap();
+            if files.get(index).is_some_and(|f| f.progress >= 1.0) {
+                return true;
+            }
+            std::thread::sleep(Duration::from_millis(100));
+        }
+        false
+    };
+    assert!(arrives(&mut engine, 0), "the first file did not download");
+    engine.set_file_priorities(&hash, vec![0]).unwrap();
+    engine.set_file_enabled(&hash, 1, true).unwrap();
+    let second = arrives(&mut engine, 1);
+    server.stop.store(true, Ordering::Relaxed);
+    let _ = std::net::TcpStream::connect(("127.0.0.1", server.port));
+    assert!(second, "the file ticked later was never asked for");
+    drop(engine);
     let _ = std::fs::remove_dir_all(&base);
 }
