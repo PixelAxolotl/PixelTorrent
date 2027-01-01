@@ -27,7 +27,9 @@ use pixeltorrent::commands::QbPreviewRow;
 use pixeltorrent::commands::{self, CmdError, Selection, SortField, StatusCounts, StatusFilter};
 use pixeltorrent::decisions::{self, DecisionRecord};
 use pixeltorrent::disk_forecast;
-use pixeltorrent::engine::{AddOptions, Backend, Engine, EngineCaps, Job, JobState, Priority};
+use pixeltorrent::engine::{
+    AddOptions, Backend, Engine, EngineCaps, Job, JobDetails, JobState, Priority,
+};
 use pixeltorrent::feed_health;
 use pixeltorrent::following;
 use pixeltorrent::geoip;
@@ -1847,8 +1849,8 @@ fn find_video_file(dir: &Path, depth: u8) -> Option<PathBuf> {
     None
 }
 
-/// Open a job's downloaded video (falling back to its folder), or reveal
-/// the file in the file manager. No engine/store lock is held while spawning.
+/// Open a job's download (asking which file when it has several, else its
+/// video, falling back to its folder), or reveal the video in the file manager. No engine/store lock is held while spawning.
 fn open_or_reveal_job(window: &Main, shared: &Arc<Shared>, id: &str, reveal: bool) {
     let details = {
         let engine = lock_engine(shared);
@@ -1869,6 +1871,13 @@ fn open_or_reveal_job(window: &Main, shared: &Arc<Shared>, id: &str, reveal: boo
     if !dir.exists() {
         report_error(window, "download folder not found", dir.display());
         return;
+    }
+    if !reveal {
+        let found = files_on_disk(&details);
+        if found.len() > 1 {
+            ask_which_file(window, &details.job.name, found);
+            return;
+        }
     }
     let mut video = commands::job_video_path(&details);
     // Scan the folder only when it belongs to this job alone. In flat mode
@@ -1903,44 +1912,63 @@ fn open_job_smart(window: &Main, shared: &Arc<Shared>, id: &str) {
     if !details.job.is_finished() {
         return;
     }
+    let found = files_on_disk(&details);
+    match found.len() {
+        0 => window.set_status("The files are not on disk".into()),
+        1 => open_file(window, &found[0].1),
+        _ => ask_which_file(window, &details.job.name, found),
+    }
+}
+
+/// The job's ticked files that are on disk, with their labels for the chooser.
+/// Videos first, then the rest, each alphabetical.
+fn files_on_disk(details: &JobDetails) -> Vec<(String, PathBuf, String)> {
     let base = PathBuf::from(&details.content_dir);
-    let mut found: Vec<(String, PathBuf, u64)> = Vec::new();
     if base.is_file() {
         let name = base
             .file_name()
             .map(|n| n.to_string_lossy().into_owned())
             .unwrap_or_default();
-        found.push((name, base.clone(), details.job.size_bytes));
-    } else {
-        for f in details.files.iter().filter(|f| f.included) {
+        let size = stats::fmt_bytes(details.job.size_bytes);
+        return vec![(name, base, size)];
+    }
+    let finished = details.job.is_finished();
+    let mut found: Vec<(String, PathBuf, String)> = details
+        .files
+        .iter()
+        .filter(|f| f.included)
+        .filter_map(|f| {
             let path = base.join(&f.name);
-            if path.is_file() {
-                found.push((f.name.clone(), path, f.size));
+            if !path.is_file() {
+                return None;
             }
-        }
-    }
-    match found.len() {
-        0 => window.set_status("The files are not on disk".into()),
-        1 => open_file(window, &found[0].1),
-        _ => {
-            // Videos first, then the rest, each alphabetical.
-            found.sort_by(|a, b| {
-                commands::is_video_path(&b.1)
-                    .cmp(&commands::is_video_path(&a.1))
-                    .then_with(|| a.0.to_lowercase().cmp(&b.0.to_lowercase()))
-            });
-            let rows: Vec<OpenFileRow> = found
-                .into_iter()
-                .map(|(name, path, size)| OpenFileRow {
-                    name: name.into(),
-                    path: path.to_string_lossy().into_owned().into(),
-                    size: stats::fmt_bytes(size).into(),
-                })
-                .collect();
-            window.set_open_pick_files(ModelRc::new(Rc::new(VecModel::from(rows))));
-            window.set_open_pick_title(details.job.name.clone().into());
-        }
-    }
+            let mut label = stats::fmt_bytes(f.size);
+            if !finished && f.progress < 1.0 {
+                let percent = (f.progress.clamp(0.0, 1.0) * 100.0) as u32;
+                label = format!("{label}, {percent}% downloaded");
+            }
+            Some((f.name.clone(), path, label))
+        })
+        .collect();
+    found.sort_by(|a, b| {
+        commands::is_video_path(&b.1)
+            .cmp(&commands::is_video_path(&a.1))
+            .then_with(|| a.0.to_lowercase().cmp(&b.0.to_lowercase()))
+    });
+    found
+}
+
+fn ask_which_file(window: &Main, title: &str, found: Vec<(String, PathBuf, String)>) {
+    let rows: Vec<OpenFileRow> = found
+        .into_iter()
+        .map(|(name, path, size)| OpenFileRow {
+            name: name.into(),
+            path: path.to_string_lossy().into_owned().into(),
+            size: size.into(),
+        })
+        .collect();
+    window.set_open_pick_files(ModelRc::new(Rc::new(VecModel::from(rows))));
+    window.set_open_pick_title(title.into());
 }
 
 fn open_file(window: &Main, path: &Path) {

@@ -6660,42 +6660,6 @@ export component Main inherits Window {
                             }
                         }
                     }
-                    if root.open-pick-title != "": Rectangle {
-                    background: #b8000000;
-                    TouchArea { clicked => { root.open-pick-title = ""; } }
-                    Rectangle {
-                        width: 480px;
-                        height: min(parent.height - 40px, 120px + root.open-pick-files.length * 34px);
-                        background: Theme.surface;
-                        border-width: 1px;
-                        border-color: Theme.border;
-                        border-radius: Theme.radius-lg;
-                        TouchArea { clicked => {} }
-                        VerticalLayout {
-                            padding: 14px;
-                            spacing: 8px;
-                            Text { text: "Which file do you want to open?"; font-size: 13px; font-weight: 600; color: Theme.text; }
-                            Text { text: root.open-pick-title; font-size: 11px; color: Theme.text-muted; overflow: elide; }
-                            ScrollView {
-                                vertical-stretch: 1;
-                                VerticalLayout {
-                                    alignment: start;
-                                    for f in root.open-pick-files: MenuEntry {
-                                        label: f.name + "    " + f.size;
-                                        clicked => {
-                                            root.open-file-path(f.path);
-                                            root.open-pick-title = "";
-                                        }
-                                    }
-                                }
-                            }
-                            HorizontalLayout {
-                                alignment: end;
-                                PtButton { text: "Cancel"; compact: true; clicked => { root.open-pick-title = ""; } }
-                            }
-                        }
-                    }
-                }
                 if root.picking-title != "": Rectangle {
                         background: #b8000000;
                         TouchArea { clicked => { root.picking-title = ""; } }
@@ -7415,6 +7379,42 @@ export component Main inherits Window {
                                         PtSplitter { size <=> root.preview-w; on-left-edge: true; height: parent.height; x: 0px; }
                                     }
                                 }
+                            }
+                        }
+                    }
+                }
+                if root.open-pick-title != "": Rectangle {
+                    background: #b8000000;
+                    TouchArea { clicked => { root.open-pick-title = ""; } }
+                    Rectangle {
+                        width: 480px;
+                        height: min(parent.height - 40px, 120px + root.open-pick-files.length * 34px);
+                        background: Theme.surface;
+                        border-width: 1px;
+                        border-color: Theme.border;
+                        border-radius: Theme.radius-lg;
+                        TouchArea { clicked => {} }
+                        VerticalLayout {
+                            padding: 14px;
+                            spacing: 8px;
+                            Text { text: "Which file do you want to open?"; font-size: 13px; font-weight: 600; color: Theme.text; }
+                            Text { text: root.open-pick-title; font-size: 11px; color: Theme.text-muted; overflow: elide; }
+                            ScrollView {
+                                vertical-stretch: 1;
+                                VerticalLayout {
+                                    alignment: start;
+                                    for f in root.open-pick-files: MenuEntry {
+                                        label: f.name + "    " + f.size;
+                                        clicked => {
+                                            root.open-file-path(f.path);
+                                            root.open-pick-title = "";
+                                        }
+                                    }
+                                }
+                            }
+                            HorizontalLayout {
+                                alignment: end;
+                                PtButton { text: "Cancel"; compact: true; clicked => { root.open-pick-title = ""; } }
                             }
                         }
                     }

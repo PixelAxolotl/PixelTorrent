@@ -307,3 +307,30 @@ fn esc_closes_the_review_of_links_and_the_lock_only_hides_it() {
     ui.key(Key::Escape);
     assert!(!main.get_batch_open());
 }
+
+/// The list of files to open has to show on the Torrents tab, where it is asked for.
+#[test]
+fn choosing_which_file_to_open_works_on_the_torrents_tab() {
+    let ui = Ui::new();
+    let main = &ui.main;
+    let opened = Rc::new(std::cell::RefCell::new(String::new()));
+    let seen = opened.clone();
+    main.on_open_file_path(move |path| *seen.borrow_mut() = path.to_string());
+    let rows = ["a.mkv", "b.mkv"].map(|name| OpenFileRow {
+        name: name.into(),
+        path: name.into(),
+        size: "1 MB".into(),
+    });
+    main.set_open_pick_files(ModelRc::new(Rc::new(VecModel::from(rows.to_vec()))));
+    main.set_open_pick_title("Show".into());
+    ui.settle();
+
+    // From inside the dialog: a click on the dimmed area around it closes it.
+    let mut y = HEIGHT as f32 * 0.45;
+    while opened.borrow().is_empty() && y < HEIGHT as f32 * 0.65 {
+        ui.click(WIDTH as f32 / 2.0, y);
+        y += 8.0;
+    }
+    assert_eq!(opened.borrow().as_str(), "a.mkv");
+    assert_eq!(main.get_open_pick_title(), "");
+}
