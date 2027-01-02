@@ -1,6 +1,6 @@
 # Plans and history
 
-What was planned, what shipped, and what is still open. The detailed per-slice plans, review reports, and the bug-hunt plan that used to live in the repo were removed once their work landed; they remain in git history (before the `docs: clean up plans and update docs` commit).
+What was planned, what shipped, and what is still open. The detailed per-slice plans, review reports, and the bug-hunt plan that used to live in the repo were removed once their work landed; they remain in git history (before the `docs: clean up plans and update docs` commit). The PT-01 to PT-48 feature backlog (`docs/tba plan.md`) went the same way once all 48 had shipped; the PT numbers in the table and in code comments refer to it.
 
 ## Shipped
 
@@ -49,6 +49,11 @@ What was planned, what shipped, and what is still open. The detailed per-slice p
 | 2026-12-26 | Release preparation: Windows exe without the Visual C++ files, start without IPv6, license notices in the app, full source zip | `DOCS.md` Before a Release, 1.10 |
 | 2026-12-26 | Audit round. Fixes: command injection through a torrent name in the Windows completion command, NAT-PMP asked for UDP instead of TCP, feeds that carry the torrent as an enclosure, `.torrent` files over 1 MiB, magnet links with an absurd file range, per-torrent limits off by 2.4%, active time and totals counted short. Faster: feeds fetched together and off the worker thread, no write without a change. New: web addresses and info hashes in the add box, several `.torrent` files at once, top and bottom of the queue, Save .torrent file, size of the selection, filter by words or info hash | `DOCS.md` 1.2 to 1.5, `docs/designs/pixeltorrent.md` |
 | 2026-12-26 | Engine fixes in the rqbit fork: a piece being checked when a pause comes is fetched again instead of left missing, the list of finished pieces is saved on pause, waiting previews no longer block disk writes, HTTP trackers are asked at their normal interval, data already on disk is not announced as downloaded, size limits for tracker answers and `.torrent` addresses, UPnP opens the UDP port for uTP | `DOCS.md` 1.10, `docs/WIP-TODO.md` |
+| 2026-12-26 | Names that would leave the download folder on Windows are refused; the title bar follows the app's theme | `docs/designs/pixeltorrent.md` |
+| 2026-12-27 | Windows UI test: clicks through the real app on a GitHub Windows runner | `DOCS.md` Before a Release, `tools/windows-ui/` |
+| 2026-12-29 | Less work every tick and while the window is hidden, `.torrent` files fetched side by side; paused selections, small sizes, seen releases, drive warnings and a stale port file corrected; a blocklist that failed to load no longer blocks every peer for good | `DOCS.md` |
+| 2026-12-30 | Seeding torrents show upload speed and peers; licenses in an in-app window; Add window and feed refresh hardening; file choices and priorities of unopened torrents can be edited | `DOCS.md` |
+| 2027-01-01 | Opening a torrent with several files asks which one on the Torrents tab too | `docs/designs/pixeltorrent.md` |
 
 The anime-automation plan's TVDB metadata lookup and per-series caps were not built.
 
@@ -60,3 +65,4 @@ See `docs/WIP-TODO.md` for the live list.
 
 - Indexer search: search stays scoped to your own feeds.
 - Upgrade-on-better-release.
+- A built-in player, a plugin marketplace, cloud accounts and sync, an embedded browser, AI recommendations and a full media server.

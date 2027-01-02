@@ -4,7 +4,7 @@ Open items that are wanted but not built yet. Shipped work and past plans are su
 
 ## Bigger features
 
-- **LEDBAT for uTP**: optional. `librqbit-utp` 0.7 (a crates.io crate, not part of the fork) only has CUBIC, and its controllers cannot be replaced from outside. It needs a fork of that crate, or support upstream. An earlier version was lost with rqbit commit `c949afb`; the plan is on branch `feat/protocol-support`.
+- **LEDBAT for uTP**: optional. `librqbit-utp` 0.7 (a crates.io crate, not part of the fork) only has CUBIC, and its controllers cannot be replaced from outside. It needs a fork of that crate, or support upstream. An earlier version was lost with rqbit commit `c949afb`. Neither that commit nor its plan branch `feat/protocol-support` is in the repositories any more, so it starts from scratch.
 - **Calendar follow-ups**: Sub/Dub labels (AniList has no such data). A later season is read from its AniList name ("2nd Season", "Season 3", "II"); one without such a marker, split into parts, or released with numbers counting on from season 1 is not matched before the show is followed.
 
 ## Engine faults to fix in the rqbit fork
@@ -15,7 +15,7 @@ Each needs a commit in the fork first.
 
 ## Ideas
 
-- An "Ask trackers again now" button; no table refresh while the window is hidden.
+- An "Ask trackers again now" button.
 - Delete to the recycle bin or trash; a seeding limit by idle time; renaming a tag; a mark on torrents whose trackers all fail; taking a PROPER or REPACK over the first release.
 
 ## Known small issues
@@ -34,9 +34,11 @@ Real downloads on Windows (2026-12-25) showed a v2 torrent stuck at 98.4% for ab
 
 ## Not tested yet
 
+The Windows UI test (`tools/windows-ui`, passed on `48eff99`, 2027-01-01) clicks through opening links and `.torrent` files from Windows, closing and Windows shutdown while downloading, qBittorrent import with a made-up library, the title bar and System theme, tray, Start at login, app lock, portable mode, feeds with the tidy library, and calendar bookmarks. What it does not cover:
+
 - The engine fixes of 2026-12-26 against a real tracker (announced amounts, announce interval) and the UDP port mapping of UPnP against a real router; both only against local stand-ins.
 - The audit round of 2026-12-26: NAT-PMP with a real router (checked against a stand-in and libnatpmp's constants), the completion command and the file dialogs on Windows by hand, UDP reachability for uTP.
-- The backlog features (PT numbers in `docs/tba plan.md`) built on 2026-12-25 have not been tried by hand on Windows. Most were tried on Linux under a virtual display or by tests only. In particular:
+- The features built on 2026-12-25 have not been tried by hand on Windows. Most were tried on Linux under a virtual display or by tests only. In particular:
   - Stall flag and disk space forecast (the Windows drive and file-size calls).
   - Priorities, tracker question, Activity tab, and the smart queue with really stalled torrents.
   - Speed graph, command palette, saved filters, column layouts, settings search.
@@ -48,10 +50,10 @@ Real downloads on Windows (2026-12-25) showed a v2 torrent stuck at 98.4% for ab
 - Hybrid and v2 torrent creation in the running app and with other clients (the v2 info hash was checked against libtorrent 2).
 - Tidy library follow-ups (retry, multi-episode files, copy setting) in the running app.
 - Calendar later-season matching against real feeds.
-- Taskbar progress, keep awake, Sleep, Hibernate, Shut down and the System theme on Windows (they compile in CI; only Quit, its countdown and Cancel were tried, on Linux).
+- Taskbar progress, keep awake, Sleep, Hibernate and Shut down on Windows. The Windows UI test only screenshots the taskbar progress and checks none of it.
 - Metered networks on a real metered connection (Windows or NetworkManager); tested with a stand-in `busctl`.
-- Portable mode on Windows and from a USB drive.
-- On Windows by hand: window look, tray, minimizing, lock on minimize, Start at login and the tidy library.
+- Portable mode from a USB drive.
+- On Windows by hand: window look, minimizing without the app lock, a real sign-out and login with Start at login.
 - The fixes made after testing (calendar views and bookmarks, the Add window in `--screenshots`, Follow, tidy library, layout and wording) on Windows.
 - Clicking the bookmark of a followed show in the running app.
 - The Fast extension (BEP 6) with clients other than libtorrent 2.1 (local peers, and a few real downloads).
@@ -61,13 +63,11 @@ Real downloads on Windows (2026-12-25) showed a v2 torrent stuck at 98.4% for ab
 - Importing a real qBittorrent library.
 - The window on a real Linux desktop (tried only on a virtual display) and on macOS.
 - Locking when the window is minimized on macOS and Linux with X11, and whether the old content shows for a moment there when it is restored.
-- "Start at login" and opening `.torrent` files and magnet links from Windows.
 - A real network drive that is slow or goes offline (only simulated), and Windows shutting down during a delete.
 
 ## Housekeeping for Pixel
 
 - Do not go back to a version before round 3 after using it: the old version drops skips and removal marks when it saves the history file.
-- Try the new build with real data, then delete the three backups in `%LOCALAPPDATA%`: `PixelTorrent-backup-2026-12-24`, `PixelTorrent-backup-before-round-3` and `PixelTorrent-backup-before-minimize-lock`.
 
 ## Suggested order
 

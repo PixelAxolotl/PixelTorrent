@@ -442,7 +442,7 @@ The Notices tab keeps the last 100 finished downloads, warnings and errors, with
 - **Opening links and files:** make PixelTorrent the default for magnet links and `.torrent` files.
 - **Copied links:** `Offer to add magnet links I copy` is off until you turn it on. While on, the app looks at the clipboard once a second (not while locked), and offers to review a newly copied magnet link once per run. Text that is not only magnet links is ignored, and nothing is added without confirming.
 - **Updates:** check GitHub once a day for a newer version (off by default), or press Check now. A newer release shows a notice beside the tabs: click it to open the release page, or close it to hide it until the next release. Nothing is installed for you.
-- **Licenses:** `Show licenses…` writes the license of PixelTorrent and of everything built into it to `licenses.txt` in the data folder and opens it.
+- **Licenses:** `Show licenses…` shows the license of PixelTorrent and of everything built into it in a window inside the app.
 - **Backup:** save settings, feeds, rules, followed shows, release picks, tags, episode history and quality presets to one file, or restore from it. Torrents, the app lock and the library folder list are not included. The file holds your feed addresses, so keep it private.
 
 ### App Lock
@@ -671,7 +671,6 @@ Everything lives under `%APPDATA%\pixeltorrent`.
 | `notifications.json` | The Notices tab. |
 | `dht.json` | Saved DHT state. |
 | `pixeltorrent.log` | Log file. |
-| `licenses.txt` | License notices, written when you open them from Settings. |
 | `trackers.txt` | Cached downloaded tracker list. |
 | `blocklist.normalized.txt` | Normalized blocklist from the last successful load. |
 | `downloads\` | Default download folder (only if you keep the default). |
