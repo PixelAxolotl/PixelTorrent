@@ -1959,16 +1959,19 @@ fn files_on_disk(details: &JobDetails) -> Vec<(String, PathBuf, String)> {
 }
 
 fn ask_which_file(window: &Main, title: &str, found: Vec<(String, PathBuf, String)>) {
+    let names: Vec<&str> = found.iter().map(|f| f.0.as_str()).collect();
+    let labels = release::file_labels(&names);
     let rows: Vec<OpenFileRow> = found
         .into_iter()
-        .map(|(name, path, size)| OpenFileRow {
+        .zip(labels)
+        .map(|((_, path, size), name)| OpenFileRow {
             name: name.into(),
             path: path.to_string_lossy().into_owned().into(),
             size: size.into(),
         })
         .collect();
     window.set_open_pick_files(ModelRc::new(Rc::new(VecModel::from(rows))));
-    window.set_open_pick_title(title.into());
+    window.set_open_pick_title(release::display_name(title).into());
 }
 
 fn open_file(window: &Main, path: &Path) {

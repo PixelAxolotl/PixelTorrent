@@ -696,3 +696,29 @@ fn a_selection_the_vpn_holds_does_not_show_as_paused() {
     assert!(!all_user_paused([Some(&paused), None]));
     assert!(!all_user_paused(Vec::<Option<&Job>>::new()));
 }
+
+#[test]
+fn the_open_file_menu_shows_short_names_where_they_tell_files_apart() {
+    use pixeltorrent::release::file_labels;
+    let paths = [
+        "Show/[SubsPlease] Sousou no Frieren - 07 (1080p) [ABCD1234].mkv",
+        "Show/[SubsPlease] Sousou no Frieren - 08 (1080p) [0000AAAA].mkv",
+        // A subtitle keeps its name, or it would read like its video.
+        "Show/[SubsPlease] Sousou no Frieren - 08 (1080p).en.srt",
+        // Two versions of one episode shorten to the same text.
+        "Show/[Ace] Beta Show - 01 (720p).mkv",
+        "Show/[Ace] Beta Show - 01 (1080p).mkv",
+        "readme.txt",
+    ];
+    assert_eq!(
+        file_labels(&paths),
+        [
+            "Sousou no Frieren  E07",
+            "Sousou no Frieren  E08",
+            "Show/[SubsPlease] Sousou no Frieren - 08 (1080p).en.srt",
+            "Show/[Ace] Beta Show - 01 (720p).mkv",
+            "Show/[Ace] Beta Show - 01 (1080p).mkv",
+            "readme.txt",
+        ]
+    );
+}

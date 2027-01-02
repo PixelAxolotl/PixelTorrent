@@ -1,4 +1,6 @@
 use crate::store::Feed;
+use std::collections::HashMap;
+use std::path::Path;
 
 /// Coarse quality bucket derived from release resolution tokens.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -1122,6 +1124,42 @@ pub fn display_name(raw: &str) -> String {
         return title.to_owned();
     }
     raw.to_owned()
+}
+
+/// Labels for the files of one torrent in the "which file" menu: a video's
+/// short name, as in the torrent list. Other files keep their path, and so do
+/// videos that would end up with the same label.
+pub fn file_labels(paths: &[&str]) -> Vec<String> {
+    let short: Vec<String> = paths
+        .iter()
+        .map(|path| {
+            if !crate::history::is_video_file(Path::new(path)) {
+                return (*path).to_owned();
+            }
+            let file = path.rsplit(['/', '\\']).next().unwrap_or(path);
+            let name = display_name(file);
+            if name == file {
+                (*path).to_owned()
+            } else {
+                name
+            }
+        })
+        .collect();
+    let mut seen: HashMap<&str, usize> = HashMap::new();
+    for label in &short {
+        *seen.entry(label).or_default() += 1;
+    }
+    short
+        .iter()
+        .zip(paths)
+        .map(|(label, path)| {
+            if seen[label.as_str()] > 1 {
+                (*path).to_owned()
+            } else {
+                label.clone()
+            }
+        })
+        .collect()
 }
 
 fn is_frame_size(word: &str) -> bool {
